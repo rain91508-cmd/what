@@ -12,7 +12,8 @@ import { openDB, deleteDB, DBSchema, IDBPDatabase } from 'idb';
 import { isOpfsAvailable } from '../../utils/opfsUtils';
 import type {
   SourceFileInfo,
-  DesignHierarchy 
+  DesignHierarchy,
+  TypeDefinition
 } from '../../types/kdb';
 
 // New schema matching KDB proto structure
@@ -27,6 +28,7 @@ interface HWDBSchema extends DBSchema {
         createdAt: string;
       };
       hierarchies: DesignHierarchy[];
+      typeDefinitions?: TypeDefinition[];
       timestamp: number;
     };
     indexes: { 'by-timestamp': number };
@@ -261,15 +263,23 @@ class IndexedDBManager {
   async storeKnowledgeBase(
     id: string,
     header: { version: string; projectName: string; createdAt: string },
-    hierarchies: DesignHierarchy[]
+    hierarchies: DesignHierarchy[],
+    typeDefinitions?: TypeDefinition[]
   ): Promise<void> {
     const db = this.getDB();
     await db.put('knowledge-base', {
       id,
       header,
       hierarchies,
+      typeDefinitions: typeDefinitions || [],
       timestamp: Date.now(),
     });
+  }
+
+  async getKnowledgeBaseTypeDefinitions(id: string): Promise<TypeDefinition[] | null> {
+    const db = this.getDB();
+    const result = await db.get('knowledge-base', id);
+    return result?.typeDefinitions || null;
   }
 
   async getKnowledgeBaseHeader(id: string): Promise<{ version: string; projectName: string; createdAt: string } | null> {

@@ -48,6 +48,13 @@ enum SignalType {
   SIGNAL_TYPE_REAL = 6;
   SIGNAL_TYPE_PARAMETER = 7;
   SIGNAL_TYPE_LOCALPARAM = 8;
+  // Structured SystemVerilog types (recursive, see SignalDef.members)
+  SIGNAL_TYPE_STRUCT = 9;       // unpacked / packed struct
+  SIGNAL_TYPE_UNION = 10;       // unpacked / packed union
+  SIGNAL_TYPE_PACKED_STRUCT = 11;
+  // SystemVerilog `enum` (underlying 4-state logic). Used so enum-typed nets
+  // (e.g. `ariane_pkg::frontend_exception_t`) are not mis-classified as UNKNOWN.
+  SIGNAL_TYPE_ENUM = 12;
   // Note: INPUT, OUTPUT, INOUT are removed
   // Use PortDirection to represent signal direction
 }
@@ -62,6 +69,20 @@ enum PortDirection {
 // Port information is now integrated into Signal
 // See the direction field in Signal message below
 
+// One dimension of an array-typed signal (e.g. [3:0][7:0] -> two entries)
+message SignalArrayDim {
+  uint32 size = 1;  // number of elements in this dimension
+  uint32 msb = 2;   // declared left bound (inclusive)
+  uint32 lsb = 3;   // declared right bound (inclusive)
+}
+
+// A single enum literal (name <-> value). Used by the waveform viewer to
+// display enum literals instead of raw numeric values.
+message EnumLiteral {
+  string name = 1;  // literal identifier (e.g. "BRANCH")
+  uint32 value = 2; // integer encoding of the literal
+}
+
 // Signal definition - shared between Definition and Instance
 // Note: id removed, use array index as local index
 message SignalDef {
@@ -70,6 +91,21 @@ message SignalDef {
   SignalType type = 3;
   SourceLocation declaration = 4;
   PortDirection direction = 5;  // INPUT, OUTPUT, INOUT, or UNKNOWN for internal signals
+  // ---- Structured / complex type support ----
+  // Resolved type name for structs/unions/type aliases (e.g. "req_t").
+  string type_name = 6;
+  // true for `struct packed` / `union packed` (stored contiguously, single vector)
+  bool is_packed = 7;
+  // Array dimensions, outermost first. Empty for scalar/non-array signals.
+  repeated SignalArrayDim array_dims = 8;
+  // Recursive member list. Non-empty iff type is STRUCT/UNION/PACKED_STRUCT.
+  // Member names use the dotted form "parent.member" so KDB and FST agree.
+  repeated SignalDef members = 9;
+  // Bit bounds for leaf or packed-struct/union signals (mirrors SignalInst).
+  uint32 msb = 10;
+  uint32 lsb = 11;
+  // Non-empty for ENUM; name<->value mapping used to display literals.
+  repeated EnumLiteral enum_literals = 12;
 }
 
 // Driver location - combines signal ID and source location
@@ -127,6 +163,22 @@ message DesignHierarchy {
   repeated uint32 module_ids = 2;  // Changed from uint64 to uint32
 }
 
+// Definition site of a user-defined SystemVerilog type (struct / union / enum /
+// typedef alias). Stored ONCE per unique type name at the KnowledgeBase level
+// and referenced from every SignalDef via its `type_name` string, so the
+// (potentially large) source location is not duplicated across thousands of
+// signals that share the same type.
+message TypeDefinition {
+  string name = 1;             // Fully-qualified type alias, e.g. "ariane_pkg::frontend_exception_t" or "req_t"
+  SignalType kind = 2;         // STRUCT / UNION / ENUM / (scalar for plain typedefs)
+  uint32 file_id = 3;          // Source file where the type is defined
+  uint32 start_line = 4;       // 1-based line of the `struct`/`union`/`enum`/`typedef` keyword
+  uint32 end_line = 5;         // 1-based line of the closing `}` (best-effort; == start_line if unknown)
+  bool is_packed = 6;          // true for `struct packed` / `union packed`
+  // Non-empty for ENUM; name<->value mapping used to display literals.
+  repeated EnumLiteral enum_literals = 7;
+}
+
 message KnowledgeBase {
   KDBHeader header = 1;
   // Note: SourceFile split into SourceFileInfo and SourceFileContent
@@ -140,4 +192,7 @@ message KnowledgeBase {
   // via (driver_start, driver_count). Stored contiguously in signal order so the
   // slices are laid out sequentially and map 1:1 onto the OPFS drivers.bin file.
   repeated DriverLocation all_driver_locations = 7;
+  // Deduplicated table of user-defined type definitions (struct/union/enum/
+  // typedef aliases). Referenced by SignalDef.type_name; see TypeDefinition.
+  repeated TypeDefinition type_definitions = 8;
 }

@@ -403,6 +403,35 @@ async fn store_kdb_to_indexeddb(mut kdb_data: KnowledgeBase, kdb_id: &str) -> Re
         hierarchies_arr.push(&h_obj);
     }
     Reflect::set(&kb_obj, &"hierarchies".into(), &hierarchies_arr)?;
+
+    // Deduplicated user-defined type definitions (struct/union/enum/typedef).
+    // Referenced from SignalDef.type_name; lets the web client jump to the exact
+    // definition site instead of heuristically searching source.
+    let type_defs_arr = Array::new();
+    for td in &kdb_data.type_definitions {
+        let td_obj = Object::new();
+        Reflect::set(&td_obj, &"name".into(), &td.name.clone().into())?;
+        Reflect::set(&td_obj, &"kind".into(), &JsValue::from(td.kind))?;
+        Reflect::set(&td_obj, &"fileId".into(), &JsValue::from(td.file_id))?;
+        Reflect::set(&td_obj, &"startLine".into(), &JsValue::from(td.start_line))?;
+        Reflect::set(&td_obj, &"endLine".into(), &JsValue::from(td.end_line))?;
+        Reflect::set(&td_obj, &"isPacked".into(), &JsValue::from(td.is_packed))?;
+        // Enum literals (name <-> value) so the waveform viewer can display
+        // enum literals instead of raw numeric values (looked up by type_name).
+        if !td.enum_literals.is_empty() {
+            let lits_arr = Array::new();
+            for lit in &td.enum_literals {
+                let lit_obj = Object::new();
+                Reflect::set(&lit_obj, &"name".into(), &lit.name.clone().into())?;
+                Reflect::set(&lit_obj, &"value".into(), &JsValue::from(lit.value))?;
+                lits_arr.push(&lit_obj);
+            }
+            Reflect::set(&td_obj, &"enumLiterals".into(), &lits_arr)?;
+        }
+        type_defs_arr.push(&td_obj);
+    }
+    Reflect::set(&kb_obj, &"typeDefinitions".into(), &type_defs_arr)?;
+
     Reflect::set(&kb_obj, &"timestamp".into(), &(js_sys::Date::now() as u64).into())?;
 
     store_log!("[WASM] Storing knowledge base...");
@@ -516,41 +545,26 @@ async fn store_kdb_to_indexeddb(mut kdb_data: KnowledgeBase, kdb_id: &str) -> Re
         if (di as u32 + 1) % 2000 == 0 {
             store_log!("[WASM] Serializing signal defs... {}/{}", di + 1, module_count);
         }
-        let mut region: Vec<u8> = Vec::new();
         let defs = &module.signal_defs;
         def_counts.push(defs.len() as u32);
-        region.extend_from_slice(&(defs.len() as u32).to_le_bytes());
-        let mut region_name_pool: Vec<u8> = Vec::new();
-        let mut def_records: Vec<u8> = Vec::with_capacity(defs.len() * 25);
-        for s in defs {
-            let nb = s.name.as_bytes();
-            let noff = region_name_pool.len() as u32;
-            region_name_pool.extend_from_slice(nb);
-            let nlen = nb.len() as u32;
-            let (decl_file_id, decl_line) = match &s.declaration {
-                Some(d) => (d.file_id, d.line),
-                None => (0u32, 0u32),
-            };
-            let has_decl = s.declaration.is_some() as u8;
-            def_records.extend_from_slice(&noff.to_le_bytes());
-            def_records.extend_from_slice(&nlen.to_le_bytes());
-            def_records.extend_from_slice(&s.r#type.to_le_bytes());
-            def_records.extend_from_slice(&has_decl.to_le_bytes());
-            def_records.extend_from_slice(&decl_file_id.to_le_bytes());
-            def_records.extend_from_slice(&decl_line.to_le_bytes());
-            def_records.extend_from_slice(&s.direction.to_le_bytes());
-        }
-        region.extend_from_slice(&(region_name_pool.len() as u32).to_le_bytes());
-        region.extend_from_slice(&region_name_pool);
-        region.extend_from_slice(&def_records);
+
+        // Serialize this module's signal-def region (structured-type fields +
+        // recursive members) into the flat binary layout understood by the web
+        // reader (see kdbStorage.ts get_module_signal_defs).
+        let region = serialize_module_signal_defs(module);
         regions.push(region);
     }
-    let table_offset = (8usize + (module_count + 1) * 8) as u32;
+    // File-level header: [ SIGDEF_FILE_VERSION:u32, module_count:u32, table_offset:u32 ]
+    // The version lets the reader distinguish the new region layout (with a
+    // per-region version + structured/member pools) from the legacy 25-byte
+    // record layout, so a stale cached KDB still parses without crashing.
+    let table_offset = (12usize + (module_count + 1) * 8) as u32;
     let mut cur: u32 = table_offset;
     let mut offsets: Vec<u32> = Vec::with_capacity(module_count + 1);
     for r in &regions { offsets.push(cur); cur += r.len() as u32; }
     offsets.push(cur);
     let mut sigdefs_buf: Vec<u8> = Vec::with_capacity(cur as usize);
+    sigdefs_buf.extend_from_slice(&SIGDEF_FILE_VERSION.to_le_bytes());
     sigdefs_buf.extend_from_slice(&(module_count as u32).to_le_bytes());
     sigdefs_buf.extend_from_slice(&table_offset.to_le_bytes());
     for i in 0..module_count {
@@ -621,6 +635,343 @@ async fn store_kdb_to_indexeddb(mut kdb_data: KnowledgeBase, kdb_id: &str) -> Re
     Ok(())
 }
 
+// ============================================================
+// module_signal_defs.bin — structured-type + recursive members
+//
+// The SignalDef record is a FIXED SIGDEF_REC_SIZE-byte row. Beyond the
+// legacy name/type/decl/direction fields it now carries is_packed, msb/lsb,
+// a typeName (into the shared name pool), an array-dim slice (into a
+// 12-byte/record array-dim pool), and a recursive member slice (into a
+// separate "member pool" of the same record type). Members are stored
+// pre-order in the member pool; a record's memberOff (in record units)
+// indexes into that pool. This keeps the flat-binary, zero-per-record-JS
+// model intact while supporting arbitrary struct/union nesting.
+// ============================================================
+const SIGDEF_REC_SIZE: usize = 58; // fixed SignalDef record size (bytes)
+const SIGDEF_VERSION: u32 = 2;     // per-region layout version
+const SIGDEF_ARRDIM_SIZE: usize = 12; // array-dim record: size, msb, lsb (all u32)
+// File-level magic for module_signal_defs.bin. Chosen in the high range so it
+// cannot collide with a legacy file's module_count (a small integer).
+const SIGDEF_FILE_VERSION: u32 = 0x4B44_4453; // "KDES" (all u32)
+
+/// Write one SignalDef's fixed-size record into `out` at `my_index`. The
+/// caller must have already serialized this def's members into the shared
+/// member pool and pass the resulting `member_off`/`member_count`.
+fn write_def_record(
+    s: &SignalDef,
+    name_pool: &mut Vec<u8>,
+    arraydim_pool: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+    my_index: usize,
+    member_off: u32,
+    member_count: u32,
+) {
+    // --- array dims (into the shared array-dim pool) ---
+    let array_dim_count = s.array_dims.len() as u32;
+    let array_dim_off = (arraydim_pool.len() / SIGDEF_ARRDIM_SIZE) as u32;
+    for d in &s.array_dims {
+        arraydim_pool.extend_from_slice(&d.size.to_le_bytes());
+        arraydim_pool.extend_from_slice(&d.msb.to_le_bytes());
+        arraydim_pool.extend_from_slice(&d.lsb.to_le_bytes());
+    }
+
+    // --- name / typeName (into the shared name pool) ---
+    let name_off = name_pool.len() as u32;
+    name_pool.extend_from_slice(s.name.as_bytes());
+    let name_len = s.name.len() as u32;
+
+    let (decl_file_id, decl_line) = match &s.declaration {
+        Some(d) => (d.file_id, d.line),
+        None => (0u32, 0u32),
+    };
+    let has_decl = s.declaration.is_some() as u8;
+
+    let type_name_len = s.type_name.len() as u32;
+    let type_name_off = if type_name_len > 0 {
+        let o = name_pool.len() as u32;
+        name_pool.extend_from_slice(s.type_name.as_bytes());
+        o
+    } else {
+        0u32
+    };
+
+    let base = my_index * SIGDEF_REC_SIZE;
+    let mut rec = [0u8; SIGDEF_REC_SIZE];
+    rec[0..4].copy_from_slice(&name_off.to_le_bytes());
+    rec[4..8].copy_from_slice(&name_len.to_le_bytes());
+    rec[8..12].copy_from_slice(&(s.r#type as u32).to_le_bytes());
+    rec[12] = has_decl;
+    rec[13..17].copy_from_slice(&decl_file_id.to_le_bytes());
+    rec[17..21].copy_from_slice(&decl_line.to_le_bytes());
+    rec[21..25].copy_from_slice(&(s.direction as u32).to_le_bytes());
+    rec[25] = s.is_packed as u8;
+    rec[26..30].copy_from_slice(&s.msb.to_le_bytes());
+    rec[30..34].copy_from_slice(&s.lsb.to_le_bytes());
+    rec[34..38].copy_from_slice(&type_name_off.to_le_bytes());
+    rec[38..42].copy_from_slice(&type_name_len.to_le_bytes());
+    rec[42..46].copy_from_slice(&array_dim_off.to_le_bytes());
+    rec[46..50].copy_from_slice(&array_dim_count.to_le_bytes());
+    rec[50..54].copy_from_slice(&member_off.to_le_bytes());
+    rec[54..58].copy_from_slice(&member_count.to_le_bytes());
+    out[base..base + SIGDEF_REC_SIZE].copy_from_slice(&rec);
+}
+
+/// Single-pool recursion: the node's record AND all of its descendants live in
+/// `pool`. A node's DIRECT-child records are reserved contiguously FIRST (at
+/// `child_block_start`), then each child's subtree is appended after — so this
+/// node's direct children stay contiguous and each child's memberOff points at
+/// its own (contiguous) subtree block. This is what lets the reader pull a
+/// struct's immediate members as one contiguous slice (see kdbStorage.ts).
+fn write_node(
+    s: &SignalDef,
+    name_pool: &mut Vec<u8>,
+    arraydim_pool: &mut Vec<u8>,
+    pool: &mut Vec<u8>,
+    reserved_index: usize,
+) {
+    let child_count = s.members.len() as u32;
+    let child_block_start = (pool.len() / SIGDEF_REC_SIZE) as u32;
+    for _ in 0..s.members.len() {
+        pool.extend_from_slice(&[0u8; SIGDEF_REC_SIZE]);
+    }
+    for (i, c) in s.members.iter().enumerate() {
+        let ci = child_block_start as usize + i;
+        write_node(c, name_pool, arraydim_pool, pool, ci);
+    }
+    write_def_record(s, name_pool, arraydim_pool, pool, reserved_index, if child_count > 0 { child_block_start } else { 0 }, child_count);
+}
+
+/// Serialize one module's signal definitions into the flat binary region
+/// consumed by the web reader (kdbStorage.ts get_module_signal_defs).
+/// Layout (all little-endian):
+///   version:u32, def_count:u32, namePoolLen:u32,
+///   arrayDimPoolLen:u32, memberPoolLen:u32
+///   name pool | array-dim pool | member pool | top-level def records
+fn serialize_module_signal_defs(module: &Module) -> Vec<u8> {
+    let defs = &module.signal_defs;
+    let mut region_name_pool: Vec<u8> = Vec::new();
+    let mut region_arraydim_pool: Vec<u8> = Vec::new();
+    let mut member_pool: Vec<u8> = Vec::new();
+    let mut def_records: Vec<u8> = Vec::with_capacity(defs.len() * SIGDEF_REC_SIZE);
+    for s in defs {
+        // Root record lives in def_records; its members (and their whole
+        // subtree) live in the shared member_pool.
+        let root_index = def_records.len() / SIGDEF_REC_SIZE;
+        def_records.extend_from_slice(&[0u8; SIGDEF_REC_SIZE]);
+        let child_count = s.members.len() as u32;
+        let child_block_start = (member_pool.len() / SIGDEF_REC_SIZE) as u32;
+        for _ in 0..s.members.len() {
+            member_pool.extend_from_slice(&[0u8; SIGDEF_REC_SIZE]);
+        }
+        for (i, m) in s.members.iter().enumerate() {
+            let ci = child_block_start as usize + i;
+            write_node(m, &mut region_name_pool, &mut region_arraydim_pool, &mut member_pool, ci);
+        }
+        let member_off = if child_count > 0 { child_block_start } else { 0 };
+        write_def_record(
+            s,
+            &mut region_name_pool,
+            &mut region_arraydim_pool,
+            &mut def_records,
+            root_index,
+            member_off,
+            child_count,
+        );
+    }
+
+    let mut region: Vec<u8> = Vec::with_capacity(
+        20 + region_name_pool.len() + region_arraydim_pool.len() + member_pool.len() + def_records.len(),
+    );
+    region.extend_from_slice(&SIGDEF_VERSION.to_le_bytes());
+    region.extend_from_slice(&(defs.len() as u32).to_le_bytes());
+    region.extend_from_slice(&(region_name_pool.len() as u32).to_le_bytes());
+    region.extend_from_slice(&(region_arraydim_pool.len() as u32).to_le_bytes());
+    region.extend_from_slice(&(member_pool.len() as u32).to_le_bytes());
+    region.extend_from_slice(&region_name_pool);
+    region.extend_from_slice(&region_arraydim_pool);
+    region.extend_from_slice(&member_pool);
+    region.extend_from_slice(&def_records);
+    region
+}
+
+#[cfg(test)]
+mod sigdef_binary_tests {
+    use super::*;
+
+    /// Rust port of the web reader's record decoder, used to verify the writer
+    /// round-trips structured types + recursive members.
+    fn parse_region(region: &[u8]) -> Vec<SignalDef> {
+        let read_u32 = |off: usize| u32::from_le_bytes([region[off], region[off + 1], region[off + 2], region[off + 3]]);
+        let read_i32 = |off: usize| i32::from_le_bytes([region[off], region[off + 1], region[off + 2], region[off + 3]]);
+
+        let version = read_u32(0);
+        assert_eq!(version, SIGDEF_VERSION, "region version mismatch");
+        let def_count = read_u32(4) as usize;
+        let name_pool_len = read_u32(8) as usize;
+        let arraydim_pool_len = read_u32(12) as usize;
+        let member_pool_len = read_u32(16) as usize;
+        let name_base = 20;
+        let arraydim_base = 20 + name_pool_len;
+        let member_base = 20 + name_pool_len + arraydim_pool_len;
+        let def_base = 20 + name_pool_len + arraydim_pool_len + member_pool_len;
+
+        fn read_record(
+            region: &[u8],
+            read_u32: &dyn Fn(usize) -> u32,
+            read_i32: &dyn Fn(usize) -> i32,
+            base: usize,
+            name_base: usize,
+            arraydim_base: usize,
+            member_base: usize,
+            idx: usize,
+        ) -> SignalDef {
+            let off = base + idx * SIGDEF_REC_SIZE;
+            let name_off = read_u32(off) as usize;
+            let name_len = read_u32(off + 4) as usize;
+            let r#type = read_i32(off + 8);
+            let has_decl = region[off + 12] != 0;
+            let decl_file_id = read_u32(off + 13);
+            let decl_line = read_u32(off + 17);
+            let direction = read_i32(off + 21);
+            let is_packed = region[off + 25] != 0;
+            let msb = read_u32(off + 26);
+            let lsb = read_u32(off + 30);
+            let type_name_off = read_u32(off + 34) as usize;
+            let type_name_len = read_u32(off + 38) as usize;
+            let arraydim_off = read_u32(off + 42) as usize;
+            let arraydim_count = read_u32(off + 46) as usize;
+            let member_off = read_u32(off + 50) as usize;
+            let member_count = read_u32(off + 54) as usize;
+
+            let name = String::from_utf8(region[name_base + name_off..name_base + name_off + name_len].to_vec()).unwrap();
+            let type_name = if type_name_len > 0 {
+                Some(String::from_utf8(region[name_base + type_name_off..name_base + type_name_off + type_name_len].to_vec()).unwrap())
+            } else {
+                None
+            };
+            let declaration = if has_decl {
+                Some(SourceLocation { file_id: decl_file_id, line: decl_line })
+            } else {
+                None
+            };
+            let mut array_dims: Vec<u32> = Vec::new();
+            for k in 0..arraydim_count {
+                let ad = arraydim_base + (arraydim_off + k) * SIGDEF_ARRDIM_SIZE;
+                array_dims.push(read_u32(ad));
+            }
+            let mut members: Vec<SignalDef> = Vec::new();
+            for k in 0..member_count {
+                members.push(read_record(region, read_u32, read_i32, member_base, name_base, arraydim_base, member_base, member_off + k));
+            }
+            SignalDef {
+                name,
+                r#type,
+                declaration,
+                direction,
+                type_name: type_name.unwrap_or_default(),
+                is_packed,
+                array_dims: array_dims.into_iter().map(|s| SignalArrayDim { size: s, msb: 0, lsb: 0 }).collect(),
+                members,
+                msb,
+                lsb,
+                enum_literals: vec![],
+            }
+        }
+
+        let mut out = Vec::with_capacity(def_count);
+        for i in 0..def_count {
+            out.push(read_record(region, &read_u32, &read_i32, def_base, name_base, arraydim_base, member_base, i));
+        }
+        out
+    }
+
+    fn leaf(name: &str, r#type: i32) -> SignalDef {
+        SignalDef {
+            name: name.to_string(),
+            r#type,
+            declaration: Some(SourceLocation { file_id: 1, line: 1 }),
+            direction: PortDirection::Input as i32,
+            type_name: String::new(),
+            is_packed: false,
+            array_dims: vec![],
+            members: vec![],
+            msb: 0,
+            lsb: 0,
+            enum_literals: vec![],
+        }
+    }
+
+    #[test]
+    fn roundtrip_struct_with_nested_members_and_array() {
+        // A packed struct `req_t` with: a nested struct member `hdr` (with two
+        // leaf fields `op` and `addr`), a leaf `data[3:0]` (array dim), and a
+        // packed leaf `valid`.
+        let mut nested = leaf("hdr", SignalType::Struct as i32);
+        nested.type_name = "hdr_t".to_string();
+        nested.is_packed = true;
+        nested.members = vec![
+            { let mut m = leaf("op", SignalType::Logic as i32); m.msb = 3; m.lsb = 0; m },
+            { let mut m = leaf("addr", SignalType::Logic as i32); m.msb = 31; m.lsb = 0; m },
+        ];
+
+        let mut data = leaf("data", SignalType::Logic as i32);
+        data.array_dims = vec![SignalArrayDim { size: 4, msb: 3, lsb: 0 }];
+
+        let mut req = leaf("req", SignalType::PackedStruct as i32);
+        req.type_name = "req_t".to_string();
+        req.is_packed = true;
+        req.members = vec![nested, data, { let mut m = leaf("valid", SignalType::Logic as i32); m.msb = 0; m.lsb = 0; m }];
+
+        let module = Module {
+            name: "u_dut".to_string(),
+            parent_module_id: 0,
+            definition: Some(ModuleSourceLocation { file_id: 1, start_line: 1, end_line: 10 }),
+            signal_defs: vec![
+                req,
+                leaf("clk", SignalType::Wire as i32),
+            ],
+            is_instance: false,
+            child_module_ids: vec![],
+            def_module_id: 0,
+            signal_insts_start_id: 0,
+        };
+
+        let region = serialize_module_signal_defs(&module);
+        let parsed = parse_region(&region);
+
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "req");
+        assert_eq!(parsed[0].r#type, SignalType::PackedStruct as i32);
+        assert_eq!(parsed[0].type_name, "req_t");
+        assert!(parsed[0].is_packed);
+
+        let members = &parsed[0].members;
+        assert_eq!(members.len(), 3, "req should have 3 members");
+
+        // nested struct member
+        assert_eq!(members[0].name, "hdr");
+        assert_eq!(members[0].type_name, "hdr_t");
+        assert_eq!(members[0].members.len(), 2);
+        assert_eq!(members[0].members[0].name, "op");
+        assert_eq!(members[0].members[0].msb, 3);
+        assert_eq!(members[0].members[1].name, "addr");
+        assert_eq!(members[0].members[1].msb, 31);
+
+        // array-dim member
+        assert_eq!(members[1].name, "data");
+        assert_eq!(members[1].array_dims.len(), 1);
+        assert_eq!(members[1].array_dims[0].size, 4);
+        assert_eq!(members[1].array_dims[0].msb, 3);
+
+        // plain leaf member
+        assert_eq!(members[2].name, "valid");
+        assert_eq!(members[2].msb, 0);
+
+        // sibling top-level def unaffected
+        assert_eq!(parsed[1].name, "clk");
+    }
+}
+
 fn create_mock_kdb_data(kdb_id: &str) -> KnowledgeBase {
     KnowledgeBase {
         header: Some(KDBHeader {
@@ -669,6 +1020,13 @@ fn create_mock_kdb_data(kdb_id: &str) -> KnowledgeBase {
                         r#type: SignalType::Wire as i32,
                         declaration: Some(SourceLocation { file_id: 1, line: 6 }),
                         direction: PortDirection::Input as i32,
+                        type_name: String::new(),
+                        is_packed: false,
+                        array_dims: vec![],
+                        members: vec![],
+                        msb: 0,
+                        lsb: 0,
+                        enum_literals: vec![],
                     },
                 ],
                 is_instance: true,
@@ -690,6 +1048,13 @@ fn create_mock_kdb_data(kdb_id: &str) -> KnowledgeBase {
                         r#type: SignalType::Wire as i32,
                         declaration: Some(SourceLocation { file_id: 1, line: 2 }),
                         direction: PortDirection::Input as i32,
+                        type_name: String::new(),
+                        is_packed: false,
+                        array_dims: vec![],
+                        members: vec![],
+                        msb: 0,
+                        lsb: 0,
+                        enum_literals: vec![],
                     },
                 ],
                 is_instance: false,
@@ -714,5 +1079,6 @@ fn create_mock_kdb_data(kdb_id: &str) -> KnowledgeBase {
             },
         ],
         all_driver_locations: vec![],
+        type_definitions: vec![],
     }
 }

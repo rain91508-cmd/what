@@ -1,0 +1,41 @@
+# Controls what Vercel uploads as the build source. Vercel ignores
+# .dockerignore for its own upload, so this file must slim the source.
+# The Docker build context therefore equals this filtered source.
+# Keep: server/, third_party/fst-tools, third_party/fst-reader,
+# and server/examples (baked into the image).
+
+.git
+.vercel
+.env.local
+.env
+
+# Heavy working directories that must never be uploaded
+slpp_all
+server/target
+third_party/Surelog
+third_party/build
+
+build-linux
+build-win
+build
+cross-tooling
+cross-build-win.sh
+CMakeLists.txt
+
+web-client
+interpreter
+patches
+docs
+*.md
+README*
+RELEASE_NOTES*
+
+*.tar.xz
+examples_kdb_waves.tar.xz
+veer_gen
+*.flist
+veer_defines_body.txt
+gen_kdbs.sh
+
+# Stray logs
+*.log

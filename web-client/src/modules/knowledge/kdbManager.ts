@@ -14,14 +14,16 @@ import { indexedDBManager } from '../../core/storage/indexedDB';
 import { get_source_file_content, get_signals_buffer, get_drivers_by_range, get_module_skeletons, get_module_signal_defs } from '../../core/storage/kdbStorage';
 import { kdbDownloadManager, type KDBDownloadProgress } from '../../services/kdbDownloadManager';
 import { wasmManager } from '../../wasm';
-import type { 
-  Module, 
-  Signal, 
-  SignalDef, 
+import type {
+  Module,
+  Signal,
+  SignalDef,
   SignalInst,
-  SourceFileInfo, 
-  DesignHierarchy
+  SourceFileInfo,
+  DesignHierarchy,
+  TypeDefinition,
 } from '../../types/kdb';
+import { SignalType } from '../../types/kdb';
 
 // Tree node for UI display
 export interface TreeNode {
@@ -62,6 +64,10 @@ class KdbManager {
   // resident; they are range-read from OPFS drivers.bin only when traced.
   private signalsView: DataView | null = null;
   private signalCount = 0;
+  // Deduplicated user-defined type definitions (struct/union/enum/typedef),
+  // loaded once at startup. Indexed by name for O(1) "jump to definition".
+  private typeDefinitions: TypeDefinition[] = [];
+  private typeDefinitionMap: Map<string, TypeDefinition> = new Map();
 
   /**
    * Check if KDB is available on server
@@ -319,6 +325,15 @@ class KdbManager {
     }
 
     console.log(`[KdbManager] Loaded ${this.modules.length} modules and ${this.signalCount} signal instances`);
+
+    // Load the deduplicated user-defined type-definition table. Referenced from
+    // SignalDef.typeName so the source viewer can jump to a type's definition.
+    this.typeDefinitions = (await indexedDBManager.getKnowledgeBaseTypeDefinitions(this.currentKdbId)) || [];
+    this.typeDefinitionMap.clear();
+    for (const td of this.typeDefinitions) {
+      this.typeDefinitionMap.set(td.name, td);
+    }
+    console.log(`[KdbManager] Loaded ${this.typeDefinitions.length} type definitions`);
   }
 
   /**
@@ -444,8 +459,74 @@ class KdbManager {
     if (cached) return cached;
 
     const defs = await get_module_signal_defs(targetId, this.currentKdbId);
+    // Attach the resolved type-definition site (looked up by type name) so the
+    // UI can jump straight to a struct/union/enum definition.
+    for (const d of defs) {
+      if (d.typeName) {
+        const td = this.typeDefinitionMap.get(d.typeName);
+        if (td) d.typeLocation = { fileId: td.fileId, line: td.startLine };
+      }
+    }
     this.signalDefsCache.set(targetId, defs);
     return defs;
+  }
+
+  /**
+   * All user-defined type definitions (struct/union/enum/typedef) for this KDB.
+   */
+  getTypeDefinitions(): TypeDefinition[] {
+    return this.typeDefinitions;
+  }
+
+  /**
+   * Look up a single type definition by (fully-qualified) name. Used by the
+   * source viewer to jump to a type's definition on double-click.
+   */
+  getTypeDefinition(name: string): TypeDefinition | null {
+    if (!name) return null;
+    // Exact match first, then match a `pkg::name` / trailing-component form so a
+    // double-clicked bare type name still resolves against a package-qualified
+    // stored name (and vice-versa).
+    const exact = this.typeDefinitionMap.get(name);
+    if (exact) return exact;
+    const last = name.includes('::') ? name.slice(name.lastIndexOf('::') + 2) : name;
+    for (const td of this.typeDefinitions) {
+      if (td.name === last || (td.name.includes('::') && td.name.slice(td.name.lastIndexOf('::') + 2) === last)) {
+        return td;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Recursively fill `enumLiterals` on a SignalDef (sub)tree by resolving each
+   * ENUM-typed node's literals from the deduplicated TypeDefinition table
+   * (keyed by `typeName`). The per-signal binary layout does not carry enum
+   * literals, so they are resolved here from the type-def table instead.
+   */
+  private enrichEnumLiterals(def: SignalDef): void {
+    if (!def) return;
+    // A signal/member may reference an enum type via `typeName` even when its own
+    // `type` field is not ENUM (e.g. a typedef'd enum, or a struct member typed
+    // as an enum). Resolve literals from the type-def table whenever the type
+    // name is set and points at an enum definition, regardless of `def.type`.
+    if ((!def.enumLiterals || def.enumLiterals.length === 0) && def.typeName) {
+      const td = this.getTypeDefinition(def.typeName);
+      if (td && td.enumLiterals && td.enumLiterals.length > 0) {
+        def.enumLiterals = td.enumLiterals;
+        console.log(
+          `[KdbManager][DBG-ENUM] enriched '${def.name}' (type=${def.type}, typeName='${def.typeName}') with ${td.enumLiterals.length} literals`
+        );
+      } else if (def.type === SignalType.ENUM) {
+        // ENUM-typed but no literals found anywhere: surface for debugging.
+        console.log(
+          `[KdbManager][DBG-ENUM] ENUM '${def.name}' typeName='${def.typeName}' resolved to TD=${td ? 'yes' : 'no'}, literals=${td?.enumLiterals?.length ?? 0}`
+        );
+      }
+    }
+    if (def.members && def.members.length > 0) {
+      for (const m of def.members) this.enrichEnumLiterals(m);
+    }
   }
 
   /**
@@ -467,6 +548,8 @@ class KdbManager {
     if (localIndex < 0 || localIndex >= signalDefs.length) return null;
     
     const def = signalDefs[localIndex];
+    // Resolve enum literals (top + nested members) from the type-def table.
+    this.enrichEnumLiterals(def);
 
     // Build fullName with bit width if msb != lsb (multi-bit signal)
     const baseFullName = this.calculateSignalFullName(inst.parentModuleId, def.name);
@@ -486,6 +569,12 @@ class KdbManager {
       declaration: def.declaration,
       driverLocations: inst.driverLocations || [],  // Updated to use new DriverLocation structure
       parentModuleId: inst.parentModuleId,
+      // Structured-type info (carried through from the SignalDef when present)
+      typeName: def.typeName,
+      isPacked: def.isPacked,
+      arrayDims: def.arrayDims,
+      members: def.members,
+      enumLiterals: def.enumLiterals,
     };
   }
 
@@ -1022,7 +1111,21 @@ class KdbManager {
     const module = this.getModuleById(moduleId);
     if (!module) return null;
 
-    // Search this module's signal defs only
+    // NOTE: getSignalDefs() resolves an *instance* module to its *definition*
+    // module's defs (see line ~454). The defs array is therefore ordered by the
+    // definition module's signal globals, so the globalId must be derived from
+    // the def module's signalInstsStartId. But an instance may also have its own
+    // signal instances (parentModuleId == instance), in which case its own
+    // startId is the right one. To be robust to either layout we try both
+    // offsets and accept the candidate that buildSignal() resolves back to the
+    // same signal name. Using the wrong offset produced the old bug where a type
+    // name (e.g. btb_prediction_t) mis-mapped to an unrelated signal
+    // (PPN4K_WIDTH).
+    const candidateModules: number[] = [moduleId];
+    if (module.isInstance && module.defModuleId > 0 && module.defModuleId !== moduleId) {
+      candidateModules.push(module.defModuleId);
+    }
+
     const signalDefs = await this.getSignalDefs(moduleId);
     const BATCH_SIZE = 100;
 
@@ -1031,10 +1134,19 @@ class KdbManager {
 
       for (let j = i; j < endIndex; j++) {
         const signalDef = signalDefs[j];
-        if (signalDef.name === signalName) {
-          const globalId = module.signalInstsStartId + j;
-          console.log(`[KdbManager] Found signal via JS: ${signalName} at globalId=${globalId} (module ${moduleId})`);
-          return globalId;
+        if (signalDef.name !== signalName) continue;
+
+        // Try each candidate start offset and keep the one that actually
+        // resolves to this signal name.
+        for (const candModuleId of candidateModules) {
+          const candModule = this.getModuleById(candModuleId);
+          if (!candModule) continue;
+          const globalId = candModule.signalInstsStartId + j;
+          const built = await this.buildSignal(globalId);
+          if (built && built.name === signalName) {
+            console.log(`[KdbManager] Found signal via JS: ${signalName} at globalId=${globalId} (module ${moduleId}, resolved via ${candModuleId})`);
+            return globalId;
+          }
         }
       }
 

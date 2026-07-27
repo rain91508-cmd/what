@@ -38,6 +38,8 @@ interface OldWasmSignalInfo {
     lsb: number;
   };
   display_format?: DisplayFormat;
+  original_display_format?: string;
+  enum_literals?: Array<{ name: string; value: number }>;
 }
 
 /**
@@ -252,9 +254,11 @@ export class WaveformProviderAdapter {
     serverPrefix?: string,
     spaceBeforeBracket?: boolean,
   }): Promise<any> {
-    // 检查 Canvas 是否已注册
+    // Let the worker handle missing canvases (throws "Canvas not found").
+    // Checking canvasRegistered here prevents rendering immediately after
+    // remount because registerCanvas is async and hasn't completed yet.
     if (!this.canvasRegistered) {
-      return;
+      console.warn(`[WaveformProviderAdapter] render_waveform called before canvas registered, deferring`);
     }
 
     // 使用提供的参数或默认参数
@@ -337,6 +341,8 @@ export class WaveformProviderAdapter {
         lsb: sig.bit_extract.lsb,
       } : undefined,
       displayFormat: sig.display_format,
+      originalDisplayFormat: sig.original_display_format,
+      enumLiterals: sig.enum_literals,
     }));
   }
 

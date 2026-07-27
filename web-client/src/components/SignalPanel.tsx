@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { kdbManager } from '../modules/knowledge/kdbManager';
-import type { Signal } from '../types/kdb';
+import type { Signal, SignalDef } from '../types/kdb';
 import { SignalType } from '../types/kdb';
 import { FilterInput } from './FilterInput';
 import { useT } from '../i18n';
@@ -36,6 +36,10 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
   // Multi-select state
   const [selectedSignalGlobalIds, setSelectedSignalGlobalIds] = useState<Set<number>>(new Set());
   const [lastSelectedIndex, setLastSelectedIndex] = useState<number | null>(null);
+
+  // Expanded struct/union signals (globalId set). A structured signal row shows
+  // a ▶/▼ toggle (like hierarchy submodules) and expands its member tree below.
+  const [expandedSignalIds, setExpandedSignalIds] = useState<Set<number>>(new Set());
 
   // Ref to track click timeout for distinguishing single vs double click
   const clickTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -80,6 +84,7 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
     // Clear multi-selection when module changes
     setSelectedSignalGlobalIds(new Set());
     setLastSelectedIndex(null);
+    setExpandedSignalIds(new Set());
     if (selectedModuleIndex) {
       kdbManager.getModuleSignalCount(selectedModuleIndex).then(count => setTotalSignalCount(count));
       loadSignalsForward(0);
@@ -390,8 +395,80 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
       case 6: return 'real';
       case 7: return 'param';
       case 8: return 'localparam';
+      case 9: return 'struct';
+      case 10: return 'union';
+      case 11: return 'packed struct';
+      case 12: return 'enum';
       default: return `unknown(${type})`;
     }
+  };
+
+  // Module-level label helper (mirrors getSignalTypeLabel) so the recursive
+  // expandable member row can be a standalone component.
+  // Recursively render the members of a structured (struct/union) signal as an
+  // EXPANDABLE tree: each member is one line, and a member that itself has
+  // children (nested struct/union) shows a ▶/▼ toggle and expands in place.
+  const StructMemberRow: React.FC<{ member: SignalDef; depth: number }> = ({ member, depth }) => {
+    const hasChildren = !!member.members && member.members.length > 0;
+    const [open, setOpen] = useState(false);
+    return (
+      <div>
+        <div
+          onClick={() => hasChildren && setOpen(o => !o)}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 4,
+            marginLeft: depth * 14,
+            fontFamily: 'monospace',
+            fontSize: 11,
+            color: '#555',
+            padding: '1px 0',
+            cursor: hasChildren ? 'pointer' : 'default',
+            userSelect: 'none',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          <span style={{ width: 12, color: '#888', flex: '0 0 auto', textAlign: 'center' }}>
+            {hasChildren ? (open ? '▼' : '▶') : ''}
+          </span>
+          <span style={{
+            flex: 1,
+            minWidth: 0,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}>
+            {member.name}
+            {member.arrayDims && member.arrayDims.length > 0 ? (
+              <span style={{ color: '#999', marginLeft: 2 }}>[{member.arrayDims.join(', ')}]</span>
+            ) : null}
+          </span>
+          {/* Type info pushed to the right: prefer the named alias, else the kind */}
+          <span style={{ color: '#999', marginLeft: 8, flex: '0 0 auto' }}>
+            {member.typeName ? member.typeName : getSignalTypeLabel(member.type)}
+          </span>
+        </div>
+        {open && hasChildren && (
+          <div>
+            {member.members!.map((c, i) => (
+              <StructMemberRow key={i} member={c} depth={depth + 1} />
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderStructMembers = (members?: SignalDef[]): React.ReactNode => {
+    if (!members || members.length === 0) return null;
+    return (
+      <div style={{ marginLeft: 8, borderLeft: '1px solid #e0e0e0', paddingLeft: 4 }}>
+        {members.map((m, i) => (
+          <StructMemberRow key={i} member={m} depth={0} />
+        ))}
+      </div>
+    );
   };
 
   const getSignalDisplayLabel = (signal: Signal): string => {
@@ -721,13 +798,18 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
           </div>
         ) : (
           <div>
-            {signals.map((signal, index) => (
+            {signals.map((signal, index) => {
+              const isExpandable = !!signal.members && signal.members.length > 0;
+              const isExpanded = isExpandable && expandedSignalIds.has(signal.globalId);
+              return (
               <div
                 key={`${signal.globalId}-${index}`}
                 data-signal-global-id={signal.globalId}
+                style={{ borderBottom: '1px solid #f0f0f0' }}
+              >
+              <div
                 style={{
                   padding: '6px 12px',
-                  borderBottom: '1px solid #f0f0f0',
                   fontSize: '12px',
                   display: 'flex',
                   alignItems: 'center',
@@ -833,6 +915,37 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
                   ? `Ctrl/Cmd+Click: Multi-select, Shift+Click: Range select, Double-click: Add ${selectedSignalGlobalIds.size > 1 ? selectedSignalGlobalIds.size + ' signals' : 'signal'} to tableview`
                   : 'Double-click to jump to declaration'}
               >
+                {/* Expander arrow for struct/union signals (like hierarchy submodules) */}
+                <span
+                  onClick={(e) => {
+                    if (!isExpandable) return;
+                    e.stopPropagation();
+                    // Cancel the pending single-click select triggered by the row
+                    if (clickTimeoutRef.current) {
+                      clearTimeout(clickTimeoutRef.current);
+                      clickTimeoutRef.current = null;
+                    }
+                    setExpandedSignalIds(prev => {
+                      const next = new Set(prev);
+                      if (next.has(signal.globalId)) next.delete(signal.globalId);
+                      else next.add(signal.globalId);
+                      return next;
+                    });
+                  }}
+                  onDoubleClick={(e) => { if (isExpandable) e.stopPropagation(); }}
+                  style={{
+                    width: 14,
+                    flex: '0 0 auto',
+                    textAlign: 'center',
+                    marginRight: 2,
+                    color: '#888',
+                    fontSize: '9px',
+                    cursor: isExpandable ? 'pointer' : 'default',
+                  }}
+                >
+                  {isExpandable ? (isExpanded ? '▼' : '▶') : ''}
+                </span>
+
                 <span style={{ 
                   flex: 1,
                   minWidth: 0,
@@ -844,6 +957,11 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
                   pointerEvents: 'none',
                 }}>
                   {signal.name}{formatSignalWidth(signal)}
+                  {signal.typeName ? (
+                    <span style={{ color: '#999', marginLeft: 6, fontSize: '10px' }}>
+                      {signal.typeName}
+                    </span>
+                  ) : null}
                 </span>
 
                 <span style={{
@@ -857,7 +975,15 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
                   {getSignalDisplayLabel(signal)}
                 </span>
               </div>
-            ))}
+              {/* Expanded member tree below the row (indented, own lines) */}
+              {isExpanded ? (
+                <div style={{ padding: '0 12px 4px 28px' }}>
+                  {renderStructMembers(signal.members)}
+                </div>
+              ) : null}
+              </div>
+              );
+            })}
           </div>
         )}
       </div>

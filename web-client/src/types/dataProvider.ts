@@ -36,6 +36,9 @@ export interface SignalInfo {
   
   /** 显示格式（可选，每个信号独立的进制显示控制） */
   displayFormat?: DisplayFormat;
+
+  /** Enum literal mappings (name -> value), used to show literal names on canvas */
+  enumLiterals?: Array<{ name: string; value: number }>;
 }
 
 /**
@@ -93,7 +96,7 @@ export interface RenderSegment {
 /**
  * 显示格式
  */
-export type DisplayFormat = 'bin' | 'oct' | 'dec' | 'hex' | 'auto';
+export type DisplayFormat = 'bin' | 'oct' | 'dec' | 'hex' | 'auto' | 'enum';
 
 /**
  * DataProvider 接口

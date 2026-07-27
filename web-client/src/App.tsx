@@ -207,12 +207,15 @@ function App() {
     spaceBeforeBracket: boolean;  // whether there's a space before bracket
     firstAvailable: string;
     success: boolean;
+    // Server's actual bit range when it differs from the local name (fallback match)
+    correctedBitRange?: string;
     // For multiple server prefix selection
     allMatches?: Array<{
       serverPrefix: string;
       matchedNames: string[];
       localPrefix: string;
       spaceBeforeBracket: boolean;
+      correctedBitRange?: string;
     }>;
     selectedMatchIndex?: number;
   } | null>(null)
@@ -350,7 +353,7 @@ function App() {
       for (const signal of activeWaveformTab.signals) {
         const format = activeWaveformTab.signalDisplayFormats[signal.unique_id]
         if (format) {
-          radixMap.set(signal.name, format)
+          radixMap.set(signal.name, format as DisplayFormat)
         }
       }
     }
@@ -780,30 +783,44 @@ function App() {
     
     if (existingSourceTab) {
       // Update existing tab
-      setTabs(prev => prev.map(tab => 
-        tab.id === existingSourceTab.id 
-          ? { 
-              ...tab, 
-              // moduleIndex: use selectedModuleId if provided, otherwise displayModuleId (can be 0)
-              moduleIndex: selectedModuleId ?? displayModuleId,
-              // displayModuleIndex: use displayModuleId (can be 0 for file mode)
-              displayModuleIndex: displayModuleId,
-              // fileId: store for loading file directly when displayModuleIndex is 0
-              fileId: effectiveFileId,
-              signalDeclarationLine: startFromLine,
-              // If display range valid, use it; otherwise undefined (show entire file)
-              moduleStartLine: displayRange?.startLine,
-              moduleEndLine: displayRange?.endLine,
-              startFromLine1: !displayRange,  // Start from line 1 if no range
-            } 
-          : tab
-      ));
+      setTabs(prev => prev.map(tab => {
+        if (tab.id !== existingSourceTab.id) return tab;
+        const updated = {
+          ...tab,
+          // moduleIndex: use selectedModuleId if provided, otherwise displayModuleId (can be 0)
+          moduleIndex: selectedModuleId ?? displayModuleId,
+          // displayModuleIndex: use displayModuleId (can be 0 for file mode)
+          displayModuleIndex: displayModuleId,
+          // fileId: store for loading file directly when displayModuleIndex is 0
+          fileId: effectiveFileId,
+          signalDeclarationLine: startFromLine,
+          // If display range valid, use it; otherwise undefined (show entire file)
+          moduleStartLine: displayRange?.startLine,
+          moduleEndLine: displayRange?.endLine,
+          startFromLine1: !displayRange,  // Start from line 1 if no range
+        };
+        // Add to history if requested. Record BOTH the location we are leaving
+        // (origin) and the destination, so the "Previous Location" button has a
+        // real entry to return to. Previously only the destination was stored,
+        // which left pointer === 1 and disabled the back button after a jump.
+        if (addToHistory && effectiveFileId) {
+          const hist = tab.navigationHistory || [];
+          const ptr = tab.navigationPointer || 0;
+          const newHist = hist.slice(0, ptr);
+          const originFileId = tab.fileId ?? 0;
+          const originLine = tab.signalDeclarationLine ?? 1;
+          const originModule = tab.displayModuleIndex;
+          const last = newHist[newHist.length - 1];
+          if (originFileId && (!last || last.fileId !== originFileId || last.line !== originLine)) {
+            newHist.push({ fileId: originFileId, line: originLine, timestamp: Date.now(), displayModuleIndex: originModule ?? undefined });
+          }
+          newHist.push({ fileId: effectiveFileId, line: startFromLine, timestamp: Date.now(), displayModuleIndex: displayModuleId ?? undefined });
+          updated.navigationHistory = newHist;
+          updated.navigationPointer = newHist.length;
+        }
+        return updated;
+      }));
       setActiveTab(existingSourceTab.id);
-      
-      // Add to history if requested
-      if (addToHistory && effectiveFileId) {
-        addNavigationEntry(effectiveFileId, startFromLine, displayModuleId);
-      }
     } else {
       // Create new tab
       const sourceCounter = tabCounters.current.source++
@@ -820,13 +837,13 @@ function App() {
         moduleEndLine: displayRange?.endLine,
         startFromLine1: !displayRange,
       };
+      // A freshly created tab has no prior location; record only the destination.
+      if (addToHistory && effectiveFileId) {
+        newTab.navigationHistory = [{ fileId: effectiveFileId as number, line: startFromLine, timestamp: Date.now(), displayModuleIndex: displayModuleId ?? undefined }];
+        newTab.navigationPointer = 1;
+      }
       setTabs(prev => [...prev, newTab]);
       setActiveTab(newId);
-      
-      // Add to history after tab creation if requested
-      if (addToHistory && effectiveFileId) {
-        addNavigationEntry(effectiveFileId, startFromLine, displayModuleId);
-      }
     }
     
     return { displayRange, fileId: effectiveFileId };
@@ -2498,8 +2515,10 @@ function App() {
             }
 
             // Signal found with existing prefix - AUTO ADD (no confirmation needed)
-            // Only update spaceBeforeBracket if this signal has bit width (has '[')
-            const signalHasBitWidth = signal.fullName.includes('[')
+            // Only update spaceBeforeBracket if the SERVER name has a bit width:
+            // local name has '[' OR the wildcard fallback resolved a bit range
+            // (structs/arrays have no bracket locally but do on the server).
+            const signalHasBitWidth = signal.fullName.includes('[') || !!result.correctedBitRange
             if (signalHasBitWidth && result.spaceBeforeBracket !== undefined && result.spaceBeforeBracket !== tabSpaceBeforeBracket) {
               // Update tab's settings
               setTabs(prev => prev.map(tab =>
@@ -2508,7 +2527,7 @@ function App() {
             }
 
             // Auto add signal without confirmation
-            addSignalToTableViewDirect(signal)
+            addSignalToTableViewDirect(applyCorrectedBitRange(signal, result.correctedBitRange))
             return
           }
           // If not found with existing prefix, fall through to try finding new prefix
@@ -2537,7 +2556,8 @@ function App() {
               localPrefix: match.localPrefix,
               serverPrefix: match.serverPrefix,
               spaceBeforeBracket: match.spaceBeforeBracket,
-              matchedNames: match.matchedNames
+              matchedNames: match.matchedNames,
+              correctedBitRange: match.correctedBitRange
             }))
 
             setSignalNotFoundInfo({
@@ -2576,7 +2596,8 @@ function App() {
             serverPrefix: result.serverPrefix || '',
             spaceBeforeBracket: result.spaceBeforeBracket ?? false,
             firstAvailable: firstSignalName,
-            success: true
+            success: true,
+            correctedBitRange: result.correctedBitRange
           })
           setPendingSignalToAdd(signal)
           setPendingSignalTabType('tableview')
@@ -2619,6 +2640,44 @@ function App() {
   }
 
   // Handle word click in source code editor
+  // Best-effort: locate the source line where a struct/union/type `name` is
+  // defined (typedef ... name / struct name / union name). Returns the file id
+  // and 1-based line, or null. Searches the current file first, then falls back
+  // to all source files. The KDB does not currently store typedef source
+  // locations, so this is a heuristic text search (good enough for jumping).
+  const findTypeDefinition = async (
+    name: string,
+    preferFileId?: number,
+  ): Promise<{ fileId: number; line: number } | null> => {
+    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(
+      `(?:typedef[\\s\\S]{0,400}?\\b${esc}\\b)` +
+      `|(?:\\b(struct|union|class|interface\\s+class)\\b[\\s\\S]{0,200}?\\b${esc}\\b)`,
+      'i',
+    );
+    const lineOf = (text: string): number => {
+      const m = re.exec(text);
+      if (!m) return 0;
+      return text.slice(0, m.index).split('\n').length;
+    };
+    if (preferFileId) {
+      const content = await kdbManager.getSourceFileContent(preferFileId);
+      if (content) {
+        const line = lineOf(content);
+        if (line > 0) return { fileId: preferFileId, line };
+      }
+    }
+    const files = await kdbManager.getAllSourceFileInfo();
+    for (const f of files) {
+      if (f.id === preferFileId) continue;
+      const content = await kdbManager.getSourceFileContent(f.id);
+      if (!content) continue;
+      const line = lineOf(content);
+      if (line > 0) return { fileId: f.id, line };
+    }
+    return null;
+  };
+
   const handleWordClick = async (word: string, lineNumber: number, isDoubleClick: boolean) => {
     console.log('[App] handleWordClick:', word, 'line:', lineNumber, 'double:', isDoubleClick);
 
@@ -2674,6 +2733,37 @@ function App() {
             addMessage(`Jump to instance ${instance.name} definition (line ${displayRange.startLine})`);
           }
         }
+        return;
+      }
+    }
+
+    // Double-click on a known struct/union/custom TYPE NAME -> jump to its
+    // definition. Check this BEFORE the signal branch: a type name can be
+    // spuriously matched by findSignalByName (which may return a different
+    // signal whose globalId maps to an unrelated name), causing the handler
+    // to enter the signal branch, find no drivers, and return early — never
+    // reaching the type jump below.
+    if (isDoubleClick) {
+      const td = kdbManager.getTypeDefinition(word);
+      if (td && td.fileId > 0) {
+        addMessage(`Jump to type '${word}' definition (line ${td.startLine})`);
+        await setSourceDisplay({
+          fileId: td.fileId,
+          startFromLine: td.startLine,
+          addToHistory: true,
+        });
+        return;
+      }
+      // Fallback: heuristic text search across sources (legacy KDBs without a
+      // type_definitions table, or types the interpreter could not resolve).
+      const def = await findTypeDefinition(word, activeTabData.fileId ?? undefined);
+      if (def) {
+        addMessage(`Jump to type '${word}' definition (line ${def.line})`);
+        await setSourceDisplay({
+          fileId: def.fileId,
+          startFromLine: def.line,
+          addToHistory: true,
+        });
         return;
       }
     }
@@ -2767,6 +2857,8 @@ function App() {
       }
     }
 
+    // (The type-name jump for double-click is now handled above, before the
+    // signal branch, so a type name is never mis-resolved as a spurious signal.)
     console.log('[App] Word not found as instance or signal:', word);
   }
 
@@ -2793,6 +2885,7 @@ function App() {
     spaceBeforeBracket?: boolean;
     multipleServerPrefixes?: boolean;  // True if multiple different server prefixes found
     serverPrefixes?: string[];  // All distinct server prefixes found (for multi-select)
+    correctedBitRange?: string;  // Server's actual bit range (e.g. "[3:0]") when it differs from the local name
   }> => {
     // Remove local prefix if provided
     let sharedName = localPrefix && fullName.startsWith(localPrefix)
@@ -2956,7 +3049,68 @@ function App() {
       }
     }
 
+    // Final fallback: the KDB may store no bit range (scalar) or a wrong
+    // element-only bit range while the FST flattens the signal to
+    // `name[N:M]` (e.g. packed arrays whose dimensions Surelog cannot
+    // const-fold, like `CVA6Cfg.INSTR_PER_FETCH-1`). Retry matching the
+    // base name followed by ANY bit range (with or without a space) and
+    // report the server's actual range back via `correctedBitRange` so the
+    // caller can fix up the local signal name to match exactly.
+    {
+      const bracketIdx = sharedName.indexOf('[')
+      const baseName = (bracketIdx >= 0 ? sharedName.substring(0, bracketIdx) : sharedName).trimEnd()
+      if (baseName.length > 0) {
+        const escapedBase = escapeRegex(baseName)
+        const wildcardResponse = await apiService.getWaveformSignals(waveName, {
+          nameRegex: `.*${escapedBase} ?\\[\\d+(:\\d+)?\\]$`
+        })
+        const wildcardCount = (wildcardResponse.data as any)?.signal_count ?? 0
+        if (wildcardResponse.status === 'success' && wildcardCount > 0) {
+          const signals = (wildcardResponse.data as any)?.signals ?? []
+          const matchedNames = signals.map((s: any) => s.name as string)
+          // Parse each match into: (server prefix)(base)( space?)(bit range)
+          const tailRe = new RegExp(`^(.*?)${escapedBase}( ?)(\\[\\d+(?::\\d+)?\\])$`)
+          const serverPrefixes = new Set<string>()
+          let spaceBeforeBracket = false
+          let correctedBitRange: string | undefined
+          for (const matchedName of matchedNames) {
+            const m = matchedName.match(tailRe)
+            if (m) {
+              serverPrefixes.add(m[1])
+              if (m[2] === ' ') spaceBeforeBracket = true
+              if (correctedBitRange === undefined) correctedBitRange = m[3]
+            }
+          }
+          if (serverPrefixes.size > 0) {
+            return {
+              found: true,
+              matchedNames,
+              localPrefix,
+              serverPrefix: serverPrefixes.size === 1 ? Array.from(serverPrefixes)[0] : undefined,
+              spaceBeforeBracket,
+              multipleServerPrefixes: serverPrefixes.size > 1,
+              serverPrefixes: Array.from(serverPrefixes),
+              correctedBitRange
+            }
+          }
+        }
+      }
+    }
+
     return { found: false }
+  }
+
+  // Rewrites a signal's name/fullName/msb/lsb to the server's actual bit
+  // range (from searchSignalOnServer's correctedBitRange fallback) so the
+  // WASM local->server name conversion produces an exact waveform match.
+  const applyCorrectedBitRange = (signal: Signal, correctedBitRange?: string): Signal => {
+    if (!correctedBitRange) return signal
+    const m = correctedBitRange.match(/^\[(\d+)(?::(\d+))?\]$/)
+    if (!m) return signal
+    const msb = parseInt(m[1], 10)
+    const lsb = m[2] !== undefined ? parseInt(m[2], 10) : msb
+    const rewrite = (s: string) => s.replace(/\s*\[\d+(?::\d+)?\]$/, '') + correctedBitRange
+    return { ...signal, name: rewrite(signal.name), fullName: rewrite(signal.fullName), msb, lsb }
   }
 
   // Helper function to try finding signal with prefix removal
@@ -2971,11 +3125,13 @@ function App() {
     serverPrefix?: string;
     spaceBeforeBracket?: boolean;
     multipleServerPrefixes?: boolean;
+    correctedBitRange?: string;
     allMatches?: Array<{
       serverPrefix: string;
       matchedNames: string[];
       localPrefix: string;
       spaceBeforeBracket: boolean;
+      correctedBitRange?: string;
     }>;
   }> => {
     // Collect all successful matches with different prefixes
@@ -2984,6 +3140,7 @@ function App() {
       matchedNames: string[];
       localPrefix: string;
       spaceBeforeBracket: boolean;
+      correctedBitRange?: string;
     }> = []
 
     // Try hierarchical prefix removal
@@ -3005,14 +3162,22 @@ function App() {
         if (result.multipleServerPrefixes && result.serverPrefixes && result.serverPrefixes.length > 0) {
           // Multiple distinct server prefixes: record one entry per prefix so the
           // user can choose which hierarchy the local signal maps to.
+          // When the match came from the corrected-bit-range fallback, the
+          // matched names end with the SERVER's bit range, not sharedName's.
+          const baseShared = sharedName.replace(/\s*\[\d+(?::\d+)?\]$/, '')
           for (const sp of result.serverPrefixes) {
-            const namesForPrefix = result.matchedNames.filter(n => n === sp + sharedName)
+            const namesForPrefix = result.matchedNames.filter(n =>
+              n === sp + sharedName ||
+              (result.correctedBitRange !== undefined &&
+                (n === sp + baseShared + result.correctedBitRange ||
+                 n === sp + baseShared + ' ' + result.correctedBitRange)))
             if (namesForPrefix.length > 0) {
               allMatches.push({
                 serverPrefix: sp,
                 matchedNames: namesForPrefix,
                 localPrefix: fullLocalPrefix,
-                spaceBeforeBracket: result.spaceBeforeBracket ?? false
+                spaceBeforeBracket: result.spaceBeforeBracket ?? false,
+                correctedBitRange: result.correctedBitRange
               })
             }
           }
@@ -3024,7 +3189,8 @@ function App() {
             serverPrefix: result.serverPrefix,
             matchedNames: result.matchedNames,
             localPrefix: fullLocalPrefix,
-            spaceBeforeBracket: result.spaceBeforeBracket ?? false
+            spaceBeforeBracket: result.spaceBeforeBracket ?? false,
+            correctedBitRange: result.correctedBitRange
           })
 
           // If only one server prefix found, return immediately
@@ -3034,7 +3200,8 @@ function App() {
               matchedNames: result.matchedNames,
               localPrefix: fullLocalPrefix,
               serverPrefix: result.serverPrefix,
-              spaceBeforeBracket: result.spaceBeforeBracket
+              spaceBeforeBracket: result.spaceBeforeBracket,
+              correctedBitRange: result.correctedBitRange
             }
           }
         }
@@ -3078,7 +3245,8 @@ function App() {
           matchedNames: match.matchedNames,
           localPrefix: match.localPrefix,
           serverPrefix: match.serverPrefix,
-          spaceBeforeBracket: match.spaceBeforeBracket
+          spaceBeforeBracket: match.spaceBeforeBracket,
+          correctedBitRange: match.correctedBitRange
         }
       } else {
         // Multiple server prefixes - need user selection
@@ -3128,8 +3296,14 @@ function App() {
             }
 
             // Signal found with existing prefix - AUTO ADD (no confirmation needed)
-            // Only update spaceBeforeBracket if this signal has bit width (has '[')
-            const signalHasBitWidth = signal.fullName.includes('[')
+            // Only update spaceBeforeBracket if the SERVER name has a bit width.
+            // That is the case when the local name has '[' OR when the search
+            // resolved via the wildcard fallback (correctedBitRange set): a
+            // struct/array's KDB name has no bracket, but the server stores it
+            // as `name [64:0]` / `name[64:0]`, and applyCorrectedBitRange will
+            // append that range below — so the detected spaceBeforeBracket MUST
+            // be applied or the WASM builds the wrong server name (404 loop).
+            const signalHasBitWidth = signal.fullName.includes('[') || !!result.correctedBitRange
             if (signalHasBitWidth && result.spaceBeforeBracket !== undefined && result.spaceBeforeBracket !== tabSpaceBeforeBracket) {
               // Update tab's settings
               setTabs(prev => prev.map(tab =>
@@ -3139,7 +3313,7 @@ function App() {
             }
             
             // Auto add signal without confirmation
-            addSignalToWaveform(signal)
+            addSignalToWaveform(applyCorrectedBitRange(signal, result.correctedBitRange))
             return
           }
           // If not found with existing prefix, fall through to try finding new prefix
@@ -3198,7 +3372,8 @@ function App() {
             serverPrefix: result.serverPrefix || '',
             spaceBeforeBracket: result.spaceBeforeBracket ?? false,
             firstAvailable: firstSignalName,
-            success: true
+            success: true,
+            correctedBitRange: result.correctedBitRange
           })
           setPendingSignalToAdd(signal)  // Store signal to add after user confirms
           setPendingSignalTabType('waveform')  // Set tab type for waveform
@@ -4007,7 +4182,7 @@ function App() {
           viewport: tab.viewport,
           cursorPosition: tab.cursorPosition,
           waveformRange: tab.waveformRange,
-          signalDisplayFormats: tab.signalDisplayFormats,
+          signalDisplayFormats: tab.signalDisplayFormats as Record<number, 'hex' | 'bin' | 'oct' | 'dec'> | undefined,
           signalHierarchySelections: tab.signalHierarchySelections,
           // Per-tab prefix settings (fallback to global settings for backward compatibility)
           signalPrefix: tab.signalPrefix ?? currentWaveSignalPrefix,
@@ -5099,10 +5274,11 @@ function App() {
                         updateTabPrefixSettings(selectedMatch.localPrefix, selectedMatch.serverPrefix, selectedMatch.spaceBeforeBracket);
                         // Add the pending signal to the appropriate tab type
                         if (pendingSignalToAdd) {
+                          const signalToAdd = applyCorrectedBitRange(pendingSignalToAdd, selectedMatch.correctedBitRange);
                           if (pendingSignalTabType === 'tableview') {
-                            addSignalToTableViewDirect(pendingSignalToAdd);
+                            addSignalToTableViewDirect(signalToAdd);
                           } else {
-                            addSignalToWaveform(pendingSignalToAdd);
+                            addSignalToWaveform(signalToAdd);
                           }
                           setPendingSignalToAdd(null);
                           setPendingSignalTabType(null);
@@ -5113,10 +5289,11 @@ function App() {
                       updateTabPrefixSettings(signalNotFoundInfo.prefix, signalNotFoundInfo.serverPrefix, signalNotFoundInfo.spaceBeforeBracket);
                       // Add the pending signal to the appropriate tab type
                       if (pendingSignalToAdd) {
+                        const signalToAdd = applyCorrectedBitRange(pendingSignalToAdd, signalNotFoundInfo.correctedBitRange);
                         if (pendingSignalTabType === 'tableview') {
-                          addSignalToTableViewDirect(pendingSignalToAdd);
+                          addSignalToTableViewDirect(signalToAdd);
                         } else {
-                          addSignalToWaveform(pendingSignalToAdd);
+                          addSignalToWaveform(signalToAdd);
                         }
                         setPendingSignalToAdd(null);
                         setPendingSignalTabType(null);

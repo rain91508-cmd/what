@@ -12,6 +12,26 @@ import { zoomIn, zoomOut } from '../utils/zoomHelpers';
 import { sanitizeTimeRange, type TimeRangeOnly } from '../utils/viewport';
 import { buildWasmSignals } from '../wasm/waveformProvider';
 import { useT } from '../i18n';
+import {
+  ExpandedRow,
+  ExpSignal,
+  hasChildren as signalHasChildren,
+  getExpandedChildRows,
+  defaultFormatFor,
+  formatEnumValue,
+} from '../core/waveform/signalExpansion';
+import { SignalType } from '../types/kdb';
+
+/**
+ * Map a UI display format to a WASM-understood radix. The WASM provider only
+ * knows hex/bin/oct/dec, so 'enum' is fetched as decimal (the TS layer then
+ * maps the number to its literal) and 'auto' falls back to hex.
+ */
+function toWasmFormat(fmt?: string): 'hex' | 'bin' | 'oct' | 'dec' {
+  if (fmt === 'bin' || fmt === 'oct' || fmt === 'dec' || fmt === 'hex') return fmt;
+  if (fmt === 'enum') return 'dec';
+  return 'hex';
+}
 
 import { WaveformProviderAdapter } from '../wasm/waveformProviderAdapter';
 import { useWaveformProvider } from '../contexts/WaveformProviderContext';
@@ -117,10 +137,10 @@ interface WaveformWindowProps {
     end: number;    // LoD0Unit - total end time of waveform
   };
   // Signal settings for session save/restore
-  initialSignalDisplayFormats?: Record<number, 'hex' | 'bin' | 'oct' | 'dec'>;
+  initialSignalDisplayFormats?: Record<number, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'>;
   initialSignalHierarchySelections?: Record<number, number[]>;
   onSignalSettingsChange?: (settings: {
-    signalDisplayFormats?: Record<number, 'hex' | 'bin' | 'oct' | 'dec'>;
+    signalDisplayFormats?: Record<number, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'>;
     signalHierarchySelections?: Record<number, number[]>;
   }) => void;
   // Wavemarks to display
@@ -264,6 +284,10 @@ export function WaveformWindow({
   useEffect(() => {
     if (activeTabId) {
       console.log(`[WaveformWindow] Tab activated: ${activeTabId}, triggering force render`);
+      // Reset canvas registration AND adapter so a fresh adapter is created
+      // and the worker re-registers the OffscreenCanvas (fixes tab-switch blank canvas).
+      canvasTransferredRef.current = false;
+      wasmProviderRef.current = null;
       setForceRender(prev => !prev);
       // 延迟触发一次渲染，确保 renderWaveformRef 已经赋值
       setTimeout(() => {
@@ -339,14 +363,16 @@ export function WaveformWindow({
 
     registerCanvas();
 
-    // Cleanup: 不在这里 unregister Canvas
-    // 在 StrictMode 下，这个 cleanup 会在组件重新挂载前执行
-    // 但我们不 unregister，因为 Worker 中还需要这个 Canvas
-    // 真正的清理会在组件完全卸载时由其他机制处理
+    // Cleanup: unregister the canvas from the worker so a new canvas
+    // can be registered on the next mount (fixes tab-switch blank canvas
+    // where the worker was still rendering to the old OffscreenCanvas).
     return () => {
-      console.log(`[WaveformWindow] Component unmounting, but keeping canvas in Worker: ${canvasIdRef.current}`);
-      // 不调用 unregisterCanvas，让 Canvas 在 Worker 中保留
-      // 因为 StrictMode 下这不是真正的卸载
+      if (wasmProviderRef.current) {
+        console.log(`[WaveformWindow] Unregistering canvas: ${canvasIdRef.current}`);
+        wasmProviderRef.current.unregisterCanvas();
+        wasmProviderRef.current = null;
+      }
+      canvasTransferredRef.current = false;
     };
   }, [useMockData, sharedProvider, providerLoading, forceRender]);
   
@@ -404,13 +430,13 @@ export function WaveformWindow({
 
   // 每个信号独立的显示格式（使用 unique_id 作为 key）
   // 使用 initialSignalDisplayFormats 初始化
-  const [signalDisplayFormats, setSignalDisplayFormats] = useState<Map<number, 'hex' | 'bin' | 'oct' | 'dec'>>(() => {
+  const [signalDisplayFormats, setSignalDisplayFormats] = useState<Map<number, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'>>(() => {
     if (initialSignalDisplayFormats) {
       return new Map(Object.entries(initialSignalDisplayFormats).map(([k, v]) => [Number(k), v]));
     }
     return new Map();
   });
-  const signalDisplayFormatsRef = useRef<Map<number, 'hex' | 'bin' | 'oct' | 'dec'>>(signalDisplayFormats);
+  const signalDisplayFormatsRef = useRef<Map<number, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'>>(signalDisplayFormats);
   
   // 用于强制触发 updateSignalValues 的计数器
   const [signalFormatVersion, setSignalFormatVersion] = useState(0);
@@ -453,7 +479,7 @@ export function WaveformWindow({
   useEffect(() => {
     if (onSignalSettingsChange) {
       // 序列化当前值用于比较
-      const formatsObj: Record<number, 'hex' | 'bin' | 'oct' | 'dec'> = {};
+      const formatsObj: Record<number, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'> = {};
       signalDisplayFormats.forEach((value, key) => {
         formatsObj[key] = value;
       });
@@ -512,6 +538,16 @@ export function WaveformWindow({
   
   // 使用 ref 跟踪 isPanning，避免函数重新创建
   const isPanningRef = useRef(false);
+
+  // Consecutive "not found" counters per signal name. A single (often
+  // transient) 404 during concurrent tile loading must NOT permanently delete a
+  // valid signal — e.g. adding `clk_i` first then a struct makes the struct's
+  // tiles 404 momentarily while the worker is busy. We therefore keep the
+  // signal (set_signals() clears the WASM not_found cache each render, so it
+  // retries) and only remove it after it has been reported missing N times in a
+  // row. `notFoundShownRef` stops the dialog from re-popping every render.
+  const notFoundCountRef = useRef<Map<string, number>>(new Map());
+  const notFoundShownRef = useRef<Set<string>>(new Set());
 
   // 拖动选择放大功能的状态
   const [isSelecting, setIsSelecting] = useState(false);
@@ -591,23 +627,23 @@ export function WaveformWindow({
 
   // 获取信号的显示格式（单bit默认binary，多bit默认hex）
   // 不使用 useCallback，确保每次都能获取最新的 signalDisplayFormatsRef 值
-  const getSignalDisplayFormat = (signal: Signal & { unique_id: number }): 'hex' | 'bin' | 'oct' | 'dec' => {
+  const getSignalDisplayFormat = (signal: Signal & { unique_id: number }): 'hex' | 'bin' | 'oct' | 'dec' | 'enum' => {
     // 先检查是否有自定义格式（使用 ref 获取最新值）
     const customFormat = signalDisplayFormatsRef.current.get(signal.unique_id);
     if (customFormat) {
       console.log(`[getSignalDisplayFormat] Signal ${signal.name} (unique_id: ${signal.unique_id}) has custom format: ${customFormat}`);
       return customFormat;
     }
-    // 没有自定义格式，根据位宽返回默认值
-    const isSingleBit = signal.msb === signal.lsb;
-    const defaultFormat = isSingleBit ? 'bin' : 'hex';
-    return defaultFormat;
+    // 没有自定义格式，根据类型/位宽返回默认值。
+    // enum 信号默认使用 'enum'（显示字面量），struct/array 使用 hex，
+    // 单 bit 使用 bin，其余多 bit 使用 hex。
+    return defaultFormatFor(signal as ExpSignal);
   };
 
   // 设置信号的显示格式
   // Updates both state and ref synchronously to avoid a render-cycle gap
   // where the ref is stale relative to the state (§6.7).
-  const setSignalDisplayFormat = (uniqueId: number, format: 'hex' | 'bin' | 'oct' | 'dec') => {
+  const setSignalDisplayFormat = (uniqueId: number, format: 'hex' | 'bin' | 'oct' | 'dec' | 'enum') => {
     setSignalDisplayFormats(prev => {
       const newMap = new Map(prev);
       newMap.set(uniqueId, format);
@@ -621,7 +657,7 @@ export function WaveformWindow({
   };
 
   // 为多个信号设置统一的显示格式
-  const setMultiSignalDisplayFormat = (uniqueIds: number[], format: 'hex' | 'bin' | 'oct' | 'dec') => {
+  const setMultiSignalDisplayFormat = (uniqueIds: number[], format: 'hex' | 'bin' | 'oct' | 'dec' | 'enum') => {
     setSignalDisplayFormats(prev => {
       const newMap = new Map(prev);
       uniqueIds.forEach(id => {
@@ -732,6 +768,8 @@ export function WaveformWindow({
   // 处理待添加的信号队列 - 直接添加到选中的 group，然后通知父组件删除
   useEffect(() => {
     if (signals.length === 0) return;
+
+    console.log(`[WaveformWindow] Adding ${signals.length} signals to groups`);
 
     // 所有待处理的信号都有 unique_id，直接添加到选中的 group
     const newSignals = signals.map(s => ({
@@ -964,46 +1002,49 @@ export function WaveformWindow({
         const signal = node.signal as Signal & { unique_id: number };
         const signalDisplayFormat = getSignalDisplayFormat(signal);
 
-        // 检查信号是否展开（多bit信号）
+        // 检查信号是否展开（struct/array/多bit 均可展开）
         const isExpanded = expandedSignals.has(signal.unique_id);
-        const isBus = signal.msb !== signal.lsb;
+        const isExpandable = signalHasChildren(signal as ExpSignal);
 
-        if (isBus && isExpanded) {
-          // 展开状态：先绘制原始多bit信号（第一行），再绘制各个bit
-          // 只添加可见范围内的信号
+        if (isExpandable && isExpanded) {
+          // 展开状态：先绘制原始信号（第一行），再递归绘制展开出的子行。
+          // 每个子行都是顶层信号的一个位范围 parent@[msb:lsb]，WASM 从父信号
+          // 值中提取对应比特进行绘制。
           if (currentRow >= visibleStartRow && currentRow <= visibleEndRow) {
+            const es = signal as ExpSignal;
             signalList.push({
               uniqueId: signal.unique_id,
               globalId: signal.globalId,
               name: signal.fullName || signal.name,
               row: currentRow,
               displayName: signal.name,
-              width: signal.msb - signal.lsb + 1,  // 提供位宽
+              width: signal.msb !== signal.lsb ? signal.msb - signal.lsb + 1 : 1,
               displayFormat: signalDisplayFormat,
+              enumLiterals: es.enumLiterals && es.enumLiterals.length > 0 ? es.enumLiterals : undefined,
             });
           }
           currentRow++;
 
-          // 为每个bit创建单独的信号项
-          // 使用 @[msb:lsb] 或 @[bit_index] 格式与 fullName 中的 [msb:lsb] 区分
-          // WASM 检测到 @[...] 后，从父信号值中提取对应 bit
-          // 例如: tb_top.u_dut.u_cluster0.mem_arid[7:0]@[0] 或 @[7:0]
-          const bitCount = Math.min(signal.msb - signal.lsb + 1, 32);
-          for (let i = 0; i < bitCount; i++) {
-            const bitIndex = signal.msb - i;
-            const baseName = signal.fullName || signal.name;
-            // 只添加可见范围内的 bit 信号
-            if (currentRow >= visibleStartRow && currentRow <= visibleEndRow) {
-              signalList.push({
-                uniqueId: signal.unique_id,  // bit信号使用相同的uniqueId
-                globalId: signal.globalId,  // bit信号使用相同的globalId
-                name: `${baseName}@[${bitIndex}]`,  // 特殊格式，WASM 从父信号提取 bit
-                row: currentRow,
-                displayName: `${signal.name}[${bitIndex}]`,
-                width: 1,  // 单个bit
-                displayFormat: 'bin',  // bit信号始终用binary显示
-              });
-            }
+          const childRows = getExpandedChildRows(signal as ExpSignal, expandedSignals);
+          for (const crow of childRows) {
+            const crowWidth = crow.absMsb - crow.absLsb + 1;
+            // enum 在 canvas 上暂以数值绘制（字面量渲染需要 WASM 支持）。
+            const crowFormat = crow.enumLiterals ? 'dec' : crow.defaultFormat;
+            // Always add expanded children to the draw list (skip visible-range
+            // culling). There are only a handful per expanded signal, and the
+            // visible-range ref may be stale immediately after expansion (the tree
+            // just grew but the scroll-height hasn't been recalculated yet). If a
+            // child is truly off-canvas, clipping handles it.
+            signalList.push({
+              uniqueId: signal.unique_id,
+              globalId: signal.globalId,
+              name: crow.queryName,
+              row: currentRow,
+              displayName: crow.displayName,
+              width: crowWidth,
+              displayFormat: crowFormat,
+              enumLiterals: crow.enumLiterals,
+            });
             currentRow++;
           }
         } else {
@@ -1011,6 +1052,7 @@ export function WaveformWindow({
           const width = signal.msb !== signal.lsb ? signal.msb - signal.lsb + 1 : 1;
           // 只添加可见范围内的信号
           if (currentRow >= visibleStartRow && currentRow <= visibleEndRow) {
+            const es = signal as ExpSignal;
             signalList.push({
               uniqueId: signal.unique_id,
               globalId: signal.globalId,
@@ -1019,6 +1061,7 @@ export function WaveformWindow({
               displayName: signal.name,
               width,  // 提供位宽
               displayFormat: signalDisplayFormat,
+              enumLiterals: es.enumLiterals && es.enumLiterals.length > 0 ? es.enumLiterals : undefined,
             });
           }
           currentRow++;
@@ -1077,14 +1120,21 @@ export function WaveformWindow({
         name: s.name,
         row: s.row - visibleStartRow, // 调整 row 值，使可见区域从 0 开始
         width: s.width || 1,
-        displayFormat: s.displayFormat as 'hex' | 'bin' | 'oct' | 'dec' | undefined,
+        displayFormat: toWasmFormat(s.displayFormat),
+        originalDisplayFormat: s.displayFormat,  // preserved before toWasmFormat for enum check
+        enum_literals: s.enumLiterals,
       }));
 
       // 构建带 draw_sig_id 的信号
       // Use cached version to avoid repeated hash lookups on every render cycle (§6.9).
       let wasmSignals: any[] = [];
       try {
-        const signalListHash = displaySignals.map(s => s.unique_id).join(',');
+        // Include expanded-signal ids, signal count, AND per-signal display formats
+        // so the cache busts when children change OR the user toggles a format
+        // (e.g. enum ↔ hex).  Without the format part, toggling the radix picker
+        // appeared to have no effect because stale cached wasmSignals were reused.
+        const fmtPart = uiSignals.map(s => s.originalDisplayFormat || '').join(',');
+        const signalListHash = `${displaySignals.map(s => s.unique_id).join(',')}|${uiSignals.length}|${[...expandedSignals].join('_')}|${fmtPart}`;
         if (lastWasmSignalsHashRef.current !== signalListHash || !_cachedWasmSignalsRef.current) {
           wasmSignals = await buildWasmSignals(uiSignals, _waveformName || 'unknown');
           _cachedWasmSignalsRef.current = wasmSignals;
@@ -1097,6 +1147,7 @@ export function WaveformWindow({
       }
 
       // 调用 Adapter 的 render_waveform 并传递完整参数
+      console.log(`[WaveformWindow] render_waveform: wasmSignals=${wasmSignals.length} signalList=${signalList.length} displaySignals=${displaySignals.length}`);
       try {
         const result: any = await wasmProviderRef.current.render_waveform({
           signals: wasmSignals,
@@ -1139,13 +1190,38 @@ export function WaveformWindow({
               s.name.endsWith(missingName) ||
               missingName.endsWith(s.name)
           );
-          if (found) {
-            console.warn(`[WaveformWindow] Removing signal not found on server: ${found.name}`);
+          if (!found) continue;
+
+          // Count consecutive not-found reports for this signal. A transient 404
+          // (e.g. when another signal was added first and tiles are still
+          // loading) should not delete a valid signal: set_signals() clears the
+          // WASM not_found cache every render, so keeping the signal lets it
+          // retry and display once the server data is ready.
+          const consecutive = (notFoundCountRef.current.get(missingName) || 0) + 1;
+          notFoundCountRef.current.set(missingName, consecutive);
+
+          if (consecutive >= 3) {
+            console.warn(`[WaveformWindow] Removing signal not found on server (${consecutive}x): ${found.name}`);
             // Surface a "Signal Not Found" dialog to the user (mirrors the
             // behavior when adding a genuinely missing signal via search).
             if (onSignalNotFound) onSignalNotFound(found.name);
             handleRemoveSignal({ ...(found as object), unique_id: (found as any).uniqueId } as Signal & { unique_id: number });
             return;
+          }
+          // Transient: keep the signal and let the next render retry it. Avoid
+          // spamming the dialog every render by only surfacing it once per name.
+          if (!notFoundShownRef.current.has(missingName)) {
+            notFoundShownRef.current.add(missingName);
+            if (onSignalNotFound) onSignalNotFound(found.name);
+          }
+          console.warn(`[WaveformWindow] Signal not found on server (transient, retry ${consecutive}): ${found.name}`);
+        }
+        // A signal that successfully rendered this pass is no longer "missing":
+        // reset its counter and dialog flag so a future genuine failure re-pops.
+        for (const key of notFoundCountRef.current.keys()) {
+          if (!notFound.includes(key)) {
+            notFoundCountRef.current.delete(key);
+            notFoundShownRef.current.delete(key);
           }
         }
       } catch (error) {
@@ -2276,10 +2352,13 @@ export function WaveformWindow({
   };
 
   const getSignalDisplayName = (signal: Signal) => {
+    // Strip any trailing [msb:lsb] that may have been embedded in signal.name
+    // (some storage paths include the range in the name field).
+    const baseName = signal.name.replace(/\[\d+:\d+\]$/, '');
     if (signal.msb !== signal.lsb) {
-      return `${signal.name}[${signal.msb}:${signal.lsb}]`;
+      return `${baseName}[${signal.msb}:${signal.lsb}]`;
     }
-    return signal.name;
+    return baseName;
   };
 
   const getSignalValue = (signal: Signal & { unique_id: number }) => {
@@ -2471,35 +2550,36 @@ export function WaveformWindow({
 
           try {
             const signalName = signal.fullName || signal.name;
-            // 传递 displayFormat 参数
-            const valueInfo = await wasmProvider.get_signal_value_at_time(signalName, cursor.position, signalDisplayFormat);
+            // 传递 displayFormat 参数，enum 映射为 dec（WASM 不直接支持 enum 格式）
+            const valueInfo = await wasmProvider.get_signal_value_at_time(signalName, cursor.position, toWasmFormat(signalDisplayFormat));
             if (valueInfo && typeof valueInfo === 'object') {
               // ValueInfo object has displayStr field (camelCase from WASM serde)
               const displayStr = (valueInfo as any).displayStr || (valueInfo as any).display_str || '0x0';
-              // Use unique_id as key to support duplicate signals
-              rawValues.set(signal.unique_id, displayStr);
+              // Use unique_id as key to support duplicate signals.
+              // enum top signals display their literal name instead of the value.
+              const topDisplayVal = signalDisplayFormat === 'enum'
+                ? formatEnumValue(displayStr, (signal as ExpSignal).enumLiterals)
+                : displayStr;
+              rawValues.set(signal.unique_id, topDisplayVal);
 
-              // For expanded multi-bit signals, also get individual bit values
-              // Use negative indices for bit values to avoid conflicts with signal unique_ids
-              if (signal.msb !== signal.lsb && expandedSignals.has(signal.unique_id)) {
-                const bitCount = Math.min(signal.msb - signal.lsb + 1, 32);
-                for (let i = 0; i < bitCount; i++) {
-                  const bitIndex = signal.msb - i;
-                  const bitSignalName = `${signal.fullName}@[${bitIndex}]`;
+              // For expanded signals (struct/array/vector, possibly nested),
+              // fetch each visible child row's value by its bit-range query name.
+              // Each child is a bit-range `parent@[msb:lsb]` of the top signal.
+              if (expandedSignals.has(signal.unique_id) && signalHasChildren(signal as ExpSignal)) {
+                const childRows = getExpandedChildRows(signal as ExpSignal, expandedSignals);
+                for (const row of childRows) {
+                  // enum leaves are fetched as decimal so we can map to a literal.
+                  const wasmFmt = toWasmFormat(row.enumLiterals ? 'dec' : row.defaultFormat);
                   try {
-                    // bit信号使用bin格式
-                    const bitValueInfo = await wasmProvider.get_signal_value_at_time(bitSignalName, cursor.position, 'bin');
-                    // Use a unique key for each bit: -(unique_id * 100 + bit_index)
-                    const bitKey = -(signal.unique_id * 100 + i);
-                    if (bitValueInfo && typeof bitValueInfo === 'object') {
-                      const bitDisplayStr = (bitValueInfo as any).displayStr || (bitValueInfo as any).display_str || '0';
-                      rawValues.set(bitKey, bitDisplayStr);
+                    const childInfo = await wasmProvider.get_signal_value_at_time(row.queryName, cursor.position, wasmFmt);
+                    if (childInfo && typeof childInfo === 'object') {
+                      const childStr = (childInfo as any).displayStr || (childInfo as any).display_str || '0';
+                      rawValues.set(row.rowKey, childStr);
                     } else {
-                      rawValues.set(bitKey, '0');
+                      rawValues.set(row.rowKey, '0');
                     }
                   } catch (error) {
-                    const bitKey = -(signal.unique_id * 100 + i);
-                    rawValues.set(bitKey, '0');
+                    rawValues.set(row.rowKey, '0');
                   }
                 }
               }
@@ -3013,16 +3093,16 @@ export function WaveformWindow({
                       
                       <span style={{ 
                         width: '14px',
-                        cursor: signal.msb !== signal.lsb ? 'pointer' : 'default'
+                        cursor: signalHasChildren(signal as ExpSignal) ? 'pointer' : 'default'
                       }}
                       onClick={(e) => {
                         e.stopPropagation();
-                        if (signal.msb !== signal.lsb) {
+                        if (signalHasChildren(signal as ExpSignal)) {
                           toggleSignalExpand(signal.unique_id);
                         }
                       }}
                       >
-                        {signal.msb !== signal.lsb ? (expandedSignals.has(signal.unique_id) ? '▼' : '▶') : ''}
+                        {signalHasChildren(signal as ExpSignal) ? (expandedSignals.has(signal.unique_id) ? '▼' : '▶') : ''}
                       </span>
                       
                       <span
@@ -3114,7 +3194,10 @@ export function WaveformWindow({
                           }}
                           onMouseDown={(e) => e.stopPropagation()}
                         >
-                          {['bin', 'oct', 'dec', 'hex'].map((format) => (
+                          {/* enum 信号额外提供 'enum'（默认，显示字面量）选项 */}
+                          {((signal as ExpSignal).signalType === SignalType.ENUM
+                            ? ['enum', 'bin', 'oct', 'dec', 'hex']
+                            : ['bin', 'oct', 'dec', 'hex']).map((format) => (
                             <div
                               key={format}
                               onClick={(e) => {
@@ -3359,13 +3442,22 @@ export function WaveformWindow({
                     </span>
                   </div>
                   
-                  {expandedSignals.has(signal.unique_id) && signal.msb !== signal.lsb && (
+                  {expandedSignals.has(signal.unique_id) && signalHasChildren(signal as ExpSignal) && (
                     <div className="waveform-bus-bits">
-                      {Array.from({ length: Math.min(signal.msb - signal.lsb + 1, 32) }, (_, i) => {
-                        const bitIndex = signal.msb - i;
+                      {getExpandedChildRows(signal as ExpSignal, expandedSignals).map((row) => {
+                        const rowFormat = row.enumLiterals ? 'enum' : row.defaultFormat;
+                        const rawVal = signalValueManagerRef.current?.getValue(row.rowKey) ?? '0';
+                        const displayVal = rowFormat === 'enum'
+                          ? formatEnumValue(rawVal, row.enumLiterals)
+                          : rawVal;
+                        if (row.enumLiterals) {
+                          console.log(
+                            `[WaveformWindow][DBG-ENUM] row='${row.displayName}' rawVal='${rawVal}' -> '${displayVal}' (literals=${row.enumLiterals.length})`
+                          );
+                        }
                         return (
                           <div
-                            key={i}
+                            key={row.rowKey}
                             className="waveform-bus-bit"
                             style={{ 
                               display: 'flex',
@@ -3373,7 +3465,7 @@ export function WaveformWindow({
                               paddingLeft: '4px',
                             }}
                           >
-                            {/* Scope column - empty for bus bits */}
+                            {/* Scope column - empty for expanded child rows */}
                             <span style={{ 
                               width: hierarchyColumnWidth,
                               borderRight: '1px solid #e0e0e0',
@@ -3385,28 +3477,37 @@ export function WaveformWindow({
                               width: nameColumnWidth,
                               display: 'flex',
                               alignItems: 'center',
-                              paddingLeft: `${(node.level + 1) * 12}px`,
+                              paddingLeft: `${(node.level + row.relativeLevel) * 12}px`,
                               borderRight: '1px solid #e0e0e0',
                               height: '100%',
                             }}>
-                              {renderTreeConnectors([...node.parentNodes, { level: node.level, isLast: i === Math.min(signal.msb - signal.lsb + 1, 32) - 1 }])}
-                              <span style={{ width: '14px' }}></span>
+                              {/* Expand/collapse arrow for nested structs/arrays/vectors */}
+                              <span style={{
+                                width: '14px',
+                                cursor: row.expandable ? 'pointer' : 'default',
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (row.expandable) toggleSignalExpand(row.rowKey);
+                              }}
+                              >
+                                {row.expandable ? (expandedSignals.has(row.rowKey) ? '▼' : '▶') : ''}
+                              </span>
                               <span
                                 className="waveform-signal-name"
                                 onClick={() => {
-                                  console.log('[WaveformWindow] Hierarchy signal name clicked:', signal.name);
                                   onSignalSelect?.(signal);
                                 }}
                                 style={{ cursor: 'pointer' }}
+                                title={row.queryName}
                               >
-                                {signal.name}[{bitIndex}]
+                                {row.displayName}
                               </span>
                             </span>
                             
                             {/* Value column */}
-                            <span className="waveform-signal-value" style={{ flex: 1 }}>
-                              {/* Use unique key for bit value: -(unique_id * 100 + bit_index) */}
-                              {signalValueManagerRef.current?.getValue(-(signal.unique_id * 100 + i)) || '0'}
+                            <span className="waveform-signal-value" style={{ flex: 1, textAlign: 'right', paddingRight: '8px' }}>
+                              {displayVal}
                             </span>
                           </div>
                         );

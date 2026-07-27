@@ -84,6 +84,12 @@ pub enum SignalType {
     Real = 6,
     Parameter = 7,
     Localparam = 8,
+    // Structured SystemVerilog types (recursive, see SignalDef.members)
+    Struct = 9,      // unpacked / packed struct
+    Union = 10,      // unpacked / packed union
+    PackedStruct = 11,
+    // SystemVerilog `enum` (underlying 4-state logic)
+    Enum = 12,
 }
 
 /// Port Direction Enum
@@ -94,6 +100,49 @@ pub enum PortDirection {
     Input = 1,
     Output = 2,
     Inout = 3,
+}
+
+/// One dimension of an array-typed signal (e.g. [3:0][7:0] -> two entries).
+/// Mirrors proto SignalArrayDim (size, msb, lsb).
+#[derive(Clone, PartialEq, Message)]
+pub struct SignalArrayDim {
+    #[prost(uint32, tag = "1")]
+    pub size: u32,
+    #[prost(uint32, tag = "2")]
+    pub msb: u32,
+    #[prost(uint32, tag = "3")]
+    pub lsb: u32,
+}
+
+/// A single enum literal (name <-> value). Mirrors proto EnumLiteral.
+#[derive(Clone, PartialEq, Message)]
+pub struct EnumLiteral {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(uint32, tag = "2")]
+    pub value: u32,
+}
+
+/// Definition site of a user-defined SystemVerilog type (struct / union /
+/// enum / typedef alias). Stored ONCE per unique type name at the KnowledgeBase
+/// level and referenced from every SignalDef via its `type_name` string.
+#[derive(Clone, PartialEq, Message)]
+pub struct TypeDefinition {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(enumeration = "SignalType", tag = "2")]
+    pub kind: i32,
+    #[prost(uint32, tag = "3")]
+    pub file_id: u32,
+    #[prost(uint32, tag = "4")]
+    pub start_line: u32,
+    #[prost(uint32, tag = "5")]
+    pub end_line: u32,
+    #[prost(bool, tag = "6")]
+    pub is_packed: bool,
+    /// Non-empty for ENUM; name<->value mapping used to display literals.
+    #[prost(message, repeated, tag = "7")]
+    pub enum_literals: Vec<EnumLiteral>,
 }
 
 /// Signal Definition (stored in Definition modules)
@@ -110,6 +159,28 @@ pub struct SignalDef {
     pub declaration: Option<SourceLocation>,
     #[prost(enumeration = "PortDirection", tag = "5")]
     pub direction: i32,
+    // ---- Structured / complex type support ----
+    /// Resolved type name for structs/unions/type aliases (e.g. "req_t").
+    #[prost(string, tag = "6")]
+    pub type_name: String,
+    /// true for `struct packed` / `union packed`.
+    #[prost(bool, tag = "7")]
+    pub is_packed: bool,
+    /// Array dimensions, outermost first. Empty for scalar/non-array signals.
+    #[prost(message, repeated, tag = "8")]
+    pub array_dims: Vec<SignalArrayDim>,
+    /// Recursive member list. Non-empty iff type is STRUCT/UNION/PACKED_STRUCT.
+    /// Member names use the dotted form "parent.member" so KDB and FST agree.
+    #[prost(message, repeated, tag = "9")]
+    pub members: Vec<SignalDef>,
+    /// Bit bounds for leaf or packed-struct/union signals (mirrors SignalInst).
+    #[prost(uint32, tag = "10")]
+    pub msb: u32,
+    #[prost(uint32, tag = "11")]
+    pub lsb: u32,
+    /// Non-empty for ENUM; name<->value mapping used to display literals.
+    #[prost(message, repeated, tag = "12")]
+    pub enum_literals: Vec<EnumLiteral>,
 }
 
 /// Signal Instance (stored in global all_signal_insts array)
@@ -190,4 +261,8 @@ pub struct KnowledgeBase {
     // Flat global driver-location array, indexed by SignalInst.driver_start.
     #[prost(message, repeated, tag = "7")]
     pub all_driver_locations: Vec<DriverLocation>,
+    // Deduplicated table of user-defined type definitions (struct/union/enum/
+    // typedef aliases). Referenced by SignalDef.type_name.
+    #[prost(message, repeated, tag = "8")]
+    pub type_definitions: Vec<TypeDefinition>,
 }

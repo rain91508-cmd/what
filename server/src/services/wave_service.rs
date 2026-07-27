@@ -512,6 +512,21 @@ pub struct SignalInfo {
     pub direction: String,
     /// 是否是 alias 信号
     pub is_alias: bool,
+    /// 结构化类型种类: "struct" | "union" | "packed_struct" (None 表示普通信号)
+    #[serde(default)]
+    pub kind: Option<String>,
+    /// 解析出的类型名 (如 "req_t")
+    #[serde(default)]
+    pub type_name: Option<String>,
+    /// 是否为 packed struct/union
+    #[serde(default)]
+    pub is_packed: Option<bool>,
+    /// 数组各维度元素个数 (最外层在前); 标量为空
+    #[serde(default)]
+    pub array_dims: Vec<u32>,
+    /// 递归成员列表 (非叶子 struct/union 信号); 普通信号为空
+    #[serde(default)]
+    pub members: Vec<SignalInfo>,
 }
 
 /// FST 读取后端枚举
@@ -903,7 +918,7 @@ impl WaveService {
 
     /// 使用 fst-reader 获取信号列表
     async fn list_signals_fst_reader(&self, wave_path: &PathBuf, _wave_name: &str) -> Result<Vec<SignalInfo>> {
-        use fst_reader::{FstReader, FstHierarchyEntry};
+        use fst_reader::{FstHierarchyEntry, FstReader, FstScopeType};
         use std::fs::File;
         use std::io::BufReader;
 
@@ -916,32 +931,101 @@ impl WaveService {
             let mut reader = FstReader::open(buf_reader)
                 .map_err(|e| ServerError::Internal(format!("无法读取 FST 文件: {:?}", e)))?;
 
-            let mut signals = Vec::new();
-            let mut scope_stack: Vec<String> = Vec::new();
+            // Top-level signal list (a forest: some entries are struct/union nodes).
+            let mut signals: Vec<SignalInfo> = Vec::new();
+            // Names of regular (module/interface/...) scopes, used to build the
+            // dotted full path of leaf signals.
+            let mut scope_name_stack: Vec<String> = Vec::new();
+            // Hierarchy of struct/union scopes currently open.
+            struct StructFrame {
+                parent_is_struct: bool, // false => parent is the top-level `signals`
+                parent_node_index: usize, // index of this node inside its parent's members
+                members: Vec<SignalInfo>, // accumulated members (finalized on UpScope)
+            }
+            let mut struct_stack: Vec<StructFrame> = Vec::new();
+            // Parallel flag: is the current (innermost) scope a struct/union scope?
+            let mut is_struct_scope: Vec<bool> = Vec::new();
 
             reader.read_hierarchy(|entry| {
                 match entry {
-                    FstHierarchyEntry::Scope { name, .. } => {
-                        scope_stack.push(name.to_string());
+                    FstHierarchyEntry::Scope { tpe, name, .. } => {
+                        let is_struct = matches!(tpe, FstScopeType::Struct | FstScopeType::Union);
+                        is_struct_scope.push(is_struct);
+                        if is_struct {
+                            let kind = if tpe == FstScopeType::Union {
+                                "union"
+                            } else {
+                                "struct"
+                            };
+                            let mut node = SignalInfo {
+                                handle: 0,
+                                name: name.to_string(),
+                                signal_type: kind.to_string(),
+                                width: 0,
+                                direction: "internal".to_string(),
+                                is_alias: false,
+                                kind: Some(kind.to_string()),
+                                type_name: None,
+                                is_packed: None,
+                                array_dims: Vec::new(),
+                                members: Vec::new(),
+                            };
+                            let parent_members = if let Some(top) = struct_stack.last_mut() {
+                                &mut top.members
+                            } else {
+                                &mut signals
+                            };
+                            parent_members.push(node);
+                            let node_index = parent_members.len() - 1;
+                            struct_stack.push(StructFrame {
+                                parent_is_struct: !struct_stack.is_empty(),
+                                parent_node_index: node_index,
+                                members: Vec::new(),
+                            });
+                        } else {
+                            scope_name_stack.push(name.to_string());
+                        }
                     }
                     FstHierarchyEntry::UpScope => {
-                        scope_stack.pop();
+                        if *is_struct_scope.last().unwrap_or(&false) {
+                            // Finalize the closed struct/union node's members.
+                            let frame = struct_stack.pop().unwrap();
+                            let members = frame.members;
+                            if frame.parent_is_struct {
+                                let parent = struct_stack.last_mut().unwrap();
+                                parent.members[frame.parent_node_index].members = members;
+                            } else {
+                                signals[frame.parent_node_index].members = members;
+                            }
+                        } else {
+                            scope_name_stack.pop();
+                        }
+                        is_struct_scope.pop();
                     }
                     FstHierarchyEntry::Var { name, handle, length, .. } => {
-                        let full_path = if scope_stack.is_empty() {
+                        let full_path = if scope_name_stack.is_empty() {
                             name.to_string()
                         } else {
-                            format!("{}.{}", scope_stack.join("."), name)
+                            format!("{}.{}", scope_name_stack.join("."), name)
                         };
-
-                        signals.push(SignalInfo {
+                        let leaf = SignalInfo {
                             handle: handle.get_index() as u32,
                             name: full_path,
-                            signal_type: "logic".to_string(),  // fst-reader 不提供类型信息
+                            signal_type: "logic".to_string(), // fst-reader 不提供类型信息
                             width: length.to_owned(),
                             direction: "internal".to_string(),
-                            is_alias: false,  // fst-reader 不提供 alias 信息
-                        });
+                            is_alias: false,
+                            kind: None,
+                            type_name: None,
+                            is_packed: None,
+                            array_dims: Vec::new(),
+                            members: Vec::new(),
+                        };
+                        if let Some(top) = struct_stack.last_mut() {
+                            top.members.push(leaf);
+                        } else {
+                            signals.push(leaf);
+                        }
                     }
                     _ => {}
                 }
@@ -1041,6 +1125,11 @@ impl WaveService {
                     width: var.length(),
                     direction: direction.to_string(),
                     is_alias,
+                    kind: None,
+                    type_name: None,
+                    is_packed: None,
+                    array_dims: Vec::new(),
+                    members: Vec::new(),
                 });
             }
 

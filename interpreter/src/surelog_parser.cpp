@@ -201,6 +201,11 @@ bool SurelogParser::buildKnowledgeBase(KdbBuilder& builder) {
         
         // Post-processing: link instances and commit signal instances
         listener.finishBuild();
+
+        // Fix up type-definition locations: UHDM reports the usage site for
+        // package-scoped typespecs, so scan the stored sources for the real
+        // `typedef ... name;` statement (exact jump target for the web client).
+        builder.resolveTypeDefinitionLocations();
         
         totalModules_ = listener.getTotalModules();
         totalSignals_ = listener.getTotalSignals();
@@ -292,6 +297,7 @@ SignalType SurelogParser::convertSignalType(int32_t uhdmNetType) {
     switch (uhdmNetType) {
         case vpiWire: return SignalType::WIRE;
         case vpiReg: return SignalType::REG;
+        case vpiNet: return SignalType::LOGIC;  // vpiLogicNet == vpiNet in Surelog UHDM (logic nets)
         case vpiLogicVar: return SignalType::LOGIC;
         case vpiBitVar: return SignalType::BIT;
         case vpiIntVar: return SignalType::INTEGER;

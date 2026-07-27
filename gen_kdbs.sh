@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+#
+# gen_kdbs.sh — regenerate all example KDBs (with driver tracing) and package
+# them together with the waveform (.fst) files into examples_kdb_waves.tar.xz
+#
+# KDBs produced:
+#   c910.kdb       top openC910        flist C910_asic_rtl.fl            (CODE_BASE_PATH env)
+#   cv32e40p.kdb   top cv32e40p_top    flist cv32e40p_dut.flist          (run from repo root)
+#   cva6.kdb       top cva6            flist cva6.flist (derived)        (3 env vars)
+#   ibex.kdb       top ibex_simple_system  flist ibex_simple_system.flist
+#   veer_eh2.kdb   top eh2_veer_wrapper flist veer_eh2_v3.flist          (full +define+ set)
+#   xiangshan.kdb  top XSTop           flist xiangshan.flist (derived)   (all .sv/.v, no .fir)
+#
+set -euo pipefail
+
+# ----------------------------- configuration -----------------------------
+HWDA=/home/cp/hwda
+INTERP="$HWDA/build/interpreter/what_interpreter"
+OUT="$HWDA/server/examples/kdb"
+
+step() { printf '\n==> %s\n' "$*"; }
+
+mkdir -p "$OUT"
+
+if [ ! -x "$INTERP" ]; then
+  echo "ERROR: interpreter not found or not executable: $INTERP" >&2
+  exit 1
+fi
+
+# ------------------------- derive flists if missing ------------------------
+# cva6.flist: convert -F (nested flist include) to -f so hpdcache sources are
+# inlined into a single flat file list.
+if [ ! -f "$HWDA/cva6.flist" ]; then
+  if [ -f /home/cp/cva6/core/Flist.cva6 ]; then
+    step "deriving cva6.flist from /home/cp/cva6/core/Flist.cva6 (-F -> -f)"
+    sed 's|^-F |-f |' /home/cp/cva6/core/Flist.cva6 > "$HWDA/cva6.flist"
+  else
+    echo "WARN: /home/cp/cva6/core/Flist.cva6 missing; cannot derive cva6.flist" >&2
+  fi
+fi
+
+# xiangshan.flist: every .sv and .v file (NO .fir) in the XiangShan rtl dir,
+# using absolute paths so CWD does not matter.
+if [ ! -f "$HWDA/xiangshan.flist" ]; then
+  if [ -d /home/cp/XiangShan/build/rtl ]; then
+    step "deriving xiangshan.flist from /home/cp/XiangShan/build/rtl"
+    ( cd /home/cp/XiangShan/build/rtl && \
+      find "$(pwd)" -maxdepth 1 -type f \( -name '*.sv' -o -name '*.v' \) | sort \
+      > "$HWDA/xiangshan.flist" )
+  else
+    echo "WARN: /home/cp/XiangShan/build/rtl missing; cannot derive xiangshan.flist" >&2
+  fi
+fi
+
+# ------------------------------ generation --------------------------------
+# gen <flist> <top> <outname> <cwd> [env-prefix]
+gen() {
+  local flist="$1" top="$2" outname="$3" cwd="${4:-$HWDA}" envprefix="${5:-}"
+  if [ ! -f "$flist" ]; then
+    echo "WARN: flist $flist not found; skipping $outname" >&2
+    return 1
+  fi
+  step "generating $outname (top=$top) from $flist"
+  ( cd "$cwd" && eval "$envprefix" "$INTERP" -f "$flist" -top "$top" -dr -o "$HWDA/$outname" -V )
+}
+
+gen /home/cp/openc910/C910_RTL_FACTORY/gen_rtl/filelists/C910_asic_rtl.fl \
+    openC910 c910.kdb "$HWDA" \
+    "CODE_BASE_PATH=/home/cp/openc910/C910_RTL_FACTORY"
+
+gen /home/cp/cv32e40p/cv32e40p_dut.flist \
+    cv32e40p_top cv32e40p.kdb /home/cp/cv32e40p
+
+gen "$HWDA/cva6.flist" cva6 cva6.kdb "$HWDA" \
+    "CVA6_REPO_DIR=/home/cp/cva6 TARGET_CFG=cv64a6_imafdc_sv39 HPDCACHE_DIR=/home/cp/cva6/core/cache_subsystem/hpdcache"
+
+gen "$HWDA/ibex_simple_system.flist" \
+    ibex_simple_system ibex.kdb "$HWDA"
+
+gen "$HWDA/veer_eh2_v3.flist" \
+    eh2_veer_wrapper veer_eh2.kdb "$HWDA"
+
+gen "$HWDA/xiangshan.flist" \
+    XSTop xiangshan.kdb "$HWDA"
+
+# --------------------------- move into place ------------------------------
+step "moving KDBs into $OUT"
+for k in c910.kdb cv32e40p.kdb cva6.kdb ibex.kdb veer_eh2.kdb xiangshan.kdb; do
+  if [ -f "$HWDA/$k" ]; then
+    mv -f "$HWDA/$k" "$OUT/$k"
+  else
+    echo "WARN: $HWDA/$k was not generated; skipping move" >&2
+  fi
+done
+
+# ------------------------------ packaging ---------------------------------
+step "packaging kdb/ + waves/ into examples_kdb_waves.tar.xz"
+( cd "$HWDA" && tar -cJf examples_kdb_waves.tar.xz -C server/examples kdb waves )
+
+step "done"
+ls -la "$OUT"
+echo
+echo "archive: $(ls -la "$HWDA/examples_kdb_waves.tar.xz")"

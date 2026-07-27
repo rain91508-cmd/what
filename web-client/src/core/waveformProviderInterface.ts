@@ -51,6 +51,8 @@ export interface WasmSignalInfo {
     lsb: number;
   };
   displayFormat?: DisplayFormat;
+  originalDisplayFormat?: string;
+  enumLiterals?: Array<{ name: string; value: number }>;
 }
 
 // ==================== Get Signal Values at Transitions Types ====================

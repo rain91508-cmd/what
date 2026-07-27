@@ -18,6 +18,14 @@ import {
   TimeConfig,
 } from '../core/render/waveformDrawing';
 import { opfsRead, opfsWrite, opfsExists, isOpfsSupported } from '../core/cache/opfsAccess';
+
+/** Simple numeric parser for enum literal mapping (worker is lightweight). */
+function tryParseInt(s: string): number | null {
+  const t = s.trim();
+  if (/^-?\d+$/.test(t)) return parseInt(t, 10);
+  if (/^0x[0-9a-fA-F]+$/.test(t)) return parseInt(t.slice(2), 16);
+  return null;
+}
 import type { RenderSegment } from '../core/waveformProviderInterface';
 
 // Worker 启动日志
@@ -688,7 +696,7 @@ async function handleFetchAndGetSegments(payload: any, id: number): Promise<void
 async function handleRenderWaveform(payload: any, id: number): Promise<void> {
   if (!wasmProvider) throw new Error('Provider not initialized');
 
-  // Debug: console.log('[WaveformWorker] handleRenderWaveform called with:', payload);
+  console.log(`[WaveformWorker] handleRenderWaveform canvasId=${payload.canvasId} signals=${payload.signals?.length}`);
 
   const {
     canvasId,
@@ -778,6 +786,7 @@ async function handleRenderWaveform(payload: any, id: number): Promise<void> {
             }
           : undefined,
         display_format: sig.displayFormat,
+        enum_literals: sig.enumLiterals,
       }));
       wasmProvider.set_draw_list(wasmSignals);
       // Debug: console.log('[WaveformWorker] Set draw list with', wasmSignals.length, 'signals:', wasmSignals);
@@ -806,13 +815,51 @@ async function handleRenderWaveform(payload: any, id: number): Promise<void> {
     // canvasConfig 是逻辑尺寸（CSS像素）
     // WASM 返回的 segments 也是逻辑坐标
 
-    const renderSegments: RenderSegment[] = segments.map((seg: any) => ({
-      x0: seg.x0,
-      x1: seg.x1,
-      y: seg.y,
-      value: seg.value as FormattedValue,
-      signalName: seg.signal_name,
-    }));
+    // Only apply enum literal rendering when the user has kept / chosen the
+    // 'enum' display format.  If they manually switch to hex/bin/dec the
+    // worker must NOT rewrite the display string with the literal name.
+    const enumMap = new Map<string, Map<number, string>>();
+    if (signals) {
+      for (const sig of signals as any[]) {
+        const literals = sig.enumLiterals;
+        const useEnum = sig.originalDisplayFormat === 'enum';
+        if (useEnum && literals && Array.isArray(literals) && literals.length > 0) {
+          const m = new Map<number, string>();
+          for (const lit of literals) {
+            m.set(lit.value, lit.name);
+          }
+          enumMap.set(sig.name, m);
+        }
+      }
+    }
+
+    const renderSegments: RenderSegment[] = segments.map((seg: any) => {
+      const segName: string = seg.signal_name || '';
+      const litMap = enumMap.get(segName);
+      let value = seg.value as FormattedValue;
+      if (litMap) {
+        // The WASM serializes a zero-signal flat-line segment without a valid
+        // display_str; the JS deserialization turns an empty/missing ValueInfo
+        // field into undefined.  Default it to "0" so the literal mapping
+        // (e.g. "0" → "FE_NONE") can still fire.
+        const rawDisplay = (value.display_str && value.display_str !== 'undefined') ? value.display_str : '0';
+        const numVal = tryParseInt(rawDisplay);
+        if (numVal !== null && litMap.has(numVal)) {
+          const literalName = litMap.get(numVal)!;
+          // Set BOTH display_str (snake_case) AND displayStr (camelCase)
+          // because the render function reads displayStr first (line 416
+          // of waveformDrawing.ts).
+          value = { ...value, display_str: literalName, displayStr: literalName };
+        }
+      }
+      return {
+        x0: seg.x0,
+        x1: seg.x1,
+        y: seg.y,
+        value,
+        signalName: seg.signal_name,
+      };
+    });
 
     // 转换 viewport 为 TimeRangeOnly 格式
     const timeRangeOnlyViewport: TimeRangeOnly = {

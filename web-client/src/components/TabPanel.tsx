@@ -294,7 +294,7 @@ export interface Tab {
     end: number;    // LoD0Unit - total end time of waveform
   };
   // Signal display formats for session save/restore: unique_id -> format
-  signalDisplayFormats?: Record<number, 'hex' | 'bin' | 'oct' | 'dec'>;
+  signalDisplayFormats?: Record<number, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'>;
   // Signal hierarchy selections for session save/restore: unique_id -> selected indices
   signalHierarchySelections?: Record<number, number[]>;
   // Per-tab signal prefix settings (moved from global)

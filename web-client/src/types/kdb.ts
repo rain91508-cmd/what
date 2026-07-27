@@ -83,6 +83,10 @@ export enum SignalType {
   REAL = 6,
   PARAMETER = 7,
   LOCALPARAM = 8,
+  STRUCT = 9,
+  UNION = 10,
+  PACKED_STRUCT = 11,
+  ENUM = 12,
 }
 
 /**
@@ -96,6 +100,25 @@ export enum PortDirection {
 }
 
 /**
+ * One dimension of an array-typed signal (e.g. [3:0][7:0] -> two entries).
+ * Mirrors the proto SignalArrayDim (size, msb, lsb).
+ */
+export interface SignalArrayDim {
+  size: number;  // number of elements in this dimension
+  msb: number;   // declared left bound (inclusive)
+  lsb: number;   // declared right bound (inclusive)
+}
+
+/**
+ * A single enum literal (name <-> value mapping) used to display enum
+ * literals in the waveform instead of raw numeric values.
+ */
+export interface EnumLiteral {
+  name: string;
+  value: number;
+}
+
+/**
  * Signal Definition (stored in Definition modules)
  * Contains static information shared among all instances
  */
@@ -104,6 +127,33 @@ export interface SignalDef {
   type: SignalType;
   declaration?: SourceLocation;
   direction: PortDirection;
+  // ---- Structured / complex type support ----
+  typeName?: string;        // resolved struct/union/alias type name (e.g. "req_t")
+  isPacked?: boolean;       // true for `struct packed` / `union packed`
+  arrayDims?: SignalArrayDim[]; // outermost first; empty for scalars
+  members?: SignalDef[];    // recursive; non-empty for STRUCT/UNION
+  msb?: number;             // bit bounds for leaf / packed signals
+  lsb?: number;
+  enumLiterals?: EnumLiteral[]; // non-empty for ENUM; name<->value mapping
+  // Resolved definition site of `typeName`, looked up from the KDB's
+  // deduplicated TypeDefinition table. Present only when the type name matches
+  // a registered definition (used for "jump to definition").
+  typeLocation?: SourceLocation;
+}
+
+/**
+ * Definition site of a user-defined SystemVerilog type (struct/union/enum/
+ * typedef alias). Stored once per unique type name in the KDB and referenced
+ * from SignalDef.typeName.
+ */
+export interface TypeDefinition {
+  name: string;       // fully-qualified type alias (e.g. "ariane_pkg::frontend_exception_t")
+  kind: SignalType;   // STRUCT / UNION / ENUM / scalar for plain typedefs
+  fileId: number;     // source file where the type is defined
+  startLine: number;  // 1-based line of the `struct`/`union`/`enum`/`typedef`
+  endLine: number;    // 1-based closing `}` line (best-effort)
+  isPacked: boolean;  // true for `struct packed` / `union packed`
+  enumLiterals?: EnumLiteral[]; // non-empty for ENUM; name<->value mapping
 }
 
 /**
@@ -163,6 +213,7 @@ export interface KnowledgeBase {
   modules: Module[];          // All modules, index 0 = ID 1
   hierarchies: DesignHierarchy[];
   allSignalInsts: SignalInst[];  // proto: all_signal_insts, global signal instances
+  typeDefinitions?: TypeDefinition[];  // proto: type_definitions (deduplicated)
 }
 
 // ============================================
@@ -196,6 +247,12 @@ export interface Signal {
   driverLocations: DriverLocation[];
   // Parent module ID (from SignalInst)
   parentModuleId: number;
+  // ---- Structured / complex type support ----
+  typeName?: string;
+  isPacked?: boolean;
+  arrayDims?: SignalArrayDim[];
+  members?: SignalDef[];
+  enumLiterals?: EnumLiteral[]; // non-empty for ENUM; name<->value mapping
 }
 
 /**

@@ -30,7 +30,11 @@ enum class SignalType {
     INTEGER = 5,
     REAL = 6,
     PARAMETER = 7,
-    LOCALPARAM = 8
+    LOCALPARAM = 8,
+    STRUCT = 9,        // unpacked / packed struct
+    UNION = 10,        // unpacked / packed union
+    PACKED_STRUCT = 11,
+    ENUM = 12          // SystemVerilog `enum` (underlying 4-state logic)
     // Note: INPUT, OUTPUT, INOUT removed - use PortDirection for direction
 };
 
@@ -97,14 +101,50 @@ struct KdbModuleSourceLocation {
     uint32_t endLine;
 };
 
+// One dimension of an array-typed signal (e.g. [3:0][7:0] -> two entries)
+struct SignalArrayDimInfo {
+    uint32_t size = 0;  // number of elements in this dimension
+    uint32_t msb = 0;   // declared left bound (inclusive)
+    uint32_t lsb = 0;   // declared right bound (inclusive)
+};
+
+// A single enum literal (name <-> value). Used to display enum literals in
+// the waveform viewer instead of raw numeric values.
+struct EnumLiteralInfo {
+    std::string name;
+    uint32_t value = 0;
+};
+
+// Definition site of a user-defined SystemVerilog type (struct/union/enum/
+// typedef alias). Stored ONCE per unique type name at the KnowledgeBase level
+// and referenced from every SignalDefInfo via its `typeName` string, so the
+// (potentially large) source location is not duplicated across thousands of
+// signals that share the same type.
+struct TypeDefinitionInfo {
+    std::string name;       // fully-qualified type alias (e.g. "ariane_pkg::frontend_exception_t")
+    SignalType kind;        // STRUCT / UNION / ENUM / (scalar for plain typedefs)
+    uint32_t fileId = 0;    // source file where the type is defined
+    uint32_t startLine = 0; // 1-based line of the `struct`/`union`/`enum`/`typedef` keyword
+    uint32_t endLine = 0;   // 1-based closing `}` line (best-effort; == startLine if unknown)
+    bool isPacked = false;  // true for `struct packed` / `union packed`
+    std::vector<EnumLiteralInfo> enumLiterals; // non-empty for ENUM
+};
+
 // Signal definition - shared between Definition and Instance
 // Note: id removed, use array index as local index
 struct SignalDefInfo {
-    // uint64_t id;  // REMOVED: Use array index as local index
     std::string name;  // Signal name (e.g., "mem_arvalid")
     SignalType type;
     KdbSourceLocation declaration;
     PortDirection direction;  // INPUT, OUTPUT, INOUT, or UNKNOWN for internal signals
+    // ---- Structured / complex type support ----
+    std::string typeName;      // resolved struct/union/alias type name (e.g. "req_t")
+    bool isPacked = false;     // true for `struct packed` / `union packed`
+    std::vector<SignalArrayDimInfo> arrayDims;  // outermost first; empty for scalars
+    std::vector<SignalDefInfo> members;         // recursive; non-empty for STRUCT/UNION
+    uint32_t msb = 0;          // bit bounds for leaf / packed signals
+    uint32_t lsb = 0;
+    std::vector<EnumLiteralInfo> enumLiterals;  // non-empty for ENUM
 };
 
 // Signal instance - specific to each module instance
@@ -136,6 +176,12 @@ struct SignalInfo {
     uint32_t parentModuleId;
     std::vector<uint64_t> driverSignalIds;
     std::vector<KdbSourceLocation> driverLines;
+    // ---- Structured / complex type support (mirrors SignalDefInfo) ----
+    std::string typeName;      // resolved struct/union/alias type name
+    bool isPacked = false;     // true for `struct packed` / `union packed`
+    std::vector<SignalArrayDimInfo> arrayDims;  // outermost first; empty for scalars
+    std::vector<SignalDefInfo> members;         // recursive; non-empty for STRUCT/UNION
+    std::vector<EnumLiteralInfo> enumLiterals;  // non-empty for ENUM
 };
 
 struct ModuleInstanceInfo {
@@ -350,6 +396,25 @@ public:
     
     // Build SignalInfo from SignalInstInfo and SignalDefInfo
     SignalInfo buildSignalInfo(const SignalInstInfo& inst, const SignalDefInfo& def) const;
+
+    // --- User-defined type definitions (struct/union/enum/typedef) ---
+    // Register (or look up) a type definition. Dedups by `name` and returns the
+    // stable 1-based id assigned to it. Call during the listener pass; the
+    // deduplicated table is serialized into KnowledgeBase.type_definitions.
+    uint32_t registerTypeDefinition(const std::string& name, SignalType kind,
+                                    bool isPacked, uint32_t fileId,
+                                    uint32_t startLine, uint32_t endLine,
+                                    const std::vector<EnumLiteralInfo>* enumLiterals = nullptr);
+    const std::vector<TypeDefinitionInfo>& getTypeDefinitions() const { return typeDefs_; }
+    void clearTypeDefinitions() { typeDefs_.clear(); typeDefNameToId_.clear(); }
+
+    // Post-pass: fix up type-definition locations. UHDM reports the *usage*
+    // site (the net declaration) for package-scoped typespecs, so a registered
+    // location may not point at the actual `typedef`. This scans the stored
+    // source contents for the real `typedef ... name;` statement (brace-
+    // balanced, word-boundary matched) and rewrites fileId/startLine/endLine.
+    // Call once after the listener pass, before serialization.
+    void resolveTypeDefinitionLocations();
     
     // Register signal fullName to tempId mapping (used by kdb_build_listener)
     void registerSignalFullName(const std::string& fullName, uint64_t tempId) {
@@ -386,6 +451,13 @@ private:
     // Reverse driver graph: signalGlobalId -> list of signalGlobalIds that
     // this signal drives (its "loads"). Built lazily by getLoads().
     mutable std::unordered_map<uint64_t, std::vector<uint64_t>> loadsCache_;
+
+    // Deduplicated table of user-defined type definitions (struct/union/enum/
+    // typedef aliases), referenced from SignalDefInfo.typeName. Stored once per
+    // unique type name to avoid duplicating the (file, line) location across
+    // every signal that shares the type.
+    std::vector<TypeDefinitionInfo> typeDefs_;
+    std::unordered_map<std::string, uint32_t> typeDefNameToId_;  // name -> 1-based id
     mutable bool loadsCacheBuilt_ = false;
     // Persistent buffers backing the pointers returned by getDrivers/getLoads
     // (avoids the thread-local aliasing bug of returning &resultById).

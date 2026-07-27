@@ -1,0 +1,10 @@
+/home/cp/hwda/build-win/proto-host/CMakeFiles/libprotobuf-lite.dir
+/home/cp/hwda/build-win/proto-host/CMakeFiles/libprotobuf.dir
+/home/cp/hwda/build-win/proto-host/CMakeFiles/libprotoc.dir
+/home/cp/hwda/build-win/proto-host/CMakeFiles/protoc.dir
+/home/cp/hwda/build-win/proto-host/CMakeFiles/edit_cache.dir
+/home/cp/hwda/build-win/proto-host/CMakeFiles/rebuild_cache.dir
+/home/cp/hwda/build-win/proto-host/CMakeFiles/list_install_components.dir
+/home/cp/hwda/build-win/proto-host/CMakeFiles/install.dir
+/home/cp/hwda/build-win/proto-host/CMakeFiles/install/local.dir
+/home/cp/hwda/build-win/proto-host/CMakeFiles/install/strip.dir

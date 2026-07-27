@@ -178,6 +178,8 @@ export async function buildWasmSignals(
     row: number;
     width?: number;
     displayFormat?: 'hex' | 'bin' | 'oct' | 'dec';
+    originalDisplayFormat?: string;
+    enum_literals?: Array<{ name: string; value: number }>;
   }>,
   waveformName: string
 ): Promise<Array<{
@@ -187,6 +189,8 @@ export async function buildWasmSignals(
   width: number;
   draw_sig_id: number;
   display_format?: string;
+  original_display_format?: string;
+  enum_literals?: Array<{ name: string; value: number }>;
 }>> {
   const manager = await getSignalIdManager(waveformName);
   
@@ -202,6 +206,8 @@ export async function buildWasmSignals(
       width,
       draw_sig_id,
       display_format: uiSig.displayFormat,
+      original_display_format: uiSig.originalDisplayFormat,
+      enum_literals: uiSig.enum_literals,
     };
   });
 }

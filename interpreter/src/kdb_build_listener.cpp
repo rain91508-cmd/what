@@ -15,6 +15,101 @@
 namespace hwda {
 namespace interpreter {
 
+// Parse a SystemVerilog literal value (decimal, or `<width>'<base><digits>`,
+// e.g. "16'h0010", "'b101") into a uint32. Returns `fallback` when the text
+// cannot be parsed (e.g. it is a non-constant expression).
+static uint32_t parseVerilogInt(const std::string& raw, uint32_t fallback) {
+    std::string s = raw;
+    size_t a = s.find_first_not_of(" \t");
+    size_t b = s.find_last_not_of(" \t");
+    if (a == std::string::npos) return fallback;
+    s = s.substr(a, b - a + 1);
+    // Strip an optional <width>' prefix.
+    size_t q = s.find('\'');
+    std::string body = (q != std::string::npos) ? s.substr(q + 1) : s;
+    if (body.empty()) return fallback;
+    char base = 'd';
+    if (body[0] == 'h' || body[0] == 'H') { base = 'h'; body = body.substr(1); }
+    else if (body[0] == 'b' || body[0] == 'B') { base = 'b'; body = body.substr(1); }
+    else if (body[0] == 'o' || body[0] == 'O') { base = 'o'; body = body.substr(1); }
+    else if (body[0] == 'd' || body[0] == 'D') { base = 'd'; body = body.substr(1); }
+    try {
+        if (base == 'h') return static_cast<uint32_t>(std::stoul(body, nullptr, 16));
+        if (base == 'b') return static_cast<uint32_t>(std::stoul(body, nullptr, 2));
+        if (base == 'o') return static_cast<uint32_t>(std::stoul(body, nullptr, 8));
+        return static_cast<uint32_t>(std::stoul(body, nullptr, 10));
+    } catch (...) {
+        return fallback;
+    }
+}
+
+// Collect enum literal (name <-> value) pairs from an enum typespec.
+static void collectEnumLiterals(const UHDM::enum_typespec* et, std::vector<EnumLiteralInfo>& out) {
+    if (!et) return;
+    const auto* econsts = et->Enum_consts();
+    if (!econsts) return;
+    uint32_t idx = 0;
+    for (const auto* ec : *econsts) {
+        if (!ec) continue;
+        EnumLiteralInfo lit;
+        lit.name = std::string(ec->VpiName());
+        lit.value = parseVerilogInt(std::string(ec->VpiValue()), idx);
+        out.push_back(std::move(lit));
+        ++idx;
+    }
+}
+
+// Collect array dimensions (outermost first) from an (optionally nested)
+// packed/unpacked array typespec. `inst` provides parameter context so
+// parameterized bounds (e.g. `NR_ENTRIES-1:0`) resolve.
+static void collectArrayDims(const UHDM::typespec* ts, std::vector<SignalArrayDimInfo>& out,
+                             UHDM::BaseClass* inst) {
+    const UHDM::typespec* cur = ts;
+    while (cur) {
+        const UHDM::typespec* next = nullptr;
+        auto addDim = [&](uint64_t lv, uint64_t rv) {
+            SignalArrayDimInfo dim;
+            dim.msb = static_cast<uint32_t>(lv);
+            dim.lsb = static_cast<uint32_t>(rv);
+            dim.size = static_cast<uint32_t>((lv >= rv ? lv - rv : rv - lv) + 1);
+            out.push_back(dim);
+        };
+        auto addFromRanges = [&](const std::vector<UHDM::range*>* ranges) -> bool {
+            if (!ranges) return false;
+            bool any = false;
+            for (auto* r : *ranges) {
+                if (!r) continue;
+                UHDM::expr* l = r->Left_expr();
+                UHDM::expr* rr = r->Right_expr();
+                if (!l || !rr) continue;
+                addDim(evalUhdmExpr(l, inst), evalUhdmExpr(rr, inst));
+                any = true;
+            }
+            return any;
+        };
+        if (auto* pa = cur->Cast<UHDM::packed_array_typespec>()) {
+            if (!addFromRanges(pa->Ranges())) {
+                if (pa->Left_expr() && pa->Right_expr())
+                    addDim(evalUhdmExpr(pa->Left_expr(), inst), evalUhdmExpr(pa->Right_expr(), inst));
+            }
+            if (auto* er = pa->Elem_typespec()) {
+                if (auto* at = er->Actual_typespec()) next = at;
+            }
+        } else if (auto* ua = cur->Cast<UHDM::array_typespec>()) {
+            if (!addFromRanges(ua->Ranges())) {
+                if (ua->Left_expr() && ua->Right_expr())
+                    addDim(evalUhdmExpr(ua->Left_expr(), inst), evalUhdmExpr(ua->Right_expr(), inst));
+            }
+            if (auto* er = ua->Elem_typespec()) {
+                if (auto* at = er->Actual_typespec()) next = at;
+            }
+        } else {
+            break;
+        }
+        cur = next;
+    }
+}
+
 KdbBuildListener::KdbBuildListener(KdbBuilder& builder, std::unordered_map<std::string, uint64_t>& filePathToId)
     : builder_(builder), filePathToId_(filePathToId), totalModules_(0), totalSignals_(0), nextPortId_(1), 
       driverAnalyzer_(new DriverAnalyzer(builder, filePathToId)) {
@@ -27,6 +122,90 @@ KdbBuildListener::KdbBuildListener(KdbBuilder& builder, std::unordered_map<std::
 
 KdbBuildListener::~KdbBuildListener() {
     delete driverAnalyzer_;
+}
+
+uint32_t KdbBuildListener::ensureFileRegistered(const std::string& filePath) {
+    if (filePath.empty()) return 0;
+    auto it = filePathToId_.find(filePath);
+    if (it != filePathToId_.end()) return static_cast<uint32_t>(it->second);
+    std::ifstream fileStream(filePath);
+    std::string content;
+    if (fileStream) {
+        std::stringstream buffer;
+        buffer << fileStream.rdbuf();
+        content = buffer.str();
+    }
+    uint32_t fileId = builder_.addSourceFile(filePath, content);
+    filePathToId_[filePath] = fileId;
+    return fileId;
+}
+
+void KdbBuildListener::enterDesign(const UHDM::design* object, vpiHandle /*handle*/) {
+    if (!object) return;
+    auto* packages = object->AllPackages();
+    if (!packages) return;
+
+    size_t registered = 0;
+    for (const UHDM::package* pkg : *packages) {
+        if (!pkg) continue;
+        std::string pkgName(pkg->VpiName());
+        // Skip UHDM's synthetic builtin package.
+        if (pkgName.empty() || pkgName == "builtin") continue;
+        auto* typespecs = pkg->Typespecs();
+        if (!typespecs) continue;
+
+        for (const UHDM::typespec* ts : *typespecs) {
+            if (!ts) continue;
+            std::string tsName(ts->VpiName());
+            if (tsName.empty()) continue;  // anonymous types are not referenceable
+
+            SignalType kind;
+            bool packed = false;
+            const UHDM::enum_typespec* enumTs = nullptr;
+            if (auto* st = ts->Cast<UHDM::struct_typespec>()) {
+                kind = SignalType::STRUCT; packed = st->VpiPacked();
+            } else if (auto* un = ts->Cast<UHDM::union_typespec>()) {
+                kind = SignalType::UNION; packed = un->VpiPacked();
+            } else if (auto* et = ts->Cast<UHDM::enum_typespec>()) {
+                kind = SignalType::ENUM;
+                enumTs = et;
+            } else if (ts->Cast<UHDM::logic_typespec>() || ts->Cast<UHDM::bit_typespec>()) {
+                kind = SignalType::LOGIC;  // plain scalar typedef alias
+            } else {
+                continue;
+            }
+
+            // Package typespecs carry their true definition site. Register the
+            // package source file (module walks never add it — packages hold
+            // no module definitions) so the web client can jump into it.
+            uint32_t fileId = ensureFileRegistered(std::string(ts->VpiFile()));
+            uint32_t line = ts->VpiLineNo();
+            if (fileId == 0 || line == 0) continue;
+
+            // Register under the qualified name used at reference sites
+            // (e.g. "ariane_pkg::frontend_exception_t"). UHDM may already
+            // qualify the typespec name with the package — don't double it.
+            const std::string qualified =
+                (tsName.find("::") != std::string::npos) ? tsName : (pkgName + "::" + tsName);
+            // For enum types, capture literal (name <-> value) pairs so the
+            // waveform viewer can display literals instead of raw values.
+            if (kind == SignalType::ENUM && enumTs) {
+                std::vector<EnumLiteralInfo> lits;
+                collectEnumLiterals(enumTs, lits);
+                builder_.registerTypeDefinition(qualified, kind, packed,
+                    fileId, line, findTypeEndLine(fileId, line),
+                    lits.empty() ? nullptr : &lits);
+            } else {
+                builder_.registerTypeDefinition(qualified, kind, packed,
+                                                fileId, line, findTypeEndLine(fileId, line));
+            }
+            ++registered;
+        }
+    }
+    if (registered > 0) {
+        std::cout << "[KdbBuildListener] Registered " << registered
+                  << " package type definitions" << std::endl;
+    }
 }
 
 void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHandle handle) {
@@ -62,24 +241,7 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
     moduleInfo.defModuleId = 0;  // Will be set in linkInstancesToDefinitions()
 
     // First, ensure the file is in the mapping before extracting location
-    std::string filePath(object->VpiFile());
-    uint32_t fileId = 0;
-    if (!filePath.empty()) {
-        auto it = filePathToId_.find(filePath);
-        if (it == filePathToId_.end()) {
-            std::ifstream fileStream(filePath);
-            std::string content;
-            if (fileStream) {
-                std::stringstream buffer;
-                buffer << fileStream.rdbuf();
-                content = buffer.str();
-            }
-            fileId = builder_.addSourceFile(filePath, content);
-            filePathToId_[filePath] = fileId;
-        } else {
-            fileId = it->second;
-        }
-    }
+    uint32_t fileId = ensureFileRegistered(std::string(object->VpiFile()));
 
     // Now extract module location (fileId will be found in the mapping)
     moduleInfo.definition = extractModuleLocation(object, moduleInfo.isInstance);
@@ -181,7 +343,129 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
             if (builder_.findSignalByName(netFullName)) {
                 continue;
             }
-            
+
+            // --- Structured (struct/union) and enum/typedef net detection ---
+            // A net whose typespec resolves to a struct/union/enum typespec is
+            // emitted as a STRUCT/UNION/ENUM SignalDef (recursive members for
+            // struct/union). A plain typedef to a scalar (e.g. `typedef logic
+            // foo_t;`) is kept as its scalar kind but still gets a type_name and
+            // a registered definition site. This also fixes signals like
+            // `ariane_pkg::frontend_exception_t icache_ex_valid_q` that were
+            // previously left as UNKNOWN because the listener never populated
+            // type_name and never classified enum-typed nets.
+            {
+                UHDM::typespec* actualTs = nullptr;
+                UHDM::typespec* fullActualTs = nullptr;  // pre-unwrap (array) typespec
+                UHDM::ref_typespec* refTs = nullptr;
+                SignalType structKind = SignalType::UNKNOWN;
+                bool packed = false;
+                if (auto* ln = net->Cast<UHDM::logic_net>()) {
+                    refTs = ln->Typespec();
+                    if (refTs) {
+                        if (auto* actual = refTs->Actual_typespec()) {
+                            actualTs = actual;
+                            fullActualTs = actual;
+                            // Unwrap packed/unpacked array typespecs to their
+                            // element type, so an array of a user-defined type
+                            // (e.g. `bht_prediction_t [N-1:0] sig;` or
+                            // `cf_t [N-1:0] sig;`) is classified by its element
+                            // kind instead of falling through as UNKNOWN.
+                            if (auto* pa = actual->Cast<UHDM::packed_array_typespec>()) {
+                                if (auto* er = pa->Elem_typespec()) {
+                                    if (auto* et = er->Actual_typespec()) actualTs = et;
+                                }
+                            } else if (auto* ua = actual->Cast<UHDM::array_typespec>()) {
+                                if (auto* er = ua->Elem_typespec()) {
+                                    if (auto* et = er->Actual_typespec()) actualTs = et;
+                                }
+                            }
+                            if (auto* st = actualTs->Cast<UHDM::struct_typespec>()) {
+                                structKind = SignalType::STRUCT; packed = st->VpiPacked();
+                            } else if (auto* un = actualTs->Cast<UHDM::union_typespec>()) {
+                                structKind = SignalType::UNION; packed = un->VpiPacked();
+                            } else if (actualTs->Cast<UHDM::enum_typespec>()) {
+                                structKind = SignalType::ENUM;
+                            }
+                        }
+                    }
+                }
+                std::string typeName = (actualTs ? extractTypeName(refTs, actualTs) : std::string());
+                // Only divert from the generic net path when we actually resolved
+                // a user-defined type (struct/union/enum, or a named scalar
+                // typedef). Plain logic/bit nets fall through unchanged.
+                if (actualTs && (structKind != SignalType::UNKNOWN || !typeName.empty())) {
+                    SignalInfo signalInfo;
+                    signalInfo.name = netName;
+                    signalInfo.fullName = netFullName;
+                    // For scalar typedefs, keep the net's own scalar kind.
+                    signalInfo.type = (structKind != SignalType::UNKNOWN)
+                                          ? structKind
+                                          : convertSignalType(net->VpiNetType());
+                    signalInfo.isPacked = packed;
+                    signalInfo.direction = PortDirection::UNKNOWN;
+                    signalInfo.parentModuleId = moduleId;
+                    signalInfo.declaration = extractLocation(net);
+                    bool isVec = false;
+                    extractBitWidthFromUhdmObject(net, signalInfo.msb, signalInfo.lsb, isVec);
+                    // struct/union/enum signals (and arrays of them) are flattened
+                    // to a single [width-1:0] vector in the FST/waveform. Compute
+                    // the true flattened bit width so the signal name carries the
+                    // matching bit range — otherwise waveform lookup fails (the
+                    // server exposes e.g. `icache_ex_valid_q[1:0]`, `cf_type[5:0]`).
+                    {
+                        UHDM::BaseClass* moduleContext = const_cast<UHDM::module_inst*>(object);
+                        // Try the net, then the full (array) typespec, then the
+                        // element typespec — packed-array nets sometimes report a
+                        // scalar size, but the array typespec resolves correctly.
+                        uint32_t flatW = computeFlattenedBitWidth(net, moduleContext);
+                        if (flatW <= 1 && fullActualTs)
+                            flatW = computeFlattenedBitWidth(fullActualTs, moduleContext);
+                        if (flatW <= 1 && actualTs)
+                            flatW = computeFlattenedBitWidth(actualTs, moduleContext);
+                        if (flatW > 1) { signalInfo.msb = flatW - 1; signalInfo.lsb = 0; }
+                    }
+                    // Populate array dimensions for array-typed signals (so the
+                    // waveform can expand one dimension at a time). fullActualTs
+                    // is the (unwrapped) array typespec.
+                    if (fullActualTs) {
+                        if (fullActualTs->Cast<UHDM::packed_array_typespec>() ||
+                            fullActualTs->Cast<UHDM::array_typespec>()) {
+                            UHDM::BaseClass* moduleContext = const_cast<UHDM::module_inst*>(object);
+                            collectArrayDims(fullActualTs, signalInfo.arrayDims, moduleContext);
+                        }
+                    }
+                    // Enum signals: capture literal (name <-> value) pairs so the
+                    // waveform viewer can display literals instead of raw values.
+                    if (structKind == SignalType::ENUM) {
+                        if (auto* et = actualTs->Cast<UHDM::enum_typespec>()) {
+                            collectEnumLiterals(et, signalInfo.enumLiterals);
+                        }
+                    }
+                    if (structKind == SignalType::STRUCT || structKind == SignalType::UNION) {
+                        collectStructMembers(actualTs, signalInfo.members);
+                    }
+                    if (!typeName.empty()) {
+                        signalInfo.typeName = typeName;
+                        // Record the (deduplicated) type-definition site. Prefer
+                        // the typespec's own file/line (the real definition); fall
+                        // back to the signal's declaration if unavailable.
+                        KdbSourceLocation defLoc = extractLocation(actualTs);
+                        uint32_t defFile = defLoc.fileId != 0 ? defLoc.fileId : signalInfo.declaration.fileId;
+                        uint32_t defLine = defLoc.fileId != 0 ? defLoc.line : signalInfo.declaration.line;
+                        const std::vector<EnumLiteralInfo>* lits =
+                            (signalInfo.type == SignalType::ENUM && !signalInfo.enumLiterals.empty())
+                                ? &signalInfo.enumLiterals : nullptr;
+                        builder_.registerTypeDefinition(typeName, signalInfo.type, packed, defFile, defLine, findTypeEndLine(defFile, defLine), lits);
+                    }
+                    uint64_t localIdx = builder_.addSignal(moduleId, signalInfo);
+                    totalSignals_++;
+                    driverAnalyzer_->registerSignalObject(net, (static_cast<uint64_t>(moduleId) << 32) | localIdx);
+                    currentModuleSignalMap_[signalInfo.fullName] = 0;
+                    driverAnalyzer_->getSignalMap()[signalInfo.fullName] = 0;
+                    continue;
+                }
+            }
+
             SignalInfo signalInfo;
             signalInfo.name = netName;
             signalInfo.fullName = netFullName;
@@ -397,11 +681,119 @@ SignalType KdbBuildListener::convertSignalType(int32_t uhdmNetType) {
     switch (uhdmNetType) {
         case vpiWire: return SignalType::WIRE;
         case vpiReg: return SignalType::REG;
+        case vpiNet: return SignalType::LOGIC;  // vpiLogicNet == vpiNet in Surelog UHDM (logic nets)
         case vpiLogicVar: return SignalType::LOGIC;
         case vpiBitVar: return SignalType::BIT;
         case vpiIntVar: return SignalType::INTEGER;
         case vpiRealVar: return SignalType::REAL;
         default: return SignalType::UNKNOWN;
+    }
+}
+
+std::string KdbBuildListener::extractTypeName(const UHDM::ref_typespec* refTs, const UHDM::typespec* actualTs) {
+    // Prefer the alias name as referenced/declared at the use site (e.g.
+    // "frontend_exception_t" / "ariane_pkg::frontend_exception_t"), which is
+    // exactly what the user sees (and double-clicks) in source.
+    if (refTs && !refTs->VpiName().empty()) return std::string(refTs->VpiName());
+    if (actualTs && !actualTs->VpiName().empty()) return std::string(actualTs->VpiName());
+    return std::string();
+}
+
+uint32_t KdbBuildListener::findTypeEndLine(uint32_t fileId, uint32_t startLine) const {
+    if (fileId == 0 || startLine == 0) return startLine;
+    std::string content = builder_.getSourceFileContent(fileId);
+    if (content.empty()) return startLine;
+    // Advance to the start of `startLine` (1-based).
+    size_t pos = 0;
+    uint32_t lineNo = 1;
+    while (lineNo < startLine && pos < content.size()) {
+        if (content[pos] == '\n') ++lineNo;
+        ++pos;
+    }
+    if (pos >= content.size()) return startLine;
+    int depth = 0;
+    bool opened = false;
+    uint32_t curLine = startLine;
+    for (; pos < content.size(); ++pos) {
+        char c = content[pos];
+        if (c == '\n') { ++curLine; continue; }
+        if (c == '{') { ++depth; opened = true; }
+        else if (c == '}') {
+            if (depth > 0) --depth;
+            if (opened && depth == 0) return curLine;
+        }
+    }
+    return curLine;  // best-effort if EOF reached first
+}
+
+void KdbBuildListener::collectStructMembers(const UHDM::typespec* ts, std::vector<SignalDefInfo>& out) {
+    if (!ts) return;
+    const UHDM::struct_typespec* st = ts->Cast<UHDM::struct_typespec>();
+    const UHDM::union_typespec* un = st ? nullptr : ts->Cast<UHDM::union_typespec>();
+    const auto* membersVec = st ? st->Members() : (un ? un->Members() : nullptr);
+    if (!membersVec) return;
+    for (const auto* mem : *membersVec) {
+        if (!mem) continue;
+        SignalDefInfo m;
+        m.name = std::string(mem->VpiName());
+        m.declaration = KdbSourceLocation{};  // avoid uninitialized garbage
+        m.direction = PortDirection::UNKNOWN;
+        m.msb = 0;
+        m.lsb = 0;
+        const UHDM::ref_typespec* refTs = mem->Typespec();
+        const UHDM::typespec* actual = refTs ? refTs->Actual_typespec() : nullptr;
+        // Peel array dimensions (packed/unpacked) so members that are arrays of
+        // a user type are classified by their ELEMENT kind and stay expandable
+        // (array-of-struct, array-of-enum, ...). The peeled dimensions are
+        // recorded so the waveform can expand one dimension at a time.
+        if (actual) {
+            if (actual->Cast<UHDM::packed_array_typespec>() || actual->Cast<UHDM::array_typespec>()) {
+                collectArrayDims(actual, m.arrayDims, /*inst=*/nullptr);
+                const UHDM::typespec* elem = nullptr;
+                if (auto* pa = actual->Cast<UHDM::packed_array_typespec>()) {
+                    if (pa->Elem_typespec()) elem = pa->Elem_typespec()->Actual_typespec();
+                } else if (auto* ua = actual->Cast<UHDM::array_typespec>()) {
+                    if (ua->Elem_typespec()) elem = ua->Elem_typespec()->Actual_typespec();
+                }
+                actual = elem;
+            }
+        }
+        if (!actual) {
+            m.type = SignalType::UNKNOWN;
+        } else if (const UHDM::struct_typespec* sm = actual->Cast<UHDM::struct_typespec>()) {
+            m.type = SignalType::STRUCT;
+            m.isPacked = sm->VpiPacked();
+            collectStructMembers(actual, m.members);
+        } else if (const UHDM::union_typespec* um = actual->Cast<UHDM::union_typespec>()) {
+            m.type = SignalType::UNION;
+            m.isPacked = um->VpiPacked();
+            collectStructMembers(actual, m.members);
+        } else if (actual->Cast<UHDM::logic_typespec>()) {
+            m.type = SignalType::LOGIC;
+            bool isVec = false;
+            UHDM::BaseClass* asBase = const_cast<UHDM::BaseClass*>(static_cast<const UHDM::BaseClass*>(actual));
+            extractBitWidthFromUhdmObject(asBase, m.msb, m.lsb, isVec);
+        } else if (const UHDM::enum_typespec* em = actual->Cast<UHDM::enum_typespec>()) {
+            m.type = SignalType::ENUM;
+            collectEnumLiterals(em, m.enumLiterals);
+        } else {
+            m.type = SignalType::UNKNOWN;
+        }
+        // For members that are themselves a named struct/union/enum, record the
+        // type alias and register its (deduplicated) definition site so the web
+        // client can jump to it.
+        if (m.type == SignalType::STRUCT || m.type == SignalType::UNION || m.type == SignalType::ENUM) {
+            std::string memTypeName = extractTypeName(refTs, actual);
+            if (!memTypeName.empty()) {
+                m.typeName = memTypeName;
+                KdbSourceLocation memLoc = extractLocation(actual);
+                uint32_t mf = memLoc.fileId, ml = memLoc.line;
+                const std::vector<EnumLiteralInfo>* lits =
+                    (m.type == SignalType::ENUM && !m.enumLiterals.empty()) ? &m.enumLiterals : nullptr;
+                builder_.registerTypeDefinition(memTypeName, m.type, m.isPacked, mf, ml, findTypeEndLine(mf, ml), lits);
+            }
+        }
+        out.push_back(std::move(m));
     }
 }
 

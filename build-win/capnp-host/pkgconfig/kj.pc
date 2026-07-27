@@ -1,0 +1,10 @@
+prefix=/home/cp/cross-tooling/capnp-host
+exec_prefix=
+libdir=/home/cp/cross-tooling/capnp-host/lib
+includedir=/home/cp/cross-tooling/capnp-host/include
+
+Name: KJ Framework Library
+Description: Basic utility library called KJ
+Version: 1.1-dev
+Libs: -L${libdir} -lkj -pthread  
+Cflags: -I${includedir} -pthread  

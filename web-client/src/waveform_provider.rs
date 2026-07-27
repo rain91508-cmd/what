@@ -1194,6 +1194,68 @@ impl WaveformDataProvider {
         Some((parent_name.to_string(), (msb, lsb)))
     }
 
+    /// Strip a trailing `[msb:lsb]` bit-range suffix that is NOT part of a
+    /// `@[...]` bit-extract pattern. For example:
+    ///   `icache_ex_valid_q[1:0]`        → `icache_ex_valid_q`
+    ///   `btb_q[64:0]@[12:8]`            → `btb_q[64:0]@[12:8]`  (unchanged: contains `@[`)
+    ///   `work@frontend.clk_i`           → `work@frontend.clk_i` (no `[...]` at all)
+    ///
+    /// This handles the mismatch between the KDB's `fullName` (which appends the
+    /// packed bit‑width as `[msb:lsb]`) and the FST's signal names (which store
+    /// the bare hierarchical name).
+    fn strip_embedded_bit_range(name: &str) -> Option<String> {
+        // Only strip if the name does NOT contain an `@[` (bit-extract) pattern.
+        if name.contains('@') && name.contains('[') {
+            // Already a bit-extract child — the suffix is intentional.
+            return None;
+        }
+        // Find the LAST '[' that might start a `[msb:lsb]` suffix.
+        let last_bracket = name.rfind('[')?;
+        // Must be at or near the end, followed by digits, ':', digits, ']'.
+        let suffix = &name[last_bracket..];
+        if suffix.ends_with(']') {
+            // Quick sanity: ensure there's at least one digit inside.
+            let inner = &suffix[1..suffix.len()-1];
+            if inner.chars().any(|c| c.is_ascii_digit()) {
+                return Some(name[..last_bracket].to_string());
+            }
+        }
+        None
+    }
+
+    /// Expand a list of (possibly bit-extract) signal names into the set of
+    /// names that actually need to be fetched from the server/cache.
+    ///
+    /// Bit-extraction members (e.g. `parent@[3:0]`) carry no waveform data of
+    /// their own — their trace is derived from the PARENT signal. They must be
+    /// filtered out, but the parent must still be fetched, otherwise the member
+    /// renders as a blank row in `get_segments` (parent_data is never present
+    /// in `signal_data`). Previously we simply dropped `@[` names, so struct
+    /// members never rendered.
+    fn expand_fetch_names(&self, signal_names: &[String]) -> Vec<String> {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        let mut added_parents: Vec<String> = Vec::new();
+        for name in signal_names {
+            if let Some((ref parent, _)) = Self::parse_bit_extract(name) {
+                // Fetch the parent (which carries the data) instead of the member.
+                if seen.insert(parent.clone()) {
+                    out.push(parent.clone());
+                    added_parents.push(parent.clone());
+                }
+            } else if seen.insert(name.clone()) {
+                out.push(name.clone());
+            }
+        }
+        if !added_parents.is_empty() {
+            console_log!(
+                "[WASM][DBG-FETCH] expand_fetch_names: {} input -> {} to fetch, added parents={:?}",
+                signal_names.len(), out.len(), added_parents
+            );
+        }
+        out
+    }
+
     /// Set signals to render
     pub fn set_signals(&mut self, signals_js: JsValue) -> Result<(), JsValue> {
         let signals: Vec<SignalInfo> = serde_wasm_bindgen::from_value(signals_js)
@@ -1382,16 +1444,10 @@ impl WaveformDataProvider {
         // console_log!("[WASM]   Tile info: span={}, start_tile={}, end_tile={}, tiles={}",
         //     tile_span, start_tile, end_tile, end_tile - start_tile + 1);
 
-        // Filter out bit extraction signals - they don't need server data.
-        // Also deduplicate: the same signal can appear multiple times in the draw
-        // list (e.g. added as two rows). Fetching/storing it twice would append
-        // duplicate transitions into signal_data and render a ghost waveform.
-        let mut seen = std::collections::HashSet::new();
-        let signals_to_fetch: Vec<String> = signal_names.iter()
-            .filter(|name| !name.contains("@["))
-            .filter(|name| seen.insert(name.as_str().to_string()))
-            .cloned()
-            .collect();
+        // Filter out bit extraction signals - they don't need server data of
+        // their own. They are replaced by their PARENT signal (which carries the
+        // data) so the member can be rendered. Also deduplicate.
+        let signals_to_fetch = self.expand_fetch_names(&signal_names);
 
         // console_log!("[WASM] Total signals: {}, fetching {} (excluding {} bit-extract signals)",
         //     signal_names.len(), signals_to_fetch.len(), signal_names.len() - signals_to_fetch.len());
@@ -1880,11 +1936,9 @@ if tile_missing_signals.is_empty() {
             return Ok(());
         }
 
-        // Filter out bit extraction signals
-        let signals_to_prefetch: Vec<String> = signal_names.iter()
-            .filter(|name| !name.contains("@["))
-            .cloned()
-            .collect();
+        // Filter out bit extraction signals, but keep their PARENTS so the
+        // member data is prefetched too.
+        let signals_to_prefetch = self.expand_fetch_names(&signal_names);
 
         if signals_to_prefetch.is_empty() {
             return Ok(());
@@ -2020,11 +2074,9 @@ if tile_missing_signals.is_empty() {
             return Ok(());
         }
 
-        // Filter out bit extraction signals
-        let signals_to_prefetch: Vec<String> = signal_names.iter()
-            .filter(|name| !name.contains("@["))
-            .cloned()
-            .collect();
+        // Filter out bit extraction signals, but keep their PARENTS so the
+        // member data is prefetched too.
+        let signals_to_prefetch = self.expand_fetch_names(&signal_names);
 
         if signals_to_prefetch.is_empty() {
             return Ok(());
@@ -3582,6 +3634,10 @@ if tile_missing_signals.is_empty() {
             if let Some((ref parent_name, (msb, lsb))) = signal.bit_extract {
                 // Get parent signal data
                 if let Some(parent_data) = self.signal_data.get(parent_name) {
+                    console_log!(
+                        "[WASM][DBG-SEG] bit-extract '{}' -> parent '{}' FOUND (transitions={}, buckets={})",
+                        signal.name, parent_name, parent_data.transitions.len(), parent_data.bucket_data.len()
+                    );
                     let width = if msb == lsb { 1 } else { msb - lsb + 1 };
                     let lod = self.current_lod.unwrap_or(0);
                     
@@ -3600,15 +3656,25 @@ if tile_missing_signals.is_empty() {
                             time_range,
                             &mut segments,
                             display_format,
+                            &parent_data.tile_info,
                         );
                     } else {
                         // LoD 0: Extract bits from transitions (even if empty)
                         let extracted_transitions = self.extract_bits_from_transitions(
                             &parent_data.transitions, parent_data.width, msb, lsb);
-                        // For bit-extracted signals, pass empty tile_info (start value not available)
+                        // Use the PARENT's tile_info so the baseline start value is
+                        // correct. Without it a member with no transition inside the
+                        // viewport would render nothing (blank row) while the cursor
+                        // value column (which reads the parent directly) still shows
+                        // the real value.
                         self.generate_normal_segments(&extracted_transitions, width, y, &signal.name,
-                            time_range, &mut segments, display_format, &[]);
+                            time_range, &mut segments, display_format, &parent_data.tile_info);
                     }
+                } else {
+                    console_log!(
+                        "[WASM][DBG-SEG] bit-extract '{}' -> parent '{}' NOT in signal_data (parent never fetched)",
+                        signal.name, parent_name
+                    );
                 }
                 continue;
             }
@@ -3627,11 +3693,29 @@ if tile_missing_signals.is_empty() {
                         time_range,
                         &mut segments,
                         display_format,
+                        &data.tile_info,
                     );
                 } else {
                     // LoD 0: Use transitions format
                     self.generate_normal_segments(&data.transitions, data.width, y, &signal.name,
                         time_range, &mut segments, display_format, &data.tile_info);
+                }
+            } else if let Some(plain_name) = Self::strip_embedded_bit_range(&signal.name) {
+                // The signal name includes a trailing `[msb:lsb]` range (e.g.
+                // `icache_ex_valid_q[1:0]`) but the FST stores signals under the
+                // plain name without the range. Retry the lookup with the bare name
+                // so zero-transition signals (enums, constant vectors) still render
+                // a flat-line segment instead of being blank.
+                if let Some(data) = self.signal_data.get(&plain_name) {
+                    let lod = self.current_lod.unwrap_or(0);
+                    if lod > 0 {
+                        self.generate_lod_segments_from_buckets(
+                            &data.bucket_data, data.width, y, &signal.name,
+                            time_range, &mut segments, display_format, &data.tile_info);
+                    } else {
+                        self.generate_normal_segments(&data.transitions, data.width, y,
+                            &signal.name, time_range, &mut segments, display_format, &data.tile_info);
+                    }
                 }
             }
         }
@@ -4249,6 +4333,11 @@ if tile_missing_signals.is_empty() {
         time_range: f64,
         segments: &mut Vec<RenderSegment>,
         display_format: Option<&str>,
+        // Tile start values used to seed the baseline for the first tile. For
+        // bit-extraction signals this is the PARENT's tile_info (the member
+        // itself is never stored in signal_data), so the parent name must not
+        // be used to look it up (it would miss and seed a flat 0 baseline).
+        tile_info: &[(u64, u64, u64, Transition)],
     ) {
         const TILE_SPAN_MULTIPLIER: u32 = 256;
         
@@ -4293,11 +4382,14 @@ if tile_missing_signals.is_empty() {
         let mut current_value: Option<Transition> = None;
 
         for (tile_idx, (tile_start, buckets)) in bucket_data.iter().enumerate() {
-            // Get start_value for this tile
-            let start_value = self.signal_data.get(signal_name)
-                .and_then(|data| data.tile_info.iter()
-                    .find(|(start, _, _, _)| *start == *tile_start)
-                    .map(|(_, _, _, value)| value.clone()));
+            // Get start_value for this tile. Use the supplied tile_info (which,
+            // for bit-extraction members, is the PARENT's tile_info) rather than
+            // re-looking up signal_data by signal_name — the member name is never
+            // a key in signal_data, so that lookup would always miss and seed a
+            // flat-0 baseline for the whole first tile.
+            let start_value = tile_info.iter()
+                .find(|(start, _, _, _)| *start == *tile_start)
+                .map(|(_, _, _, value)| value.clone());
 
             // Initialize current_value for the first tile
             if tile_idx == 0 {
@@ -4927,12 +5019,13 @@ if tile_missing_signals.is_empty() {
                     // LoD 1+: Extract bits from bucket data, then get value
                     let extracted_buckets = self.extract_bits_from_buckets(
                         &parent_data.bucket_data, parent_data.width, msb, lsb);
-                    return self.get_value_from_buckets(parent_name, &extracted_buckets, time_u64, width, signal_display_format);
+                    return self.get_value_from_buckets(parent_name, &extracted_buckets, time_u64, width, signal_display_format, &parent_data.tile_info);
                 } else {
                     // LoD 0: Extract bits from transitions, then get value
                     let extracted_transitions = self.extract_bits_from_transitions(
                         &parent_data.transitions, parent_data.width, msb, lsb);
-                    return self.get_value_from_transitions(&extracted_transitions, time_u64, width, signal_display_format, &[]);
+                    // Use the PARENT's tile_info for the baseline start value.
+                    return self.get_value_from_transitions(&extracted_transitions, time_u64, width, signal_display_format, &parent_data.tile_info);
                 }
             }
             return JsValue::NULL;
@@ -4942,7 +5035,7 @@ if tile_missing_signals.is_empty() {
         if let Some(data) = self.signal_data.get(signal_name) {
             if lod > 0 {
                 // LoD 1+: Use bucket-based value lookup
-                return self.get_value_from_buckets(signal_name, &data.bucket_data, time_u64, data.width, signal_display_format);
+                return self.get_value_from_buckets(signal_name, &data.bucket_data, time_u64, data.width, signal_display_format, &data.tile_info);
             } else {
                 // LoD 0: Use transitions-based value lookup
                 return self.get_value_from_transitions(&data.transitions, time_u64, data.width, signal_display_format, &data.tile_info);
@@ -5020,6 +5113,7 @@ if tile_missing_signals.is_empty() {
         time_u64: u64,
         width: u32,
         display_format: Option<&str>,
+        tile_info: &[(u64, u64, u64, Transition)],
     ) -> JsValue {
         let lod = self.current_lod.unwrap_or(25);
         let bucket_size = 1u64 << lod;
@@ -5037,7 +5131,7 @@ if tile_missing_signals.is_empty() {
                 // Get the value transition for this bucket
                 // Logic mirrors generate_lod_segments_from_buckets
                 let value_transition = self.find_bucket_value_at_time(
-                    signal_name, bucket_data, tile_idx, *tile_start, buckets, bucket_idx, lod
+                    signal_name, bucket_data, tile_idx, *tile_start, buckets, bucket_idx, lod, tile_info
                 );
                 
                 return self.transition_to_value_info(&value_transition, width, display_format);
@@ -5051,13 +5145,14 @@ if tile_missing_signals.is_empty() {
     /// Mirrors the logic in generate_lod_segments_from_buckets for handling empty buckets
     fn find_bucket_value_at_time(
         &self,
-        signal_name: &str,
+        _signal_name: &str,
         bucket_data: &[(u64, HashMap<u16, BucketData>)],
         tile_idx: usize,
         tile_start: u64,
         buckets: &HashMap<u16, BucketData>,
         bucket_idx: u16,
         lod: u32,
+        tile_info: &[(u64, u64, u64, Transition)],
     ) -> Transition {
         // Try to find the bucket at this index
         if let Some(bucket) = buckets.get(&bucket_idx) {
@@ -5106,13 +5201,13 @@ if tile_missing_signals.is_empty() {
             }
         }
         
-        // First tile - use start value from tile_info (same as generate_lod_segments_from_buckets)
-        if let Some(data) = self.signal_data.get(signal_name) {
-            if let Some(start_value) = data.tile_info.iter()
-                .find(|(start, _, _, _)| *start == tile_start)
-                .map(|(_, _, _, value)| value.clone()) {
-                return start_value;
-            }
+        // First tile - use start value from tile_info (same as generate_lod_segments_from_buckets).
+        // For bit-extraction members, tile_info is the PARENT's tile_info (the member
+        // name is never a key in signal_data), so re-looking up by signal_name would miss.
+        if let Some(start_value) = tile_info.iter()
+            .find(|(start, _, _, _)| *start == tile_start)
+            .map(|(_, _, _, value)| value.clone()) {
+            return start_value;
         }
         
         // Fallback: return a default transition

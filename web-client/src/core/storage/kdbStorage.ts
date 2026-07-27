@@ -226,6 +226,7 @@ async function store_knowledge_base(id: string, data: any): Promise<void> {
     id,
     header: getValue('header') || {},
     hierarchies: getValue('hierarchies') || [],
+    typeDefinitions: getValue('typeDefinitions') || [],
     timestamp: Date.now(),
   };
   console.log(`[${ts()}] [KdbStorage] Storing record:`, record);
@@ -683,53 +684,159 @@ async function get_module_skeletons(kdbId: string): Promise<Module[]> {
  * Read one module's signal definitions lazily from module_signal_defs.bin.
  * Reads just the two relevant table entries + that module's region (a small
  * byte range), so the renderer never holds all ~2M SignalDef objects at once.
+ *
+ * Two region layouts are supported (selected by the file-level version magic):
+ *  - legacy: per-record 25-byte rows (name/type/decl/direction only, no members)
+ *  - new (SIGDEF_VERSION): fixed 58-byte rows + shared name/array-dim/member
+ *    pools, with recursive members (see lib.rs for the exact layout).
  */
+// New-format constants (must match lib.rs).
+const SIGDEF_REC_SIZE = 58;
+const SIGDEF_ARRDIM_SIZE = 12;
+const SIGDEF_VERSION = 2;
+const SIGDEF_FILE_VERSION = 0x4b444453; // "KDES"
+
 async function get_module_signal_defs(moduleId: number, kdbId: string): Promise<SignalDef[]> {
   if (moduleId <= 0) return [];
-  const header = await readOpfsRange(kdbId, MODULE_SIGNAL_DEFS_BIN, 0, 8);
-  if (!header || header.byteLength < 8) return [];
+  const header = await readOpfsRange(kdbId, MODULE_SIGNAL_DEFS_BIN, 0, 12);
+  if (!header || header.byteLength < 12) return [];
   const hdv = new DataView(header.buffer, header.byteOffset, header.byteLength);
-  const count = hdv.getUint32(0, true);
-  // IMPORTANT: the header's second u32 is the start of the *regions* area (it is
-  // named `table_offset` in lib.rs, but that is the regions base, NOT the table
-  // base). The lookup table itself sits immediately after the 8-byte header, at
-  // byte offset 8, and holds (count + 1) entries of (def_count:u32,
-  // region_offset:u32). The region_offset values stored in the table are ABSOLUTE
-  // file offsets, so they are used directly below.
-  const regionsBase = hdv.getUint32(4, true);
+  const fileVersion = hdv.getUint32(0, true);
+  const isNew = fileVersion === SIGDEF_FILE_VERSION;
+  const count = isNew ? hdv.getUint32(4, true) : hdv.getUint32(0, true);
+  // IMPORTANT: the header's version/table_offset fields point at the *regions*
+  // base. The lookup table itself sits right after the file header and holds
+  // (count + 1) entries of (def_count:u32, region_offset:u32). region_offset
+  // values are ABSOLUTE file offsets and used directly below.
+  const tableOffset = isNew ? hdv.getUint32(8, true) : hdv.getUint32(4, true);
   if (moduleId > count) return [];
   const idx = moduleId - 1;
   // Read two consecutive table entries (entry[idx] and entry[idx+1]) -> 16 bytes.
+  const tableBase = isNew ? 12 : 8;
   const tbl = await readOpfsRange(
     kdbId,
     MODULE_SIGNAL_DEFS_BIN,
-    8 + idx * 8,
-    8 + (idx + 2) * 8,
+    tableBase + idx * 8,
+    tableBase + (idx + 2) * 8,
   );
   if (!tbl || tbl.byteLength < 16) return [];
   const tdv = new DataView(tbl.buffer, tbl.byteOffset, tbl.byteLength);
   const regionStart = tdv.getUint32(4, true);
   const regionEnd = tdv.getUint32(12, true);
   const region = await readOpfsRange(kdbId, MODULE_SIGNAL_DEFS_BIN, regionStart, regionEnd);
-  if (!region || region.byteLength < 8) return [];
-  const rdv = new DataView(region.buffer, region.byteOffset, region.byteLength);
-  const defCount = rdv.getUint32(0, true);
-  const namePoolLen = rdv.getUint32(4, true);
+  if (!region || region.byteLength < 4) return [];
+  // Non-null alias so the recursive closure below keeps the narrowed type.
+  const regionBuf: Uint8Array = region;
+  const rdv = new DataView(regionBuf.buffer, regionBuf.byteOffset, regionBuf.byteLength);
   const decoder = new TextDecoder();
-  const out: SignalDef[] = new Array(defCount);
-  let recBase = 8 + namePoolLen;
-  for (let i = 0; i < defCount; i++) {
-    const nameOff = rdv.getUint32(recBase, true);
-    const nameLen = rdv.getUint32(recBase + 4, true);
-    const type = rdv.getInt32(recBase + 8, true);
-    const hasDecl = rdv.getUint8(recBase + 12) !== 0;
-    const declFileId = rdv.getUint32(recBase + 13, true);
-    const declLine = rdv.getUint32(recBase + 17, true);
-    const direction = rdv.getInt32(recBase + 21, true);
-    const name = decoder.decode(new Uint8Array(region.buffer, region.byteOffset + 8 + nameOff, nameLen));
+
+  // Recursively decode one SignalDef record at `base + idx*SIGDEF_REC_SIZE`.
+  // `nameBase`/`arrayDimBase`/`memberBase` are absolute offsets *within region*.
+  function readRecord(
+    base: number,
+    idx: number,
+    nameBase: number,
+    arrayDimBase: number,
+    memberBase: number,
+    memberPoolLen: number,
+  ): SignalDef | null {
+    const off = base + idx * SIGDEF_REC_SIZE;
+    if (off < 0 || off + SIGDEF_REC_SIZE > regionBuf.byteLength) return null;
+    const nameOff = rdv.getUint32(off, true);
+    const nameLen = rdv.getUint32(off + 4, true);
+    const type = rdv.getInt32(off + 8, true);
+    const hasDecl = rdv.getUint8(off + 12) !== 0;
+    const declFileId = rdv.getUint32(off + 13, true);
+    const declLine = rdv.getUint32(off + 17, true);
+    const direction = rdv.getInt32(off + 21, true);
+    const isPacked = rdv.getUint8(off + 25) !== 0;
+    const msb = rdv.getUint32(off + 26, true);
+    const lsb = rdv.getUint32(off + 30, true);
+    const typeNameOff = rdv.getUint32(off + 34, true);
+    const typeNameLen = rdv.getUint32(off + 38, true);
+    const arrayDimOff = rdv.getUint32(off + 42, true);
+    const arrayDimCount = rdv.getUint32(off + 46, true);
+    const memberOff = rdv.getUint32(off + 50, true);
+    const memberCount = rdv.getUint32(off + 54, true);
+
+    const name = decoder.decode(new Uint8Array(regionBuf.buffer, regionBuf.byteOffset + nameBase + nameOff, nameLen));
+    const typeName =
+      typeNameLen > 0
+        ? decoder.decode(new Uint8Array(regionBuf.buffer, regionBuf.byteOffset + nameBase + typeNameOff, typeNameLen))
+        : undefined;
     const declaration = hasDecl ? { fileId: declFileId, line: declLine } : undefined;
-    out[i] = { name, type, declaration, direction };
-    recBase += 25;
+    const arrayDims: { size: number; msb: number; lsb: number }[] = [];
+    for (let k = 0; k < arrayDimCount; k++) {
+      const adOff = arrayDimBase + (arrayDimOff + k) * SIGDEF_ARRDIM_SIZE;
+      if (adOff + SIGDEF_ARRDIM_SIZE > regionBuf.byteLength) break;
+      // Each array-dim record is 3 x u32: size, msb, lsb.
+      arrayDims.push({
+        size: rdv.getUint32(adOff, true),
+        msb: rdv.getUint32(adOff + 4, true),
+        lsb: rdv.getUint32(adOff + 8, true),
+      });
+    }
+    const members: SignalDef[] = [];
+    if (memberCount > 0 && memberPoolLen > 0) {
+      for (let k = 0; k < memberCount; k++) {
+        const m = readRecord(memberBase, memberOff + k, nameBase, arrayDimBase, memberBase, memberPoolLen);
+        if (m) members.push(m);
+      }
+    }
+    return { name, type, declaration, direction, typeName, isPacked, arrayDims, members, msb, lsb };
+  }
+
+  if (!isNew) {
+    // ---- Legacy 25-byte record layout: no structured-type / members fields.
+    const defCount = rdv.getUint32(0, true);
+    const namePoolLen = rdv.getUint32(4, true);
+    const nameBase = 8;
+    const out: SignalDef[] = new Array(defCount);
+    let recBase = 8 + namePoolLen;
+    for (let i = 0; i < defCount; i++) {
+      const nameOff = rdv.getUint32(recBase, true);
+      const nameLen = rdv.getUint32(recBase + 4, true);
+      const type = rdv.getInt32(recBase + 8, true);
+      const hasDecl = rdv.getUint8(recBase + 12) !== 0;
+      const declFileId = rdv.getUint32(recBase + 13, true);
+      const declLine = rdv.getUint32(recBase + 17, true);
+      const direction = rdv.getInt32(recBase + 21, true);
+      const name = decoder.decode(new Uint8Array(regionBuf.buffer, regionBuf.byteOffset + nameBase + nameOff, nameLen));
+      const declaration = hasDecl ? { fileId: declFileId, line: declLine } : undefined;
+      out[i] = { name, type, declaration, direction };
+      recBase += 25;
+    }
+    return out;
+  }
+
+  // ---- New format (with version check on the region itself).
+  const regionVersion = rdv.getUint32(0, true);
+  if (regionVersion !== SIGDEF_VERSION) return [];
+  const defCount = rdv.getUint32(4, true);
+  const namePoolLen = rdv.getUint32(8, true);
+  const arrayDimPoolLen = rdv.getUint32(12, true);
+  const memberPoolLen = rdv.getUint32(16, true);
+  const nameBase = 20;
+  const arrayDimBase = 20 + namePoolLen;
+  const memberBase = 20 + namePoolLen + arrayDimPoolLen;
+  const defBase = 20 + namePoolLen + arrayDimPoolLen + memberPoolLen;
+
+  const out: SignalDef[] = new Array(defCount);
+  for (let i = 0; i < defCount; i++) {
+    out[i] =
+      readRecord(defBase, i, nameBase, arrayDimBase, memberBase, memberPoolLen) ??
+      {
+        name: '',
+        type: 0,
+        declaration: undefined,
+        direction: 0,
+        typeName: undefined,
+        isPacked: false,
+        arrayDims: [],
+        members: [],
+        msb: 0,
+        lsb: 0,
+      };
   }
   return out;
 }

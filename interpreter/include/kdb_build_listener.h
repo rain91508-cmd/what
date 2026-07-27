@@ -33,6 +33,15 @@ public:
     
     void enterModule_inst(const UHDM::module_inst* object, vpiHandle handle) override;
     void leaveModule_inst(const UHDM::module_inst* object, vpiHandle handle) override;
+
+    // Design entry: walk all packages and register their named typespecs
+    // (struct/union/enum typedefs) with their EXACT definition locations.
+    // Runs before any module walk, so these canonical entries win the
+    // dedup in registerTypeDefinition over usage-site registrations. Also
+    // ensures package source files are stored in the KDB (they contain no
+    // module definitions, so the module walk alone would never add them —
+    // making "jump to type definition" impossible for package types).
+    void enterDesign(const UHDM::design* object, vpiHandle handle) override;
     
     // Post-processing: link instances to their definition modules
     void linkInstancesToDefinitions();
@@ -49,6 +58,24 @@ private:
     uint32_t findEndmoduleLine(const std::string& content, uint32_t startLine);
     SignalType convertSignalType(int32_t uhdmNetType);
     PortDirection convertPortDirection(int direction);
+
+    // Recursively collect members of a struct/union typespec into a flat
+    // SignalDefInfo list (nested structs/unions recurse). Used to materialize
+    // SystemVerilog `struct`/`union` signals as STRUCT/UNION SignalDefs.
+    void collectStructMembers(const UHDM::typespec* ts, std::vector<SignalDefInfo>& out);
+
+    // Extract the user-visible type alias name from a reference/actual typespec
+    // (e.g. "req_t", "ariane_pkg::frontend_exception_t"). Empty if anonymous.
+    std::string extractTypeName(const UHDM::ref_typespec* refTs, const UHDM::typespec* actualTs);
+
+    // Best-effort: find the 1-based line of the closing `}` of a type definition
+    // that starts at `startLine` (brace-match scan). Returns startLine if it
+    // cannot be determined (single-line definitions, missing source, etc.).
+    uint32_t findTypeEndLine(uint32_t fileId, uint32_t startLine) const;
+
+    // Ensure `filePath` is stored in the KDB (reads it from disk on first
+    // sight) and return its fileId. Returns 0 for empty/unreadable paths.
+    uint32_t ensureFileRegistered(const std::string& filePath);
     
     KdbBuilder& builder_;
     std::unordered_map<std::string, uint64_t>& filePathToId_;

@@ -27,6 +27,21 @@ void extractBitWidthFromUhdmObject(UHDM::BaseClass* uhdmObject, uint32_t& msb,
 void extractBitWidthFromUhdmObject(UHDM::base* uhdmObject, uint32_t& msb, 
                                    uint32_t& lsb, bool& isVector);
 
+// Compute the total FLATTENED bit width (in bits) of a UHDM object
+// (typespec / var / net) using UHDM's ExprEval. Unlike the range-only
+// extractors above, this accounts for packed arrays, structs, unions and enum
+// base types — i.e. exactly how a signal is flattened into a single
+// [width-1:0] vector in the FST/waveform. `inst` supplies parameter context
+// (e.g. the enclosing module_inst) so parameterized dimensions resolve.
+// Returns 0 when the size cannot be determined.
+uint32_t computeFlattenedBitWidth(UHDM::BaseClass* uhdmObject, UHDM::BaseClass* inst);
+
+// Evaluate a constant UHDM expression (e.g. an array range bound such as
+// `N-1` or `NR_ENTRIES`) in the context of `inst` (the enclosing
+// module_inst) so parameterized dimensions resolve. Returns 0 when the
+// expression cannot be evaluated.
+uint64_t evalUhdmExpr(const UHDM::BaseClass* expr, UHDM::BaseClass* inst);
+
 }
 }
 

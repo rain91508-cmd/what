@@ -2,6 +2,8 @@
 #include <iostream>
 #include <vector>
 #include <functional>
+#include <algorithm>
+#include <unordered_set>
 
 #ifdef USE_PROTOBUF
 #include "kdb.pb.h"
@@ -354,6 +356,14 @@ uint64_t KdbBuilder::addSignal(uint32_t moduleId, const SignalInfo& signal) {
         def.type = signal.type;
         def.declaration = signal.declaration;
         def.direction = signal.direction;
+        // Carry structured-type info (struct/union members, type name, packing)
+        def.typeName = signal.typeName;
+        def.isPacked = signal.isPacked;
+        def.arrayDims = signal.arrayDims;
+        def.members = signal.members;
+        def.msb = signal.msb;
+        def.lsb = signal.lsb;
+        def.enumLiterals = signal.enumLiterals;
         mod->signalDefs.push_back(std::move(def));
     }
 
@@ -1099,6 +1109,10 @@ static hwda::kdb::SignalType toProtoSignalType(SignalType type) {
         case SignalType::REAL: return hwda::kdb::SIGNAL_TYPE_REAL;
         case SignalType::PARAMETER: return hwda::kdb::SIGNAL_TYPE_PARAMETER;
         case SignalType::LOCALPARAM: return hwda::kdb::SIGNAL_TYPE_LOCALPARAM;
+        case SignalType::STRUCT: return hwda::kdb::SIGNAL_TYPE_STRUCT;
+        case SignalType::UNION: return hwda::kdb::SIGNAL_TYPE_UNION;
+        case SignalType::PACKED_STRUCT: return hwda::kdb::SIGNAL_TYPE_PACKED_STRUCT;
+        case SignalType::ENUM: return hwda::kdb::SIGNAL_TYPE_ENUM;
         default: return hwda::kdb::SIGNAL_TYPE_UNKNOWN;
     }
 }
@@ -1113,7 +1127,77 @@ static SignalType fromProtoSignalType(hwda::kdb::SignalType type) {
         case hwda::kdb::SIGNAL_TYPE_REAL: return SignalType::REAL;
         case hwda::kdb::SIGNAL_TYPE_PARAMETER: return SignalType::PARAMETER;
         case hwda::kdb::SIGNAL_TYPE_LOCALPARAM: return SignalType::LOCALPARAM;
+        case hwda::kdb::SIGNAL_TYPE_STRUCT: return SignalType::STRUCT;
+        case hwda::kdb::SIGNAL_TYPE_UNION: return SignalType::UNION;
+        case hwda::kdb::SIGNAL_TYPE_PACKED_STRUCT: return SignalType::PACKED_STRUCT;
+        case hwda::kdb::SIGNAL_TYPE_ENUM: return SignalType::ENUM;
         default: return SignalType::UNKNOWN;
+    }
+}
+
+// Forward declarations (defined further below, after toProtobufPortDirection helpers)
+static hwda::kdb::PortDirection toProtoPortDirection(PortDirection dir);
+static PortDirection fromProtoPortDirection(hwda::kdb::PortDirection dir);
+
+// Recursive (de)serialization of SignalDef, including structured types.
+static void serializeSignalDef(hwda::kdb::SignalDef* protoDef, const SignalDefInfo& def) {
+    protoDef->set_name(def.name);
+    protoDef->set_type(toProtoSignalType(def.type));
+    protoDef->set_direction(toProtoPortDirection(def.direction));
+    if (def.declaration.fileId != 0) {
+        auto* decl = protoDef->mutable_declaration();
+        decl->set_file_id(def.declaration.fileId);
+        decl->set_line(def.declaration.line);
+    }
+    if (!def.typeName.empty()) protoDef->set_type_name(def.typeName);
+    if (def.isPacked) protoDef->set_is_packed(true);
+    for (const auto& dim : def.arrayDims) {
+        auto* pd = protoDef->add_array_dims();
+        pd->set_size(dim.size);
+        pd->set_msb(dim.msb);
+        pd->set_lsb(dim.lsb);
+    }
+    for (const auto& m : def.members) {
+        serializeSignalDef(protoDef->add_members(), m);
+    }
+    protoDef->set_msb(def.msb);
+    protoDef->set_lsb(def.lsb);
+    for (const auto& lit : def.enumLiterals) {
+        auto* pl = protoDef->add_enum_literals();
+        pl->set_name(lit.name);
+        pl->set_value(lit.value);
+    }
+}
+
+static void deserializeSignalDef(SignalDefInfo& def, const hwda::kdb::SignalDef& protoDef) {
+    def.name = protoDef.name();
+    def.type = fromProtoSignalType(protoDef.type());
+    def.direction = fromProtoPortDirection(protoDef.direction());
+    if (protoDef.has_declaration()) {
+        def.declaration.fileId = protoDef.declaration().file_id();
+        def.declaration.line = protoDef.declaration().line();
+    }
+    def.typeName = protoDef.type_name();
+    def.isPacked = protoDef.is_packed();
+    for (const auto& pd : protoDef.array_dims()) {
+        SignalArrayDimInfo dim;
+        dim.size = pd.size();
+        dim.msb = pd.msb();
+        dim.lsb = pd.lsb();
+        def.arrayDims.push_back(dim);
+    }
+    for (const auto& pm : protoDef.members()) {
+        SignalDefInfo m;
+        deserializeSignalDef(m, pm);
+        def.members.push_back(std::move(m));
+    }
+    def.msb = protoDef.msb();
+    def.lsb = protoDef.lsb();
+    for (const auto& pl : protoDef.enum_literals()) {
+        EnumLiteralInfo lit;
+        lit.name = pl.name();
+        lit.value = pl.value();
+        def.enumLiterals.push_back(lit);
     }
 }
 
@@ -1133,6 +1217,189 @@ static PortDirection fromProtoPortDirection(hwda::kdb::PortDirection dir) {
         case hwda::kdb::PORT_DIR_INOUT: return PortDirection::INOUT;
         default: return PortDirection::UNKNOWN;
     }
+}
+
+uint32_t KdbBuilder::registerTypeDefinition(const std::string& name, SignalType kind,
+                                            bool isPacked, uint32_t fileId,
+                                            uint32_t startLine, uint32_t endLine,
+                                            const std::vector<EnumLiteralInfo>* enumLiterals) {
+    if (name.empty()) return 0;  // anonymous types are not referenceable
+    auto it = typeDefNameToId_.find(name);
+    if (it != typeDefNameToId_.end()) {
+        // Already registered; keep the first (canonical) location. Return its id.
+        // For ENUM types, still backfill literals if they were missing.
+        if (kind == SignalType::ENUM && enumLiterals && !enumLiterals->empty()) {
+            uint32_t existingId = it->second;
+            if (existingId > 0 && existingId <= typeDefs_.size()) {
+                typeDefs_[existingId - 1].enumLiterals = *enumLiterals;
+            }
+        }
+        return it->second;
+    }
+    uint32_t id = static_cast<uint32_t>(typeDefs_.size()) + 1;  // 1-based
+    TypeDefinitionInfo info;
+    info.name = name;
+    info.kind = kind;
+    info.isPacked = isPacked;
+    info.fileId = fileId;
+    info.startLine = startLine;
+    info.endLine = (endLine > 0 && endLine >= startLine) ? endLine : startLine;
+    if (enumLiterals) info.enumLiterals = *enumLiterals;
+    typeDefs_.push_back(std::move(info));
+    typeDefNameToId_.emplace(name, id);
+    return id;
+}
+
+namespace {
+inline bool isIdentChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$';
+}
+
+// Search `content` for a SystemVerilog type definition of `bare` — an
+// occurrence of the bare name that is immediately followed by `;` and is the
+// tail of a `typedef` statement (brace-balanced between `typedef` and the
+// name, no intervening top-level `;`). Returns {typedefLine, nameLine} 1-based,
+// or {0,0} when not found. This intentionally matches:
+//   typedef struct packed { ... } bare;
+//   typedef enum logic [1:0] { ... } bare;
+//   typedef logic [7:0] bare;
+// and rejects plain uses like `bare signal_name;`.
+std::pair<uint32_t, uint32_t> findTypedefInContent(const std::string& content,
+                                                   const std::string& bare) {
+    size_t pos = 0;
+    while ((pos = content.find(bare, pos)) != std::string::npos) {
+        size_t after = pos + bare.size();
+        // Word-boundary check on both sides.
+        if ((pos > 0 && isIdentChar(content[pos - 1])) ||
+            (after < content.size() && isIdentChar(content[after]))) {
+            pos = after;
+            continue;
+        }
+        // Next non-whitespace char must be ';' (typedef statement terminator).
+        size_t p = after;
+        while (p < content.size() &&
+               (content[p] == ' ' || content[p] == '\t' || content[p] == '\r' || content[p] == '\n')) {
+            ++p;
+        }
+        if (p >= content.size() || content[p] != ';') {
+            pos = after;
+            continue;
+        }
+        // Scan backwards (bounded) for the owning `typedef` keyword; the span
+        // between it and the name must be brace-balanced with no top-level ';'.
+        const size_t lo = pos > 8000 ? pos - 8000 : 0;
+        size_t search = pos;
+        size_t tdPos = std::string::npos;
+        while (search > lo) {
+            size_t found = content.rfind("typedef", search - 1);
+            if (found == std::string::npos || found < lo) break;
+            bool wordOk = (found == 0 || !isIdentChar(content[found - 1])) &&
+                          (found + 7 < content.size() && !isIdentChar(content[found + 7]));
+            if (wordOk) {
+                int depth = 0;
+                bool valid = true;
+                for (size_t k = found; k < pos; ++k) {
+                    char c = content[k];
+                    if (c == '{') ++depth;
+                    else if (c == '}') { if (--depth < 0) { valid = false; break; } }
+                    else if (c == ';' && depth == 0 && k > found + 7) { valid = false; break; }
+                }
+                if (valid && depth == 0) { tdPos = found; break; }
+            }
+            search = found;
+        }
+        if (tdPos != std::string::npos) {
+            auto lineOf = [&content](size_t idx) {
+                return static_cast<uint32_t>(
+                           std::count(content.begin(), content.begin() + idx, '\n')) + 1;
+            };
+            return {lineOf(tdPos), lineOf(pos)};
+        }
+        pos = after;
+    }
+    return {0, 0};
+}
+}  // namespace
+
+void KdbBuilder::resolveTypeDefinitionLocations() {
+    if (typeDefs_.empty()) return;
+
+    // Map package name -> fileId of the file declaring `package <name>` so a
+    // qualified type (`pkg::type_t`) is searched in its package file first.
+    std::unordered_map<std::string, uint32_t> pkgFile;
+    auto findPackageFile = [&](const std::string& pkg) -> uint32_t {
+        auto it = pkgFile.find(pkg);
+        if (it != pkgFile.end()) return it->second;
+        uint32_t result = 0;
+        for (uint32_t fid = 1; fid <= fileInfos_.size() && result == 0; ++fid) {
+            const std::string content = getSourceFileContent(fid);
+            size_t p = 0;
+            while ((p = content.find(pkg, p)) != std::string::npos) {
+                size_t after = p + pkg.size();
+                bool wordOk = (p == 0 || !isIdentChar(content[p - 1])) &&
+                              (after >= content.size() || !isIdentChar(content[after]));
+                if (wordOk) {
+                    // Preceding token must be `package`.
+                    size_t q = p;
+                    while (q > 0 && (content[q - 1] == ' ' || content[q - 1] == '\t')) --q;
+                    if (q >= 7 && content.compare(q - 7, 7, "package") == 0) { result = fid; break; }
+                }
+                p = after;
+            }
+        }
+        pkgFile.emplace(pkg, result);
+        return result;
+    };
+
+    size_t fixed = 0;
+    for (auto& td : typeDefs_) {
+        // Split `pkg::bare`.
+        std::string pkg, bare = td.name;
+        size_t sep = td.name.rfind("::");
+        if (sep != std::string::npos) {
+            pkg = td.name.substr(0, sep);
+            bare = td.name.substr(sep + 2);
+        }
+        if (bare.empty()) continue;
+
+        // Already correct? The stored line (or up to 3 lines before it, for
+        // multi-line `typedef struct packed {` heads) must contain `typedef`.
+        bool looksCorrect = false;
+        if (td.fileId != 0 && td.startLine != 0) {
+            uint32_t from = td.startLine > 3 ? td.startLine - 3 : 1;
+            for (const auto& ln : getSourceLineRange(td.fileId, from, td.startLine)) {
+                if (ln.find("typedef") != std::string::npos) { looksCorrect = true; break; }
+            }
+        }
+        if (looksCorrect) continue;
+
+        // Candidate files in priority order: package file, current file, all.
+        std::vector<uint32_t> candidates;
+        if (!pkg.empty()) {
+            uint32_t pf = findPackageFile(pkg);
+            if (pf != 0) candidates.push_back(pf);
+        }
+        if (td.fileId != 0) candidates.push_back(td.fileId);
+        for (uint32_t fid = 1; fid <= fileInfos_.size(); ++fid) candidates.push_back(fid);
+
+        std::unordered_set<uint32_t> seen;
+        for (uint32_t fid : candidates) {
+            if (!seen.insert(fid).second) continue;
+            const std::string content = getSourceFileContent(fid);
+            if (content.empty()) continue;
+            auto [startLn, endLn] = findTypedefInContent(content, bare);
+            if (startLn != 0) {
+                td.fileId = fid;
+                td.startLine = startLn;
+                td.endLine = endLn >= startLn ? endLn : startLn;
+                ++fixed;
+                break;
+            }
+        }
+    }
+    std::cout << "[KdbBuilder] resolveTypeDefinitionLocations: " << typeDefs_.size()
+              << " type defs, " << fixed << " locations corrected" << std::endl;
 }
 
 void KdbBuilder::toProtobuf(hwda::kdb::KnowledgeBase* kdb) const {
@@ -1181,15 +1448,7 @@ void KdbBuilder::toProtobuf(hwda::kdb::KnowledgeBase* kdb) const {
         // signal_defs (field 4)
         for (const auto& def : mod->signalDefs) {
             auto* protoDef = protoMod->add_signal_defs();
-            protoDef->set_name(def.name);
-            protoDef->set_type(toProtoSignalType(def.type));
-            protoDef->set_direction(toProtoPortDirection(def.direction));
-
-            if (def.declaration.fileId != 0) {
-                auto* decl = protoDef->mutable_declaration();
-                decl->set_file_id(def.declaration.fileId);
-                decl->set_line(def.declaration.line);
-            }
+            serializeSignalDef(protoDef, def);
         }
         
         // Note: signal_insts moved to KnowledgeBase level (field 5 in old format, now removed)
@@ -1239,6 +1498,24 @@ void KdbBuilder::toProtobuf(hwda::kdb::KnowledgeBase* kdb) const {
             hierarchy->add_module_ids(moduleId);
         }
     }
+
+    // Serialize the deduplicated user-defined type-definition table. Each entry
+    // is referenced from SignalDef.type_name, so the (file, line) location is
+    // stored once here instead of once per signal.
+    for (const auto& td : typeDefs_) {
+        auto* protoTd = kdb->add_type_definitions();
+        protoTd->set_name(td.name);
+        protoTd->set_kind(toProtoSignalType(td.kind));
+        protoTd->set_file_id(td.fileId);
+        protoTd->set_start_line(td.startLine);
+        protoTd->set_end_line(td.endLine);
+        if (td.isPacked) protoTd->set_is_packed(true);
+        for (const auto& lit : td.enumLiterals) {
+            auto* pl = protoTd->add_enum_literals();
+            pl->set_name(lit.name);
+            pl->set_value(lit.value);
+        }
+    }
 }
 
 void KdbBuilder::fromProtobuf(const hwda::kdb::KnowledgeBase& kdb) {
@@ -1253,6 +1530,8 @@ void KdbBuilder::fromProtobuf(const hwda::kdb::KnowledgeBase& kdb) {
     fileIdToIndex_.clear();
     moduleIdToIndex_.clear();
     signalIdToIndex_.clear();
+    typeDefs_.clear();
+    typeDefNameToId_.clear();
     
     projectName_ = kdb.header().project_name();
     
@@ -1305,13 +1584,7 @@ void KdbBuilder::fromProtobuf(const hwda::kdb::KnowledgeBase& kdb) {
         // Load SignalDefs
         for (const auto& protoDef : protoMod.signal_defs()) {
             SignalDefInfo def;
-            def.name = protoDef.name();
-            def.type = fromProtoSignalType(protoDef.type());
-            def.direction = fromProtoPortDirection(protoDef.direction());
-            if (protoDef.has_declaration()) {
-                def.declaration.fileId = protoDef.declaration().file_id();
-                def.declaration.line = protoDef.declaration().line();
-            }
+            deserializeSignalDef(def, protoDef);
             mod->signalDefs.push_back(std::move(def));
         }
 
@@ -1403,7 +1676,22 @@ void KdbBuilder::fromProtobuf(const hwda::kdb::KnowledgeBase& kdb) {
         }
         hierarchies_.push_back(hierarchy);
     }
-    
+
+    // Restore the deduplicated user-defined type-definition table. Ids are
+    // implicit (array index + 1), matching the order used during serialization.
+    for (const auto& protoTd : kdb.type_definitions()) {
+        TypeDefinitionInfo info;
+        info.name = protoTd.name();
+        info.kind = fromProtoSignalType(protoTd.kind());
+        info.fileId = protoTd.file_id();
+        info.startLine = protoTd.start_line();
+        info.endLine = protoTd.end_line();
+        info.isPacked = protoTd.is_packed();
+        uint32_t id = static_cast<uint32_t>(typeDefs_.size()) + 1;
+        typeDefNameToId_[info.name] = id;
+        typeDefs_.push_back(std::move(info));
+    }
+
     signalInstsCommitted_ = true;
 }
 
