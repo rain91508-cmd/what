@@ -2741,11 +2741,7 @@ function App() {
     }
 
     // Double-click on a known struct/union/custom TYPE NAME -> jump to its
-    // definition. Check this BEFORE the signal branch: a type name can be
-    // spuriously matched by findSignalByName (which may return a different
-    // signal whose globalId maps to an unrelated name), causing the handler
-    // to enter the signal branch, find no drivers, and return early — never
-    // reaching the type jump below.
+    // definition. Check this BEFORE the signal branch.
     if (isDoubleClick) {
       const td = kdbManager.getTypeDefinition(word);
       if (td && td.fileId > 0) {

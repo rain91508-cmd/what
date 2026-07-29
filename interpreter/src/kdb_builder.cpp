@@ -1398,6 +1398,79 @@ void KdbBuilder::resolveTypeDefinitionLocations() {
             }
         }
     }
+    // -------- Discover types not registered by Surelog --------
+    // localparam type declarations inside modules are not reachable through
+    // package::Typespecs().  Scan source files for `typedef NAME ...` and
+    // `localparam type NAME = ...` and register any named types Surelog missed.
+    size_t discovered = 0;
+    for (uint32_t fid = 1; fid <= fileInfos_.size(); ++fid) {
+        const std::string content = getSourceFileContent(fid);
+        if (content.empty()) continue;
+        const std::string kws[] = {"typedef", "localparam type"};
+        for (const auto& kw : kws) {
+            size_t kwPos = 0;
+            while ((kwPos = content.find(kw, kwPos)) != std::string::npos) {
+                // Word boundary
+                bool leftOk = (kwPos == 0 || !isIdentChar(content[kwPos - 1]));
+                size_t kwEnd = kwPos + kw.size();
+                bool rightOk = (kwEnd >= content.size() || !isIdentChar(content[kwEnd]));
+                if (!leftOk || !rightOk) { kwPos = kwEnd; continue; }
+                // Find the type name: skip whitespace, identifiers (like "struct",
+                // "enum", "logic", "packed", "unsigned", dimension specs, ...),
+                // then find the NAME before ';' or '='.
+                size_t p = kwEnd; int depth = 0; bool sawType = false;
+                // skip whitespace
+                while (p < content.size() && (content[p]==' '||content[p]=='\t'||content[p]=='\r'||content[p]=='\n')) ++p;
+                while (p < content.size()) {
+                    if (content[p] == '{') { ++depth; ++p; continue; }
+                    if (content[p] == '}') { --depth; ++p; continue; }
+                    if (isIdentChar(content[p])) {
+                        size_t idEnd = p;
+                        while (idEnd < content.size() && isIdentChar(content[idEnd])) ++idEnd;
+                        std::string id(content, p, idEnd - p);
+                        // Skip keywords that appear before the type name
+                        bool skip = (id == "type" || id == "struct" || id == "union" || id == "enum" ||
+                                     id == "packed" || id == "signed" || id == "unsigned" ||
+                                     id == "logic" || id == "bit" || id == "reg" || id == "wire" ||
+                                     id == "integer" || id == "int" || id == "shortint" || id == "longint" ||
+                                     id == "byte" || id == "string" || id == "real");
+                        if (!skip && !sawType && kw == "localparam" && id != "localparam") {
+                            // After localparam we may see "type" or the actual type keyword
+                            sawType = true;
+                        }
+                        if (!skip) {
+                            // Potential type name.  Look for ';' or '='
+                            size_t q = idEnd;
+                            while (q < content.size() && (content[q]==' '||content[q]=='\t'||content[q]=='\r'||content[q]=='\n')) ++q;
+                            if (q < content.size() && (content[q] == ';' || content[q] == '=')) {
+                                // Check not already registered
+                                bool already = false;
+                                for (const auto& td : typeDefs_) {
+                                    std::string bare = td.name;
+                                    size_t sep = bare.rfind("::");
+                                    if (sep != std::string::npos) bare = bare.substr(sep + 2);
+                                    if (bare == id) { already = true; break; }
+                                }
+                                if (!already && id.size() > 2) {
+                                    auto lineOf = [&](size_t idx) { return 1u + std::count(content.begin(), content.begin()+idx, '\n'); };
+                                    typeDefs_.push_back({id, SignalType::STRUCT, fid,
+                                        lineOf(kwPos), lineOf(q), true, {}});
+                                    ++discovered;
+                                }
+                                break; // done with this keyword match
+                            }
+                        }
+                        p = idEnd; continue;
+                    }
+                    if (content[p] == ';' && depth == 0) break; // premature semicolon
+                    ++p;
+                }
+                kwPos = kwEnd;
+            }
+        }
+    }
+    if (discovered > 0)
+        std::cout << "[KdbBuilder] Discovered " << discovered << " new type definitions from source files" << std::endl;
     std::cout << "[KdbBuilder] resolveTypeDefinitionLocations: " << typeDefs_.size()
               << " type defs, " << fixed << " locations corrected" << std::endl;
 }
