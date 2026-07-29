@@ -211,9 +211,16 @@ fn server_value_to_u64(value_type: u8, value_len: u16, value: &[u8]) -> Option<u
 }
 
 impl BucketData {
-    /// Check if this bucket has both first and last (toggle bucket)
+    /// Check if this bucket has both first and last AND their values differ
     pub fn has_toggle(&self) -> bool {
-        self.last.is_some()
+        match &self.last {
+            Some(last) => {
+                let fv = server_value_to_u64(self.first.value_type, self.first.value_len, &self.first.value);
+                let lv = server_value_to_u64(last.value_type, last.value_len, &last.value);
+                fv != lv
+            }
+            None => false,
+        }
     }
     
     /// Get the value to continue after this bucket
@@ -1249,8 +1256,8 @@ impl WaveformDataProvider {
         }
         if !added_parents.is_empty() {
             console_log!(
-                "[WASM][DBG-FETCH] expand_fetch_names: {} input -> {} to fetch, added parents={:?}",
-                signal_names.len(), out.len(), added_parents
+                "[WASM] expand_fetch_names: {} input -> {} to fetch, added {} parents",
+                signal_names.len(), out.len(), added_parents.len()
             );
         }
         out
@@ -3634,12 +3641,16 @@ if tile_missing_signals.is_empty() {
             if let Some((ref parent_name, (msb, lsb))) = signal.bit_extract {
                 // Get parent signal data
                 if let Some(parent_data) = self.signal_data.get(parent_name) {
-                    console_log!(
-                        "[WASM][DBG-SEG] bit-extract '{}' -> parent '{}' FOUND (transitions={}, buckets={})",
-                        signal.name, parent_name, parent_data.transitions.len(), parent_data.bucket_data.len()
-                    );
                     let width = if msb == lsb { 1 } else { msb - lsb + 1 };
                     let lod = self.current_lod.unwrap_or(0);
+                    
+                    // Bit-extract the parent's tile_info so that the baseline
+                    // start-value segment reflects the child's extracted bits,
+                    // not the parent's full vector value.  Without this the
+                    // start segment renders the wrong value (e.g. "1" for the
+                    // full 2-bit bht_q instead of "0" for bit 1 of the child).
+                    let child_tile_info = Self::extract_bits_from_tile_info(
+                        &parent_data.tile_info, parent_data.width, msb, lsb);
                     
                     // LoD 1+: Use bucket data format
                     if lod > 0 {
@@ -3656,23 +3667,18 @@ if tile_missing_signals.is_empty() {
                             time_range,
                             &mut segments,
                             display_format,
-                            &parent_data.tile_info,
+                            &child_tile_info,
                         );
                     } else {
                         // LoD 0: Extract bits from transitions (even if empty)
                         let extracted_transitions = self.extract_bits_from_transitions(
                             &parent_data.transitions, parent_data.width, msb, lsb);
-                        // Use the PARENT's tile_info so the baseline start value is
-                        // correct. Without it a member with no transition inside the
-                        // viewport would render nothing (blank row) while the cursor
-                        // value column (which reads the parent directly) still shows
-                        // the real value.
                         self.generate_normal_segments(&extracted_transitions, width, y, &signal.name,
-                            time_range, &mut segments, display_format, &parent_data.tile_info);
+                            time_range, &mut segments, display_format, &child_tile_info);
                     }
                 } else {
                     console_log!(
-                        "[WASM][DBG-SEG] bit-extract '{}' -> parent '{}' NOT in signal_data (parent never fetched)",
+                        "[WASM] bit-extract '{}' -> parent '{}' NOT in signal_data",
                         signal.name, parent_name
                     );
                 }
@@ -3832,11 +3838,44 @@ if tile_missing_signals.is_empty() {
                 last_value = Some(extracted_value);
             }
         }
-        
-        // console_log!("[WASM] extract_bits_from_transitions: {} transitions after dedup", result.len());
         result
     }
 
+    /// Extract bits [msb:lsb] from tile_info entries, returning a new Vec
+    /// where each start_value Transition is bit-extracted to the child width.
+    /// This is used so that generate_normal_segments / generate_lod_segments
+    /// see the correct bit-extracted baseline value (not the parent's full
+    /// vector), fixing value-swap bugs on struct-member children.
+    fn extract_bits_from_tile_info(
+        tile_info: &[(u64, u64, u64, Transition)],
+        parent_width: u32,
+        msb: u32,
+        lsb: u32,
+    ) -> Vec<(u64, u64, u64, Transition)> {
+        tile_info.iter().map(|(ts, te, st, sv)| {
+            let extracted_sv = Self::extract_single_transition_bits(sv, parent_width, msb, lsb);
+            (*ts, *te, *st, extracted_sv)
+        }).collect()
+    }
+
+    /// Extract bits [msb:lsb] from a single Transition, returning a new
+    /// Transition with only the extracted bit value.
+    fn extract_single_transition_bits(t: &Transition, parent_width: u32, msb: u32, lsb: u32) -> Transition {
+        let bit_count = msb - lsb + 1;
+        let mask = ((1u64 << bit_count) - 1) << lsb;
+        let value_u64 = server_value_to_u64(t.value_type, t.value_len, &t.value).unwrap_or(0);
+        let extracted_value = (value_u64 & mask) >> lsb;
+        let extracted_str = format!("{}", extracted_value);
+        let extracted_bytes = extracted_str.into_bytes();
+        Transition {
+            time: t.time,
+            actual_time: t.actual_time,
+            value_type: 0,
+            value_len: extracted_bytes.len() as u16,
+            value: extracted_bytes,
+        }
+    }
+        
     /// Extract bits from bucket data for bit-extraction signals
     fn extract_bits_from_buckets(
         &self,
@@ -3884,6 +3923,14 @@ if tile_missing_signals.is_empty() {
                 });
 
                 // Create new bucket with extracted values
+                // has_toggle() only checks last.is_some() — if the bit-extracted
+                // first & last are identical the bucket must NOT report a toggle,
+                // otherwise the canvas draws a spurious toggling pattern.
+                let extracted_last_filtered = extracted_last.filter(|last| {
+                    let lv = server_value_to_u64(last.value_type, last.value_len, &last.value).unwrap_or(0);
+                    let fv = server_value_to_u64(bucket.first.value_type, bucket.first.value_len, &bucket.first.value).map(|v| (v & mask) >> lsb).unwrap_or(0);
+                    lv != fv
+                });
                 let extracted_bucket = BucketData {
                     offset: bucket.offset,
                     first: Transition {
@@ -3893,7 +3940,7 @@ if tile_missing_signals.is_empty() {
                         value_len: extracted_first_bytes.len() as u16,
                         value: extracted_first_bytes,
                     },
-                    last: extracted_last,
+                    last: extracted_last_filtered,
                 };
                 
                 extracted_buckets.insert(*bucket_idx, extracted_bucket);
@@ -4584,10 +4631,32 @@ if tile_missing_signals.is_empty() {
         
         // Merge adjacent segments with same value before clipping
         self.merge_adjacent_segments(&mut full_segments);
-        
-        // Step 3: Clip segments to viewport and convert to pixel coordinates
+
         let viewport_start = self.viewport.time_start;
         let viewport_end = self.viewport.time_end;
+
+        // Fill leading gap: if the first full_segment starts after viewport_start,
+        // prepend a segment from viewport_start to the first segment using the
+        // first segment's own value (already bit-extracted by the caller).
+        if let Some(first) = full_segments.first() {
+            if first.x0 > viewport_start {
+                full_segments.insert(0, RenderSegment {
+                    x0: viewport_start, x1: first.x0.min(viewport_end),
+                    y, value: first.value.clone(),
+                    signal_name: signal_name.to_string(),
+                });
+            }
+        }
+        // Fill trailing gap similarly
+        if let Some(last) = full_segments.last() {
+            if last.x1 < viewport_end {
+                full_segments.push(RenderSegment {
+                    x0: last.x1.max(viewport_start), x1: viewport_end,
+                    y, value: last.value.clone(),
+                    signal_name: signal_name.to_string(),
+                });
+            }
+        }
 
         for segment in full_segments {
             // Check if segment is completely outside viewport

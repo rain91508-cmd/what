@@ -696,8 +696,6 @@ async function handleFetchAndGetSegments(payload: any, id: number): Promise<void
 async function handleRenderWaveform(payload: any, id: number): Promise<void> {
   if (!wasmProvider) throw new Error('Provider not initialized');
 
-  console.log(`[WaveformWorker] handleRenderWaveform canvasId=${payload.canvasId} signals=${payload.signals?.length}`);
-
   const {
     canvasId,
     signals,

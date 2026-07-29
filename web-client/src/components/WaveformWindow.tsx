@@ -769,8 +769,6 @@ export function WaveformWindow({
   useEffect(() => {
     if (signals.length === 0) return;
 
-    console.log(`[WaveformWindow] Adding ${signals.length} signals to groups`);
-
     // 所有待处理的信号都有 unique_id，直接添加到选中的 group
     const newSignals = signals.map(s => ({
       ...s,
@@ -1147,7 +1145,6 @@ export function WaveformWindow({
       }
 
       // 调用 Adapter 的 render_waveform 并传递完整参数
-      console.log(`[WaveformWindow] render_waveform: wasmSignals=${wasmSignals.length} signalList=${signalList.length} displaySignals=${displaySignals.length}`);
       try {
         const result: any = await wasmProviderRef.current.render_waveform({
           signals: wasmSignals,
@@ -3450,11 +3447,6 @@ export function WaveformWindow({
                         const displayVal = rowFormat === 'enum'
                           ? formatEnumValue(rawVal, row.enumLiterals)
                           : rawVal;
-                        if (row.enumLiterals) {
-                          console.log(
-                            `[WaveformWindow][DBG-ENUM] row='${row.displayName}' rawVal='${rawVal}' -> '${displayVal}' (literals=${row.enumLiterals.length})`
-                          );
-                        }
                         return (
                           <div
                             key={row.rowKey}
