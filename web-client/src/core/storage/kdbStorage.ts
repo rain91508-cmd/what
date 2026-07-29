@@ -61,7 +61,7 @@ interface LineIndexChunk { id: number; offsets: number[]; }
 //                 msb:u32, lsb:u32, parentModuleId:u32, driverStart:u32, driverCount:u16
 //   drivers.bin : DRIVER_RECORD_SIZE bytes/record, indexed by driverStart
 //                 driverSignalGlobalId:u64, line:u32
-const SIGNAL_RECORD_SIZE = 18;
+const SIGNAL_RECORD_SIZE = 22;  // v2: +4 for def_local_index (was 18 in v1)
 const DRIVER_RECORD_SIZE = 12;
 const SIGNALS_BIN = 'signals.bin';
 const DRIVERS_BIN = 'drivers.bin';

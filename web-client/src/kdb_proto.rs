@@ -203,6 +203,9 @@ pub struct SignalInst {
     // Number of drivers (semantically u16; stored as 2 bytes in signals.bin).
     #[prost(uint32, tag = "7")]
     pub driver_count: u32,
+    // Index of the matching SignalDef in the definition module's signal_defs array.
+    #[prost(uint32, tag = "8")]
+    pub def_local_index: u32,
 }
 
 /// Module - can be a module definition or an instance

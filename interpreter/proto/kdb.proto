@@ -135,6 +135,11 @@ message SignalInst {
   // Number of drivers. Semantically a u16 (stored as 2 bytes in the OPFS
   // signals.bin record); kept as uint32 here because proto3 has no u16.
   uint32 driver_count = 7;
+  // Index of the matching SignalDef in the DEFINITION module's signal_defs
+  // array.  Resolved at build time so the web reader always finds the correct
+  // definition regardless of FST-vs-source ordering differences.  For def
+  // modules this equals the local insertion order.
+  uint32 def_local_index = 8;
 }
 
 

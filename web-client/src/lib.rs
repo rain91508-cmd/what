@@ -593,7 +593,7 @@ async fn store_kdb_to_indexeddb(mut kdb_data: KnowledgeBase, kdb_id: &str) -> Re
     let signal_insts = std::mem::take(&mut kdb_data.all_signal_insts);
     let driver_locs = std::mem::take(&mut kdb_data.all_driver_locations);
 
-    const SIGNAL_RECORD_SIZE: usize = 18;
+    const SIGNAL_RECORD_SIZE: usize = 22;  // +4 for def_local_index (v2 format)
     let mut signals_buf: Vec<u8> = Vec::with_capacity(signal_insts.len() * SIGNAL_RECORD_SIZE);
     for (si, s) in signal_insts.iter().enumerate() {
         keep_heartbeat_alive(si as u32 + 1, HEARTBEAT_EVERY);
@@ -606,6 +606,7 @@ async fn store_kdb_to_indexeddb(mut kdb_data: KnowledgeBase, kdb_id: &str) -> Re
         signals_buf.extend_from_slice(&s.driver_start.to_le_bytes());
         let dc: u16 = if s.driver_count > u16::MAX as u32 { u16::MAX } else { s.driver_count as u16 };
         signals_buf.extend_from_slice(&dc.to_le_bytes());
+        signals_buf.extend_from_slice(&s.def_local_index.to_le_bytes());
     }
     drop(signal_insts);
 
@@ -1076,6 +1077,7 @@ fn create_mock_kdb_data(kdb_id: &str) -> KnowledgeBase {
                 parent_module_id: 2,
                 driver_start: 0,
                 driver_count: 0,
+                def_local_index: 0,
             },
         ],
         all_driver_locations: vec![],

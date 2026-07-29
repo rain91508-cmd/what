@@ -2156,8 +2156,11 @@ function App() {
   const handleWaveformSignalDoubleClick = async (signal: Signal & { unique_id: number }) => {
     console.log('[App] handleWaveformSignalDoubleClick called, signal:', signal.name, 'globalId:', signal.globalId);
 
-    // Use kdbManager to build full signal info from globalId
-    const fullSignal = await kdbManager.buildSignal(signal.globalId);
+    // Use kdbManager to build full signal info from globalId.
+    // Pass the signal's short name so buildSignal can use name-based
+    // lookup instead of index-based (fixes wrong source jump when the
+    // FST signal ordering differs from the Verilog source declaration order).
+    const fullSignal = await kdbManager.buildSignal(signal.globalId, signal.name);
     if (!fullSignal) {
       addMessage(`Cannot find signal info for ${signal.name}`);
       return;

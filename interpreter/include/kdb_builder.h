@@ -157,6 +157,11 @@ struct SignalInstInfo {
     uint32_t lsb;
     uint32_t parentModuleId;  // Module instance ID that owns this signal
     // Phase 1: Store driver full names (before global IDs are assigned)
+    // Index of the matching SignalDef in the DEFINITION module's signalDefs array.
+    // Resolved at add-time so the web reader can map an instance signal to its
+    // correct definition without relying on identical ordering.
+    uint32_t defLocalIndex = 0;
+
     std::vector<std::string> driverSignalFullNames;  // Temporary storage for Phase 1
     // Phase 2: Converted to driver locations (after commit)
     // Note: driverSignalGlobalIds and driverLines combined into DriverLocation

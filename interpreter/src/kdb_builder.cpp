@@ -350,6 +350,7 @@ uint64_t KdbBuilder::addSignal(uint32_t moduleId, const SignalInfo& signal) {
     }
 
     // Build SignalDef (for Definition modules)
+    uint32_t defLocalIndex = 0;
     if (!mod->isInstance) {
         SignalDefInfo def;
         def.name = signal.name;
@@ -364,6 +365,7 @@ uint64_t KdbBuilder::addSignal(uint32_t moduleId, const SignalInfo& signal) {
         def.msb = signal.msb;
         def.lsb = signal.lsb;
         def.enumLiterals = signal.enumLiterals;
+        defLocalIndex = static_cast<uint32_t>(mod->signalDefs.size());
         mod->signalDefs.push_back(std::move(def));
     }
 
@@ -371,6 +373,7 @@ uint64_t KdbBuilder::addSignal(uint32_t moduleId, const SignalInfo& signal) {
     SignalInstInfo inst;
     inst.localIndex = mod->getNextLocalIndex();
     inst.fullName = signal.fullName;
+    inst.defLocalIndex = defLocalIndex;  // Will be resolved below for instances
     inst.msb = signal.msb;
     inst.lsb = signal.lsb;
     inst.parentModuleId = moduleId;
@@ -382,6 +385,21 @@ uint64_t KdbBuilder::addSignal(uint32_t moduleId, const SignalInfo& signal) {
         inst.driverLocations.push_back(driverLoc);
     }
     // Note: driverSignalFullNames will be filled later by addDriverToSignal
+    
+    // For instance modules, resolve defLocalIndex by looking up the signal name
+    // in the definition module's signalDefs array so the web reader can always
+    // find the correct SignalDef without depending on identical ordering.
+    if (mod->isInstance && mod->defModuleId > 0) {
+        const ModuleInfo* defMod = findModuleById(mod->defModuleId);
+        if (defMod) {
+            for (size_t di = 0; di < defMod->signalDefs.size(); ++di) {
+                if (defMod->signalDefs[di].name == signal.name) {
+                    inst.defLocalIndex = static_cast<uint32_t>(di);
+                    break;
+                }
+            }
+        }
+    }
     
     mod->addSignalInst(std::move(inst));
     
@@ -1482,6 +1500,7 @@ void KdbBuilder::toProtobuf(hwda::kdb::KnowledgeBase* kdb) const {
         protoInst->set_parent_module_id(inst.parentModuleId);
         protoInst->set_driver_start(driverCursor);
         protoInst->set_driver_count(static_cast<uint32_t>(inst.driverLocations.size()));
+        protoInst->set_def_local_index(inst.defLocalIndex);
 
         for (const auto& driverLoc : inst.driverLocations) {
             auto* protoDriverLoc = kdb->add_all_driver_locations();
@@ -1610,6 +1629,7 @@ void KdbBuilder::fromProtobuf(const hwda::kdb::KnowledgeBase& kdb) {
         inst.msb = protoInst.msb();
         inst.lsb = protoInst.lsb();
         inst.parentModuleId = protoInst.parent_module_id();
+        inst.defLocalIndex = protoInst.def_local_index();
 
         const uint32_t start = protoInst.driver_start();
         const uint32_t count = protoInst.driver_count();
