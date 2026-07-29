@@ -129,17 +129,9 @@ message SignalInst {
   // string full_name = 2;  // REMOVED: Dynamically reconstructed
   uint32 msb = 3;
   uint32 lsb = 4;
-  uint32 parent_module_id = 5;  // Module instance ID that owns this signal
-  // Slice into KnowledgeBase.all_driver_locations for this signal's drivers.
-  uint32 driver_start = 6;  // Entry index of the first driver in all_driver_locations
-  // Number of drivers. Semantically a u16 (stored as 2 bytes in the OPFS
-  // signals.bin record); kept as uint32 here because proto3 has no u16.
+  uint32 parent_module_id = 5;
+  uint32 driver_start = 6;
   uint32 driver_count = 7;
-  // Index of the matching SignalDef in the DEFINITION module's signal_defs
-  // array.  Resolved at build time so the web reader always finds the correct
-  // definition regardless of FST-vs-source ordering differences.  For def
-  // modules this equals the local insertion order.
-  uint32 def_local_index = 8;
 }
 
 
