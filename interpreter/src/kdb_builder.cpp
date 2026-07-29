@@ -1275,38 +1275,46 @@ std::pair<uint32_t, uint32_t> findTypedefInContent(const std::string& content,
             pos = after;
             continue;
         }
-        // Next non-whitespace char must be ';' (typedef statement terminator).
+        // Next non-whitespace char must be ';', '=', or '(' (typedef-or-
+        // localparam-type-assignment terminator / parameterisation).
         size_t p = after;
         while (p < content.size() &&
                (content[p] == ' ' || content[p] == '\t' || content[p] == '\r' || content[p] == '\n')) {
             ++p;
         }
-        if (p >= content.size() || content[p] != ';') {
+        char next = (p < content.size()) ? content[p] : '\0';
+        if (next != ';' && next != '=' && next != '(') {
             pos = after;
             continue;
         }
-        // Scan backwards (bounded) for the owning `typedef` keyword; the span
-        // between it and the name must be brace-balanced with no top-level ';'.
+        // Scan backwards (bounded) for `typedef` or `localparam type`;
+        // the span between it and the name must be brace-balanced with
+        // no top-level ';'.
         const size_t lo = pos > 8000 ? pos - 8000 : 0;
-        size_t search = pos;
+        const std::string typeDecls[] = {"typedef", "localparam"};
         size_t tdPos = std::string::npos;
-        while (search > lo) {
-            size_t found = content.rfind("typedef", search - 1);
-            if (found == std::string::npos || found < lo) break;
-            bool wordOk = (found == 0 || !isIdentChar(content[found - 1])) &&
-                          (found + 7 < content.size() && !isIdentChar(content[found + 7]));
-            if (wordOk) {
-                int depth = 0;
-                bool valid = true;
-                for (size_t k = found; k < pos; ++k) {
-                    char c = content[k];
-                    if (c == '{') ++depth;
-                    else if (c == '}') { if (--depth < 0) { valid = false; break; } }
-                    else if (c == ';' && depth == 0 && k > found + 7) { valid = false; break; }
+        for (const auto& kw : typeDecls) {
+            size_t search = pos;
+            while (search > lo) {
+                size_t found = content.rfind(kw, search - 1);
+                if (found == std::string::npos || found < lo) break;
+                bool wordOk = (found == 0 || !isIdentChar(content[found - 1])) &&
+                              (found + kw.size() < content.size() &&
+                               !isIdentChar(content[found + kw.size()]));
+                if (wordOk) {
+                    int depth = 0;
+                    bool valid = true;
+                    for (size_t k = found; k < pos; ++k) {
+                        char c = content[k];
+                        if (c == '{') ++depth;
+                        else if (c == '}') { if (--depth < 0) { valid = false; break; } }
+                        else if (c == ';' && depth == 0 && k > found + kw.size()) { valid = false; break; }
+                    }
+                    if (valid && depth == 0) { tdPos = found; break; }
                 }
-                if (valid && depth == 0) { tdPos = found; break; }
+                search = found;
             }
-            search = found;
+            if (tdPos != std::string::npos) break;
         }
         if (tdPos != std::string::npos) {
             auto lineOf = [&content](size_t idx) {
@@ -1362,23 +1370,9 @@ void KdbBuilder::resolveTypeDefinitionLocations() {
         }
         if (bare.empty()) continue;
 
-        // Already correct? The stored line (or up to 3 lines before it, for
-        // multi-line `typedef struct packed {` heads) must contain `typedef`
-        // AND the bare type name.  Without the name check, a line like
-        // `typedef ... bht_prediction_t` satisfies the check for `btb_prediction_t`
-        // because both are typedefs on separate lines and the initial location
-        // may point to the wrong signal due to ordering mismatches.
-        bool looksCorrect = false;
-        if (td.fileId != 0 && td.startLine != 0) {
-            uint32_t from = td.startLine > 3 ? td.startLine - 3 : 1;
-            for (const auto& ln : getSourceLineRange(td.fileId, from, td.startLine)) {
-                if (ln.find("typedef") != std::string::npos &&
-                    ln.find(bare) != std::string::npos) {
-                    looksCorrect = true; break;
-                }
-            }
-        }
-        if (looksCorrect) continue;
+        // Always re-resolve via text search — the stored Surelog location is
+        // unreliable for types whose names appear inside other typedefs'
+        // struct bodies (e.g. btb_prediction_t embedded in btb_update_t).
 
         // Candidate files in priority order: package file, current file, all.
         std::vector<uint32_t> candidates;
