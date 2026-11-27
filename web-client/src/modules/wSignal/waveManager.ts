@@ -140,16 +140,63 @@ class WaveManager {
     timeRange: { start: number; end: number; unit: string };
     transitionCount: number;
     lodLevels: number[];
+    /** FST bit-width of the signal (authoritative for the flattened vector). */
+    width?: number;
+    /** Signal kind, e.g. 'struct'/'packed_struct' (for diagnostics). */
+    kind?: string;
   } | null> {
     try {
       const response = await apiService.getWaveformSignalInfo(waveformName, signalName);
       if (response.status === 'success' && response.data) {
-        return response.data;
+        const d = response.data as any;
+        return {
+          timeRange: d.timeRange,
+          transitionCount: d.transitionCount,
+          lodLevels: d.lodLevels,
+          width: d.width,
+          kind: d.kind,
+        };
       }
       return null;
     } catch (error) {
       console.error('[WaveManager] Failed to get signal info:', error);
       return null;
+    }
+  }
+
+  /**
+   * Resolve the authoritative FST bit-width of a signal.
+   *
+   * Surelog/UHDM cannot size parameter-typed struct/array members (e.g. a
+   * `logic [CVA6Cfg.VLEN-1:0]` field inside a `localparam type` struct), so the
+   * KDB stores `msb===lsb===0` for such signals. The real flattened width only
+   * exists in the waveform. `get_signal_info` matches the FST name *exactly*, so
+   * when the KDB `fullName` carries a different hierarchy prefix we fall back to
+   * a wildcard search over the waveform and pick the closest suffix match.
+   */
+  async getSignalWidth(
+    waveformName: string,
+    fullName: string,
+  ): Promise<number | undefined> {
+    const exact = await apiService
+      .getWaveformSignalInfo(waveformName, fullName)
+      .catch(() => null);
+    if (exact?.status === 'success' && exact.data && (exact.data as any).width > 1) {
+      return (exact.data as any).width;
+    }
+    try {
+      const base = fullName.split('.').pop() || fullName;
+      const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const res = await this.querySignals(waveformName, { nameRegex: escaped });
+      const cands = (res.signals || []).filter((s) => s.width && s.width > 1);
+      if (cands.length === 0) return undefined;
+      const exactMatch = cands.find((s) => s.name === fullName);
+      const endsFull = cands.find((s) => s.name.endsWith(fullName));
+      const endsBase = cands.find((s) => s.name.endsWith(base));
+      const chosen = exactMatch || endsFull || endsBase || cands[0];
+      return chosen?.width;
+    } catch {
+      return undefined;
     }
   }
 

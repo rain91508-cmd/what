@@ -339,10 +339,10 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
             std::string netName = std::string(net->VpiName());
             std::string netFullName = fullName + "." + netName;
 
-            // Check if signal already exists in builder (added via ports)
-            if (builder_.findSignalByName(netFullName)) {
-                continue;
-            }
+            // The signal may already be registered (added via ports).  Still
+            // process the net below to collect struct members and array dims
+            // that port processing didn't capture, then skip addSignal.
+            const bool alreadyRegistered = builder_.findSignalByName(netFullName);
 
             // --- Structured (struct/union) and enum/typedef net detection ---
             // A net whose typespec resolves to a struct/union/enum typespec is
@@ -357,19 +357,21 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                 UHDM::typespec* actualTs = nullptr;
                 UHDM::typespec* fullActualTs = nullptr;  // pre-unwrap (array) typespec
                 UHDM::ref_typespec* refTs = nullptr;
+                std::vector<SignalArrayDimInfo> netArrayDims;  // from array_net Ranges
                 SignalType structKind = SignalType::UNKNOWN;
                 bool packed = false;
-                if (auto* ln = net->Cast<UHDM::logic_net>()) {
-                    refTs = ln->Typespec();
+                // Handle logic_net AND array_net (unpacked array of a user type
+                // e.g. `btb_prediction_t [N-1:0] btb_prediction`; array_net
+                // carries the unpacked dimension on the net itself, not in its
+                // typespec, so previously this block was skipped entirely).
+                auto* ln = net->Cast<UHDM::logic_net>();
+                auto* an = ln ? nullptr : net->Cast<UHDM::array_net>();
+                if (ln || an) {
+                    refTs = ln ? ln->Typespec() : an->Typespec();
                     if (refTs) {
                         if (auto* actual = refTs->Actual_typespec()) {
                             actualTs = actual;
                             fullActualTs = actual;
-                            // Unwrap packed/unpacked array typespecs to their
-                            // element type, so an array of a user-defined type
-                            // (e.g. `bht_prediction_t [N-1:0] sig;` or
-                            // `cf_t [N-1:0] sig;`) is classified by its element
-                            // kind instead of falling through as UNKNOWN.
                             if (auto* pa = actual->Cast<UHDM::packed_array_typespec>()) {
                                 if (auto* er = pa->Elem_typespec()) {
                                     if (auto* et = er->Actual_typespec()) actualTs = et;
@@ -386,6 +388,18 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                             } else if (actualTs->Cast<UHDM::enum_typespec>()) {
                                 structKind = SignalType::ENUM;
                             }
+                        }
+                    }
+                    // For array_net, collect the unpacked array dimension from the
+                    // net's Ranges() into netArrayDims — applied below.
+                    if (an && an->Ranges() && !an->Ranges()->empty()) {
+                        for (auto* r : *an->Ranges()) {
+                            if (!r || !r->Left_expr() || !r->Right_expr()) continue;
+                            SignalArrayDimInfo dim;
+                            dim.msb = static_cast<uint32_t>(evalUhdmExpr(r->Left_expr(), const_cast<UHDM::module_inst*>(object)));
+                            dim.lsb = static_cast<uint32_t>(evalUhdmExpr(r->Right_expr(), const_cast<UHDM::module_inst*>(object)));
+                            dim.size = static_cast<uint32_t>((dim.msb >= dim.lsb ? dim.msb - dim.lsb : dim.lsb - dim.msb) + 1);
+                            netArrayDims.push_back(dim);
                         }
                     }
                 }
@@ -424,10 +438,11 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                             flatW = computeFlattenedBitWidth(actualTs, moduleContext);
                         if (flatW > 1) { signalInfo.msb = flatW - 1; signalInfo.lsb = 0; }
                     }
-                    // Populate array dimensions for array-typed signals (so the
-                    // waveform can expand one dimension at a time). fullActualTs
-                    // is the (unwrapped) array typespec.
-                    if (fullActualTs) {
+                    // Populate array dimensions. Prefer net-level unpacked dims
+                    // (array_net Ranges), then typespec-level packed/unpacked dims.
+                    if (!netArrayDims.empty()) {
+                        signalInfo.arrayDims = std::move(netArrayDims);
+                    } else if (fullActualTs) {
                         if (fullActualTs->Cast<UHDM::packed_array_typespec>() ||
                             fullActualTs->Cast<UHDM::array_typespec>()) {
                             UHDM::BaseClass* moduleContext = const_cast<UHDM::module_inst*>(object);
@@ -457,11 +472,16 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                                 ? &signalInfo.enumLiterals : nullptr;
                         builder_.registerTypeDefinition(typeName, signalInfo.type, packed, defFile, defLine, findTypeEndLine(defFile, defLine), lits);
                     }
-                    uint64_t localIdx = builder_.addSignal(moduleId, signalInfo);
-                    totalSignals_++;
-                    driverAnalyzer_->registerSignalObject(net, (static_cast<uint64_t>(moduleId) << 32) | localIdx);
-                    currentModuleSignalMap_[signalInfo.fullName] = 0;
-                    driverAnalyzer_->getSignalMap()[signalInfo.fullName] = 0;
+                    if (alreadyRegistered) {
+                        builder_.updateSignalDef(moduleId, signalInfo.name,
+                                                 signalInfo.arrayDims, signalInfo.members);
+                    } else {
+                        uint64_t localIdx = builder_.addSignal(moduleId, signalInfo);
+                        totalSignals_++;
+                        driverAnalyzer_->registerSignalObject(net, (static_cast<uint64_t>(moduleId) << 32) | localIdx);
+                        currentModuleSignalMap_[signalInfo.fullName] = 0;
+                        driverAnalyzer_->getSignalMap()[signalInfo.fullName] = 0;
+                    }
                     continue;
                 }
             }
@@ -768,11 +788,26 @@ void KdbBuildListener::collectStructMembers(const UHDM::typespec* ts, std::vecto
             m.type = SignalType::UNION;
             m.isPacked = um->VpiPacked();
             collectStructMembers(actual, m.members);
-        } else if (actual->Cast<UHDM::logic_typespec>()) {
+        } else if (auto* lt = actual->Cast<UHDM::logic_typespec>()) {
             m.type = SignalType::LOGIC;
-            bool isVec = false;
-            UHDM::BaseClass* asBase = const_cast<UHDM::BaseClass*>(static_cast<const UHDM::BaseClass*>(actual));
-            extractBitWidthFromUhdmObject(asBase, m.msb, m.lsb, isVec);
+            // logic_typespec carries its own packed range (e.g. [63:0]).
+            if (lt->Ranges() && !lt->Ranges()->empty()) {
+                // Ranges are most-significant first.
+                auto* r = (*lt->Ranges())[0];
+                if (r && r->Left_expr() && r->Right_expr()) {
+                    m.msb = static_cast<uint32_t>(evalUhdmExpr(r->Left_expr(), nullptr));
+                    m.lsb = static_cast<uint32_t>(evalUhdmExpr(r->Right_expr(), nullptr));
+                }
+            } else if (auto bt = lt->Cast<UHDM::bit_typespec>()) {
+                // single bit — msb/lsb stay 0
+            } else {
+                // Integer/real types (int, integer, shortint, byte, ...)
+                // These are NOT vectors.  Use the declared width.
+                if (auto it = lt->Cast<UHDM::integer_typespec>()) {
+                    // Default Verilog integer is 32-bit
+                    m.msb = 31; m.lsb = 0;
+                }
+            }
         } else if (const UHDM::enum_typespec* em = actual->Cast<UHDM::enum_typespec>()) {
             m.type = SignalType::ENUM;
             collectEnumLiterals(em, m.enumLiterals);

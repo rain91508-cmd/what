@@ -157,11 +157,6 @@ struct SignalInstInfo {
     uint32_t lsb;
     uint32_t parentModuleId;  // Module instance ID that owns this signal
     // Phase 1: Store driver full names (before global IDs are assigned)
-    // Index of the matching SignalDef in the DEFINITION module's signalDefs array.
-    // Resolved at add-time so the web reader can map an instance signal to its
-    // correct definition without relying on identical ordering.
-    uint32_t defLocalIndex = 0;
-
     std::vector<std::string> driverSignalFullNames;  // Temporary storage for Phase 1
     // Phase 2: Converted to driver locations (after commit)
     // Note: driverSignalGlobalIds and driverLines combined into DriverLocation
@@ -341,6 +336,13 @@ public:
     // Calculate module's full hierarchical name (e.g., "work@top.u_adder")
     std::string calculateModuleFullName(const ModuleInfo* module) const;
     
+    // Update an existing SignalDef with members/arrayDims discovered after
+    // initial registration (e.g. port processing added a bare signal, later
+    // net processing discovers it's a struct with array dimensions).
+    void updateSignalDef(uint32_t moduleId, const std::string& signalName,
+                         const std::vector<SignalArrayDimInfo>& arrayDims,
+                         const std::vector<SignalDefInfo>& members);
+
     // Calculate signal's full hierarchical name (e.g., "work@top.u_adder.sum")
     std::string calculateSignalFullName(uint32_t moduleId, const std::string& signalName) const;
     std::string calculateSignalFullName(const ModuleInfo* module, const std::string& signalName) const;

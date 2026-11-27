@@ -820,6 +820,15 @@ export function WaveformWindow({
 
   // 使用 ref 防止并发渲染
   const isRenderingRef = useRef(false);
+  // Coalescing: track that a re-render is still required while one is in
+  // flight. Without this the overlapping-render guard dropped updates, so a
+  // fast scroll produced a burst of worker renders that flooded the worker
+  // and starved cursor/value requests (causing 30s operation timeouts when a
+  // struct member is expanded to many bit rows). We instead remember that a
+  // fresh render is pending and run one (coalesced) pass after the current
+  // one finishes, and debounce scroll-triggered renders to one per frame.
+  const pendingRenderRef = useRef(false);
+  const scrollRafRef = useRef<number | null>(null);
   
   // 使用 ref 跟踪上一次渲染的参数，避免不必要的重复渲染
   const lastRenderParamsRef = useRef<{
@@ -949,9 +958,10 @@ export function WaveformWindow({
   
   const renderWaveform = async () => {
     console.log(`[WaveformWindow] renderWaveform called, canvas=${!!canvasRef.current}, container=${!!containerRef.current}`);
-    // 防止并发调用
+    // 防止并发调用：若已有渲染在途，则标记需要重绘而非丢弃，待当前渲染
+    // 结束后再合并执行一次，保证滚动后最终画面收敛。
     if (isRenderingRef.current) {
-      console.log(`[WaveformWindow] renderWaveform skipped, already rendering`);
+      pendingRenderRef.current = true;
       return;
     }
     isRenderingRef.current = true;
@@ -1275,6 +1285,14 @@ export function WaveformWindow({
     }
   } finally {
     isRenderingRef.current = false;
+    // 若渲染期间又有新的渲染请求，合并为一次重绘（保证最终画面收敛，
+    // 避免滚动时向 Worker 洪泛海量渲染请求）。
+    if (pendingRenderRef.current) {
+      pendingRenderRef.current = false;
+      requestAnimationFrame(() => {
+        renderWaveformRef.current?.().catch(console.error);
+      });
+    }
   }
   };
 
@@ -2820,9 +2838,14 @@ export function WaveformWindow({
             // 更新可见范围（使用函数式更新避免依赖循环）
             setVisibleRange({ start: Math.max(0, startRow), end: endRow });
 
-            // 触发重绘
-            if (renderWaveformRef.current) {
-              renderWaveformRef.current().catch(console.error);
+            // 触发重绘：合并到每帧一次（requestAnimationFrame），快速滚动时
+            // 避免每帧向 Worker 洪泛一次全量渲染，造成 Worker 忙、光标/值
+            // 请求 30s 超时。
+            if (renderWaveformRef.current && scrollRafRef.current == null) {
+              scrollRafRef.current = requestAnimationFrame(() => {
+                scrollRafRef.current = null;
+                renderWaveformRef.current?.().catch(console.error);
+              });
             }
           }}
           onKeyDown={(e) => {

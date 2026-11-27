@@ -600,6 +600,21 @@ std::string KdbBuilder::calculateModuleFullName(const ModuleInfo* module) const 
     return fullName;
 }
 
+void KdbBuilder::updateSignalDef(uint32_t moduleId, const std::string& signalName,
+                                 const std::vector<SignalArrayDimInfo>& arrayDims,
+                                 const std::vector<SignalDefInfo>& members) {
+    if (arrayDims.empty() && members.empty()) return;
+    auto* mod = const_cast<ModuleInfo*>(findModuleById(moduleId));
+    if (!mod || mod->isInstance) return;
+    for (auto& def : mod->signalDefs) {
+        if (def.name == signalName) {
+            if (!arrayDims.empty()) def.arrayDims = arrayDims;
+            if (!members.empty()) def.members = members;
+            return;
+        }
+    }
+}
+
 std::string KdbBuilder::calculateSignalFullName(uint32_t moduleId, const std::string& signalName) const {
     const ModuleInfo* module = findModuleById(moduleId);
     return calculateSignalFullName(module, signalName);

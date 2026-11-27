@@ -210,13 +210,97 @@ fn server_value_to_u64(value_type: u8, value_len: u16, value: &[u8]) -> Option<u
     }
 }
 
+/// Extract bits [msb:lsb] from a server value, handling wide values (> 64 bits).
+/// Returns the extracted value as a string.
+/// For single-bit: "0" or "1"
+/// For multi-bit <= 64: decimal string
+/// For multi-bit > 64: binary string
+fn server_value_extract_bits(value_type: u8, _value_len: u16, value: &[u8], parent_width: u32, msb: u32, lsb: u32) -> Option<String> {
+    if value_type != 0 {
+        return None;
+    }
+
+    let s = String::from_utf8_lossy(value).trim().to_string();
+    if s.is_empty() {
+        return None;
+    }
+
+    let bit_count = msb - lsb + 1;
+
+    // Try to determine the format and convert to a binary string of parent_width characters
+    let binary_str: String = if s.starts_with("0x") || s.starts_with("0X") {
+        // Hex format: convert to binary
+        let hex_str = &s[2..];
+        let mut bits = String::new();
+        for c in hex_str.chars() {
+            let nibble = match c.to_digit(16) {
+                Some(n) => n,
+                None => return None,
+            };
+            bits.push_str(&format!("{:04b}", nibble));
+        }
+        // Pad or truncate to parent_width
+        if bits.len() < parent_width as usize {
+            format!("{}{}", "0".repeat(parent_width as usize - bits.len()), bits)
+        } else {
+            bits[bits.len() - parent_width as usize..].to_string()
+        }
+    } else if s.len() > 1 && s.chars().all(|c| c == '0' || c == '1' || c == 'x' || c == 'X' || c == 'z' || c == 'Z') {
+        // Binary format (possibly with X/Z)
+        if s.len() < parent_width as usize {
+            format!("{}{}", "0".repeat(parent_width as usize - s.len()), s)
+        } else {
+            s[s.len() - parent_width as usize..].to_string()
+        }
+    } else {
+        // Decimal or other format: try u64 parse
+        let val = if s.starts_with("0b") || s.starts_with("0B") {
+            u64::from_str_radix(&s[2..], 2).ok()?
+        } else {
+            s.parse::<u64>().ok()?
+        };
+        // Use mask approach for u64
+        let mask = if bit_count >= 64 { u64::MAX } else { ((1u64 << bit_count) - 1) << lsb };
+        let extracted = (val & mask) >> lsb;
+        return Some(format!("{}", extracted));
+    };
+
+    // Extract bits [msb:lsb] from the binary string
+    // binary_str is MSB-first: binary_str[0] = bit (parent_width-1)
+    // bit msb is at index (parent_width - 1 - msb)
+    // bit lsb is at index (parent_width - 1 - lsb)
+    let start_idx = parent_width as usize - 1 - msb as usize;
+    let end_idx = parent_width as usize - 1 - lsb as usize;
+    let extracted_bits = &binary_str[start_idx..=end_idx];
+
+    // Check if extracted bits contain X/Z
+    let has_xz = extracted_bits.chars().any(|c| c == 'x' || c == 'X' || c == 'z' || c == 'Z');
+
+    if has_xz {
+        // Return binary string with X/Z
+        Some(extracted_bits.to_string())
+    } else if bit_count == 1 {
+        // Single bit: return "0" or "1"
+        Some(extracted_bits.to_string())
+    } else if bit_count <= 64 {
+        // Narrow extraction: convert to decimal
+        match u64::from_str_radix(extracted_bits, 2) {
+            Ok(v) => Some(format!("{}", v)),
+            Err(_) => Some(extracted_bits.to_string()),
+        }
+    } else {
+        // Wide extraction: return binary string
+        Some(extracted_bits.to_string())
+    }
+}
+
 impl BucketData {
     /// Check if this bucket has both first and last AND their values differ
     pub fn has_toggle(&self) -> bool {
         match &self.last {
             Some(last) => {
-                let fv = server_value_to_u64(self.first.value_type, self.first.value_len, &self.first.value);
-                let lv = server_value_to_u64(last.value_type, last.value_len, &last.value);
+                let fv = server_value_to_string(self.first.value_type, self.first.value_len, &self.first.value);
+                let lv = server_value_to_string(last.value_type, last.value_len, &last.value);
                 fv != lv
             }
             None => false,
@@ -3671,8 +3755,18 @@ if tile_missing_signals.is_empty() {
                         );
                     } else {
                         // LoD 0: Extract bits from transitions (even if empty)
+                        // Seed the extraction with the child's start value so a
+                        // constant member (e.g. 0) does not draw a spurious
+                        // 0x0 -> 0x0 transition at the parent's first transition.
+                        let vp = self.viewport.time_start as u64;
+                        let baseline = child_tile_info.iter()
+                            .find(|(ts, te, _, _)| *ts <= vp && vp < *te)
+                            .or_else(|| child_tile_info.first())
+                            .map(|(_, _, _, sv)| {
+                                server_value_to_string(sv.value_type, sv.value_len, &sv.value)
+                            });
                         let extracted_transitions = self.extract_bits_from_transitions(
-                            &parent_data.transitions, parent_data.width, msb, lsb);
+                            &parent_data.transitions, parent_data.width, msb, lsb, baseline);
                         self.generate_normal_segments(&extracted_transitions, width, y, &signal.name,
                             time_range, &mut segments, display_format, &child_tile_info);
                     }
@@ -3802,32 +3896,36 @@ if tile_missing_signals.is_empty() {
 
     /// Extract specific bits from transitions
     /// For example, extract bits [3:0] from a 8-bit signal
-    fn extract_bits_from_transitions(&self, transitions: &[Transition], _parent_width: u32, msb: u32, lsb: u32) -> Vec<Transition> {
-        // Handle edge case: if range is 64 bits, mask would overflow
+    fn extract_bits_from_transitions(&self, transitions: &[Transition], parent_width: u32, msb: u32, lsb: u32, baseline: Option<String>) -> Vec<Transition> {
         let bit_count = msb - lsb + 1;
-        let mask = if bit_count >= 64 {
-            u64::MAX
-        } else {
-            ((1u64 << bit_count) - 1) << lsb
-        };
-        
-        // console_log!("[WASM] extract_bits_from_transitions: msb={}, lsb={}, bit_count={}, mask={:#x}", msb, lsb, bit_count, mask);
-        
+
         let mut result = Vec::new();
-        let mut last_value: Option<u64> = None;
-        
+        // Seed with the member's start value so the first parent transition is only
+        // emitted when the member value actually changes.  Without this a constant
+        // member (e.g. 0) draws a spurious 0x0 -> 0x0 "transition" at the parent's
+        // first transition time, because `last_value` started as None and the first
+        // transition was unconditionally pushed even though it equals the baseline.
+        console_log!(
+            "[WASM][DEBUG] extract_bits_from_transitions: msb={} lsb={} bit_count={} baseline={:?}",
+            msb, lsb, bit_count, baseline
+        );
+
+        let mut last_value = baseline;
+
         for t in transitions.iter() {
-            // Parse value to u64 using original server format
-            let value_u64 = match server_value_to_u64(t.value_type, t.value_len, &t.value) {
-                Some(v) => v,
+            // Extract bits using the wide-value-aware function
+            let extracted_str = match server_value_extract_bits(t.value_type, t.value_len, &t.value, parent_width, msb, lsb) {
+                Some(s) => s,
                 None => continue,
             };
-            let extracted_value = (value_u64 & mask) >> lsb;
-            let extracted_str = format!("{}", extracted_value);
-            let extracted_bytes = extracted_str.into_bytes();
-            
+
             // Only add transition if value changed (or it's the first one)
-            if last_value != Some(extracted_value) {
+            if last_value.as_deref() != Some(extracted_str.as_str()) {
+                let extracted_bytes = extracted_str.clone().into_bytes();
+                console_log!(
+                    "[WASM][DEBUG]   extract PUSH: at={} extracted={} last_was={:?}",
+                    t.actual_time, extracted_str, last_value
+                );
                 result.push(Transition {
                     time: t.time,
                     actual_time: t.actual_time,
@@ -3835,7 +3933,12 @@ if tile_missing_signals.is_empty() {
                     value_len: extracted_bytes.len() as u16,
                     value: extracted_bytes,
                 });
-                last_value = Some(extracted_value);
+                last_value = Some(extracted_str);
+            } else {
+                console_log!(
+                    "[WASM][DEBUG]   extract SKIP: at={} extracted={} last_was={:?}",
+                    t.actual_time, extracted_str, last_value
+                );
             }
         }
         result
@@ -3861,11 +3964,8 @@ if tile_missing_signals.is_empty() {
     /// Extract bits [msb:lsb] from a single Transition, returning a new
     /// Transition with only the extracted bit value.
     fn extract_single_transition_bits(t: &Transition, parent_width: u32, msb: u32, lsb: u32) -> Transition {
-        let bit_count = msb - lsb + 1;
-        let mask = ((1u64 << bit_count) - 1) << lsb;
-        let value_u64 = server_value_to_u64(t.value_type, t.value_len, &t.value).unwrap_or(0);
-        let extracted_value = (value_u64 & mask) >> lsb;
-        let extracted_str = format!("{}", extracted_value);
+        let extracted_str = server_value_extract_bits(t.value_type, t.value_len, &t.value, parent_width, msb, lsb)
+            .unwrap_or_else(|| "0".to_string());
         let extracted_bytes = extracted_str.into_bytes();
         Transition {
             time: t.time,
@@ -3880,38 +3980,32 @@ if tile_missing_signals.is_empty() {
     fn extract_bits_from_buckets(
         &self,
         bucket_data: &[(u64, HashMap<u16, BucketData>)],
-        _parent_width: u32,
+        parent_width: u32,
         msb: u32,
         lsb: u32,
     ) -> Vec<(u64, HashMap<u16, BucketData>)> {
-        // Handle edge case: if range is 64 bits, mask would overflow
-        let bit_count = msb - lsb + 1;
-        let mask = if bit_count >= 64 {
-            u64::MAX
-        } else {
-            ((1u64 << bit_count) - 1) << lsb
-        };
-        
         let mut result = Vec::new();
-        
+
         for (tile_start, buckets) in bucket_data.iter() {
             let mut extracted_buckets: HashMap<u16, BucketData> = HashMap::new();
-            
+
             for (bucket_idx, bucket) in buckets.iter() {
                 // Extract bits from first value
-                let first_value_u64 = match server_value_to_u64(bucket.first.value_type, bucket.first.value_len, &bucket.first.value) {
-                    Some(v) => v,
+                let extracted_first_str = match server_value_extract_bits(
+                    bucket.first.value_type, bucket.first.value_len, &bucket.first.value,
+                    parent_width, msb, lsb
+                ) {
+                    Some(s) => s,
                     None => continue,
                 };
-                let extracted_first = (first_value_u64 & mask) >> lsb;
-                let extracted_first_str = format!("{}", extracted_first);
-                let extracted_first_bytes = extracted_first_str.into_bytes();
-                
+                let extracted_first_bytes = extracted_first_str.clone().into_bytes();
+
                 // Extract bits from last value if present
                 let extracted_last = bucket.last.as_ref().and_then(|last| {
-                    let last_value_u64 = server_value_to_u64(last.value_type, last.value_len, &last.value)?;
-                    let extracted = (last_value_u64 & mask) >> lsb;
-                    let extracted_str = format!("{}", extracted);
+                    let extracted_str = server_value_extract_bits(
+                        last.value_type, last.value_len, &last.value,
+                        parent_width, msb, lsb
+                    )?;
                     let extracted_bytes = extracted_str.into_bytes();
                     Some(Transition {
                         time: last.time,
@@ -3923,13 +4017,11 @@ if tile_missing_signals.is_empty() {
                 });
 
                 // Create new bucket with extracted values
-                // has_toggle() only checks last.is_some() — if the bit-extracted
-                // first & last are identical the bucket must NOT report a toggle,
-                // otherwise the canvas draws a spurious toggling pattern.
+                // Only keep last if it differs from first, otherwise the canvas
+                // draws a spurious toggling pattern.
                 let extracted_last_filtered = extracted_last.filter(|last| {
-                    let lv = server_value_to_u64(last.value_type, last.value_len, &last.value).unwrap_or(0);
-                    let fv = server_value_to_u64(bucket.first.value_type, bucket.first.value_len, &bucket.first.value).map(|v| (v & mask) >> lsb).unwrap_or(0);
-                    lv != fv
+                    let last_str = server_value_to_string(last.value_type, last.value_len, &last.value);
+                    last_str != extracted_first_str
                 });
                 let extracted_bucket = BucketData {
                     offset: bucket.offset,
@@ -3942,15 +4034,15 @@ if tile_missing_signals.is_empty() {
                     },
                     last: extracted_last_filtered,
                 };
-                
+
                 extracted_buckets.insert(*bucket_idx, extracted_bucket);
             }
-            
+
             if !extracted_buckets.is_empty() {
                 result.push((*tile_start, extracted_buckets));
             }
         }
-        
+
         result
     }
 
@@ -4047,18 +4139,23 @@ if tile_missing_signals.is_empty() {
             
             // Check if we need an initial segment (first transition is after viewport start)
             if first_trans_time > self.viewport.time_start {
-                // Determine the value for the initial segment
-                // Use the value from the transition just before viewport start, or start value
-                let initial_trans = if first_visible_idx > 0 {
-                    // Use the previous transition's value
-                    &normal_transitions[first_visible_idx - 1]
-                } else if let Some(ref sv) = start_value {
-                    // Use start value
-                    sv
-                } else {
-                    // Fallback: use first transition's value
-                    &normal_transitions[first_visible_idx]
-                };
+                // Determine the value for the initial segment.
+                //
+                // `normal_transitions` is already filtered to the viewport range, so it
+                // can never contain a transition BEFORE viewport_start and the old
+                // `first_visible_idx > 0` branch was dead code (it always fell back to
+                // `start_value`, i.e. the tile boundary value). That made the region
+                // [viewport_start, first_transition] render the wrong value whenever the
+                // last transition before the viewport differed from the tile start value
+                // (visible in the log: a segment before the pulse drew '0' when the
+                // pre-transition value was non-zero). Mirror get_value_from_transitions:
+                // use the last transition at or before viewport_start from the FULL,
+                // unfiltered `transitions` input.
+                let initial_trans = transitions.iter()
+                    .filter(|t| t.time != BOUNDARY_TIME_START && t.actual_time <= viewport_start_u64)
+                    .max_by_key(|t| t.actual_time)
+                    .or_else(|| start_value.as_ref())
+                    .unwrap_or(&normal_transitions[first_visible_idx]);
 
                 let t0 = self.viewport.time_start;
                 let t1 = first_trans_time.min(self.viewport.time_end);
@@ -4144,9 +4241,18 @@ if tile_missing_signals.is_empty() {
         }
 
         // [DEBUG] LoD 0 segment generation diagnostic
+        let seg_summary: Vec<String> = segments.iter().map(|s| {
+            format!("[x0={:.1},x1={:.1},val='{}']", s.x0, s.x1, s.value.display_str)
+        }).collect();
+        let trans_summary: Vec<String> = transitions.iter().map(|t| {
+            format!("@{}:{}", t.actual_time, server_value_to_string(t.value_type, t.value_len, &t.value))
+        }).collect();
         console_log!(
-            "[WASM][DEBUG] generate_normal_segments: signal='{}' width={} normal_transitions_input={} segments_produced={}",
-            signal_name, width, transitions.len(), segments.len()
+            "[WASM][DEBUG] generate_normal_segments: signal='{}' width={} viewport=[{},{}] normal_transitions_input={} segments_produced={}\n  transitions: {}\n  segments:   {}",
+            signal_name, width, self.viewport.time_start as u64, self.viewport.time_end as u64,
+            transitions.len(), segments.len(),
+            trans_summary.join(" "),
+            seg_summary.join(" ")
         );
     }
     /// 
@@ -4658,6 +4764,7 @@ if tile_missing_signals.is_empty() {
             }
         }
 
+        let full_segments_len = full_segments.len();
         for segment in full_segments {
             // Check if segment is completely outside viewport
             if segment.x1 <= viewport_start || segment.x0 >= viewport_end {
@@ -4688,8 +4795,25 @@ if tile_missing_signals.is_empty() {
                 signal_name: segment.signal_name,
             });
         }
+
+        // [DEBUG] LoD 1+ (bucket) segment generation diagnostic, mirroring the
+        // LoD 0 generate_normal_segments debug. `segments` is shared across all
+        // signals, so filter to this signal's own clipped segments.
+        {
+            let this_seg: Vec<String> = segments.iter()
+                .filter(|s| s.signal_name == signal_name)
+                .map(|s| format!("[x0={:.1},x1={:.1},val='{}']", s.x0, s.x1, s.value.display_str))
+                .collect();
+            let n_toggle = bucket_data.iter()
+                .map(|(_, b)| b.values().filter(|bk| bk.has_toggle()).count()).sum::<usize>();
+            console_log!(
+                "[WASM][DEBUG] generate_lod_segments_from_buckets: signal='{}' lod={} bucket_size={} tiles={} toggle_buckets={} full_preclip={} clipped_segments={}\n  segments: {}",
+                signal_name, lod, bucket_size, bucket_data.len(), n_toggle, full_segments_len, this_seg.len(),
+                this_seg.join(" ")
+            );
+        }
     }
-    
+
     /// Merge adjacent segments with the same value to avoid vertical lines at tile boundaries
     /// For multi-bit signals, also merges segments with same value even if not strictly adjacent
     fn merge_adjacent_segments(&self, segments: &mut Vec<RenderSegment>) {
@@ -4844,11 +4968,44 @@ if tile_missing_signals.is_empty() {
 
     /// Format multi-bit value for display based on configured format
     /// Supports: hex (0x), bin (0b), oct (0o), dec (no prefix)
+    /// Convert a binary string (0s and 1s) to a hex string with "0x" prefix.
+    /// Handles wide values (> 64 bits) that don't fit in u64.
+    fn binary_str_to_hex(binary_str: &str, hex_digits: usize) -> String {
+        // Pad to multiple of 4
+        let padded_len = ((binary_str.len() + 3) / 4) * 4;
+        let padded = if padded_len > binary_str.len() {
+            format!("{}{}", "0".repeat(padded_len - binary_str.len()), binary_str)
+        } else {
+            binary_str.to_string()
+        };
+
+        // Convert each 4-bit group to hex
+        let mut hex = String::new();
+        for i in (0..padded.len()).step_by(4) {
+            if i + 4 <= padded.len() {
+                let nibble = &padded[i..i + 4];
+                let val = u8::from_str_radix(nibble, 2).unwrap_or(0);
+                hex.push_str(&format!("{:X}", val));
+            }
+        }
+
+        // Pad or truncate to hex_digits
+        if hex.len() < hex_digits {
+            format!("0x{}{}", "0".repeat(hex_digits - hex.len()), hex)
+        } else {
+            format!("0x{}", &hex[hex.len() - hex_digits..])
+        }
+    }
+
     fn format_multi_bit_value(&self, value: &str, width: u32, display_format: Option<&str>) -> String {
         // If contains X/Z, return as-is (but uppercase)
         if value.to_uppercase().contains('X') || value.to_uppercase().contains('Z') {
             return value.to_uppercase();
         }
+
+        // Determine which format to use
+        let format = display_format.unwrap_or(&self.display_format);
+        let hex_digits = ((width + 3) / 4).max(1) as usize;
 
         // Detect input format and parse accordingly
         let (num, _input_radix) = if value.starts_with("0b") || value.starts_with("0B") {
@@ -4856,14 +5013,25 @@ if tile_missing_signals.is_empty() {
             let clean = value.trim_start_matches("0b").trim_start_matches("0B");
             match u64::from_str_radix(clean, 2) {
                 Ok(n) => (n, 2),
-                Err(_) => return value.to_uppercase(),
+                Err(_) => {
+                    // Wide binary value (> 64 bits): convert directly to hex
+                    return Self::binary_str_to_hex(clean, hex_digits);
+                }
             }
         } else if value.starts_with("0x") || value.starts_with("0X") {
             // Hex input
             let clean = value.trim_start_matches("0x").trim_start_matches("0X");
             match u64::from_str_radix(clean, 16) {
                 Ok(n) => (n, 16),
-                Err(_) => return value.to_uppercase(),
+                Err(_) => {
+                    // Wide hex value (> 64 bits): reformat to correct padding
+                    let upper = clean.to_uppercase();
+                    if upper.len() < hex_digits {
+                        return format!("0x{}{}", "0".repeat(hex_digits - upper.len()), upper);
+                    } else {
+                        return format!("0x{}", &upper[upper.len() - hex_digits..]);
+                    }
+                }
             }
         } else if value.starts_with("0o") || value.starts_with("0O") {
             // Octal input
@@ -4884,7 +5052,10 @@ if tile_missing_signals.is_empty() {
                 if clean.len() > 1 && clean.chars().all(|c| c == '0' || c == '1') {
                     match u64::from_str_radix(clean, 2) {
                         Ok(n) => (n, 2),
-                        Err(_) => return value.to_uppercase(),
+                        Err(_) => {
+                            // Wide binary value (> 64 bits): convert directly to hex
+                            return Self::binary_str_to_hex(clean, hex_digits);
+                        }
                     }
                 } else {
                     match u64::from_str_radix(clean, 10) {
@@ -4901,9 +5072,6 @@ if tile_missing_signals.is_empty() {
             }
         };
 
-        // Determine which format to use
-        let format = display_format.unwrap_or(&self.display_format);
-        
         // Format based on display_format
         match format {
             "bin" => {
@@ -4920,7 +5088,6 @@ if tile_missing_signals.is_empty() {
             }
             "hex" | "auto" | _ => {
                 // Hex: 0x prefix, pad to ceil(width/4) hex digits
-                let hex_digits = ((width + 3) / 4).max(1) as usize;
                 format!("0x{:0width$X}", num, width = hex_digits)
             }
         }
@@ -5052,7 +5219,20 @@ if tile_missing_signals.is_empty() {
     /// display_format: optional display format override ("hex", "bin", "oct", "dec")
     #[wasm_bindgen(js_name = get_signal_value_at_time)]
     pub fn get_signal_value_at_time_js(&self, signal_name: &str, time: f64, display_format: Option<String>) -> JsValue {
-        self.get_signal_value_at_time_internal(signal_name, time, display_format.as_deref())
+        let result = self.get_signal_value_at_time_internal(signal_name, time, display_format.as_deref());
+        // [DEBUG] print cursor value result for comparison with trace segments
+        let dbg = if result.is_null() {
+            "NULL".to_string()
+        } else if let Ok(s) = js_sys::JSON::stringify(&result) {
+            s.as_string().unwrap_or_else(|| "?".to_string())
+        } else {
+            "?".to_string()
+        };
+        console_log!(
+            "[WASM][DEBUG] get_signal_value_at_time_js -> signal='{}' time={} result={}",
+            signal_name, time as u64, dbg
+        );
+        result
     }
 
     /// Check if signal_data has data for the given signal
@@ -5076,7 +5256,14 @@ if tile_missing_signals.is_empty() {
         let signal_display_format = display_format;
         let time_u64 = time as u64;
         let lod = self.current_lod.unwrap_or(0);
-        
+
+        // [DEBUG] cursor value lookup diagnostic
+        console_log!(
+            "[WASM][DEBUG] get_value_at_time_internal: signal='{}' time={} lod={} is_bit_extract={}",
+            signal_name, time_u64, lod,
+            Self::parse_bit_extract(signal_name).is_some()
+        );
+
         // Check if this is a bit extraction signal (same logic as get_segments)
         if let Some((ref parent_name, (msb, lsb))) = Self::parse_bit_extract(signal_name) {
             // Get parent signal data
@@ -5085,16 +5272,34 @@ if tile_missing_signals.is_empty() {
                 
                 // Same LoD branching as get_segments
                 if lod > 0 {
-                    // LoD 1+: Extract bits from bucket data, then get value
+                    // LoD 1+: Extract bits from bucket data, then get value.
+                    // Pass the bit-EXTRACTED child_tile_info (not the parent's
+                    // full-width tile_info) so find_bucket_value_at_time's
+                    // start-value / previous-tile fallback returns the member's
+                    // value rather than the parent's full vector. This mirrors the
+                    // LoD 0 branch below and generate_lod_segments_from_buckets.
+                    let child_tile_info = Self::extract_bits_from_tile_info(
+                        &parent_data.tile_info, parent_data.width, msb, lsb);
                     let extracted_buckets = self.extract_bits_from_buckets(
                         &parent_data.bucket_data, parent_data.width, msb, lsb);
-                    return self.get_value_from_buckets(parent_name, &extracted_buckets, time_u64, width, signal_display_format, &parent_data.tile_info);
+                    return self.get_value_from_buckets(parent_name, &extracted_buckets, time_u64, width, signal_display_format, &child_tile_info);
                 } else {
                     // LoD 0: Extract bits from transitions, then get value
+                    // Seed with the member's start value (bit-extracted from the
+                    // parent tile_info) so a constant member does not get a phantom
+                    // transition pushed on the first parent transition (last_value
+                    // would otherwise start as None and always PUSH).
+                    let child_tile_info = Self::extract_bits_from_tile_info(
+                        &parent_data.tile_info, parent_data.width, msb, lsb);
+                    let baseline = child_tile_info.iter()
+                        .find(|(ts, te, _, _)| *ts <= time_u64 && time_u64 < *te)
+                        .or_else(|| child_tile_info.first())
+                        .map(|(_, _, _, sv)| {
+                            server_value_to_string(sv.value_type, sv.value_len, &sv.value)
+                        });
                     let extracted_transitions = self.extract_bits_from_transitions(
-                        &parent_data.transitions, parent_data.width, msb, lsb);
-                    // Use the PARENT's tile_info for the baseline start value.
-                    return self.get_value_from_transitions(&extracted_transitions, time_u64, width, signal_display_format, &parent_data.tile_info);
+                        &parent_data.transitions, parent_data.width, msb, lsb, baseline);
+                    return self.get_value_from_transitions(&extracted_transitions, time_u64, width, signal_display_format, &child_tile_info);
                 }
             }
             return JsValue::NULL;

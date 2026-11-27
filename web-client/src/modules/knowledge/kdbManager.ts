@@ -39,9 +39,7 @@ export interface TreeNode {
 
 // signals.bin record layout (see kdbStorage.ts / lib.rs):
 //   msb:u32, lsb:u32, parentModuleId:u32, driverStart:u32, driverCount:u16
-const SIGNAL_RECORD_SIZE = 22;  // v2: +4 bytes for defLocalIndex (was 18 in v1)
-/** Pre-v2 record size for backward compatibility with older KDB builds. */
-const SIGNAL_RECORD_SIZE_V1 = 18;
+const SIGNAL_RECORD_SIZE = 18;
 
 class KdbManager {
   private currentKdbId: string | null = null;
@@ -319,14 +317,7 @@ class KdbManager {
     const buf = await get_signals_buffer(this.currentKdbId);
     if (buf) {
       this.signalsView = new DataView(buf);
-      // Auto-detect v1 (18-byte) vs v2 (22-byte) record size for backward compat.
       this.signalCount = Math.floor(buf.byteLength / SIGNAL_RECORD_SIZE);
-      if (buf.byteLength % SIGNAL_RECORD_SIZE !== 0
-          && buf.byteLength % SIGNAL_RECORD_SIZE_V1 === 0) {
-        // Old KDB built before defLocalIndex was added.
-        this.signalCount = Math.floor(buf.byteLength / SIGNAL_RECORD_SIZE_V1);
-        (this as any)._signalRecSizeV1 = true;
-      }
     } else {
       this.signalsView = null;
       this.signalCount = 0;
@@ -349,18 +340,15 @@ class KdbManager {
    * Read a raw signal record from the resident signals.bin buffer (synchronous).
    * Returns null if out of range or the buffer isn't loaded.
    */
-  private readSignalRecord(globalId: number): { msb: number; lsb: number; parentModuleId: number; driverStart: number; driverCount: number; defLocalIndex: number } | null {
+  private readSignalRecord(globalId: number): { msb: number; lsb: number; parentModuleId: number; driverStart: number; driverCount: number } | null {
     if (!this.signalsView || globalId < 0 || globalId >= this.signalCount) return null;
-    const isV1 = !!(this as any)._signalRecSizeV1;
-    const recSize = isV1 ? SIGNAL_RECORD_SIZE_V1 : SIGNAL_RECORD_SIZE;
-    const off = globalId * recSize;
+    const off = globalId * SIGNAL_RECORD_SIZE;
     return {
       msb: this.signalsView.getUint32(off, true),
       lsb: this.signalsView.getUint32(off + 4, true),
       parentModuleId: this.signalsView.getUint32(off + 8, true),
       driverStart: this.signalsView.getUint32(off + 12, true),
       driverCount: this.signalsView.getUint16(off + 16, true),
-      defLocalIndex: isV1 ? 0 : this.signalsView.getUint32(off + 18, true),
     };
   }
 
@@ -447,7 +435,6 @@ class KdbManager {
       msb: rec.msb,
       lsb: rec.lsb,
       parentModuleId: rec.parentModuleId,
-      defLocalIndex: rec.defLocalIndex,
       driverLocations: [],
     } as SignalInst;
   }
@@ -568,11 +555,6 @@ class KdbManager {
     if (nameHint) {
       const shortName = nameHint.replace(/\[\d+:\d+\]$/, '');
       def = signalDefs.find(d => d.name === shortName);
-    }
-    // Prefer defLocalIndex for instance modules (v2 KDBs), then name-based,
-    // then index-based fallback (v1 KDBs or definition modules).
-    if (!def && inst.defLocalIndex > 0 && inst.defLocalIndex < signalDefs.length) {
-      def = signalDefs[inst.defLocalIndex];
     }
     if (!def && localIndex >= 0 && localIndex < signalDefs.length) {
       def = signalDefs[localIndex];

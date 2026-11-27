@@ -29,7 +29,12 @@ import {
 import { DisplayFormat } from '../../types/dataProvider';
 
 /** Signal shape carrying an optional waveform-instance id. */
-export type ExpSignal = Signal & { unique_id?: number };
+export type ExpSignal = Signal & {
+  /** Set on children produced by expanding one array dimension, so the
+   *  synthesis fallback never re-expands an element as a nested array. */
+  unique_id?: number;
+  isArrayElement?: boolean;
+};
 
 /** A single expandable/displayable descendant row in the waveform list. */
 export interface ExpandedRow {
@@ -140,6 +145,7 @@ function signalFromArrayElement(parent: ExpSignal, elemW: number): ExpSignal {
     arrayDims: remaining,
     members: parent.members,
     enumLiterals: parent.enumLiterals,
+    isArrayElement: true,
   };
 }
 
@@ -175,10 +181,10 @@ export function defaultFormatFor(s: ExpSignal): 'hex' | 'bin' | 'enum' {
 
 /** Does this signal have expandable children? */
 export function hasChildren(s: ExpSignal): boolean {
-  if (s.signalType === SignalType.ENUM) return false; // enum is a leaf
-  if (s.members && s.members.length > 0) return true;  // struct/union
-  if (s.arrayDims && s.arrayDims.length > 0) return true; // array
-  return s.msb !== s.lsb; // plain multi-bit vector
+  if (s.signalType === SignalType.ENUM) return false;
+  if (s.members && s.members.length > 0) return true;
+  if (s.arrayDims && s.arrayDims.length > 0) return true;
+  return s.msb !== s.lsb;
 }
 
 /**
@@ -212,15 +218,78 @@ export function buildChildren(
     return rows;
   }
 
+  // Synthesise array when arrayDims is missing from KDB but total packed
+  // width exceeds packed struct width (e.g. unpacked array of structs
+  // where the KDB didn't capture the unpacked dimension).
+  if ((!parent.arrayDims || parent.arrayDims.length === 0) &&
+      parent.members && parent.members.length > 0 &&
+      !parent.fullName?.includes('@[') &&
+      !parent.isArrayElement) {
+    // Synthesised array only at the top level (fullName does not contain @[...]).
+    const totalW = (parentAbsMsb - parentAbsLsb) + 1;
+    if (totalW < 64) { /* too small — must be a plain struct */ }
+    else {
+    // Compute struct width from member sizes.
+    let packedW = 0;
+    for (const m of parent.members) {
+      packedW += Math.max(1, (m.msb ?? 0) !== (m.lsb ?? 0) ? Math.abs((m.msb ?? 0) - (m.lsb ?? 0)) + 1 : 1);
+    }
+    // When every member width is unknown (msb===lsb===0, dropped by UHDM) we
+    // cannot trust `packedW` — it collapses to the member count, so any array
+    // inference would be pure guesswork. Treat the signal as a plain struct and
+    // fall through to the struct branch (which gives the last unknown member the
+    // remaining bits). This is correct for single structs like `ras_predict`
+    // (e.g. ras_t) and avoids falsely rendering them as arrays.
+    const allUnknown = parent.members.every(m => (m.msb ?? 0) === (m.lsb ?? 0));
+    if (!allUnknown) {
+      const elemCount = totalW > packedW && packedW > 0 ? Math.floor(totalW / packedW) : 0;
+      if (elemCount > 1 && totalW % elemCount === 0) {
+        packedW = totalW / elemCount;
+        for (let i = 0; i < elemCount; i++) {
+          const index = elemCount - 1 - i;
+          const cMsb = parentAbsMsb - i * packedW;
+          const cLsb = cMsb - packedW + 1;
+          const child = signalFromArrayElement(parent, packedW);
+          const queryName = `${topQueryBase}@[${cMsb}:${cLsb}]`;
+          rows.push(makeChildRow(child, queryName, cMsb, cLsb, `[${index}]`));
+        }
+        return rows;
+      }
+    }
+    }  // else: totalW >= 64
+  }  // top-level array synthesis check
+
   // Struct / union -> field members (declared order == MSB..LSB packing).
   if (parent.members && parent.members.length > 0) {
-    // First member is the most-significant field.
     let hi = parentAbsMsb;
-    for (const m of parent.members) {
-      const w = flattenedWidth(m) || 1;
+    const total = parentAbsMsb - parentAbsLsb + 1;
+    const members = parent.members;
+    const n = members.length;
+    // Pre-compute widths: members with known widths use those; unknown-
+    // width members get 1 bit if they're not the last one, or the
+    // remainder.  This models the common `{logic flag; logic [N-1:0] data}` pattern.
+    const widths: number[] = new Array(n);
+    let known = 0;
+    for (let i = 0; i < n; i++) {
+      const m = members[i];
+      if ((m.msb ?? 0) !== (m.lsb ?? 0)) {
+        widths[i] = Math.abs((m.msb ?? 0) - (m.lsb ?? 0)) + 1;
+        known += widths[i];
+      }
+    }
+    const unknownIdx = members.map((_,i) => widths[i] === undefined ? i : -1).filter(i => i >= 0);
+    const remaining = Math.max(0, total - known - (unknownIdx.length - 1));
+    for (let idx = 0; idx < unknownIdx.length; idx++) {
+      const i = unknownIdx[idx];
+      widths[i] = (idx === unknownIdx.length - 1 && remaining > 1) ? remaining : 1;
+    }
+    for (let i = 0; i < n; i++) {
+      const m = members[i];
+      const w = Math.max(1, widths[i] || 1);
       const cMsb = hi;
       const cLsb = hi - w + 1;
       const child = signalFromMember(m, parent);
+      if (child.msb === child.lsb && w > 1) { child.msb = w - 1; child.lsb = 0; }
       const queryName = `${topQueryBase}@[${cMsb}:${cLsb}]`;
       rows.push(makeChildRow(child, queryName, cMsb, cLsb, m.name));
       hi -= w;
@@ -303,7 +372,9 @@ export function getExpandedChildRows(
   let absLsb = topSignal.lsb;
   if ((topSignal.members && topSignal.members.length > 0) ||
       (topSignal.arrayDims && topSignal.arrayDims.length > 0)) {
-    const width = flattenedWidth(topSignal);
+    const declaredW = Math.abs(topSignal.msb - topSignal.lsb) + 1;
+    const packedW = flattenedWidth(topSignal);
+    const width = Math.max(declaredW, packedW);
     if (width > 1) {
       absMsb = width - 1;
       absLsb = 0;

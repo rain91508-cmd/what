@@ -53,6 +53,9 @@ extern DesignHierarchyDefaultTypeInternal _DesignHierarchy_default_instance_;
 class DriverLocation;
 struct DriverLocationDefaultTypeInternal;
 extern DriverLocationDefaultTypeInternal _DriverLocation_default_instance_;
+class EnumLiteral;
+struct EnumLiteralDefaultTypeInternal;
+extern EnumLiteralDefaultTypeInternal _EnumLiteral_default_instance_;
 class KDBHeader;
 struct KDBHeaderDefaultTypeInternal;
 extern KDBHeaderDefaultTypeInternal _KDBHeader_default_instance_;
@@ -91,6 +94,7 @@ extern TypeDefinitionDefaultTypeInternal _TypeDefinition_default_instance_;
 PROTOBUF_NAMESPACE_OPEN
 template<> ::hwda::kdb::DesignHierarchy* Arena::CreateMaybeMessage<::hwda::kdb::DesignHierarchy>(Arena*);
 template<> ::hwda::kdb::DriverLocation* Arena::CreateMaybeMessage<::hwda::kdb::DriverLocation>(Arena*);
+template<> ::hwda::kdb::EnumLiteral* Arena::CreateMaybeMessage<::hwda::kdb::EnumLiteral>(Arena*);
 template<> ::hwda::kdb::KDBHeader* Arena::CreateMaybeMessage<::hwda::kdb::KDBHeader>(Arena*);
 template<> ::hwda::kdb::KnowledgeBase* Arena::CreateMaybeMessage<::hwda::kdb::KnowledgeBase>(Arena*);
 template<> ::hwda::kdb::Module* Arena::CreateMaybeMessage<::hwda::kdb::Module>(Arena*);
@@ -1197,6 +1201,170 @@ class SignalArrayDim final :
 };
 // -------------------------------------------------------------------
 
+class EnumLiteral final :
+    public ::PROTOBUF_NAMESPACE_ID::Message /* @@protoc_insertion_point(class_definition:hwda.kdb.EnumLiteral) */ {
+ public:
+  inline EnumLiteral() : EnumLiteral(nullptr) {}
+  ~EnumLiteral() override;
+  explicit PROTOBUF_CONSTEXPR EnumLiteral(::PROTOBUF_NAMESPACE_ID::internal::ConstantInitialized);
+
+  EnumLiteral(const EnumLiteral& from);
+  EnumLiteral(EnumLiteral&& from) noexcept
+    : EnumLiteral() {
+    *this = ::std::move(from);
+  }
+
+  inline EnumLiteral& operator=(const EnumLiteral& from) {
+    CopyFrom(from);
+    return *this;
+  }
+  inline EnumLiteral& operator=(EnumLiteral&& from) noexcept {
+    if (this == &from) return *this;
+    if (GetOwningArena() == from.GetOwningArena()
+  #ifdef PROTOBUF_FORCE_COPY_IN_MOVE
+        && GetOwningArena() != nullptr
+  #endif  // !PROTOBUF_FORCE_COPY_IN_MOVE
+    ) {
+      InternalSwap(&from);
+    } else {
+      CopyFrom(from);
+    }
+    return *this;
+  }
+
+  static const ::PROTOBUF_NAMESPACE_ID::Descriptor* descriptor() {
+    return GetDescriptor();
+  }
+  static const ::PROTOBUF_NAMESPACE_ID::Descriptor* GetDescriptor() {
+    return default_instance().GetMetadata().descriptor;
+  }
+  static const ::PROTOBUF_NAMESPACE_ID::Reflection* GetReflection() {
+    return default_instance().GetMetadata().reflection;
+  }
+  static const EnumLiteral& default_instance() {
+    return *internal_default_instance();
+  }
+  static inline const EnumLiteral* internal_default_instance() {
+    return reinterpret_cast<const EnumLiteral*>(
+               &_EnumLiteral_default_instance_);
+  }
+  static constexpr int kIndexInFileMessages =
+    6;
+
+  friend void swap(EnumLiteral& a, EnumLiteral& b) {
+    a.Swap(&b);
+  }
+  inline void Swap(EnumLiteral* other) {
+    if (other == this) return;
+  #ifdef PROTOBUF_FORCE_COPY_IN_SWAP
+    if (GetOwningArena() != nullptr &&
+        GetOwningArena() == other->GetOwningArena()) {
+   #else  // PROTOBUF_FORCE_COPY_IN_SWAP
+    if (GetOwningArena() == other->GetOwningArena()) {
+  #endif  // !PROTOBUF_FORCE_COPY_IN_SWAP
+      InternalSwap(other);
+    } else {
+      ::PROTOBUF_NAMESPACE_ID::internal::GenericSwap(this, other);
+    }
+  }
+  void UnsafeArenaSwap(EnumLiteral* other) {
+    if (other == this) return;
+    GOOGLE_DCHECK(GetOwningArena() == other->GetOwningArena());
+    InternalSwap(other);
+  }
+
+  // implements Message ----------------------------------------------
+
+  EnumLiteral* New(::PROTOBUF_NAMESPACE_ID::Arena* arena = nullptr) const final {
+    return CreateMaybeMessage<EnumLiteral>(arena);
+  }
+  using ::PROTOBUF_NAMESPACE_ID::Message::CopyFrom;
+  void CopyFrom(const EnumLiteral& from);
+  using ::PROTOBUF_NAMESPACE_ID::Message::MergeFrom;
+  void MergeFrom( const EnumLiteral& from) {
+    EnumLiteral::MergeImpl(*this, from);
+  }
+  private:
+  static void MergeImpl(::PROTOBUF_NAMESPACE_ID::Message& to_msg, const ::PROTOBUF_NAMESPACE_ID::Message& from_msg);
+  public:
+  PROTOBUF_ATTRIBUTE_REINITIALIZES void Clear() final;
+  bool IsInitialized() const final;
+
+  size_t ByteSizeLong() const final;
+  const char* _InternalParse(const char* ptr, ::PROTOBUF_NAMESPACE_ID::internal::ParseContext* ctx) final;
+  uint8_t* _InternalSerialize(
+      uint8_t* target, ::PROTOBUF_NAMESPACE_ID::io::EpsCopyOutputStream* stream) const final;
+  int GetCachedSize() const final { return _impl_._cached_size_.Get(); }
+
+  private:
+  void SharedCtor(::PROTOBUF_NAMESPACE_ID::Arena* arena, bool is_message_owned);
+  void SharedDtor();
+  void SetCachedSize(int size) const final;
+  void InternalSwap(EnumLiteral* other);
+
+  private:
+  friend class ::PROTOBUF_NAMESPACE_ID::internal::AnyMetadata;
+  static ::PROTOBUF_NAMESPACE_ID::StringPiece FullMessageName() {
+    return "hwda.kdb.EnumLiteral";
+  }
+  protected:
+  explicit EnumLiteral(::PROTOBUF_NAMESPACE_ID::Arena* arena,
+                       bool is_message_owned = false);
+  public:
+
+  static const ClassData _class_data_;
+  const ::PROTOBUF_NAMESPACE_ID::Message::ClassData*GetClassData() const final;
+
+  ::PROTOBUF_NAMESPACE_ID::Metadata GetMetadata() const final;
+
+  // nested types ----------------------------------------------------
+
+  // accessors -------------------------------------------------------
+
+  enum : int {
+    kNameFieldNumber = 1,
+    kValueFieldNumber = 2,
+  };
+  // string name = 1;
+  void clear_name();
+  const std::string& name() const;
+  template <typename ArgT0 = const std::string&, typename... ArgT>
+  void set_name(ArgT0&& arg0, ArgT... args);
+  std::string* mutable_name();
+  PROTOBUF_NODISCARD std::string* release_name();
+  void set_allocated_name(std::string* name);
+  private:
+  const std::string& _internal_name() const;
+  inline PROTOBUF_ALWAYS_INLINE void _internal_set_name(const std::string& value);
+  std::string* _internal_mutable_name();
+  public:
+
+  // uint32 value = 2;
+  void clear_value();
+  uint32_t value() const;
+  void set_value(uint32_t value);
+  private:
+  uint32_t _internal_value() const;
+  void _internal_set_value(uint32_t value);
+  public:
+
+  // @@protoc_insertion_point(class_scope:hwda.kdb.EnumLiteral)
+ private:
+  class _Internal;
+
+  template <typename T> friend class ::PROTOBUF_NAMESPACE_ID::Arena::InternalHelper;
+  typedef void InternalArenaConstructable_;
+  typedef void DestructorSkippable_;
+  struct Impl_ {
+    ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr name_;
+    uint32_t value_;
+    mutable ::PROTOBUF_NAMESPACE_ID::internal::CachedSize _cached_size_;
+  };
+  union { Impl_ _impl_; };
+  friend struct ::TableStruct_kdb_2eproto;
+};
+// -------------------------------------------------------------------
+
 class SignalDef final :
     public ::PROTOBUF_NAMESPACE_ID::Message /* @@protoc_insertion_point(class_definition:hwda.kdb.SignalDef) */ {
  public:
@@ -1245,7 +1413,7 @@ class SignalDef final :
                &_SignalDef_default_instance_);
   }
   static constexpr int kIndexInFileMessages =
-    6;
+    7;
 
   friend void swap(SignalDef& a, SignalDef& b) {
     a.Swap(&b);
@@ -1320,6 +1488,7 @@ class SignalDef final :
   enum : int {
     kArrayDimsFieldNumber = 8,
     kMembersFieldNumber = 9,
+    kEnumLiteralsFieldNumber = 12,
     kNameFieldNumber = 2,
     kTypeNameFieldNumber = 6,
     kDeclarationFieldNumber = 4,
@@ -1364,6 +1533,24 @@ class SignalDef final :
   ::hwda::kdb::SignalDef* add_members();
   const ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::SignalDef >&
       members() const;
+
+  // repeated .hwda.kdb.EnumLiteral enum_literals = 12;
+  int enum_literals_size() const;
+  private:
+  int _internal_enum_literals_size() const;
+  public:
+  void clear_enum_literals();
+  ::hwda::kdb::EnumLiteral* mutable_enum_literals(int index);
+  ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral >*
+      mutable_enum_literals();
+  private:
+  const ::hwda::kdb::EnumLiteral& _internal_enum_literals(int index) const;
+  ::hwda::kdb::EnumLiteral* _internal_add_enum_literals();
+  public:
+  const ::hwda::kdb::EnumLiteral& enum_literals(int index) const;
+  ::hwda::kdb::EnumLiteral* add_enum_literals();
+  const ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral >&
+      enum_literals() const;
 
   // string name = 2;
   void clear_name();
@@ -1466,6 +1653,7 @@ class SignalDef final :
   struct Impl_ {
     ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::SignalArrayDim > array_dims_;
     ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::SignalDef > members_;
+    ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral > enum_literals_;
     ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr name_;
     ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr type_name_;
     ::hwda::kdb::SourceLocation* declaration_;
@@ -1529,7 +1717,7 @@ class DriverLocation final :
                &_DriverLocation_default_instance_);
   }
   static constexpr int kIndexInFileMessages =
-    7;
+    8;
 
   friend void swap(DriverLocation& a, DriverLocation& b) {
     a.Swap(&b);
@@ -1688,7 +1876,7 @@ class SignalInst final :
                &_SignalInst_default_instance_);
   }
   static constexpr int kIndexInFileMessages =
-    8;
+    9;
 
   friend void swap(SignalInst& a, SignalInst& b) {
     a.Swap(&b);
@@ -1880,7 +2068,7 @@ class Module final :
                &_Module_default_instance_);
   }
   static constexpr int kIndexInFileMessages =
-    9;
+    10;
 
   friend void swap(Module& a, Module& b) {
     a.Swap(&b);
@@ -2142,7 +2330,7 @@ class DesignHierarchy final :
                &_DesignHierarchy_default_instance_);
   }
   static constexpr int kIndexInFileMessages =
-    10;
+    11;
 
   friend void swap(DesignHierarchy& a, DesignHierarchy& b) {
     a.Swap(&b);
@@ -2315,7 +2503,7 @@ class TypeDefinition final :
                &_TypeDefinition_default_instance_);
   }
   static constexpr int kIndexInFileMessages =
-    11;
+    12;
 
   friend void swap(TypeDefinition& a, TypeDefinition& b) {
     a.Swap(&b);
@@ -2388,6 +2576,7 @@ class TypeDefinition final :
   // accessors -------------------------------------------------------
 
   enum : int {
+    kEnumLiteralsFieldNumber = 7,
     kNameFieldNumber = 1,
     kKindFieldNumber = 2,
     kFileIdFieldNumber = 3,
@@ -2395,6 +2584,24 @@ class TypeDefinition final :
     kEndLineFieldNumber = 5,
     kIsPackedFieldNumber = 6,
   };
+  // repeated .hwda.kdb.EnumLiteral enum_literals = 7;
+  int enum_literals_size() const;
+  private:
+  int _internal_enum_literals_size() const;
+  public:
+  void clear_enum_literals();
+  ::hwda::kdb::EnumLiteral* mutable_enum_literals(int index);
+  ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral >*
+      mutable_enum_literals();
+  private:
+  const ::hwda::kdb::EnumLiteral& _internal_enum_literals(int index) const;
+  ::hwda::kdb::EnumLiteral* _internal_add_enum_literals();
+  public:
+  const ::hwda::kdb::EnumLiteral& enum_literals(int index) const;
+  ::hwda::kdb::EnumLiteral* add_enum_literals();
+  const ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral >&
+      enum_literals() const;
+
   // string name = 1;
   void clear_name();
   const std::string& name() const;
@@ -2462,6 +2669,7 @@ class TypeDefinition final :
   typedef void InternalArenaConstructable_;
   typedef void DestructorSkippable_;
   struct Impl_ {
+    ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral > enum_literals_;
     ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr name_;
     int kind_;
     uint32_t file_id_;
@@ -2523,7 +2731,7 @@ class KnowledgeBase final :
                &_KnowledgeBase_default_instance_);
   }
   static constexpr int kIndexInFileMessages =
-    12;
+    13;
 
   friend void swap(KnowledgeBase& a, KnowledgeBase& b) {
     a.Swap(&b);
@@ -3280,6 +3488,80 @@ inline void SignalArrayDim::set_lsb(uint32_t value) {
 
 // -------------------------------------------------------------------
 
+// EnumLiteral
+
+// string name = 1;
+inline void EnumLiteral::clear_name() {
+  _impl_.name_.ClearToEmpty();
+}
+inline const std::string& EnumLiteral::name() const {
+  // @@protoc_insertion_point(field_get:hwda.kdb.EnumLiteral.name)
+  return _internal_name();
+}
+template <typename ArgT0, typename... ArgT>
+inline PROTOBUF_ALWAYS_INLINE
+void EnumLiteral::set_name(ArgT0&& arg0, ArgT... args) {
+ 
+ _impl_.name_.Set(static_cast<ArgT0 &&>(arg0), args..., GetArenaForAllocation());
+  // @@protoc_insertion_point(field_set:hwda.kdb.EnumLiteral.name)
+}
+inline std::string* EnumLiteral::mutable_name() {
+  std::string* _s = _internal_mutable_name();
+  // @@protoc_insertion_point(field_mutable:hwda.kdb.EnumLiteral.name)
+  return _s;
+}
+inline const std::string& EnumLiteral::_internal_name() const {
+  return _impl_.name_.Get();
+}
+inline void EnumLiteral::_internal_set_name(const std::string& value) {
+  
+  _impl_.name_.Set(value, GetArenaForAllocation());
+}
+inline std::string* EnumLiteral::_internal_mutable_name() {
+  
+  return _impl_.name_.Mutable(GetArenaForAllocation());
+}
+inline std::string* EnumLiteral::release_name() {
+  // @@protoc_insertion_point(field_release:hwda.kdb.EnumLiteral.name)
+  return _impl_.name_.Release();
+}
+inline void EnumLiteral::set_allocated_name(std::string* name) {
+  if (name != nullptr) {
+    
+  } else {
+    
+  }
+  _impl_.name_.SetAllocated(name, GetArenaForAllocation());
+#ifdef PROTOBUF_FORCE_COPY_DEFAULT_STRING
+  if (_impl_.name_.IsDefault()) {
+    _impl_.name_.Set("", GetArenaForAllocation());
+  }
+#endif // PROTOBUF_FORCE_COPY_DEFAULT_STRING
+  // @@protoc_insertion_point(field_set_allocated:hwda.kdb.EnumLiteral.name)
+}
+
+// uint32 value = 2;
+inline void EnumLiteral::clear_value() {
+  _impl_.value_ = 0u;
+}
+inline uint32_t EnumLiteral::_internal_value() const {
+  return _impl_.value_;
+}
+inline uint32_t EnumLiteral::value() const {
+  // @@protoc_insertion_point(field_get:hwda.kdb.EnumLiteral.value)
+  return _internal_value();
+}
+inline void EnumLiteral::_internal_set_value(uint32_t value) {
+  
+  _impl_.value_ = value;
+}
+inline void EnumLiteral::set_value(uint32_t value) {
+  _internal_set_value(value);
+  // @@protoc_insertion_point(field_set:hwda.kdb.EnumLiteral.value)
+}
+
+// -------------------------------------------------------------------
+
 // SignalDef
 
 // string name = 2;
@@ -3650,6 +3932,46 @@ inline void SignalDef::_internal_set_lsb(uint32_t value) {
 inline void SignalDef::set_lsb(uint32_t value) {
   _internal_set_lsb(value);
   // @@protoc_insertion_point(field_set:hwda.kdb.SignalDef.lsb)
+}
+
+// repeated .hwda.kdb.EnumLiteral enum_literals = 12;
+inline int SignalDef::_internal_enum_literals_size() const {
+  return _impl_.enum_literals_.size();
+}
+inline int SignalDef::enum_literals_size() const {
+  return _internal_enum_literals_size();
+}
+inline void SignalDef::clear_enum_literals() {
+  _impl_.enum_literals_.Clear();
+}
+inline ::hwda::kdb::EnumLiteral* SignalDef::mutable_enum_literals(int index) {
+  // @@protoc_insertion_point(field_mutable:hwda.kdb.SignalDef.enum_literals)
+  return _impl_.enum_literals_.Mutable(index);
+}
+inline ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral >*
+SignalDef::mutable_enum_literals() {
+  // @@protoc_insertion_point(field_mutable_list:hwda.kdb.SignalDef.enum_literals)
+  return &_impl_.enum_literals_;
+}
+inline const ::hwda::kdb::EnumLiteral& SignalDef::_internal_enum_literals(int index) const {
+  return _impl_.enum_literals_.Get(index);
+}
+inline const ::hwda::kdb::EnumLiteral& SignalDef::enum_literals(int index) const {
+  // @@protoc_insertion_point(field_get:hwda.kdb.SignalDef.enum_literals)
+  return _internal_enum_literals(index);
+}
+inline ::hwda::kdb::EnumLiteral* SignalDef::_internal_add_enum_literals() {
+  return _impl_.enum_literals_.Add();
+}
+inline ::hwda::kdb::EnumLiteral* SignalDef::add_enum_literals() {
+  ::hwda::kdb::EnumLiteral* _add = _internal_add_enum_literals();
+  // @@protoc_insertion_point(field_add:hwda.kdb.SignalDef.enum_literals)
+  return _add;
+}
+inline const ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral >&
+SignalDef::enum_literals() const {
+  // @@protoc_insertion_point(field_list:hwda.kdb.SignalDef.enum_literals)
+  return _impl_.enum_literals_;
 }
 
 // -------------------------------------------------------------------
@@ -4336,6 +4658,46 @@ inline void TypeDefinition::set_is_packed(bool value) {
   // @@protoc_insertion_point(field_set:hwda.kdb.TypeDefinition.is_packed)
 }
 
+// repeated .hwda.kdb.EnumLiteral enum_literals = 7;
+inline int TypeDefinition::_internal_enum_literals_size() const {
+  return _impl_.enum_literals_.size();
+}
+inline int TypeDefinition::enum_literals_size() const {
+  return _internal_enum_literals_size();
+}
+inline void TypeDefinition::clear_enum_literals() {
+  _impl_.enum_literals_.Clear();
+}
+inline ::hwda::kdb::EnumLiteral* TypeDefinition::mutable_enum_literals(int index) {
+  // @@protoc_insertion_point(field_mutable:hwda.kdb.TypeDefinition.enum_literals)
+  return _impl_.enum_literals_.Mutable(index);
+}
+inline ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral >*
+TypeDefinition::mutable_enum_literals() {
+  // @@protoc_insertion_point(field_mutable_list:hwda.kdb.TypeDefinition.enum_literals)
+  return &_impl_.enum_literals_;
+}
+inline const ::hwda::kdb::EnumLiteral& TypeDefinition::_internal_enum_literals(int index) const {
+  return _impl_.enum_literals_.Get(index);
+}
+inline const ::hwda::kdb::EnumLiteral& TypeDefinition::enum_literals(int index) const {
+  // @@protoc_insertion_point(field_get:hwda.kdb.TypeDefinition.enum_literals)
+  return _internal_enum_literals(index);
+}
+inline ::hwda::kdb::EnumLiteral* TypeDefinition::_internal_add_enum_literals() {
+  return _impl_.enum_literals_.Add();
+}
+inline ::hwda::kdb::EnumLiteral* TypeDefinition::add_enum_literals() {
+  ::hwda::kdb::EnumLiteral* _add = _internal_add_enum_literals();
+  // @@protoc_insertion_point(field_add:hwda.kdb.TypeDefinition.enum_literals)
+  return _add;
+}
+inline const ::PROTOBUF_NAMESPACE_ID::RepeatedPtrField< ::hwda::kdb::EnumLiteral >&
+TypeDefinition::enum_literals() const {
+  // @@protoc_insertion_point(field_list:hwda.kdb.TypeDefinition.enum_literals)
+  return _impl_.enum_literals_;
+}
+
 // -------------------------------------------------------------------
 
 // KnowledgeBase
@@ -4713,6 +5075,8 @@ KnowledgeBase::type_definitions() const {
 #ifdef __GNUC__
   #pragma GCC diagnostic pop
 #endif  // __GNUC__
+// -------------------------------------------------------------------
+
 // -------------------------------------------------------------------
 
 // -------------------------------------------------------------------

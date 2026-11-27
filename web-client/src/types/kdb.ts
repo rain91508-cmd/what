@@ -174,7 +174,6 @@ export interface SignalInst {
   msb: number;
   lsb: number;
   parentModuleId: number;        // proto: parent_module_id
-  defLocalIndex: number;         // proto: def_local_index (v2), 0 for v1
   driverLocations: DriverLocation[];  // proto: driver_locations
 }
 

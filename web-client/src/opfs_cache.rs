@@ -1086,21 +1086,21 @@ mod tests {
                 SignalData {
                     draw_sig_id: 0,
                     transitions: vec![
-                        Transition { time: 0, value: vec![0] },
-                        Transition { time: 100, value: vec![1] },
+                        Transition { time: 0, actual_time: 0, value_type: 0, value_len: 1, value: vec![0] },
+                        Transition { time: 100, actual_time: 100, value_type: 0, value_len: 1, value: vec![1] },
                     ],
                 },
                 SignalData {
                     draw_sig_id: 1,
                     transitions: vec![
-                        Transition { time: 0, value: vec![0x78, 0x56, 0x34, 0x12] },
+                        Transition { time: 0, actual_time: 0, value_type: 0, value_len: 4, value: vec![0x78, 0x56, 0x34, 0x12] },
                     ],
                 },
             ],
         };
 
-        let bytes = serialize_group_data(&group_data);
-        let decoded = deserialize_group_data(&bytes).unwrap();
+        let bytes = serialize_group_data_v2(&group_data, 0);
+        let decoded = deserialize_group_data_v2(&bytes, 0).unwrap();
 
         assert_eq!(decoded.signals.len(), 2);
         assert_eq!(decoded.signals[0].draw_sig_id, 0);

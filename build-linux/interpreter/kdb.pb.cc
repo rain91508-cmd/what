@@ -110,10 +110,25 @@ struct SignalArrayDimDefaultTypeInternal {
   };
 };
 PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT PROTOBUF_ATTRIBUTE_INIT_PRIORITY1 SignalArrayDimDefaultTypeInternal _SignalArrayDim_default_instance_;
+PROTOBUF_CONSTEXPR EnumLiteral::EnumLiteral(
+    ::_pbi::ConstantInitialized): _impl_{
+    /*decltype(_impl_.name_)*/{&::_pbi::fixed_address_empty_string, ::_pbi::ConstantInitialized{}}
+  , /*decltype(_impl_.value_)*/0u
+  , /*decltype(_impl_._cached_size_)*/{}} {}
+struct EnumLiteralDefaultTypeInternal {
+  PROTOBUF_CONSTEXPR EnumLiteralDefaultTypeInternal()
+      : _instance(::_pbi::ConstantInitialized{}) {}
+  ~EnumLiteralDefaultTypeInternal() {}
+  union {
+    EnumLiteral _instance;
+  };
+};
+PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT PROTOBUF_ATTRIBUTE_INIT_PRIORITY1 EnumLiteralDefaultTypeInternal _EnumLiteral_default_instance_;
 PROTOBUF_CONSTEXPR SignalDef::SignalDef(
     ::_pbi::ConstantInitialized): _impl_{
     /*decltype(_impl_.array_dims_)*/{}
   , /*decltype(_impl_.members_)*/{}
+  , /*decltype(_impl_.enum_literals_)*/{}
   , /*decltype(_impl_.name_)*/{&::_pbi::fixed_address_empty_string, ::_pbi::ConstantInitialized{}}
   , /*decltype(_impl_.type_name_)*/{&::_pbi::fixed_address_empty_string, ::_pbi::ConstantInitialized{}}
   , /*decltype(_impl_.declaration_)*/nullptr
@@ -201,7 +216,8 @@ struct DesignHierarchyDefaultTypeInternal {
 PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT PROTOBUF_ATTRIBUTE_INIT_PRIORITY1 DesignHierarchyDefaultTypeInternal _DesignHierarchy_default_instance_;
 PROTOBUF_CONSTEXPR TypeDefinition::TypeDefinition(
     ::_pbi::ConstantInitialized): _impl_{
-    /*decltype(_impl_.name_)*/{&::_pbi::fixed_address_empty_string, ::_pbi::ConstantInitialized{}}
+    /*decltype(_impl_.enum_literals_)*/{}
+  , /*decltype(_impl_.name_)*/{&::_pbi::fixed_address_empty_string, ::_pbi::ConstantInitialized{}}
   , /*decltype(_impl_.kind_)*/0
   , /*decltype(_impl_.file_id_)*/0u
   , /*decltype(_impl_.start_line_)*/0u
@@ -239,7 +255,7 @@ struct KnowledgeBaseDefaultTypeInternal {
 PROTOBUF_ATTRIBUTE_NO_DESTROY PROTOBUF_CONSTINIT PROTOBUF_ATTRIBUTE_INIT_PRIORITY1 KnowledgeBaseDefaultTypeInternal _KnowledgeBase_default_instance_;
 }  // namespace kdb
 }  // namespace hwda
-static ::_pb::Metadata file_level_metadata_kdb_2eproto[13];
+static ::_pb::Metadata file_level_metadata_kdb_2eproto[14];
 static const ::_pb::EnumDescriptor* file_level_enum_descriptors_kdb_2eproto[2];
 static constexpr ::_pb::ServiceDescriptor const** file_level_service_descriptors_kdb_2eproto = nullptr;
 
@@ -296,6 +312,14 @@ const uint32_t TableStruct_kdb_2eproto::offsets[] PROTOBUF_SECTION_VARIABLE(prot
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::SignalArrayDim, _impl_.msb_),
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::SignalArrayDim, _impl_.lsb_),
   ~0u,  // no _has_bits_
+  PROTOBUF_FIELD_OFFSET(::hwda::kdb::EnumLiteral, _internal_metadata_),
+  ~0u,  // no _extensions_
+  ~0u,  // no _oneof_case_
+  ~0u,  // no _weak_field_map_
+  ~0u,  // no _inlined_string_donated_
+  PROTOBUF_FIELD_OFFSET(::hwda::kdb::EnumLiteral, _impl_.name_),
+  PROTOBUF_FIELD_OFFSET(::hwda::kdb::EnumLiteral, _impl_.value_),
+  ~0u,  // no _has_bits_
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::SignalDef, _internal_metadata_),
   ~0u,  // no _extensions_
   ~0u,  // no _oneof_case_
@@ -311,6 +335,7 @@ const uint32_t TableStruct_kdb_2eproto::offsets[] PROTOBUF_SECTION_VARIABLE(prot
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::SignalDef, _impl_.members_),
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::SignalDef, _impl_.msb_),
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::SignalDef, _impl_.lsb_),
+  PROTOBUF_FIELD_OFFSET(::hwda::kdb::SignalDef, _impl_.enum_literals_),
   ~0u,  // no _has_bits_
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::DriverLocation, _internal_metadata_),
   ~0u,  // no _extensions_
@@ -364,6 +389,7 @@ const uint32_t TableStruct_kdb_2eproto::offsets[] PROTOBUF_SECTION_VARIABLE(prot
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::TypeDefinition, _impl_.start_line_),
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::TypeDefinition, _impl_.end_line_),
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::TypeDefinition, _impl_.is_packed_),
+  PROTOBUF_FIELD_OFFSET(::hwda::kdb::TypeDefinition, _impl_.enum_literals_),
   ~0u,  // no _has_bits_
   PROTOBUF_FIELD_OFFSET(::hwda::kdb::KnowledgeBase, _internal_metadata_),
   ~0u,  // no _extensions_
@@ -386,13 +412,14 @@ static const ::_pbi::MigrationSchema schemas[] PROTOBUF_SECTION_VARIABLE(protode
   { 25, -1, -1, sizeof(::hwda::kdb::SourceLocation)},
   { 33, -1, -1, sizeof(::hwda::kdb::ModuleSourceLocation)},
   { 42, -1, -1, sizeof(::hwda::kdb::SignalArrayDim)},
-  { 51, -1, -1, sizeof(::hwda::kdb::SignalDef)},
-  { 67, -1, -1, sizeof(::hwda::kdb::DriverLocation)},
-  { 75, -1, -1, sizeof(::hwda::kdb::SignalInst)},
-  { 86, -1, -1, sizeof(::hwda::kdb::Module)},
-  { 100, -1, -1, sizeof(::hwda::kdb::DesignHierarchy)},
-  { 108, -1, -1, sizeof(::hwda::kdb::TypeDefinition)},
-  { 120, -1, -1, sizeof(::hwda::kdb::KnowledgeBase)},
+  { 51, -1, -1, sizeof(::hwda::kdb::EnumLiteral)},
+  { 59, -1, -1, sizeof(::hwda::kdb::SignalDef)},
+  { 76, -1, -1, sizeof(::hwda::kdb::DriverLocation)},
+  { 84, -1, -1, sizeof(::hwda::kdb::SignalInst)},
+  { 95, -1, -1, sizeof(::hwda::kdb::Module)},
+  { 109, -1, -1, sizeof(::hwda::kdb::DesignHierarchy)},
+  { 117, -1, -1, sizeof(::hwda::kdb::TypeDefinition)},
+  { 130, -1, -1, sizeof(::hwda::kdb::KnowledgeBase)},
 };
 
 static const ::_pb::Message* const file_default_instances[] = {
@@ -402,6 +429,7 @@ static const ::_pb::Message* const file_default_instances[] = {
   &::hwda::kdb::_SourceLocation_default_instance_._instance,
   &::hwda::kdb::_ModuleSourceLocation_default_instance_._instance,
   &::hwda::kdb::_SignalArrayDim_default_instance_._instance,
+  &::hwda::kdb::_EnumLiteral_default_instance_._instance,
   &::hwda::kdb::_SignalDef_default_instance_._instance,
   &::hwda::kdb::_DriverLocation_default_instance_._instance,
   &::hwda::kdb::_SignalInst_default_instance_._instance,
@@ -421,57 +449,61 @@ const char descriptor_table_protodef_kdb_2eproto[] PROTOBUF_SECTION_VARIABLE(pro
   "\030\001 \001(\r\022\014\n\004line\030\002 \001(\r\"M\n\024ModuleSourceLoca"
   "tion\022\017\n\007file_id\030\001 \001(\r\022\022\n\nstart_line\030\002 \001("
   "\r\022\020\n\010end_line\030\003 \001(\r\"8\n\016SignalArrayDim\022\014\n"
-  "\004size\030\001 \001(\r\022\013\n\003msb\030\002 \001(\r\022\013\n\003lsb\030\003 \001(\r\"\254\002"
-  "\n\tSignalDef\022\014\n\004name\030\002 \001(\t\022\"\n\004type\030\003 \001(\0162"
-  "\024.hwda.kdb.SignalType\022-\n\013declaration\030\004 \001"
-  "(\0132\030.hwda.kdb.SourceLocation\022*\n\tdirectio"
-  "n\030\005 \001(\0162\027.hwda.kdb.PortDirection\022\021\n\ttype"
-  "_name\030\006 \001(\t\022\021\n\tis_packed\030\007 \001(\010\022,\n\narray_"
-  "dims\030\010 \003(\0132\030.hwda.kdb.SignalArrayDim\022$\n\007"
-  "members\030\t \003(\0132\023.hwda.kdb.SignalDef\022\013\n\003ms"
-  "b\030\n \001(\r\022\013\n\003lsb\030\013 \001(\r\"\?\n\016DriverLocation\022\037"
-  "\n\027driver_signal_global_id\030\001 \001(\004\022\014\n\004line\030"
-  "\002 \001(\r\"l\n\nSignalInst\022\013\n\003msb\030\003 \001(\r\022\013\n\003lsb\030"
-  "\004 \001(\r\022\030\n\020parent_module_id\030\005 \001(\r\022\024\n\014drive"
-  "r_start\030\006 \001(\r\022\024\n\014driver_count\030\007 \001(\r\"\363\001\n\006"
-  "Module\022\014\n\004name\030\001 \001(\t\022\030\n\020parent_module_id"
-  "\030\002 \001(\r\0222\n\ndefinition\030\003 \001(\0132\036.hwda.kdb.Mo"
-  "duleSourceLocation\022(\n\013signal_defs\030\004 \003(\0132"
-  "\023.hwda.kdb.SignalDef\022\023\n\013is_instance\030\006 \001("
-  "\010\022\030\n\020child_module_ids\030\007 \003(\r\022\025\n\rdef_modul"
-  "e_id\030\010 \001(\r\022\035\n\025signal_insts_start_id\030\t \001("
-  "\r\"<\n\017DesignHierarchy\022\025\n\rtop_module_id\030\001 "
-  "\001(\r\022\022\n\nmodule_ids\030\002 \003(\r\"\214\001\n\016TypeDefiniti"
-  "on\022\014\n\004name\030\001 \001(\t\022\"\n\004kind\030\002 \001(\0162\024.hwda.kd"
-  "b.SignalType\022\017\n\007file_id\030\003 \001(\r\022\022\n\nstart_l"
-  "ine\030\004 \001(\r\022\020\n\010end_line\030\005 \001(\r\022\021\n\tis_packed"
-  "\030\006 \001(\010\"\205\003\n\rKnowledgeBase\022#\n\006header\030\001 \001(\013"
-  "2\023.hwda.kdb.KDBHeader\022,\n\nfile_infos\030\002 \003("
-  "\0132\030.hwda.kdb.SourceFileInfo\0222\n\rfile_cont"
-  "ents\030\003 \003(\0132\033.hwda.kdb.SourceFileContent\022"
-  "!\n\007modules\030\004 \003(\0132\020.hwda.kdb.Module\022.\n\013hi"
-  "erarchies\030\005 \003(\0132\031.hwda.kdb.DesignHierarc"
-  "hy\022.\n\020all_signal_insts\030\006 \003(\0132\024.hwda.kdb."
-  "SignalInst\0226\n\024all_driver_locations\030\007 \003(\013"
-  "2\030.hwda.kdb.DriverLocation\0222\n\020type_defin"
-  "itions\030\010 \003(\0132\030.hwda.kdb.TypeDefinition*\306"
-  "\002\n\nSignalType\022\027\n\023SIGNAL_TYPE_UNKNOWN\020\000\022\024"
-  "\n\020SIGNAL_TYPE_WIRE\020\001\022\023\n\017SIGNAL_TYPE_REG\020"
-  "\002\022\025\n\021SIGNAL_TYPE_LOGIC\020\003\022\023\n\017SIGNAL_TYPE_"
-  "BIT\020\004\022\027\n\023SIGNAL_TYPE_INTEGER\020\005\022\024\n\020SIGNAL"
-  "_TYPE_REAL\020\006\022\031\n\025SIGNAL_TYPE_PARAMETER\020\007\022"
-  "\032\n\026SIGNAL_TYPE_LOCALPARAM\020\010\022\026\n\022SIGNAL_TY"
-  "PE_STRUCT\020\t\022\025\n\021SIGNAL_TYPE_UNION\020\n\022\035\n\031SI"
-  "GNAL_TYPE_PACKED_STRUCT\020\013\022\024\n\020SIGNAL_TYPE"
-  "_ENUM\020\014*b\n\rPortDirection\022\024\n\020PORT_DIR_UNK"
-  "NOWN\020\000\022\022\n\016PORT_DIR_INPUT\020\001\022\023\n\017PORT_DIR_O"
-  "UTPUT\020\002\022\022\n\016PORT_DIR_INOUT\020\003B\003\370\001\001b\006proto3"
+  "\004size\030\001 \001(\r\022\013\n\003msb\030\002 \001(\r\022\013\n\003lsb\030\003 \001(\r\"*\n"
+  "\013EnumLiteral\022\014\n\004name\030\001 \001(\t\022\r\n\005value\030\002 \001("
+  "\r\"\332\002\n\tSignalDef\022\014\n\004name\030\002 \001(\t\022\"\n\004type\030\003 "
+  "\001(\0162\024.hwda.kdb.SignalType\022-\n\013declaration"
+  "\030\004 \001(\0132\030.hwda.kdb.SourceLocation\022*\n\tdire"
+  "ction\030\005 \001(\0162\027.hwda.kdb.PortDirection\022\021\n\t"
+  "type_name\030\006 \001(\t\022\021\n\tis_packed\030\007 \001(\010\022,\n\nar"
+  "ray_dims\030\010 \003(\0132\030.hwda.kdb.SignalArrayDim"
+  "\022$\n\007members\030\t \003(\0132\023.hwda.kdb.SignalDef\022\013"
+  "\n\003msb\030\n \001(\r\022\013\n\003lsb\030\013 \001(\r\022,\n\renum_literal"
+  "s\030\014 \003(\0132\025.hwda.kdb.EnumLiteral\"\?\n\016Driver"
+  "Location\022\037\n\027driver_signal_global_id\030\001 \001("
+  "\004\022\014\n\004line\030\002 \001(\r\"l\n\nSignalInst\022\013\n\003msb\030\003 \001"
+  "(\r\022\013\n\003lsb\030\004 \001(\r\022\030\n\020parent_module_id\030\005 \001("
+  "\r\022\024\n\014driver_start\030\006 \001(\r\022\024\n\014driver_count\030"
+  "\007 \001(\r\"\363\001\n\006Module\022\014\n\004name\030\001 \001(\t\022\030\n\020parent"
+  "_module_id\030\002 \001(\r\0222\n\ndefinition\030\003 \001(\0132\036.h"
+  "wda.kdb.ModuleSourceLocation\022(\n\013signal_d"
+  "efs\030\004 \003(\0132\023.hwda.kdb.SignalDef\022\023\n\013is_ins"
+  "tance\030\006 \001(\010\022\030\n\020child_module_ids\030\007 \003(\r\022\025\n"
+  "\rdef_module_id\030\010 \001(\r\022\035\n\025signal_insts_sta"
+  "rt_id\030\t \001(\r\"<\n\017DesignHierarchy\022\025\n\rtop_mo"
+  "dule_id\030\001 \001(\r\022\022\n\nmodule_ids\030\002 \003(\r\"\272\001\n\016Ty"
+  "peDefinition\022\014\n\004name\030\001 \001(\t\022\"\n\004kind\030\002 \001(\016"
+  "2\024.hwda.kdb.SignalType\022\017\n\007file_id\030\003 \001(\r\022"
+  "\022\n\nstart_line\030\004 \001(\r\022\020\n\010end_line\030\005 \001(\r\022\021\n"
+  "\tis_packed\030\006 \001(\010\022,\n\renum_literals\030\007 \003(\0132"
+  "\025.hwda.kdb.EnumLiteral\"\205\003\n\rKnowledgeBase"
+  "\022#\n\006header\030\001 \001(\0132\023.hwda.kdb.KDBHeader\022,\n"
+  "\nfile_infos\030\002 \003(\0132\030.hwda.kdb.SourceFileI"
+  "nfo\0222\n\rfile_contents\030\003 \003(\0132\033.hwda.kdb.So"
+  "urceFileContent\022!\n\007modules\030\004 \003(\0132\020.hwda."
+  "kdb.Module\022.\n\013hierarchies\030\005 \003(\0132\031.hwda.k"
+  "db.DesignHierarchy\022.\n\020all_signal_insts\030\006"
+  " \003(\0132\024.hwda.kdb.SignalInst\0226\n\024all_driver"
+  "_locations\030\007 \003(\0132\030.hwda.kdb.DriverLocati"
+  "on\0222\n\020type_definitions\030\010 \003(\0132\030.hwda.kdb."
+  "TypeDefinition*\306\002\n\nSignalType\022\027\n\023SIGNAL_"
+  "TYPE_UNKNOWN\020\000\022\024\n\020SIGNAL_TYPE_WIRE\020\001\022\023\n\017"
+  "SIGNAL_TYPE_REG\020\002\022\025\n\021SIGNAL_TYPE_LOGIC\020\003"
+  "\022\023\n\017SIGNAL_TYPE_BIT\020\004\022\027\n\023SIGNAL_TYPE_INT"
+  "EGER\020\005\022\024\n\020SIGNAL_TYPE_REAL\020\006\022\031\n\025SIGNAL_T"
+  "YPE_PARAMETER\020\007\022\032\n\026SIGNAL_TYPE_LOCALPARA"
+  "M\020\010\022\026\n\022SIGNAL_TYPE_STRUCT\020\t\022\025\n\021SIGNAL_TY"
+  "PE_UNION\020\n\022\035\n\031SIGNAL_TYPE_PACKED_STRUCT\020"
+  "\013\022\024\n\020SIGNAL_TYPE_ENUM\020\014*b\n\rPortDirection"
+  "\022\024\n\020PORT_DIR_UNKNOWN\020\000\022\022\n\016PORT_DIR_INPUT"
+  "\020\001\022\023\n\017PORT_DIR_OUTPUT\020\002\022\022\n\016PORT_DIR_INOU"
+  "T\020\003B\003\370\001\001b\006proto3"
   ;
 static ::_pbi::once_flag descriptor_table_kdb_2eproto_once;
 const ::_pbi::DescriptorTable descriptor_table_kdb_2eproto = {
-    false, false, 2160, descriptor_table_protodef_kdb_2eproto,
+    false, false, 2296, descriptor_table_protodef_kdb_2eproto,
     "kdb.proto",
-    &descriptor_table_kdb_2eproto_once, nullptr, 0, 13,
+    &descriptor_table_kdb_2eproto_once, nullptr, 0, 14,
     schemas, file_default_instances, TableStruct_kdb_2eproto::offsets,
     file_level_metadata_kdb_2eproto, file_level_enum_descriptors_kdb_2eproto,
     file_level_service_descriptors_kdb_2eproto,
@@ -1982,6 +2014,236 @@ void SignalArrayDim::InternalSwap(SignalArrayDim* other) {
 
 // ===================================================================
 
+class EnumLiteral::_Internal {
+ public:
+};
+
+EnumLiteral::EnumLiteral(::PROTOBUF_NAMESPACE_ID::Arena* arena,
+                         bool is_message_owned)
+  : ::PROTOBUF_NAMESPACE_ID::Message(arena, is_message_owned) {
+  SharedCtor(arena, is_message_owned);
+  // @@protoc_insertion_point(arena_constructor:hwda.kdb.EnumLiteral)
+}
+EnumLiteral::EnumLiteral(const EnumLiteral& from)
+  : ::PROTOBUF_NAMESPACE_ID::Message() {
+  EnumLiteral* const _this = this; (void)_this;
+  new (&_impl_) Impl_{
+      decltype(_impl_.name_){}
+    , decltype(_impl_.value_){}
+    , /*decltype(_impl_._cached_size_)*/{}};
+
+  _internal_metadata_.MergeFrom<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(from._internal_metadata_);
+  _impl_.name_.InitDefault();
+  #ifdef PROTOBUF_FORCE_COPY_DEFAULT_STRING
+    _impl_.name_.Set("", GetArenaForAllocation());
+  #endif // PROTOBUF_FORCE_COPY_DEFAULT_STRING
+  if (!from._internal_name().empty()) {
+    _this->_impl_.name_.Set(from._internal_name(), 
+      _this->GetArenaForAllocation());
+  }
+  _this->_impl_.value_ = from._impl_.value_;
+  // @@protoc_insertion_point(copy_constructor:hwda.kdb.EnumLiteral)
+}
+
+inline void EnumLiteral::SharedCtor(
+    ::_pb::Arena* arena, bool is_message_owned) {
+  (void)arena;
+  (void)is_message_owned;
+  new (&_impl_) Impl_{
+      decltype(_impl_.name_){}
+    , decltype(_impl_.value_){0u}
+    , /*decltype(_impl_._cached_size_)*/{}
+  };
+  _impl_.name_.InitDefault();
+  #ifdef PROTOBUF_FORCE_COPY_DEFAULT_STRING
+    _impl_.name_.Set("", GetArenaForAllocation());
+  #endif // PROTOBUF_FORCE_COPY_DEFAULT_STRING
+}
+
+EnumLiteral::~EnumLiteral() {
+  // @@protoc_insertion_point(destructor:hwda.kdb.EnumLiteral)
+  if (auto *arena = _internal_metadata_.DeleteReturnArena<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>()) {
+  (void)arena;
+    return;
+  }
+  SharedDtor();
+}
+
+inline void EnumLiteral::SharedDtor() {
+  GOOGLE_DCHECK(GetArenaForAllocation() == nullptr);
+  _impl_.name_.Destroy();
+}
+
+void EnumLiteral::SetCachedSize(int size) const {
+  _impl_._cached_size_.Set(size);
+}
+
+void EnumLiteral::Clear() {
+// @@protoc_insertion_point(message_clear_start:hwda.kdb.EnumLiteral)
+  uint32_t cached_has_bits = 0;
+  // Prevent compiler warnings about cached_has_bits being unused
+  (void) cached_has_bits;
+
+  _impl_.name_.ClearToEmpty();
+  _impl_.value_ = 0u;
+  _internal_metadata_.Clear<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>();
+}
+
+const char* EnumLiteral::_InternalParse(const char* ptr, ::_pbi::ParseContext* ctx) {
+#define CHK_(x) if (PROTOBUF_PREDICT_FALSE(!(x))) goto failure
+  while (!ctx->Done(&ptr)) {
+    uint32_t tag;
+    ptr = ::_pbi::ReadTag(ptr, &tag);
+    switch (tag >> 3) {
+      // string name = 1;
+      case 1:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 10)) {
+          auto str = _internal_mutable_name();
+          ptr = ::_pbi::InlineGreedyStringParser(str, ptr, ctx);
+          CHK_(ptr);
+          CHK_(::_pbi::VerifyUTF8(str, "hwda.kdb.EnumLiteral.name"));
+        } else
+          goto handle_unusual;
+        continue;
+      // uint32 value = 2;
+      case 2:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 16)) {
+          _impl_.value_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint32(&ptr);
+          CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      default:
+        goto handle_unusual;
+    }  // switch
+  handle_unusual:
+    if ((tag == 0) || ((tag & 7) == 4)) {
+      CHK_(ptr);
+      ctx->SetLastTag(tag);
+      goto message_done;
+    }
+    ptr = UnknownFieldParse(
+        tag,
+        _internal_metadata_.mutable_unknown_fields<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(),
+        ptr, ctx);
+    CHK_(ptr != nullptr);
+  }  // while
+message_done:
+  return ptr;
+failure:
+  ptr = nullptr;
+  goto message_done;
+#undef CHK_
+}
+
+uint8_t* EnumLiteral::_InternalSerialize(
+    uint8_t* target, ::PROTOBUF_NAMESPACE_ID::io::EpsCopyOutputStream* stream) const {
+  // @@protoc_insertion_point(serialize_to_array_start:hwda.kdb.EnumLiteral)
+  uint32_t cached_has_bits = 0;
+  (void) cached_has_bits;
+
+  // string name = 1;
+  if (!this->_internal_name().empty()) {
+    ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::VerifyUtf8String(
+      this->_internal_name().data(), static_cast<int>(this->_internal_name().length()),
+      ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::SERIALIZE,
+      "hwda.kdb.EnumLiteral.name");
+    target = stream->WriteStringMaybeAliased(
+        1, this->_internal_name(), target);
+  }
+
+  // uint32 value = 2;
+  if (this->_internal_value() != 0) {
+    target = stream->EnsureSpace(target);
+    target = ::_pbi::WireFormatLite::WriteUInt32ToArray(2, this->_internal_value(), target);
+  }
+
+  if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
+    target = ::_pbi::WireFormat::InternalSerializeUnknownFieldsToArray(
+        _internal_metadata_.unknown_fields<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(::PROTOBUF_NAMESPACE_ID::UnknownFieldSet::default_instance), target, stream);
+  }
+  // @@protoc_insertion_point(serialize_to_array_end:hwda.kdb.EnumLiteral)
+  return target;
+}
+
+size_t EnumLiteral::ByteSizeLong() const {
+// @@protoc_insertion_point(message_byte_size_start:hwda.kdb.EnumLiteral)
+  size_t total_size = 0;
+
+  uint32_t cached_has_bits = 0;
+  // Prevent compiler warnings about cached_has_bits being unused
+  (void) cached_has_bits;
+
+  // string name = 1;
+  if (!this->_internal_name().empty()) {
+    total_size += 1 +
+      ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::StringSize(
+        this->_internal_name());
+  }
+
+  // uint32 value = 2;
+  if (this->_internal_value() != 0) {
+    total_size += ::_pbi::WireFormatLite::UInt32SizePlusOne(this->_internal_value());
+  }
+
+  return MaybeComputeUnknownFieldsSize(total_size, &_impl_._cached_size_);
+}
+
+const ::PROTOBUF_NAMESPACE_ID::Message::ClassData EnumLiteral::_class_data_ = {
+    ::PROTOBUF_NAMESPACE_ID::Message::CopyWithSourceCheck,
+    EnumLiteral::MergeImpl
+};
+const ::PROTOBUF_NAMESPACE_ID::Message::ClassData*EnumLiteral::GetClassData() const { return &_class_data_; }
+
+
+void EnumLiteral::MergeImpl(::PROTOBUF_NAMESPACE_ID::Message& to_msg, const ::PROTOBUF_NAMESPACE_ID::Message& from_msg) {
+  auto* const _this = static_cast<EnumLiteral*>(&to_msg);
+  auto& from = static_cast<const EnumLiteral&>(from_msg);
+  // @@protoc_insertion_point(class_specific_merge_from_start:hwda.kdb.EnumLiteral)
+  GOOGLE_DCHECK_NE(&from, _this);
+  uint32_t cached_has_bits = 0;
+  (void) cached_has_bits;
+
+  if (!from._internal_name().empty()) {
+    _this->_internal_set_name(from._internal_name());
+  }
+  if (from._internal_value() != 0) {
+    _this->_internal_set_value(from._internal_value());
+  }
+  _this->_internal_metadata_.MergeFrom<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(from._internal_metadata_);
+}
+
+void EnumLiteral::CopyFrom(const EnumLiteral& from) {
+// @@protoc_insertion_point(class_specific_copy_from_start:hwda.kdb.EnumLiteral)
+  if (&from == this) return;
+  Clear();
+  MergeFrom(from);
+}
+
+bool EnumLiteral::IsInitialized() const {
+  return true;
+}
+
+void EnumLiteral::InternalSwap(EnumLiteral* other) {
+  using std::swap;
+  auto* lhs_arena = GetArenaForAllocation();
+  auto* rhs_arena = other->GetArenaForAllocation();
+  _internal_metadata_.InternalSwap(&other->_internal_metadata_);
+  ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr::InternalSwap(
+      &_impl_.name_, lhs_arena,
+      &other->_impl_.name_, rhs_arena
+  );
+  swap(_impl_.value_, other->_impl_.value_);
+}
+
+::PROTOBUF_NAMESPACE_ID::Metadata EnumLiteral::GetMetadata() const {
+  return ::_pbi::AssignDescriptors(
+      &descriptor_table_kdb_2eproto_getter, &descriptor_table_kdb_2eproto_once,
+      file_level_metadata_kdb_2eproto[6]);
+}
+
+// ===================================================================
+
 class SignalDef::_Internal {
  public:
   static const ::hwda::kdb::SourceLocation& declaration(const SignalDef* msg);
@@ -2003,6 +2265,7 @@ SignalDef::SignalDef(const SignalDef& from)
   new (&_impl_) Impl_{
       decltype(_impl_.array_dims_){from._impl_.array_dims_}
     , decltype(_impl_.members_){from._impl_.members_}
+    , decltype(_impl_.enum_literals_){from._impl_.enum_literals_}
     , decltype(_impl_.name_){}
     , decltype(_impl_.type_name_){}
     , decltype(_impl_.declaration_){nullptr}
@@ -2046,6 +2309,7 @@ inline void SignalDef::SharedCtor(
   new (&_impl_) Impl_{
       decltype(_impl_.array_dims_){arena}
     , decltype(_impl_.members_){arena}
+    , decltype(_impl_.enum_literals_){arena}
     , decltype(_impl_.name_){}
     , decltype(_impl_.type_name_){}
     , decltype(_impl_.declaration_){nullptr}
@@ -2079,6 +2343,7 @@ inline void SignalDef::SharedDtor() {
   GOOGLE_DCHECK(GetArenaForAllocation() == nullptr);
   _impl_.array_dims_.~RepeatedPtrField();
   _impl_.members_.~RepeatedPtrField();
+  _impl_.enum_literals_.~RepeatedPtrField();
   _impl_.name_.Destroy();
   _impl_.type_name_.Destroy();
   if (this != internal_default_instance()) delete _impl_.declaration_;
@@ -2096,6 +2361,7 @@ void SignalDef::Clear() {
 
   _impl_.array_dims_.Clear();
   _impl_.members_.Clear();
+  _impl_.enum_literals_.Clear();
   _impl_.name_.ClearToEmpty();
   _impl_.type_name_.ClearToEmpty();
   if (GetArenaForAllocation() == nullptr && _impl_.declaration_ != nullptr) {
@@ -2210,6 +2476,19 @@ const char* SignalDef::_InternalParse(const char* ptr, ::_pbi::ParseContext* ctx
         } else
           goto handle_unusual;
         continue;
+      // repeated .hwda.kdb.EnumLiteral enum_literals = 12;
+      case 12:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 98)) {
+          ptr -= 1;
+          do {
+            ptr += 1;
+            ptr = ctx->ParseMessage(_internal_add_enum_literals(), ptr);
+            CHK_(ptr);
+            if (!ctx->DataAvailable(ptr)) break;
+          } while (::PROTOBUF_NAMESPACE_ID::internal::ExpectTag<98>(ptr));
+        } else
+          goto handle_unusual;
+        continue;
       default:
         goto handle_unusual;
     }  // switch
@@ -2314,6 +2593,14 @@ uint8_t* SignalDef::_InternalSerialize(
     target = ::_pbi::WireFormatLite::WriteUInt32ToArray(11, this->_internal_lsb(), target);
   }
 
+  // repeated .hwda.kdb.EnumLiteral enum_literals = 12;
+  for (unsigned i = 0,
+      n = static_cast<unsigned>(this->_internal_enum_literals_size()); i < n; i++) {
+    const auto& repfield = this->_internal_enum_literals(i);
+    target = ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::
+        InternalWriteMessage(12, repfield, repfield.GetCachedSize(), target, stream);
+  }
+
   if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
     target = ::_pbi::WireFormat::InternalSerializeUnknownFieldsToArray(
         _internal_metadata_.unknown_fields<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(::PROTOBUF_NAMESPACE_ID::UnknownFieldSet::default_instance), target, stream);
@@ -2340,6 +2627,13 @@ size_t SignalDef::ByteSizeLong() const {
   // repeated .hwda.kdb.SignalDef members = 9;
   total_size += 1UL * this->_internal_members_size();
   for (const auto& msg : this->_impl_.members_) {
+    total_size +=
+      ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::MessageSize(msg);
+  }
+
+  // repeated .hwda.kdb.EnumLiteral enum_literals = 12;
+  total_size += 1UL * this->_internal_enum_literals_size();
+  for (const auto& msg : this->_impl_.enum_literals_) {
     total_size +=
       ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::MessageSize(msg);
   }
@@ -2412,6 +2706,7 @@ void SignalDef::MergeImpl(::PROTOBUF_NAMESPACE_ID::Message& to_msg, const ::PROT
 
   _this->_impl_.array_dims_.MergeFrom(from._impl_.array_dims_);
   _this->_impl_.members_.MergeFrom(from._impl_.members_);
+  _this->_impl_.enum_literals_.MergeFrom(from._impl_.enum_literals_);
   if (!from._internal_name().empty()) {
     _this->_internal_set_name(from._internal_name());
   }
@@ -2458,6 +2753,7 @@ void SignalDef::InternalSwap(SignalDef* other) {
   _internal_metadata_.InternalSwap(&other->_internal_metadata_);
   _impl_.array_dims_.InternalSwap(&other->_impl_.array_dims_);
   _impl_.members_.InternalSwap(&other->_impl_.members_);
+  _impl_.enum_literals_.InternalSwap(&other->_impl_.enum_literals_);
   ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr::InternalSwap(
       &_impl_.name_, lhs_arena,
       &other->_impl_.name_, rhs_arena
@@ -2477,7 +2773,7 @@ void SignalDef::InternalSwap(SignalDef* other) {
 ::PROTOBUF_NAMESPACE_ID::Metadata SignalDef::GetMetadata() const {
   return ::_pbi::AssignDescriptors(
       &descriptor_table_kdb_2eproto_getter, &descriptor_table_kdb_2eproto_once,
-      file_level_metadata_kdb_2eproto[6]);
+      file_level_metadata_kdb_2eproto[7]);
 }
 
 // ===================================================================
@@ -2688,7 +2984,7 @@ void DriverLocation::InternalSwap(DriverLocation* other) {
 ::PROTOBUF_NAMESPACE_ID::Metadata DriverLocation::GetMetadata() const {
   return ::_pbi::AssignDescriptors(
       &descriptor_table_kdb_2eproto_getter, &descriptor_table_kdb_2eproto_once,
-      file_level_metadata_kdb_2eproto[7]);
+      file_level_metadata_kdb_2eproto[8]);
 }
 
 // ===================================================================
@@ -2971,7 +3267,7 @@ void SignalInst::InternalSwap(SignalInst* other) {
 ::PROTOBUF_NAMESPACE_ID::Metadata SignalInst::GetMetadata() const {
   return ::_pbi::AssignDescriptors(
       &descriptor_table_kdb_2eproto_getter, &descriptor_table_kdb_2eproto_once,
-      file_level_metadata_kdb_2eproto[8]);
+      file_level_metadata_kdb_2eproto[9]);
 }
 
 // ===================================================================
@@ -3399,7 +3695,7 @@ void Module::InternalSwap(Module* other) {
 ::PROTOBUF_NAMESPACE_ID::Metadata Module::GetMetadata() const {
   return ::_pbi::AssignDescriptors(
       &descriptor_table_kdb_2eproto_getter, &descriptor_table_kdb_2eproto_once,
-      file_level_metadata_kdb_2eproto[9]);
+      file_level_metadata_kdb_2eproto[10]);
 }
 
 // ===================================================================
@@ -3619,7 +3915,7 @@ void DesignHierarchy::InternalSwap(DesignHierarchy* other) {
 ::PROTOBUF_NAMESPACE_ID::Metadata DesignHierarchy::GetMetadata() const {
   return ::_pbi::AssignDescriptors(
       &descriptor_table_kdb_2eproto_getter, &descriptor_table_kdb_2eproto_once,
-      file_level_metadata_kdb_2eproto[10]);
+      file_level_metadata_kdb_2eproto[11]);
 }
 
 // ===================================================================
@@ -3638,7 +3934,8 @@ TypeDefinition::TypeDefinition(const TypeDefinition& from)
   : ::PROTOBUF_NAMESPACE_ID::Message() {
   TypeDefinition* const _this = this; (void)_this;
   new (&_impl_) Impl_{
-      decltype(_impl_.name_){}
+      decltype(_impl_.enum_literals_){from._impl_.enum_literals_}
+    , decltype(_impl_.name_){}
     , decltype(_impl_.kind_){}
     , decltype(_impl_.file_id_){}
     , decltype(_impl_.start_line_){}
@@ -3666,7 +3963,8 @@ inline void TypeDefinition::SharedCtor(
   (void)arena;
   (void)is_message_owned;
   new (&_impl_) Impl_{
-      decltype(_impl_.name_){}
+      decltype(_impl_.enum_literals_){arena}
+    , decltype(_impl_.name_){}
     , decltype(_impl_.kind_){0}
     , decltype(_impl_.file_id_){0u}
     , decltype(_impl_.start_line_){0u}
@@ -3691,6 +3989,7 @@ TypeDefinition::~TypeDefinition() {
 
 inline void TypeDefinition::SharedDtor() {
   GOOGLE_DCHECK(GetArenaForAllocation() == nullptr);
+  _impl_.enum_literals_.~RepeatedPtrField();
   _impl_.name_.Destroy();
 }
 
@@ -3704,6 +4003,7 @@ void TypeDefinition::Clear() {
   // Prevent compiler warnings about cached_has_bits being unused
   (void) cached_has_bits;
 
+  _impl_.enum_literals_.Clear();
   _impl_.name_.ClearToEmpty();
   ::memset(&_impl_.kind_, 0, static_cast<size_t>(
       reinterpret_cast<char*>(&_impl_.is_packed_) -
@@ -3765,6 +4065,19 @@ const char* TypeDefinition::_InternalParse(const char* ptr, ::_pbi::ParseContext
         if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 48)) {
           _impl_.is_packed_ = ::PROTOBUF_NAMESPACE_ID::internal::ReadVarint64(&ptr);
           CHK_(ptr);
+        } else
+          goto handle_unusual;
+        continue;
+      // repeated .hwda.kdb.EnumLiteral enum_literals = 7;
+      case 7:
+        if (PROTOBUF_PREDICT_TRUE(static_cast<uint8_t>(tag) == 58)) {
+          ptr -= 1;
+          do {
+            ptr += 1;
+            ptr = ctx->ParseMessage(_internal_add_enum_literals(), ptr);
+            CHK_(ptr);
+            if (!ctx->DataAvailable(ptr)) break;
+          } while (::PROTOBUF_NAMESPACE_ID::internal::ExpectTag<58>(ptr));
         } else
           goto handle_unusual;
         continue;
@@ -3838,6 +4151,14 @@ uint8_t* TypeDefinition::_InternalSerialize(
     target = ::_pbi::WireFormatLite::WriteBoolToArray(6, this->_internal_is_packed(), target);
   }
 
+  // repeated .hwda.kdb.EnumLiteral enum_literals = 7;
+  for (unsigned i = 0,
+      n = static_cast<unsigned>(this->_internal_enum_literals_size()); i < n; i++) {
+    const auto& repfield = this->_internal_enum_literals(i);
+    target = ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::
+        InternalWriteMessage(7, repfield, repfield.GetCachedSize(), target, stream);
+  }
+
   if (PROTOBUF_PREDICT_FALSE(_internal_metadata_.have_unknown_fields())) {
     target = ::_pbi::WireFormat::InternalSerializeUnknownFieldsToArray(
         _internal_metadata_.unknown_fields<::PROTOBUF_NAMESPACE_ID::UnknownFieldSet>(::PROTOBUF_NAMESPACE_ID::UnknownFieldSet::default_instance), target, stream);
@@ -3853,6 +4174,13 @@ size_t TypeDefinition::ByteSizeLong() const {
   uint32_t cached_has_bits = 0;
   // Prevent compiler warnings about cached_has_bits being unused
   (void) cached_has_bits;
+
+  // repeated .hwda.kdb.EnumLiteral enum_literals = 7;
+  total_size += 1UL * this->_internal_enum_literals_size();
+  for (const auto& msg : this->_impl_.enum_literals_) {
+    total_size +=
+      ::PROTOBUF_NAMESPACE_ID::internal::WireFormatLite::MessageSize(msg);
+  }
 
   // string name = 1;
   if (!this->_internal_name().empty()) {
@@ -3905,6 +4233,7 @@ void TypeDefinition::MergeImpl(::PROTOBUF_NAMESPACE_ID::Message& to_msg, const :
   uint32_t cached_has_bits = 0;
   (void) cached_has_bits;
 
+  _this->_impl_.enum_literals_.MergeFrom(from._impl_.enum_literals_);
   if (!from._internal_name().empty()) {
     _this->_internal_set_name(from._internal_name());
   }
@@ -3942,6 +4271,7 @@ void TypeDefinition::InternalSwap(TypeDefinition* other) {
   auto* lhs_arena = GetArenaForAllocation();
   auto* rhs_arena = other->GetArenaForAllocation();
   _internal_metadata_.InternalSwap(&other->_internal_metadata_);
+  _impl_.enum_literals_.InternalSwap(&other->_impl_.enum_literals_);
   ::PROTOBUF_NAMESPACE_ID::internal::ArenaStringPtr::InternalSwap(
       &_impl_.name_, lhs_arena,
       &other->_impl_.name_, rhs_arena
@@ -3957,7 +4287,7 @@ void TypeDefinition::InternalSwap(TypeDefinition* other) {
 ::PROTOBUF_NAMESPACE_ID::Metadata TypeDefinition::GetMetadata() const {
   return ::_pbi::AssignDescriptors(
       &descriptor_table_kdb_2eproto_getter, &descriptor_table_kdb_2eproto_once,
-      file_level_metadata_kdb_2eproto[11]);
+      file_level_metadata_kdb_2eproto[12]);
 }
 
 // ===================================================================
@@ -4388,7 +4718,7 @@ void KnowledgeBase::InternalSwap(KnowledgeBase* other) {
 ::PROTOBUF_NAMESPACE_ID::Metadata KnowledgeBase::GetMetadata() const {
   return ::_pbi::AssignDescriptors(
       &descriptor_table_kdb_2eproto_getter, &descriptor_table_kdb_2eproto_once,
-      file_level_metadata_kdb_2eproto[12]);
+      file_level_metadata_kdb_2eproto[13]);
 }
 
 // @@protoc_insertion_point(namespace_scope)
@@ -4418,6 +4748,10 @@ Arena::CreateMaybeMessage< ::hwda::kdb::ModuleSourceLocation >(Arena* arena) {
 template<> PROTOBUF_NOINLINE ::hwda::kdb::SignalArrayDim*
 Arena::CreateMaybeMessage< ::hwda::kdb::SignalArrayDim >(Arena* arena) {
   return Arena::CreateMessageInternal< ::hwda::kdb::SignalArrayDim >(arena);
+}
+template<> PROTOBUF_NOINLINE ::hwda::kdb::EnumLiteral*
+Arena::CreateMaybeMessage< ::hwda::kdb::EnumLiteral >(Arena* arena) {
+  return Arena::CreateMessageInternal< ::hwda::kdb::EnumLiteral >(arena);
 }
 template<> PROTOBUF_NOINLINE ::hwda::kdb::SignalDef*
 Arena::CreateMaybeMessage< ::hwda::kdb::SignalDef >(Arena* arena) {

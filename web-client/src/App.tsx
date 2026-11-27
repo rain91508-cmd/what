@@ -3437,6 +3437,40 @@ function App() {
     }))
     
     addMessage(`Added signal to waveform: ${signal.name} (ID: ${unique_id})`)
+
+    // Enrich width/dimension from the waveform (FST). Surelog/UHDM cannot
+    // resolve parameter-typed struct/array member widths (e.g. a
+    // `logic [CVA6Cfg.VLEN-1:0]` field inside a `localparam type` struct), so the
+    // KDB stores msb===lsb===0. The true flattened width lives in the waveform;
+    // pulling it here lets signalExpansion.ts synthesize the correct array
+    // dimension and struct field bit-ranges when the signal is later expanded.
+    if (currentWaveName && waveformSignal.msb === waveformSignal.lsb) {
+      const waveName = currentWaveName
+      const myId = unique_id
+      const signalName = signal.fullName
+      waveManager
+        .getSignalWidth(waveName, signalName)
+        .then((width) => {
+          if (!width || width <= 1) return
+          setTabs((prev) =>
+            prev.map((tab) => {
+              if (tab.id === activeTab && tab.type === 'waveform') {
+                const currentSignals = tab.signals || []
+                return {
+                  ...tab,
+                  signals: currentSignals.map((s) =>
+                    s.unique_id === myId ? { ...s, msb: width - 1, lsb: 0 } : s,
+                  ),
+                }
+              }
+              return tab
+            }),
+          )
+        })
+        .catch(() => {
+          /* leave KDB width as-is if the server is unavailable */
+        })
+    }
   }
   
   const handleMockDataConfirm = () => {

@@ -197,15 +197,10 @@ pub struct SignalInst {
     pub lsb: u32,
     #[prost(uint32, tag = "5")]
     pub parent_module_id: u32,
-    // Slice into KnowledgeBase.all_driver_locations for this signal's drivers.
     #[prost(uint32, tag = "6")]
     pub driver_start: u32,
-    // Number of drivers (semantically u16; stored as 2 bytes in signals.bin).
     #[prost(uint32, tag = "7")]
     pub driver_count: u32,
-    // Index of the matching SignalDef in the definition module's signal_defs array.
-    #[prost(uint32, tag = "8")]
-    pub def_local_index: u32,
 }
 
 /// Module - can be a module definition or an instance
