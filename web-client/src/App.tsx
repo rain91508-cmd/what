@@ -2473,7 +2473,11 @@ function App() {
             row: currentSignals.length,
             width: Math.abs(signal.msb - signal.lsb) + 1,
             drawSigId: signal.globalId, // Will be updated by buildWasmSignals
-            displayFormat: 'hex' as const, // Default format
+            // Enum signals default to literal display, like the waveform view
+            displayFormat: (signal.enumLiterals && signal.enumLiterals.length > 0)
+              ? 'enum' as const
+              : 'hex' as const,
+            enumLiterals: signal.enumLiterals,
           }
           return { ...tab, tableSignals: [...currentSignals, newSignal] }
         }
@@ -3640,7 +3644,7 @@ function App() {
     let tableSignalPrefix: string | undefined = undefined
     let tableServerPrefix: string | undefined = undefined
     let tableSpaceBeforeBracket: boolean | undefined = undefined
-    let tableColumnRadix: Record<string, 'hex' | 'bin' | 'oct' | 'dec'> | undefined = undefined
+    let tableColumnRadix: Record<string, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'> | undefined = undefined
 
     if (isTableView) {
       const activeWaveformTab = tabs.find(t => t.type === 'waveform' && t.id === activeTab)
@@ -3660,7 +3664,7 @@ function App() {
         const groups = activeWaveformTab.groups || {}
         const signalDisplayFormats = activeWaveformTab.signalDisplayFormats || {}
         const extractedSignals: SignalWithFormat[] = []
-        const columnRadixMap: Record<string, 'hex' | 'bin' | 'oct' | 'dec'> = {}
+        const columnRadixMap: Record<string, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'> = {}
         let rowCounter = 0
 
         Object.values(groups).forEach(group => {
@@ -3675,11 +3679,12 @@ function App() {
                 row: rowCounter++,
                 width: Math.abs(signal.msb - signal.lsb) + 1,
                 drawSigId: signal.globalId,
-                displayFormat: displayFormat as 'hex' | 'bin' | 'oct' | 'dec',
+                displayFormat: displayFormat as 'hex' | 'bin' | 'oct' | 'dec' | 'enum',
+                enumLiterals: signal.enumLiterals,
               })
 
               // Also populate columnRadix for the dropdown menu
-              columnRadixMap[signal.fullName] = displayFormat as 'hex' | 'bin' | 'oct' | 'dec'
+              columnRadixMap[signal.fullName] = displayFormat as 'hex' | 'bin' | 'oct' | 'dec' | 'enum'
             })
           }
         })
@@ -4307,6 +4312,7 @@ function App() {
             row: s.row,
             width: s.width,
             radix: s.displayFormat || 'hex',
+            enumLiterals: s.enumLiterals,
           })),
           startTime: tab.tableStartTime || 0,
           endTime: tab.tableEndTime || 0,
@@ -4535,6 +4541,7 @@ function App() {
           width: sig.width,
           drawSigId: sig.drawSigId,
           displayFormat: sig.radix,
+          enumLiterals: (sig as any).enumLiterals,
         }))
 
         const newTab: Tab = {

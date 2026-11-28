@@ -66,6 +66,7 @@ export interface SignalWithFormat {
   row: number;
   width: number;
   drawSigId: number;
+  enumLiterals?: Array<{ name: string; value: number }>;
   bitExtract?: {
     parentName: string;
     msb: number;
@@ -163,7 +164,7 @@ export interface TimeConfig {
 /**
  * 显示格式
  */
-export type DisplayFormat = 'hex' | 'bin' | 'oct' | 'dec';
+export type DisplayFormat = 'hex' | 'bin' | 'oct' | 'dec' | 'enum';
 
 /**
  * 提供者配置

@@ -26,6 +26,7 @@ import { lod0ToDisplay } from './TabPanel';
 import { useWaveformProvider } from '../contexts/WaveformProviderContext';
 import { WaveformProviderAdapter } from '../wasm/waveformProviderAdapter';
 import { buildWasmSignals } from '../wasm/waveformProvider';
+import { formatEnumValue } from '../core/waveform/signalExpansion';
 import { useT } from '../i18n';
 
 interface TableViewWindowProps {
@@ -58,11 +59,11 @@ interface TableViewWindowProps {
   // Initial metadata filters for session restore
   initialColumnMetadataFilters?: Record<string, { hasX: boolean; hasZ: boolean; mixed: boolean; hasTransition: boolean; hasToggle: boolean }>;
   // Initial radix selection for session restore
-  initialColumnRadix?: Record<string, 'hex' | 'bin' | 'oct' | 'dec'>;
+  initialColumnRadix?: Record<string, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'>;
   // Callbacks to save state for session
   onColumnFiltersChange?: (filters: Array<{ id: string; value: string }>) => void;
   onColumnMetadataFiltersChange?: (filters: Record<string, { hasX: boolean; hasZ: boolean; mixed: boolean; hasTransition: boolean; hasToggle: boolean }>) => void;
-  onColumnRadixChange?: (radix: Record<string, 'hex' | 'bin' | 'oct' | 'dec'>) => void;
+  onColumnRadixChange?: (radix: Record<string, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'>) => void;
 }
 
 // Row data structure for the table
@@ -133,10 +134,10 @@ export function TableViewWindow({
   const [openMetadataFilterColumn, setOpenMetadataFilterColumn] = useState<string | null>(null);
   // Ref for the currently open dropdown to detect clicks outside
   const metadataFilterDropdownRef = useRef<HTMLDivElement | null>(null);
-  // Per-column radix (display format) selection: { [columnId]: 'hex' | 'bin' | 'oct' | 'dec' }
+  // Per-column radix (display format) selection: { [columnId]: 'hex' | 'bin' | 'oct' | 'dec' | 'enum' }
   // Initialize from session if provided
   const [columnRadix, setColumnRadix] = useState<{
-    [columnId: string]: 'hex' | 'bin' | 'oct' | 'dec';
+    [columnId: string]: 'hex' | 'bin' | 'oct' | 'dec' | 'enum';
   }>(initialColumnRadix || {});
   
   // Early exit on insufficient transitions (default to true for better performance)
@@ -388,6 +389,11 @@ export function TableViewWindow({
         const value = getValue<RawValue | undefined>();
         if (!value) return '-';
         const rawValue = value as any; // Type assertion to access hasToggle
+        // Enum radix: the value was fetched as decimal; map it to its literal
+        const cellFormat = columnRadix[signal.name] || signal.displayFormat;
+        const cellText = cellFormat === 'enum'
+          ? formatEnumValue(value.displayStr, signal.enumLiterals)
+          : value.displayStr;
         return (
           <span
             style={{
@@ -399,7 +405,7 @@ export function TableViewWindow({
               fontWeight: rawValue.hasToggle || value.hasTransition ? 'bold' : 'normal', // 有toggle或有跳变加粗
             }}
           >
-            {value.displayStr}
+            {cellText}
           </span>
         );
       },
@@ -413,7 +419,7 @@ export function TableViewWindow({
     }));
 
     return [timeColumn, ...signalColumns];
-  }, [signals, timeConfig]);
+  }, [signals, timeConfig, columnRadix]);
 
   // Initialize column visibility (all visible by default)
   useMemo(() => {
@@ -486,15 +492,20 @@ export function TableViewWindow({
 
     try {
       // Build WASM signals with proper draw_sig_id (same as WaveformWindow)
-      // Use columnRadix if set, otherwise fall back to signal's default displayFormat
+      // Use columnRadix if set, otherwise fall back to signal's default displayFormat.
+      // 'enum' is fetched as decimal from the WASM (which only knows numeric
+      // radixes); the cell renderer maps the number to its literal.
       const wasmSignals = await buildWasmSignals(
-        signals.map(s => ({
-          global_id: s.globalId,
-          name: s.name,
-          row: s.row,
-          width: s.width,
-          displayFormat: columnRadix[s.name] || s.displayFormat,
-        })),
+        signals.map(s => {
+          const fmt = columnRadix[s.name] || s.displayFormat;
+          return {
+            global_id: s.globalId,
+            name: s.name,
+            row: s.row,
+            width: s.width,
+            displayFormat: (fmt === 'enum' ? 'dec' : fmt) as 'hex' | 'bin' | 'oct' | 'dec',
+          };
+        }),
         _waveformName || 'unknown'
       );
 
@@ -955,10 +966,14 @@ export function TableViewWindow({
                               </div>
                               {(() => {
                                 const columnId = header.column.id;
-                                const currentRadix = columnRadix[columnId] || 'hex';
+                                const columnSignal = signals.find(s => s.name === columnId);
+                                const currentRadix = columnRadix[columnId] || columnSignal?.displayFormat || 'hex';
+                                const radixOptions = (columnSignal?.enumLiterals && columnSignal.enumLiterals.length > 0)
+                                  ? (['enum', 'bin', 'oct', 'dec', 'hex'] as const)
+                                  : (['bin', 'oct', 'dec', 'hex'] as const);
                                 return (
                                   <div style={{ display: 'flex', gap: '4px', marginBottom: '12px' }}>
-                                    {(['bin', 'oct', 'dec', 'hex'] as const).map((radix) => (
+                                    {radixOptions.map((radix) => (
                                       <button
                                         key={radix}
                                         onClick={() => {

@@ -335,7 +335,7 @@ function MonacoSourceCodeWindow({
           const signal = await kdbManager.buildSignal(globalId);
           if (signal) {
             const width = signal.msb !== signal.lsb
-              ? signal.msb - signal.lsb + 1
+              ? Math.abs(signal.msb - signal.lsb) + 1
               : 1;
             signals.push({
               globalId,

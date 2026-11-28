@@ -1034,7 +1034,7 @@ export function WaveformWindow({
               name: signal.fullName || signal.name,
               row: currentRow,
               displayName: signal.name,
-              width: signal.msb !== signal.lsb ? signal.msb - signal.lsb + 1 : 1,
+              width: signal.msb !== signal.lsb ? Math.abs(signal.msb - signal.lsb) + 1 : 1,
               displayFormat: signalDisplayFormat,
               enumLiterals: es.enumLiterals && es.enumLiterals.length > 0 ? es.enumLiterals : undefined,
             });
@@ -1074,7 +1074,7 @@ export function WaveformWindow({
           }
         } else {
           // 折叠状态或单bit信号：作为一个整体
-          const width = signal.msb !== signal.lsb ? signal.msb - signal.lsb + 1 : 1;
+          const width = signal.msb !== signal.lsb ? Math.abs(signal.msb - signal.lsb) + 1 : 1;
           // 只添加可见范围内的信号
           if (currentRow >= visibleStartRow && currentRow <= visibleEndRow && !isUnpackedTop) {
             const es = signal as ExpSignal;

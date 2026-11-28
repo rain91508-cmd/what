@@ -177,7 +177,7 @@ export async function buildWasmSignals(
     name: string;
     row: number;
     width?: number;
-    displayFormat?: 'hex' | 'bin' | 'oct' | 'dec';
+    displayFormat?: 'hex' | 'bin' | 'oct' | 'dec' | 'enum';
     originalDisplayFormat?: string;
     enum_literals?: Array<{ name: string; value: number }>;
   }>,
@@ -205,7 +205,9 @@ export async function buildWasmSignals(
       row: uiSig.row,
       width,
       draw_sig_id,
-      display_format: uiSig.displayFormat,
+      // The WASM provider only knows numeric radixes: 'enum' is fetched as
+      // decimal and the UI layer maps the number to its literal.
+      display_format: uiSig.displayFormat === 'enum' ? 'dec' : uiSig.displayFormat,
       original_display_format: uiSig.originalDisplayFormat,
       enum_literals: uiSig.enum_literals,
     };

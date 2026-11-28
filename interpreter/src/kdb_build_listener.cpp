@@ -24,6 +24,28 @@ static uint32_t parseVerilogInt(const std::string& raw, uint32_t fallback) {
     size_t b = s.find_last_not_of(" \t");
     if (a == std::string::npos) return fallback;
     s = s.substr(a, b - a + 1);
+    // UHDM VpiValue() strings carry a format prefix: "INT:-1", "UINT:4",
+    // "HEX:1F", "OCT:17", "BIN:101". Parse those directly — without this,
+    // every enum literal fell back to its ordinal index, which is only
+    // correct for enums whose values happen to be 0,1,2,... in order.
+    auto hasPrefix = [&](const char* p) {
+        size_t n = std::char_traits<char>::length(p);
+        return s.size() > n && s.compare(0, n, p) == 0;
+    };
+    try {
+        if (hasPrefix("INT:"))
+            return static_cast<uint32_t>(std::stoll(s.substr(4)));
+        if (hasPrefix("UINT:"))
+            return static_cast<uint32_t>(std::stoull(s.substr(5)));
+        if (hasPrefix("HEX:"))
+            return static_cast<uint32_t>(std::stoull(s.substr(4), nullptr, 16));
+        if (hasPrefix("OCT:"))
+            return static_cast<uint32_t>(std::stoull(s.substr(4), nullptr, 8));
+        if (hasPrefix("BIN:"))
+            return static_cast<uint32_t>(std::stoull(s.substr(4), nullptr, 2));
+    } catch (...) {
+        return fallback;
+    }
     // Strip an optional <width>' prefix.
     size_t q = s.find('\'');
     std::string body = (q != std::string::npos) ? s.substr(q + 1) : s;
@@ -41,6 +63,20 @@ static uint32_t parseVerilogInt(const std::string& raw, uint32_t fallback) {
     } catch (...) {
         return fallback;
     }
+}
+
+// Classify a built-in integer typespec (bit / byte / shortint / int /
+// integer / longint) into a KDB signal type. These typespecs carry no
+// VpiNetType, so net-type-based classification leaves them UNKNOWN.
+static SignalType classifyBuiltinTypespec(const UHDM::typespec* ts) {
+    if (!ts) return SignalType::UNKNOWN;
+    if (ts->Cast<UHDM::bit_typespec>()) return SignalType::BIT;
+    if (ts->Cast<UHDM::byte_typespec>() ||
+        ts->Cast<UHDM::short_int_typespec>() ||
+        ts->Cast<UHDM::int_typespec>() ||
+        ts->Cast<UHDM::integer_typespec>() ||
+        ts->Cast<UHDM::long_int_typespec>()) return SignalType::INTEGER;
+    return SignalType::UNKNOWN;
 }
 
 // Collect enum literal (name <-> value) pairs from an enum typespec.
@@ -415,6 +451,13 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                     signalInfo.type = (structKind != SignalType::UNKNOWN)
                                           ? structKind
                                           : convertSignalType(net->VpiNetType());
+                    // A scalar typedef of a built-in integer type (e.g.
+                    // `typedef bit [31:0] word_t`) has no net type either;
+                    // classify from the typespec so it is not left UNKNOWN.
+                    if (signalInfo.type == SignalType::UNKNOWN) {
+                        SignalType bt = classifyBuiltinTypespec(actualTs);
+                        if (bt != SignalType::UNKNOWN) signalInfo.type = bt;
+                    }
                     signalInfo.isPacked = packed;
                     signalInfo.direction = PortDirection::UNKNOWN;
                     signalInfo.parentModuleId = moduleId;
@@ -497,7 +540,27 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
             // Extract bit width from net
             bool isVector = false;
             extractBitWidthFromUhdmObject(net, signalInfo.msb, signalInfo.lsb, isVector);
-            
+
+            // Built-in integer-typed variables (bit / byte / shortint / int /
+            // integer / longint) arrive here with VpiNetType == vpiNone, so
+            // convertSignalType left them UNKNOWN, and the width extraction
+            // above found nothing (their ranges live on the typespec, not on
+            // the net). Classify from the typespec and fill the width from
+            // the flattened typespec width — the same source the structured
+            // (typedef) path above already trusts.
+            if (signalInfo.type == SignalType::UNKNOWN) {
+                if (auto* ln = net->Cast<UHDM::logic_net>()) {
+                    if (auto* rt = ln->Typespec()) {
+                        signalInfo.type = classifyBuiltinTypespec(rt->Actual_typespec());
+                    }
+                }
+            }
+            if (signalInfo.msb == 0 && signalInfo.lsb == 0) {
+                uint32_t flatW = computeFlattenedBitWidth(
+                    net, const_cast<UHDM::module_inst*>(object));
+                if (flatW > 1) { signalInfo.msb = flatW - 1; signalInfo.lsb = 0; }
+            }
+
             uint64_t localIdx = builder_.addSignal(moduleId, signalInfo);
             totalSignals_++;
             

@@ -95,7 +95,8 @@ export interface Session {
       name: string;
       row: number;
       width: number;
-      radix: 'hex' | 'bin' | 'oct' | 'dec';
+      radix: 'hex' | 'bin' | 'oct' | 'dec' | 'enum';
+      enumLiterals?: Array<{ name: string; value: number }>;
     }>;
     startTime: number;
     endTime: number;
@@ -114,7 +115,7 @@ export interface Session {
       hasToggle: boolean;
     }>;
     // Radix selection per column
-    columnRadix?: Record<string, 'hex' | 'bin' | 'oct' | 'dec'>;
+    columnRadix?: Record<string, 'hex' | 'bin' | 'oct' | 'dec' | 'enum'>;
     // Per-tab signal prefix settings
     signalPrefix?: string;
     serverPrefix?: string;
