@@ -251,6 +251,13 @@ export interface Signal {
   typeName?: string;
   isPacked?: boolean;
   arrayDims?: SignalArrayDim[];
+  // True when this signal is an UNPACKED array: the waveform stores each
+  // element as its own signal (`name[i]`), and no single vector exists under
+  // the array's own name. Set by the waveform view when it discovers indexed
+  // element signals on the server for a KDB signal whose name has none (the
+  // KDB cannot carry the dimension for variable-declared unpacked arrays —
+  // Surelog's UHDM emits them as plain nets and drops the dimension).
+  unpackedArray?: boolean;
   members?: SignalDef[];
   enumLiterals?: EnumLiteral[]; // non-empty for ENUM; name<->value mapping
 }

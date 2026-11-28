@@ -44,6 +44,10 @@ export interface ExpandedRow {
   displayName: string;
   /** Name passed to the WASM provider to fetch the value. */
   queryName: string;
+  /** When set, this row is itself a real server signal (an element of an
+   *  unpacked array), so its children extract bits from THIS name rather
+   *  than from the top signal. */
+  queryBase?: string;
   /** Signal carrying the relative structure (type, members, arrayDims, ...). */
   signal: ExpSignal;
   /** Absolute bit bounds of this row within the top signal. */
@@ -71,9 +75,39 @@ function rowKeyFor(name: string): number {
   return k;
 }
 
+/** Stable synthetic globalIds for rows that are real signals in their own
+ *  right but have no KDB signal def (unpacked-array elements). They need a
+ *  distinct globalId because draw_sig_id (and thus the OPFS cache slot) is
+ *  derived from it. Allocated from a high range clear of real KDB ids;
+ *  must stay non-negative — the WASM side parses global_id as u64. */
+const synthIdMap = new Map<string, number>();
+let synthIdCounter = 1_000_000_000;
+export function syntheticGlobalIdFor(name: string): number {
+  let id = synthIdMap.get(name);
+  if (id === undefined) {
+    id = synthIdCounter++;
+    synthIdMap.set(name, id);
+  }
+  return id;
+}
+
 /** Strip a trailing `[msb:lsb]` bit-range suffix (added by the KDB manager). */
 export function stripBitSuffix(fullName: string): string {
   return fullName.replace(/\[\d+:\d+\]$/, '');
+}
+
+/** True for an unpacked array: elements are separate server signals, not
+ *  bit-slices of one parent vector. */
+export function isUnpackedArray(def: { unpackedArray?: boolean; arrayDims?: SignalArrayDim[] }): boolean {
+  return def.unpackedArray === true && !!def.arrayDims && def.arrayDims.length > 0;
+}
+
+/** Server-side name of one unpacked-array element: insert `[index]` before
+ *  the trailing bit-range suffix (`a.b.mem[44:0]` -> `a.b.mem[3][44:0]`). */
+export function elementQueryName(base: string, index: number): string {
+  const m = base.match(/^(.*?)(\[\d+:\d+\])$/);
+  if (m) return `${m[1]}[${index}]${m[2]}`;
+  return `${base}[${index}]`;
 }
 
 /**
@@ -85,10 +119,17 @@ export function flattenedWidth(def: {
   lsb?: number;
   members?: SignalDef[];
   arrayDims?: SignalArrayDim[];
+  type?: SignalType;
+  signalType?: SignalType;
 }): number {
   let elemW = 1;
   if (def.members && def.members.length > 0) {
-    elemW = def.members.reduce((s, m) => s + flattenedWidth(m), 0);
+    // Union members overlap, so the union's width is its widest member,
+    // not the sum (struct members pack sequentially and do sum).
+    const kind = def.type ?? def.signalType;
+    elemW = kind === SignalType.UNION
+      ? Math.max(...def.members.map(m => flattenedWidth(m)))
+      : def.members.reduce((s, m) => s + flattenedWidth(m), 0);
   } else if (def.msb !== undefined && def.lsb !== undefined && def.msb >= def.lsb) {
     elemW = def.msb - def.lsb + 1;
   }
@@ -99,6 +140,21 @@ export function flattenedWidth(def: {
     return prod * elemW;
   }
   return elemW;
+}
+
+/**
+ * True bit width of a struct/union member, or undefined when it cannot be
+ * determined from the definition. The recorded msb/lsb win when they carry a
+ * real range; when they don't (msb===lsb — older interpreters dropped the
+ * width of struct/union/enum-typed members entirely), a member with children
+ * still knows its width: the width of its own layout.
+ */
+function memberWidth(m: SignalDef): number | undefined {
+  if ((m.msb ?? 0) !== (m.lsb ?? 0)) {
+    return Math.abs((m.msb ?? 0) - (m.lsb ?? 0)) + 1;
+  }
+  if (m.members && m.members.length > 0) return flattenedWidth(m);
+  return undefined;
 }
 
 /** Build a display Signal from a struct member definition. */
@@ -145,6 +201,7 @@ function signalFromArrayElement(parent: ExpSignal, elemW: number): ExpSignal {
     arrayDims: remaining,
     members: parent.members,
     enumLiterals: parent.enumLiterals,
+    unpackedArray: parent.unpackedArray,
     isArrayElement: true,
   };
 }
@@ -209,9 +266,20 @@ export function buildChildren(
     for (let i = 0; i < size; i++) {
       // Highest index occupies the most-significant slice (Verilog packing).
       const index = dim.msb >= dim.lsb ? dim.msb - i : dim.lsb + i;
+      if (isUnpackedArray(parent)) {
+        // Unpacked array: each element is its own server signal carrying the
+        // element's full range; it is not a bit-slice of a parent vector.
+        // The element becomes the extraction base for its own children.
+        const child = signalFromArrayElement(parent, totalW);
+        const queryName = elementQueryName(topQueryBase, index);
+        const row = makeChildRow(child, queryName, parentAbsMsb, parentAbsLsb, `[${index}]`);
+        row.queryBase = queryName;
+        rows.push(row);
+        continue;
+      }
+      const child = signalFromArrayElement(parent, elemW);
       const cMsb = parentAbsMsb - i * elemW;
       const cLsb = cMsb - elemW + 1;
-      const child = signalFromArrayElement(parent, elemW);
       const queryName = `${topQueryBase}@[${cMsb}:${cLsb}]`;
       rows.push(makeChildRow(child, queryName, cMsb, cLsb, `[${index}]`));
     }
@@ -232,7 +300,7 @@ export function buildChildren(
     // Compute struct width from member sizes.
     let packedW = 0;
     for (const m of parent.members) {
-      packedW += Math.max(1, (m.msb ?? 0) !== (m.lsb ?? 0) ? Math.abs((m.msb ?? 0) - (m.lsb ?? 0)) + 1 : 1);
+      packedW += memberWidth(m) ?? 1;
     }
     // When every member width is unknown (msb===lsb===0, dropped by UHDM) we
     // cannot trust `packedW` — it collapses to the member count, so any array
@@ -240,7 +308,7 @@ export function buildChildren(
     // fall through to the struct branch (which gives the last unknown member the
     // remaining bits). This is correct for single structs like `ras_predict`
     // (e.g. ras_t) and avoids falsely rendering them as arrays.
-    const allUnknown = parent.members.every(m => (m.msb ?? 0) === (m.lsb ?? 0));
+    const allUnknown = parent.members.every(m => memberWidth(m) === undefined);
     if (!allUnknown) {
       const elemCount = totalW > packedW && packedW > 0 ? Math.floor(totalW / packedW) : 0;
       if (elemCount > 1 && totalW % elemCount === 0) {
@@ -259,7 +327,27 @@ export function buildChildren(
     }  // else: totalW >= 64
   }  // top-level array synthesis check
 
-  // Struct / union -> field members (declared order == MSB..LSB packing).
+  // Union -> field members OVERLAP: every member is anchored at the
+  // parent's most-significant bit with its own width. (Packing union
+  // members sequentially like a struct walks off the bottom of the parent
+  // and produces negative bit ranges, which used to trap the waveform
+  // worker.)
+  if (parent.members && parent.members.length > 0 &&
+      parent.signalType === SignalType.UNION) {
+    const total = parentAbsMsb - parentAbsLsb + 1;
+    for (const m of parent.members) {
+      const w = Math.max(1, Math.min(memberWidth(m) ?? total, total));
+      const cMsb = parentAbsMsb;
+      const cLsb = parentAbsMsb - w + 1;
+      const child = signalFromMember(m, parent);
+      if (child.msb === child.lsb && w > 1) { child.msb = w - 1; child.lsb = 0; }
+      const queryName = `${topQueryBase}@[${cMsb}:${cLsb}]`;
+      rows.push(makeChildRow(child, queryName, cMsb, cLsb, m.name));
+    }
+    return rows;
+  }
+
+  // Struct -> field members (declared order == MSB..LSB packing).
   if (parent.members && parent.members.length > 0) {
     let hi = parentAbsMsb;
     const total = parentAbsMsb - parentAbsLsb + 1;
@@ -271,10 +359,10 @@ export function buildChildren(
     const widths: number[] = new Array(n);
     let known = 0;
     for (let i = 0; i < n; i++) {
-      const m = members[i];
-      if ((m.msb ?? 0) !== (m.lsb ?? 0)) {
-        widths[i] = Math.abs((m.msb ?? 0) - (m.lsb ?? 0)) + 1;
-        known += widths[i];
+      const mw = memberWidth(members[i]);
+      if (mw !== undefined) {
+        widths[i] = mw;
+        known += mw;
       }
     }
     const unknownIdx = members.map((_,i) => widths[i] === undefined ? i : -1).filter(i => i >= 0);
@@ -370,8 +458,12 @@ export function getExpandedChildRows(
   // when members/arrayDims are present.
   let absMsb = topSignal.msb;
   let absLsb = topSignal.lsb;
-  if ((topSignal.members && topSignal.members.length > 0) ||
-      (topSignal.arrayDims && topSignal.arrayDims.length > 0)) {
+  // Unpacked array: the def's own msb/lsb describe ONE element (each element
+  // is a separate server signal), so the seed range stays the element range —
+  // do NOT widen it to the flattened total the way a packed array requires.
+  if (!isUnpackedArray(topSignal) &&
+      ((topSignal.members && topSignal.members.length > 0) ||
+       (topSignal.arrayDims && topSignal.arrayDims.length > 0))) {
     const declaredW = Math.abs(topSignal.msb - topSignal.lsb) + 1;
     const packedW = flattenedWidth(topSignal);
     const width = Math.max(declaredW, packedW);
@@ -395,8 +487,11 @@ function descend(
   row.relativeLevel = level;
   out.push(row);
   if (row.expandable && expandedSet.has(row.rowKey)) {
-    const children = buildChildren(row.signal, topQueryBase, row.absMsb, row.absLsb);
-    for (const c of children) descend(c, expandedSet, topQueryBase, level + 1, out);
+    // An unpacked-array element is a real server signal: its children
+    // extract from the element's own name, not from the top signal.
+    const base = row.queryBase ?? topQueryBase;
+    const children = buildChildren(row.signal, base, row.absMsb, row.absLsb);
+    for (const c of children) descend(c, expandedSet, base, level + 1, out);
   }
 }
 

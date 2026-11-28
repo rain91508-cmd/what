@@ -19,6 +19,8 @@ import {
   getExpandedChildRows,
   defaultFormatFor,
   formatEnumValue,
+  isUnpackedArray,
+  syntheticGlobalIdFor,
 } from '../core/waveform/signalExpansion';
 import { SignalType } from '../types/kdb';
 
@@ -549,6 +551,11 @@ export function WaveformWindow({
   const notFoundCountRef = useRef<Map<string, number>>(new Map());
   const notFoundShownRef = useRef<Set<string>>(new Set());
 
+  // Unpacked arrays (marked `unpackedArray` on the Signal by the add flow in
+  // App, which discovers the indexed element signals on the server) are
+  // containers: the array's own name has no waveform, so the draw list must
+  // not fetch it — only its element rows (real server signals) are fetched.
+
   // 拖动选择放大功能的状态
   const [isSelecting, setIsSelecting] = useState(false);
   const [isPanning, setIsPanning] = useState(false); // 标尺区域拖动平移
@@ -1009,6 +1016,7 @@ export function WaveformWindow({
       } else if (node.type === 'signal' && node.signal) {
         const signal = node.signal as Signal & { unique_id: number };
         const signalDisplayFormat = getSignalDisplayFormat(signal);
+        const isUnpackedTop = isUnpackedArray(signal as ExpSignal);
 
         // 检查信号是否展开（struct/array/多bit 均可展开）
         const isExpanded = expandedSignals.has(signal.unique_id);
@@ -1018,7 +1026,7 @@ export function WaveformWindow({
           // 展开状态：先绘制原始信号（第一行），再递归绘制展开出的子行。
           // 每个子行都是顶层信号的一个位范围 parent@[msb:lsb]，WASM 从父信号
           // 值中提取对应比特进行绘制。
-          if (currentRow >= visibleStartRow && currentRow <= visibleEndRow) {
+          if (currentRow >= visibleStartRow && currentRow <= visibleEndRow && !isUnpackedTop) {
             const es = signal as ExpSignal;
             signalList.push({
               uniqueId: signal.unique_id,
@@ -1045,7 +1053,16 @@ export function WaveformWindow({
             // child is truly off-canvas, clipping handles it.
             signalList.push({
               uniqueId: signal.unique_id,
-              globalId: signal.globalId,
+              // An unpacked-array element row is a real, independent signal
+              // (queryBase === its own queryName), not a bit-extract of the
+              // top signal. It must not share the top signal's globalId:
+              // draw_sig_id is derived from globalId, and the OPFS cache is
+              // keyed by draw_sig_id — sharing it makes every element read
+              // whichever element's data was cached last. A stable
+              // synthetic globalId gives it a distinct cache identity.
+              globalId: (crow.queryBase !== undefined && crow.queryBase === crow.queryName)
+                ? syntheticGlobalIdFor(crow.queryName)
+                : signal.globalId,
               name: crow.queryName,
               row: currentRow,
               displayName: crow.displayName,
@@ -1059,7 +1076,7 @@ export function WaveformWindow({
           // 折叠状态或单bit信号：作为一个整体
           const width = signal.msb !== signal.lsb ? signal.msb - signal.lsb + 1 : 1;
           // 只添加可见范围内的信号
-          if (currentRow >= visibleStartRow && currentRow <= visibleEndRow) {
+          if (currentRow >= visibleStartRow && currentRow <= visibleEndRow && !isUnpackedTop) {
             const es = signal as ExpSignal;
             signalList.push({
               uniqueId: signal.unique_id,
@@ -1198,6 +1215,20 @@ export function WaveformWindow({
               missingName.endsWith(s.name)
           );
           if (!found) continue;
+
+          // Only top-level tab signals get the not-found treatment (counter,
+          // dialog, removal). Child rows are governed by their parent: a
+          // bit-extract resolves through the parent's data, and an unpacked
+          // array element's first-pass report is normally just its tiles
+          // still loading — popping a dialog for it would block the very
+          // expansion the user is performing.
+          {
+            const isTopSignal = treeNodes.some(
+              (n) => n.type === 'signal' && n.signal &&
+                ((n.signal as Signal).fullName || (n.signal as Signal).name) === found.name
+            );
+            if (!isTopSignal) continue;
+          }
 
           // Count consecutive not-found reports for this signal. A transient 404
           // (e.g. when another signal was added first and tiles are still
@@ -2562,44 +2593,57 @@ export function WaveformWindow({
           const signal = node.signal as Signal & { unique_id: number };
           // 获取信号的显示格式
           const signalDisplayFormat = getSignalDisplayFormat(signal);
+          const isUnpackedTop = isUnpackedArray(signal as ExpSignal);
 
-          try {
-            const signalName = signal.fullName || signal.name;
-            // 传递 displayFormat 参数，enum 映射为 dec（WASM 不直接支持 enum 格式）
-            const valueInfo = await wasmProvider.get_signal_value_at_time(signalName, cursor.position, toWasmFormat(signalDisplayFormat));
-            if (valueInfo && typeof valueInfo === 'object') {
-              // ValueInfo object has displayStr field (camelCase from WASM serde)
-              const displayStr = (valueInfo as any).displayStr || (valueInfo as any).display_str || '0x0';
-              // Use unique_id as key to support duplicate signals.
-              // enum top signals display their literal name instead of the value.
-              const topDisplayVal = signalDisplayFormat === 'enum'
-                ? formatEnumValue(displayStr, (signal as ExpSignal).enumLiterals)
-                : displayStr;
-              rawValues.set(signal.unique_id, topDisplayVal);
-
-              // For expanded signals (struct/array/vector, possibly nested),
-              // fetch each visible child row's value by its bit-range query name.
-              // Each child is a bit-range `parent@[msb:lsb]` of the top signal.
-              if (expandedSignals.has(signal.unique_id) && signalHasChildren(signal as ExpSignal)) {
-                const childRows = getExpandedChildRows(signal as ExpSignal, expandedSignals);
-                for (const row of childRows) {
-                  // enum leaves are fetched as decimal so we can map to a literal.
-                  const wasmFmt = toWasmFormat(row.enumLiterals ? 'dec' : row.defaultFormat);
-                  try {
-                    const childInfo = await wasmProvider.get_signal_value_at_time(row.queryName, cursor.position, wasmFmt);
-                    if (childInfo && typeof childInfo === 'object') {
-                      const childStr = (childInfo as any).displayStr || (childInfo as any).display_str || '0';
-                      rawValues.set(row.rowKey, childStr);
-                    } else {
-                      rawValues.set(row.rowKey, '0');
-                    }
-                  } catch (error) {
+          // For expanded signals (struct/array/vector, possibly nested),
+          // fetch each visible child row's value by its query name. Children
+          // are usually bit-ranges `parent@[msb:lsb]` of the top signal; for
+          // an unpacked array they are the element signals themselves.
+          const fetchChildValues = async () => {
+            if (expandedSignals.has(signal.unique_id) && signalHasChildren(signal as ExpSignal)) {
+              const childRows = getExpandedChildRows(signal as ExpSignal, expandedSignals);
+              for (const row of childRows) {
+                // enum leaves are fetched as decimal so we can map to a literal.
+                const wasmFmt = toWasmFormat(row.enumLiterals ? 'dec' : row.defaultFormat);
+                try {
+                  const childInfo = await wasmProvider.get_signal_value_at_time(row.queryName, cursor.position, wasmFmt);
+                  if (childInfo && typeof childInfo === 'object') {
+                    const childStr = (childInfo as any).displayStr || (childInfo as any).display_str || '0';
+                    rawValues.set(row.rowKey, childStr);
+                  } else {
                     rawValues.set(row.rowKey, '0');
                   }
+                } catch (error) {
+                  rawValues.set(row.rowKey, '0');
                 }
               }
+            }
+          };
+
+          try {
+            if (isUnpackedTop) {
+              // An unpacked array is a container: it has no value of its own
+              // (its elements carry the values), and the child fetch must not
+              // be gated on a top-signal lookup that cannot succeed.
+              rawValues.set(signal.unique_id, '');
+              await fetchChildValues();
             } else {
-              rawValues.set(signal.unique_id, '0x0');
+              const signalName = signal.fullName || signal.name;
+              // 传递 displayFormat 参数，enum 映射为 dec（WASM 不直接支持 enum 格式）
+              const valueInfo = await wasmProvider.get_signal_value_at_time(signalName, cursor.position, toWasmFormat(signalDisplayFormat));
+              if (valueInfo && typeof valueInfo === 'object') {
+                // ValueInfo object has displayStr field (camelCase from WASM serde)
+                const displayStr = (valueInfo as any).displayStr || (valueInfo as any).display_str || '0x0';
+                // Use unique_id as key to support duplicate signals.
+                // enum top signals display their literal name instead of the value.
+                const topDisplayVal = signalDisplayFormat === 'enum'
+                  ? formatEnumValue(displayStr, (signal as ExpSignal).enumLiterals)
+                  : displayStr;
+                rawValues.set(signal.unique_id, topDisplayVal);
+                await fetchChildValues();
+              } else {
+                rawValues.set(signal.unique_id, '0x0');
+              }
             }
           } catch (error) {
             console.error(`[WaveformWindow] Error getting value for signal ${signal.name}:`, error);

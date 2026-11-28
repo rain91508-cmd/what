@@ -3379,6 +3379,74 @@ function App() {
           setShowSignalNotFoundDialog(true)
           return
         } else {
+          // Unpacked-array fallback: the signal's own name may have no
+          // waveform because it is an unpacked array whose elements are
+          // separate server signals (`name[i]`) — Surelog's UHDM drops the
+          // dimension for variable-declared unpacked arrays, so the KDB
+          // cannot carry it. If indexed elements exist, add the signal as
+          // an unpacked array (the waveform view expands it into the real
+          // element signals) instead of reporting it as not found.
+          {
+            const localBase = signal.fullName.replace(/\[\d+:\d+\]$/, '')
+            const atPos = localBase.indexOf('@')
+            const base = atPos >= 0 ? localBase.slice(atPos + 1) : localBase
+            const esc = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+            try {
+              const elemResp = await apiService.getWaveformSignals(currentWaveName, {
+                nameRegex: `${esc}\\[\\d+\\]`
+              })
+              const re = new RegExp(`${esc}\\[(\\d+)\\]`)
+              const idx: number[] = []
+              let firstElemName = ''
+              for (const s of elemResp.data?.signals ?? []) {
+                const m = s.name.match(re)
+                if (m) {
+                  idx.push(parseInt(m[1], 10))
+                  if (!firstElemName) firstElemName = s.name
+                }
+              }
+              if (idx.length > 0) {
+                const lo = Math.min(...idx)
+                const hi = Math.max(...idx)
+                // Establish the tab's prefix settings from the discovered
+                // element name when the tab does not have them yet — the
+                // same settings the prefix-adjustment dialog produces for
+                // a directly-found signal. Without them the provider
+                // builds server names from the raw local names and every
+                // element fetch 404s.
+                if (!hasTabPrefixSettings && firstElemName) {
+                  const pos = firstElemName.indexOf(base)
+                  if (pos >= 0) {
+                    const derivedServerPrefix = firstElemName.slice(0, pos)
+                    const derivedLocalPrefix = atPos >= 0 ? localBase.slice(0, atPos + 1) : ''
+                    const after = firstElemName.slice(pos + base.length)
+                    const derivedSpace = /^\[\d+\]\s\[/.test(after)
+                    setTabs(prev => prev.map(tab =>
+                      tab.id === activeTab ? {
+                        ...tab,
+                        signalPrefix: derivedLocalPrefix,
+                        serverPrefix: derivedServerPrefix,
+                        spaceBeforeBracket: derivedSpace,
+                      } : tab
+                    ))
+                    setCurrentWaveSignalPrefix(derivedLocalPrefix)
+                    setCurrentWaveSignalServerPrefix(derivedServerPrefix)
+                    setCurrentWaveSignalSpaceBeforeBracket(derivedSpace)
+                    updateProviderSettings(derivedLocalPrefix, derivedServerPrefix, derivedSpace)
+                  }
+                }
+                addSignalToWaveform({
+                  ...signal,
+                  unpackedArray: true,
+                  arrayDims: [{ msb: hi, lsb: lo, size: hi - lo + 1 }],
+                })
+                return
+              }
+            } catch {
+              // probe failed: fall through to the not-found dialog
+            }
+          }
+
           // Signal not found even after prefix removal
           const firstSignalResponse = await apiService.getWaveformSignals(currentWaveName, {
             limit: 1

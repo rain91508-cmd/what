@@ -1,7 +1,13 @@
 /* tslint:disable */
 /* eslint-disable */
 export const memory: WebAssembly.Memory;
+export const __wbg_kdbstreamparser_free: (a: number, b: number) => void;
 export const __wbg_waveformdataprovider_free: (a: number, b: number) => void;
+export const kdbstreamparser_create: (a: number, b: number) => number;
+export const kdbstreamparser_feed_complete: (a: number, b: number, c: number) => [number, number];
+export const kdbstreamparser_finalize: (a: number) => [number, number, number, number];
+export const kdbstreamparser_store_async: (a: number) => any;
+export const parse_and_store_kdb: (a: number, b: number, c: number, d: number) => any;
 export const waveformdataprovider_clear_cache: (a: number) => void;
 export const waveformdataprovider_current_lod: (a: number) => number;
 export const waveformdataprovider_display_format: (a: number) => [number, number];
@@ -39,20 +45,15 @@ export const waveformdataprovider_test_name_conversion: (a: number, b: number, c
 export const waveformdataprovider_viewport_time_end: (a: number) => number;
 export const waveformdataprovider_viewport_time_start: (a: number) => number;
 export const waveformdataprovider_waveform_name: (a: number) => [number, number];
-export const __wbg_kdbstreamparser_free: (a: number, b: number) => void;
-export const kdbstreamparser_create: (a: number, b: number) => number;
-export const kdbstreamparser_feed_complete: (a: number, b: number, c: number) => [number, number];
-export const kdbstreamparser_finalize: (a: number) => [number, number, number, number];
-export const kdbstreamparser_store_async: (a: number) => any;
-export const parse_and_store_kdb: (a: number, b: number, c: number, d: number) => any;
-export const wasm_bindgen__convert__closures_____invoke__hee2211cfdaee900c: (a: number, b: number, c: any) => [number, number];
-export const wasm_bindgen__convert__closures_____invoke__h35ddfd5fbe18a0cc: (a: number, b: number, c: any, d: any) => void;
+export const wasm_bindgen_8be7380c7c1c3018___convert__closures_____invoke___js_sys_280dfa6240029acc___Function_fn_wasm_bindgen_8be7380c7c1c3018___JsValue_____wasm_bindgen_8be7380c7c1c3018___sys__Undefined___js_sys_280dfa6240029acc___Function_fn_wasm_bindgen_8be7380c7c1c3018___JsValue_____wasm_bindgen_8be7380c7c1c3018___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+export const wasm_bindgen_8be7380c7c1c3018___convert__closures_____invoke___wasm_bindgen_8be7380c7c1c3018___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_8be7380c7c1c3018___JsError___true_: (a: number, b: number, c: any) => [number, number];
 export const __wbindgen_malloc: (a: number, b: number) => number;
 export const __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+export const __wbindgen_free: (a: number, b: number, c: number) => void;
 export const __wbindgen_exn_store: (a: number) => void;
 export const __externref_table_alloc: () => number;
 export const __wbindgen_externrefs: WebAssembly.Table;
 export const __wbindgen_destroy_closure: (a: number, b: number) => void;
 export const __externref_table_dealloc: (a: number) => void;
-export const __wbindgen_free: (a: number, b: number, c: number) => void;
+export const __externref_drop_slice: (a: number, b: number) => void;
 export const __wbindgen_start: () => void;

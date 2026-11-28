@@ -14,7 +14,7 @@ export class KdbStreamParser {
      * Validates the magic number, decompresses, and parses the protobuf.
      * Call finalize() after this to free memory, then store_async() to persist.
      */
-    feed_complete(data: Uint8Array): void;
+    feed_complete(data: Uint8Array | number[]): void;
     /**
      * Finalize: free the parsed data from memory (after store_async).
      * Returns the design name.
@@ -118,6 +118,17 @@ export class WaveformDataProvider {
      */
     constructor(server_url: string, waveform_name: string, signal_prefix: string, server_prefix: string, space_before_bracket: boolean, time_stamp: bigint);
     /**
+     * Asynchronous prefetch that runs in a separate task without blocking render
+     *
+     * This function spawns a local async task to perform prefetch, allowing
+     * render operations to continue in parallel.
+     * OPFS and Memory cache are shared between render and prefetch via Arc.
+     *
+     * # Arguments
+     * * `signal_names` - List of signal names to prefetch
+     */
+    prefetch_tiles_async(signal_names: string[]): void;
+    /**
      * Prefetch tiles for the current viewport signals
      *
      * This function prefetches tiles in the background to improve user experience.
@@ -131,17 +142,6 @@ export class WaveformDataProvider {
      * * Ok(()) if prefetch completed (errors are logged but not returned)
      */
     prefetch_tiles(signal_names: string[]): Promise<void>;
-    /**
-     * Asynchronous prefetch that runs in a separate task without blocking render
-     *
-     * This function spawns a local async task to perform prefetch, allowing
-     * render operations to continue in parallel.
-     * OPFS and Memory cache are shared between render and prefetch via Arc.
-     *
-     * # Arguments
-     * * `signal_names` - List of signal names to prefetch
-     */
-    prefetch_tiles_async(signal_names: string[]): void;
     /**
      * Set canvas dimensions
      * When width changes, adjust time_end to maintain the same time-to-pixel ratio
@@ -229,13 +229,19 @@ export class WaveformDataProvider {
  * Parse KDB file and store directly to IndexedDB
  * Returns the design name on success
  */
-export function parse_and_store_kdb(kdb_id: string, data: Uint8Array): Promise<string>;
+export function parse_and_store_kdb(kdb_id: string, data: Uint8Array | number[]): Promise<string>;
 
 export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembly.Module;
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_kdbstreamparser_free: (a: number, b: number) => void;
     readonly __wbg_waveformdataprovider_free: (a: number, b: number) => void;
+    readonly kdbstreamparser_create: (a: number, b: number) => number;
+    readonly kdbstreamparser_feed_complete: (a: number, b: number, c: number) => [number, number];
+    readonly kdbstreamparser_finalize: (a: number) => [number, number, number, number];
+    readonly kdbstreamparser_store_async: (a: number) => any;
+    readonly parse_and_store_kdb: (a: number, b: number, c: number, d: number) => any;
     readonly waveformdataprovider_clear_cache: (a: number) => void;
     readonly waveformdataprovider_current_lod: (a: number) => number;
     readonly waveformdataprovider_display_format: (a: number) => [number, number];
@@ -273,22 +279,17 @@ export interface InitOutput {
     readonly waveformdataprovider_viewport_time_end: (a: number) => number;
     readonly waveformdataprovider_viewport_time_start: (a: number) => number;
     readonly waveformdataprovider_waveform_name: (a: number) => [number, number];
-    readonly __wbg_kdbstreamparser_free: (a: number, b: number) => void;
-    readonly kdbstreamparser_create: (a: number, b: number) => number;
-    readonly kdbstreamparser_feed_complete: (a: number, b: number, c: number) => [number, number];
-    readonly kdbstreamparser_finalize: (a: number) => [number, number, number, number];
-    readonly kdbstreamparser_store_async: (a: number) => any;
-    readonly parse_and_store_kdb: (a: number, b: number, c: number, d: number) => any;
-    readonly wasm_bindgen__convert__closures_____invoke__hee2211cfdaee900c: (a: number, b: number, c: any) => [number, number];
-    readonly wasm_bindgen__convert__closures_____invoke__h35ddfd5fbe18a0cc: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_8be7380c7c1c3018___convert__closures_____invoke___js_sys_280dfa6240029acc___Function_fn_wasm_bindgen_8be7380c7c1c3018___JsValue_____wasm_bindgen_8be7380c7c1c3018___sys__Undefined___js_sys_280dfa6240029acc___Function_fn_wasm_bindgen_8be7380c7c1c3018___JsValue_____wasm_bindgen_8be7380c7c1c3018___sys__Undefined_______true_: (a: number, b: number, c: any, d: any) => void;
+    readonly wasm_bindgen_8be7380c7c1c3018___convert__closures_____invoke___wasm_bindgen_8be7380c7c1c3018___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_8be7380c7c1c3018___JsError___true_: (a: number, b: number, c: any) => [number, number];
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
+    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_exn_store: (a: number) => void;
     readonly __externref_table_alloc: () => number;
     readonly __wbindgen_externrefs: WebAssembly.Table;
     readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
     readonly __externref_table_dealloc: (a: number) => void;
-    readonly __wbindgen_free: (a: number, b: number, c: number) => void;
+    readonly __externref_drop_slice: (a: number, b: number) => void;
     readonly __wbindgen_start: () => void;
 }
 

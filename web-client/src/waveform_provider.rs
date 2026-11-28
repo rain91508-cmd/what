@@ -220,6 +220,14 @@ fn server_value_extract_bits(value_type: u8, _value_len: u16, value: &[u8], pare
         return None;
     }
 
+    // Reject out-of-range extractions instead of letting the index/shift
+    // arithmetic below panic (a WASM panic kills the whole worker). Callers
+    // treat None as "no value", which is the right degradation for a member
+    // range that does not fit inside its parent.
+    if parent_width == 0 || msb < lsb || msb >= parent_width {
+        return None;
+    }
+
     let s = String::from_utf8_lossy(value).trim().to_string();
     if s.is_empty() {
         return None;
@@ -259,6 +267,11 @@ fn server_value_extract_bits(value_type: u8, _value_len: u16, value: &[u8], pare
         } else {
             s.parse::<u64>().ok()?
         };
+        // A u64-parsed value has no bits at or above bit 64, so an extraction
+        // starting there is all zeros (and shifting by >= 64 would panic).
+        if lsb >= 64 {
+            return Some("0".to_string());
+        }
         // Use mask approach for u64
         let mask = if bit_count >= 64 { u64::MAX } else { ((1u64 << bit_count) - 1) << lsb };
         let extracted = (val & mask) >> lsb;
@@ -1435,8 +1448,15 @@ impl WaveformDataProvider {
 
         // Step 3: Add space before bracket if needed
         if self.space_before_bracket {
-            if let Some(bracket_idx) = server_name.find('[') {
-                if bracket_idx > 0 && !server_name[..bracket_idx].ends_with(' ') {
+            // The space belongs before the trailing bit-RANGE bracket
+            // (`name [7:0]`). That is the LAST bracket group, and only when
+            // it is a range: an unpacked-array element index is part of the
+            // signal name and takes no space (`mem[2] [44:0]`, never
+            // `mem [2][44:0]`). Using the first '[' here made every element
+            // of an unpacked array unresolvable on the server.
+            if let Some(bracket_idx) = server_name.rfind('[') {
+                let is_range = server_name[bracket_idx..].contains(':');
+                if is_range && bracket_idx > 0 && !server_name[..bracket_idx].ends_with(' ') {
                     server_name.insert(bracket_idx, ' ');
                 }
             }
@@ -1862,7 +1882,7 @@ if tile_missing_signals.is_empty() {
         
         // console_log!("[WASM] 3. finish fetching from server");
         // console_log!("[WASM] 4. finish store to OPFS");
-        
+
         Ok(())
     }
 
@@ -1899,7 +1919,6 @@ if tile_missing_signals.is_empty() {
             encoded_batch,
             self.time_stamp
         );
-
         match fetch_data(&url).await {
             Ok(array_buffer) => {
                 let uint8_array = js_sys::Uint8Array::new(&array_buffer);
@@ -3725,7 +3744,7 @@ if tile_missing_signals.is_empty() {
             if let Some((ref parent_name, (msb, lsb))) = signal.bit_extract {
                 // Get parent signal data
                 if let Some(parent_data) = self.signal_data.get(parent_name) {
-                    let width = if msb == lsb { 1 } else { msb - lsb + 1 };
+                    let width = if msb >= lsb { msb - lsb + 1 } else { 1 };
                     let lod = self.current_lod.unwrap_or(0);
                     
                     // Bit-extract the parent's tile_info so that the baseline
@@ -3897,6 +3916,10 @@ if tile_missing_signals.is_empty() {
     /// Extract specific bits from transitions
     /// For example, extract bits [3:0] from a 8-bit signal
     fn extract_bits_from_transitions(&self, transitions: &[Transition], parent_width: u32, msb: u32, lsb: u32, baseline: Option<String>) -> Vec<Transition> {
+        // Out-of-range member range: no transitions (and no u32 underflow).
+        if parent_width == 0 || msb < lsb || msb >= parent_width {
+            return Vec::new();
+        }
         let bit_count = msb - lsb + 1;
 
         let mut result = Vec::new();
@@ -5268,8 +5291,8 @@ if tile_missing_signals.is_empty() {
         if let Some((ref parent_name, (msb, lsb))) = Self::parse_bit_extract(signal_name) {
             // Get parent signal data
             if let Some(parent_data) = self.signal_data.get(parent_name) {
-                let width = if msb == lsb { 1 } else { msb - lsb + 1 };
-                
+                let width = if msb >= lsb { msb - lsb + 1 } else { 1 };
+
                 // Same LoD branching as get_segments
                 if lod > 0 {
                     // LoD 1+: Extract bits from bucket data, then get value.

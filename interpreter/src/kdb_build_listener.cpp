@@ -814,6 +814,28 @@ void KdbBuildListener::collectStructMembers(const UHDM::typespec* ts, std::vecto
         } else {
             m.type = SignalType::UNKNOWN;
         }
+        // Struct/union/enum-typed members carry no packed range of their own
+        // in UHDM, so the dispatch above leaves their width at the 0 default
+        // (read back as a 1-bit member) no matter how wide the type really
+        // is. Consumers lay out the parent's members from these widths, so a
+        // wide member recorded as 1 bit shifts every following member's bit
+        // range — and for a union member the inconsistent widths make the
+        // web client's bit-extract trap. Record the member type's true
+        // flattened width instead. Array members keep their dimension-based
+        // encoding (their element width is derived from the element type's
+        // own members), so only plain members are fixed up here. Unpacked
+        // struct/union members are not bit-laid-out, so they are left alone.
+        if (m.arrayDims.empty() &&
+            (m.type == SignalType::ENUM ||
+             ((m.type == SignalType::STRUCT || m.type == SignalType::UNION) &&
+              m.isPacked))) {
+            uint32_t flatW = computeFlattenedBitWidth(
+                const_cast<UHDM::typespec*>(actual), nullptr);
+            if (flatW > 1) {
+                m.msb = flatW - 1;
+                m.lsb = 0;
+            }
+        }
         // For members that are themselves a named struct/union/enum, record the
         // type alias and register its (deduplicated) definition site so the web
         // client can jump to it.
