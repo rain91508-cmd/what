@@ -549,7 +549,10 @@ async function handleFindTransitionsAround(payload: any, id: number): Promise<vo
     wasmProvider.set_draw_list(wasmSignals);
   }
 
-  const transitions = wasmProvider.find_transitions_around(signalName, time);
+  // Exact lookup: at LoD>=1 the sync find_transitions_around only sees
+  // bucket first/last representatives; the exact variant fetches LoD 0
+  // data around the click and returns the true neighbouring transitions.
+  const transitions = await wasmProvider.find_transitions_around_exact(signalName, time);
   sendSuccess(id, transitions);
 }
 

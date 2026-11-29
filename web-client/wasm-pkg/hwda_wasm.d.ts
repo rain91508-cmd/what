@@ -57,6 +57,19 @@ export class WaveformDataProvider {
      */
     find_transitions_around(signal_name: string, time: number): any;
     /**
+     * Find the TRUE transitions around a time for cursor snapping.
+     *
+     * The sync find_transitions_around() at LoD>=1 can only offer bucket
+     * first/last representatives, which may sit far from the nearest real
+     * edge (and skip it entirely). This variant fetches LoD 0 tiles around
+     * `time` through a throwaway provider — fetch_signals_data_batch_internal
+     * clears signal_data, so it must not run on self — and scans the exact
+     * transitions, widening the window until both neighbours are found.
+     * Bit-extract names (`parent@[msb:lsb]`) resolve to the parent's
+     * transitions filtered to the slice's own changes.
+     */
+    find_transitions_around_exact(signal_name: string, time: number): Promise<any>;
+    /**
      * Check if signal_data has data for the given signal
      * Returns an object with transition count and bucket count, or null if signal not found
      */
@@ -248,6 +261,7 @@ export interface InitOutput {
     readonly waveformdataprovider_display_unit_per_lod0_unit: (a: number) => number;
     readonly waveformdataprovider_fetch_and_get_segments: (a: number, b: number, c: number) => any;
     readonly waveformdataprovider_find_transitions_around: (a: number, b: number, c: number, d: number) => any;
+    readonly waveformdataprovider_find_transitions_around_exact: (a: number, b: number, c: number, d: number) => any;
     readonly waveformdataprovider_getSignalDataStats: (a: number, b: number, c: number) => any;
     readonly waveformdataprovider_get_not_found_signals: (a: number) => any;
     readonly waveformdataprovider_get_signal_names: (a: number) => any;

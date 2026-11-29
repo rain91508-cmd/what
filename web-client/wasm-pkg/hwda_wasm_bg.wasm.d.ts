@@ -14,6 +14,7 @@ export const waveformdataprovider_display_format: (a: number) => [number, number
 export const waveformdataprovider_display_unit_per_lod0_unit: (a: number) => number;
 export const waveformdataprovider_fetch_and_get_segments: (a: number, b: number, c: number) => any;
 export const waveformdataprovider_find_transitions_around: (a: number, b: number, c: number, d: number) => any;
+export const waveformdataprovider_find_transitions_around_exact: (a: number, b: number, c: number, d: number) => any;
 export const waveformdataprovider_getSignalDataStats: (a: number, b: number, c: number) => any;
 export const waveformdataprovider_get_not_found_signals: (a: number) => any;
 export const waveformdataprovider_get_signal_names: (a: number) => any;

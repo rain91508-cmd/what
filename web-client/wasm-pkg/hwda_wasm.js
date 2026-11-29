@@ -165,6 +165,28 @@ export class WaveformDataProvider {
         return ret;
     }
     /**
+     * Find the TRUE transitions around a time for cursor snapping.
+     *
+     * The sync find_transitions_around() at LoD>=1 can only offer bucket
+     * first/last representatives, which may sit far from the nearest real
+     * edge (and skip it entirely). This variant fetches LoD 0 tiles around
+     * `time` through a throwaway provider — fetch_signals_data_batch_internal
+     * clears signal_data, so it must not run on self — and scans the exact
+     * transitions, widening the window until both neighbours are found.
+     * Bit-extract names (`parent@[msb:lsb]`) resolve to the parent's
+     * transitions filtered to the slice's own changes.
+     * @param {string} signal_name
+     * @param {number} time
+     * @returns {Promise<any>}
+     */
+    find_transitions_around_exact(signal_name, time) {
+        const val2 = +time;
+        const ptr0 = passStringToWasm0(signal_name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.waveformdataprovider_find_transitions_around_exact(this.__wbg_ptr, ptr0, len0, val2);
+        return ret;
+    }
+    /**
      * Check if signal_data has data for the given signal
      * Returns an object with transition count and bucket count, or null if signal not found
      * @param {string} signal_name
@@ -1025,7 +1047,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 199, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 208, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_8be7380c7c1c3018___convert__closures_____invoke___wasm_bindgen_8be7380c7c1c3018___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_8be7380c7c1c3018___JsError___true_);
             return ret;
         },

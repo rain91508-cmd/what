@@ -5218,6 +5218,152 @@ if tile_missing_signals.is_empty() {
         serde_wasm_bindgen::to_value(&result).unwrap_or(JsValue::NULL)
     }
 
+    /// Scan an exact (LoD 0) transition list for the neighbours of `time`.
+    /// BOUNDARY_TIME_START entries are start-value markers, not real
+    /// transitions, and never count.
+    fn scan_exact_transitions(transitions: &[Transition], time: f64) -> (Option<u64>, Option<u64>) {
+        let mut prev: Option<u64> = None;
+        let mut next: Option<u64> = None;
+        for transition in transitions {
+            if transition.time == BOUNDARY_TIME_START {
+                continue;
+            }
+            let actual_t = transition.actual_time as f64;
+            if actual_t < time {
+                prev = Some(transition.actual_time);
+            } else if actual_t > time && next.is_none() {
+                next = Some(transition.actual_time);
+                break;
+            }
+        }
+        (prev, next)
+    }
+
+    /// Find the TRUE transitions around a time for cursor snapping.
+    ///
+    /// The sync find_transitions_around() at LoD>=1 can only offer bucket
+    /// first/last representatives, which may sit far from the nearest real
+    /// edge (and skip it entirely). This variant fetches LoD 0 tiles around
+    /// `time` through a throwaway provider — fetch_signals_data_batch_internal
+    /// clears signal_data, so it must not run on self — and scans the exact
+    /// transitions, widening the window until both neighbours are found.
+    /// Bit-extract names (`parent@[msb:lsb]`) resolve to the parent's
+    /// transitions filtered to the slice's own changes.
+    #[wasm_bindgen]
+    pub async fn find_transitions_around_exact(&self, signal_name: &str, time: f64) -> JsValue {
+        // Fast path: exact LoD 0 data for this signal is already loaded and
+        // contains both neighbours.
+        if self.current_lod.unwrap_or(0) == 0 {
+            if let Some(data) = self.signal_data.get(signal_name) {
+                if !data.transitions.is_empty() {
+                    let (prev, next) = Self::scan_exact_transitions(&data.transitions, time);
+                    if prev.is_some() && next.is_some() {
+                        let result = vec![prev, next];
+                        return serde_wasm_bindgen::to_value(&result).unwrap_or(JsValue::NULL);
+                    }
+                }
+            }
+        }
+
+        let (fetch_name, bit_range) = match Self::parse_bit_extract(signal_name) {
+            Some((parent, range)) => (parent, Some(range)),
+            None => (signal_name.to_string(), None),
+        };
+
+        // Throwaway provider sharing the OPFS/memory cache (the pattern
+        // prefetch_tiles_async uses): fetching must not clear or otherwise
+        // disturb the render provider's signal_data/viewport/LoD.
+        let mut temp = WaveformDataProvider {
+            server_url: self.server_url.clone(),
+            waveform_name: self.waveform_name.clone(),
+            signal_prefix: self.signal_prefix.clone(),
+            server_prefix: self.server_prefix.clone(),
+            space_before_bracket: self.space_before_bracket,
+            time_stamp: self.time_stamp,
+            display_format: self.display_format.clone(),
+            signals: Vec::new(),
+            viewport: self.viewport,
+            canvas_width: self.canvas_width,
+            canvas_height: 400.0,
+            row_height: 24.0,
+            signal_data: HashMap::new(),
+            opfs_cache: self.opfs_cache.clone(),
+            signals_with_id: self.signals_with_id.clone(),
+            enable_opfs: self.enable_opfs,
+            lightweight_fetch: false,
+            current_lod: Some(0),
+            display_unit_per_lod0_unit: self.display_unit_per_lod0_unit,
+            not_found_signals: std::collections::HashSet::new(),
+        };
+
+        let tile_span = OpfsCacheManager::get_tile_span(0);
+        let t = if time > 0.0 { time as u64 } else { 0 };
+        let center_tile = t / tile_span;
+        let mut half_tiles: u64 = 1;
+        let mut found: (Option<u64>, Option<u64>) = (None, None);
+
+        for _ in 0..4 {
+            let start_tile = center_tile.saturating_sub(half_tiles);
+            let end_tile = center_tile.saturating_add(half_tiles);
+            let start = start_tile.saturating_mul(tile_span);
+            let end = end_tile
+                .saturating_add(1)
+                .saturating_mul(tile_span)
+                .saturating_sub(1);
+            temp.viewport = Viewport {
+                time_start: start as f64,
+                time_end: end as f64,
+            };
+            if temp
+                .fetch_signals_data_batch_internal(vec![fetch_name.clone()], 0, Some((start, end)))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            match temp.signal_data.get(&fetch_name) {
+                Some(data) => {
+                    let extracted: Vec<Transition>;
+                    let transitions: &[Transition] = match bit_range {
+                        Some((msb, lsb)) => {
+                            // Seed with the slice's value at the window start
+                            // so a parent transition is only counted when the
+                            // slice itself changes (mirrors get_segments).
+                            let child_tile_info = Self::extract_bits_from_tile_info(
+                                &data.tile_info, data.width, msb, lsb);
+                            let baseline = child_tile_info.iter()
+                                .find(|(ts, te, _, _)| *ts <= start && start < *te)
+                                .or_else(|| child_tile_info.first())
+                                .map(|(_, _, _, sv)| {
+                                    server_value_to_string(sv.value_type, sv.value_len, &sv.value)
+                                });
+                            extracted = temp.extract_bits_from_transitions(
+                                &data.transitions, data.width, msb, lsb, baseline);
+                            &extracted
+                        }
+                        None => &data.transitions,
+                    };
+                    found = Self::scan_exact_transitions(transitions, time);
+                    if found.0.is_some() && found.1.is_some() {
+                        break;
+                    }
+                }
+                // Signal unknown to the server/cache: a wider window
+                // will not help.
+                None => break,
+            }
+            half_tiles = half_tiles.saturating_mul(4);
+        }
+
+        if found.0.is_none() && found.1.is_none() {
+            // The exact fetch produced nothing (e.g. it failed): fall back
+            // to whatever the loaded data can offer.
+            return self.find_transitions_around(signal_name, time);
+        }
+        let result = vec![found.0, found.1];
+        serde_wasm_bindgen::to_value(&result).unwrap_or(JsValue::NULL)
+    }
+
     /// Get signal value at a specific time
     /// Returns the value of the signal at the given time (from cached data)
     /// If data is not cached, returns null

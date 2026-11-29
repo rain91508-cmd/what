@@ -257,6 +257,13 @@ export function WaveformWindow({
   // 可见信号范围状态（用于虚拟滚动）
   const [visibleRange, setVisibleRange] = useState<{ start: number; end: number }>({ start: 0, end: 100 });
   const visibleRangeRef = useRef(visibleRange);
+  // Rendered-row -> snap lookup name, rebuilt by renderWaveform from the
+  // same signalList the renderer draws. Group rows are absent (no snap);
+  // expanded child rows map to their `parent@[msb:lsb]` query name.
+  const rowSnapNameRef = useRef<Map<number, string>>(new Map());
+  // Monotonic mousedown sequence: an async snap lookup that resolves after
+  // a newer mousedown must not move the cursor back to the older click.
+  const snapSeqRef = useRef(0);
 
   // 使用共享 Provider
   const { provider: sharedProvider, isLoading: providerLoading } = useWaveformProvider();
@@ -1101,6 +1108,15 @@ export function WaveformWindow({
       }
     });
 
+    // Publish the rendered-row -> snap-name map for handleCanvasMouseDown.
+    // signalList rows are absolute rendered rows (group rows counted in the
+    // numbering), the same indexing the mousedown derives from the click Y.
+    {
+      const snapNames = new Map<number, string>();
+      for (const s of signalList) snapNames.set(s.row, s.name);
+      rowSnapNameRef.current = snapNames;
+    }
+
     // 生成 signalList 的哈希值用于检测变化
     const signalListHash = signalList.map(s => `${s.name}-${s.row}-${s.width}-${s.displayFormat}`).join('|');
 
@@ -1523,6 +1539,7 @@ export function WaveformWindow({
   // 所以 canvas 内的 y 坐标 0 对应的是 Ruler 的顶部
   const RULER_HEIGHT = 20; // 标尺区域高度（在 canvas 内）
   const SIGNAL_ROW_HEIGHT = 24; // 信号行高度，与 CSS 中的 .waveform-signal-item 高度一致
+  const SNAP_THRESHOLD_PX = 5; // 光标吸附范围（屏幕像素，固定值）
 
   // 根据 canvas 内的 Y 坐标找到对应的可见 treeNode（考虑 group 占位）
   const getTreeNodeAtCanvasY = (y: number): TreeNode | null => {
@@ -1579,7 +1596,11 @@ export function WaveformWindow({
       // 获取可见信号列表进行吸附
       let finalTime = clickTime;
       const timeRange = viewport.timeEnd - viewport.timeStart;
-      const snapThreshold = Math.max(timeRange * 0.04, 10);
+      // Snap range is a fixed on-screen distance, converted to time units.
+      // The previous time-based range (max(4% of range, 10 units)) spanned
+      // ~29 px at full view and GREW in pixels when zoomed in below a
+      // 250-unit range, where the 10-unit floor dominated.
+      const snapThreshold = (SNAP_THRESHOLD_PX / canvasWidth) * timeRange;
 
       // 根据点击的 Y 坐标计算对应的 treeNode 索引（考虑 group 占位）
       // 从 RULER_HEIGHT 开始计算信号位置（canvas 内坐标）
@@ -1588,13 +1609,16 @@ export function WaveformWindow({
       // 加上可见范围的起始行，得到全局的 treeNode 索引
       const nodeIndex = visibleRowIndex + visibleRangeRef.current.start;
 
-      // 找到对应的 treeNode
-      const targetNode = treeNodes[nodeIndex];
+      const snapSeq = ++snapSeqRef.current;
+
+      // 找到对应的渲染行。treeNodes 不包含展开的子行（成员/位行），用它索引
+      // 会让被点击行错位到别的信号（或越界）；renderWaveform 发布的
+      // row->name 映射与画布行号一致（组行不在映射中 -> 不吸附）。
+      const signalName = rowSnapNameRef.current.get(nodeIndex);
 
       if (useMockData) {
         // Mock 数据模式：使用 mockDataProvider
-        if (targetNode?.type === 'signal' && targetNode.signal) {
-          const signalName = targetNode.signal.fullName || targetNode.signal.name;
+        if (signalName) {
           const { prev, next } = mockDataProvider.findTransitionsAround(signalName, clickTime);
 
           if (prev !== null && next !== null) {
@@ -1611,10 +1635,10 @@ export function WaveformWindow({
             finalTime = next;
           }
         }
-      } else if (wasmProviderRef.current && targetNode?.type === 'signal' && targetNode.signal) {
-        // WASM 模式：从已获取数据的信号中找 transition
+      } else if (wasmProviderRef.current && signalName) {
+        // WASM 模式：精确查找 click 附近的 transition（provider 内部按需
+        // 拉取 LoD 0 数据，不使用 LoD>=1 的 bucket 首/尾代表值）
         const wasmProvider = wasmProviderRef.current;
-        const signalName = targetNode.signal.fullName || targetNode.signal.name;
 
         // Debug: console.log(`[WaveformWindow] Cursor snap: signal=${signalName}, clickTime=${clickTime}, threshold=${snapThreshold}, nodeIndex=${nodeIndex}`);
 
@@ -1644,11 +1668,15 @@ export function WaveformWindow({
         } catch (error) {
           console.error('[WaveformWindow] Failed to find transitions:', error);
         }
-      } else if (targetNode?.type === 'group') {
-        // Debug: console.log(`[WaveformWindow] Cursor snap: clicked on group row, no snap`);
       }
+      // Rows absent from rowSnapNameRef (group rows, unpacked-array parents)
+      // fall through with no snap, as before.
 
-      setCursor({ position: Math.round(finalTime), visible: true });
+      // A newer mousedown supersedes this one's (async) snap result; the
+      // selection-drag setup below still runs for this mousedown.
+      if (snapSeq === snapSeqRef.current) {
+        setCursor({ position: Math.round(finalTime), visible: true });
+      }
       
       // 开始拖动选择
       setIsSelecting(true);
