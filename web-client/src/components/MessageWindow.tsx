@@ -291,12 +291,15 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     driverManager.toggleGroupExpanded(id);
   };
 
-  const handleDriverDoubleClick = (driver: DriverEntry) => {
+  const handleDriverDoubleClick = (driver: DriverEntry, group?: DriverGroup) => {
     if (onDriverClick) {
       onDriverClick({
         signalGlobalId: driver.driverSignalGlobalId,
         line: driver.line,
-        fileId: driver.fileId,
+        // A constant driver (global id 0) has no file of its own; its
+        // assignment is in the target signal's file (the group's click
+        // location).
+        fileId: driver.fileId ?? (driver.driverSignalGlobalId === 0 ? group?.clickLocation.fileId : undefined),
       });
     }
   };
@@ -1036,7 +1039,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
                           });
                         }
                       }}
-                      onDriverDoubleClick={handleDriverDoubleClick}
+                      onDriverDoubleClick={(d) => handleDriverDoubleClick(d, group)}
                     />
                   ))}
                 </div>

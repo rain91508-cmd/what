@@ -1338,6 +1338,23 @@ function App() {
 
   // Handle driver click - jump to driver signal location
   const handleDriverClick = useCallback(async (driver: { signalGlobalId: number; line: number; fileId?: number }) => {
+    // Constant/unknown driver (driverSignalGlobalId === 0, e.g. `sig <= '0`):
+    // there is no driver signal — global id 0 is an unrelated real signal and
+    // must not be resolved. The assignment lives in the target signal's own
+    // file, which the caller supplies as fileId.
+    if (driver.signalGlobalId === 0) {
+      if (driver.fileId) {
+        await setSourceDisplay({
+          fileId: driver.fileId,
+          startFromLine: driver.line,
+          addToHistory: true
+        });
+        addMessage(`Jump to driver: constant assignment (line ${driver.line})`);
+      } else {
+        addMessage(`Driver is a constant assignment (line ${driver.line})`);
+      }
+      return;
+    }
     // Build the driver signal to get its information
     const signal = await kdbManager.buildSignal(driver.signalGlobalId);
     if (!signal) {
@@ -2345,7 +2362,7 @@ function App() {
     // Add a driver group so it shows up in the Drivers tab.
     const { driverManager } = await import('./modules/knowledge/driverManager');
     const driversWithDeclaration = await Promise.all(driverLocations.map(async (d) => {
-      const driverSignal = await kdbManager.buildSignal(d.driverSignalGlobalId);
+      const driverSignal = d.driverSignalGlobalId === 0 ? null : await kdbManager.buildSignal(d.driverSignalGlobalId);
       return {
         driverSignalGlobalId: d.driverSignalGlobalId,
         line: d.line,
@@ -2380,7 +2397,13 @@ function App() {
 
     // Jump to the FIRST driver in a NEW source tab.
     const firstDriver = driverLocations[0];
-    const driverSignal = await kdbManager.buildSignal(firstDriver.driverSignalGlobalId);
+    // A constant driver (global id 0) has no driver signal: the assignment
+    // lives in the target signal's own module, so resolve the jump through
+    // the target signal instead of the unrelated signal with global id 0.
+    const isConstDriver = firstDriver.driverSignalGlobalId === 0;
+    const driverSignal = isConstDriver
+      ? fullSignal
+      : await kdbManager.buildSignal(firstDriver.driverSignalGlobalId);
     if (!driverSignal) {
       addMessage(`Driver signal not found: ${firstDriver.driverSignalGlobalId}`);
       return;
@@ -2431,7 +2454,9 @@ function App() {
     setActiveTab(newId);
 
     addNavigationEntry(driverFileId, firstDriver.line, driverModuleId);
-    addMessage(`Jump to driver: ${driverSignal.name} (line ${firstDriver.line})`);
+    addMessage(isConstDriver
+      ? `Jump to driver: constant assignment (line ${firstDriver.line})`
+      : `Jump to driver: ${driverSignal.name} (line ${firstDriver.line})`);
   };
 
   // Calculate module chain from root to target module
@@ -2918,7 +2943,7 @@ function App() {
             
             // Get driver declaration lines for each driver
             const driversWithDeclaration = await Promise.all(driverLocations.map(async (d) => {
-              const driverSignal = await kdbManager.buildSignal(d.driverSignalGlobalId);
+              const driverSignal = d.driverSignalGlobalId === 0 ? null : await kdbManager.buildSignal(d.driverSignalGlobalId);
               return {
                 driverSignalGlobalId: d.driverSignalGlobalId,
                 line: d.line,
@@ -2951,6 +2976,7 @@ function App() {
             await handleDriverClick({
               signalGlobalId: firstDriver.driverSignalGlobalId,
               line: firstDriver.line,
+              fileId: fileId || undefined,
             });
           } else {
             addMessage(`No drivers found for signal: ${signal.name}`);

@@ -847,6 +847,8 @@ export function WaveformWindow({
     canvasHeight: number;
     signalListHash: string;
     timeConfigHash: string;
+    visibleStartRow: number;
+    visibleEndRow: number;
   }>({
     signalPrefix: '',
     spaceBeforeBracket: false,
@@ -856,6 +858,8 @@ export function WaveformWindow({
     canvasHeight: 0,
     signalListHash: '',
     timeConfigHash: '',
+    visibleStartRow: -1,
+    visibleEndRow: -1,
   });
 
   // 使用 ref 跟踪上一次的 WASM provider 设置
@@ -1113,7 +1117,15 @@ export function WaveformWindow({
       Math.abs(lastParams.canvasWidth - width) > 0.5 ||
       Math.abs(lastParams.canvasHeight - height) > 0.5 ||
       lastParams.signalListHash !== signalListHash ||
-      lastParams.timeConfigHash !== timeConfigHash;
+      lastParams.timeConfigHash !== timeConfigHash ||
+      // The visible range is part of the render identity: expanded child
+      // rows are always in the signal list, so scrolling can leave the
+      // list hash unchanged while every row's canvas position moves.
+      // Without this term the redraw is skipped and waveforms stay
+      // displaced by the scroll delta (rows pushed past the canvas
+      // bottom are never drawn).
+      lastParams.visibleStartRow !== visibleStartRow ||
+      lastParams.visibleEndRow !== visibleEndRow;
 
     if (!hasParamsChanged) {
       // 参数（信号列表 + 视图窗口 + 画布尺寸）没有任何变化，跳过昂贵的
@@ -1142,6 +1154,8 @@ export function WaveformWindow({
       canvasHeight: height,
       signalListHash,
       timeConfigHash,
+      visibleStartRow,
+      visibleEndRow,
     };
 
     // Render with timeConfig for proper ruler display
@@ -1152,6 +1166,12 @@ export function WaveformWindow({
       const visibleStartRow = visibleRangeRef.current.start;
 
       // 构建旧格式的信号列表，调整 row 值使其相对于可见区域顶部
+      // Expanded child rows are added to signalList without visible-range
+      // culling (see above), so once the visible start passes a child its
+      // relative row goes negative. The worker parses row as usize and
+      // rejects the WHOLE render request on a negative row, leaving the
+      // canvas stale/blank — drop rows that are fully above the viewport
+      // here; they are off-canvas by a full row height or more.
       const uiSignals = signalList.map((s) => ({
         global_id: s.globalId,
         name: s.name,
@@ -1161,7 +1181,7 @@ export function WaveformWindow({
         originalDisplayFormat: s.displayFormat,  // preserved before toWasmFormat for enum check
         enum_literals: s.enumLiterals,
         is_signed: s.isSigned ?? false,
-      }));
+      })).filter((s) => s.row >= 0);
 
       // 构建带 draw_sig_id 的信号
       // Use cached version to avoid repeated hash lookups on every render cycle (§6.9).
@@ -1172,7 +1192,14 @@ export function WaveformWindow({
         // (e.g. enum ↔ hex).  Without the format part, toggling the radix picker
         // appeared to have no effect because stale cached wasmSignals were reused.
         const fmtPart = uiSignals.map(s => s.originalDisplayFormat || '').join(',');
-        const signalListHash = `${displaySignals.map(s => s.unique_id).join(',')}|${uiSignals.length}|${[...expandedSignals].join('_')}|${fmtPart}`;
+        // The rows are part of the key: uiSignals rows are relative to the
+        // visible-range start and change on every scroll, while the cached
+        // wasmSignals bake the row into each descriptor (the renderer places
+        // signals by row). Keying only on the signal count made a scroll that
+        // preserved the count reuse the previous position's rows, displacing
+        // every waveform and dropping rows pushed past the canvas bottom.
+        const rowPart = uiSignals.map(s => s.row).join(',');
+        const signalListHash = `${displaySignals.map(s => s.unique_id).join(',')}|${uiSignals.length}|${[...expandedSignals].join('_')}|${rowPart}|${fmtPart}`;
         if (lastWasmSignalsHashRef.current !== signalListHash || !_cachedWasmSignalsRef.current) {
           wasmSignals = await buildWasmSignals(uiSignals, _waveformName || 'unknown');
           _cachedWasmSignalsRef.current = wasmSignals;
@@ -2551,6 +2578,17 @@ export function WaveformWindow({
       }
     }
   }, [treeNodes]);
+
+  // Convergence guarantee for scrolling: the scroll/scrollend handlers call
+  // renderWaveform directly, but that call races the visibleRangeRef sync
+  // above and can draw (or be guard-dropped) with a stale range. This effect
+  // runs after the ref sync for every committed range change, so the final
+  // range is always drawn.
+  useEffect(() => {
+    if (renderWaveformRef.current) {
+      renderWaveformRef.current().catch(console.error);
+    }
+  }, [visibleRange]);
 
   // 监听 scrollend 事件（scroll-snap 动画结束后触发）
   useEffect(() => {
