@@ -4065,9 +4065,13 @@ if tile_missing_signals.is_empty() {
                 extracted_buckets.insert(*bucket_idx, extracted_bucket);
             }
 
-            if !extracted_buckets.is_empty() {
-                result.push((*tile_start, extracted_buckets));
-            }
+            // Carry the tile even when the extracted map is empty: a tile
+            // whose parent value is constant has no buckets, and dropping the
+            // tile leaves a blank gap in the member row (the segment
+            // generator only fills leading/trailing gaps, not middle ones).
+            // The generator draws the carried value across an empty tile,
+            // exactly as it does for the parent signal itself.
+            result.push((*tile_start, extracted_buckets));
         }
 
         result
