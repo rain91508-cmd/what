@@ -1037,6 +1037,7 @@ export function WaveformWindow({
               width: signal.msb !== signal.lsb ? Math.abs(signal.msb - signal.lsb) + 1 : 1,
               displayFormat: signalDisplayFormat,
               enumLiterals: es.enumLiterals && es.enumLiterals.length > 0 ? es.enumLiterals : undefined,
+              isSigned: es.isSigned,
             });
           }
           currentRow++;
@@ -1069,6 +1070,7 @@ export function WaveformWindow({
               width: crowWidth,
               displayFormat: crowFormat,
               enumLiterals: crow.enumLiterals,
+              isSigned: crow.isSigned,
             });
             currentRow++;
           }
@@ -1087,6 +1089,7 @@ export function WaveformWindow({
               width,  // 提供位宽
               displayFormat: signalDisplayFormat,
               enumLiterals: es.enumLiterals && es.enumLiterals.length > 0 ? es.enumLiterals : undefined,
+              isSigned: es.isSigned,
             });
           }
           currentRow++;
@@ -1120,6 +1123,15 @@ export function WaveformWindow({
       return;
     }
 
+    // Provider not ready yet (e.g. session restore mounts this window
+    // before the shared provider exists): do NOT record the params as
+    // rendered - the render below would be skipped, and the change guard
+    // would then suppress every later render once the provider arrives,
+    // leaving the tab with no segments and no cursor values at all.
+    if (!useMockData && !wasmProviderRef.current) {
+      return;
+    }
+
     // 更新上一次渲染的参数
     lastRenderParamsRef.current = {
       signalPrefix: _signalPrefix,
@@ -1148,6 +1160,7 @@ export function WaveformWindow({
         displayFormat: toWasmFormat(s.displayFormat),
         originalDisplayFormat: s.displayFormat,  // preserved before toWasmFormat for enum check
         enum_literals: s.enumLiterals,
+        is_signed: s.isSigned ?? false,
       }));
 
       // 构建带 draw_sig_id 的信号
@@ -2572,6 +2585,7 @@ export function WaveformWindow({
   // 监听 cursor 或 displayFormat 变化，更新信号值
   // Note: This must be after treeNodes is defined
   useEffect(() => {
+    let cancelled = false;
     const updateSignalValues = async () => {
       if (!cursor.visible || !signalValueManagerRef.current) {
         return;
@@ -2585,9 +2599,25 @@ export function WaveformWindow({
         // 使用 unique_id 作为 key，支持同一个信号多次出现
         const rawValues = new Map<number, string>();
 
+        // The provider returns null while its segment cache has not yet
+        // loaded a signal's data (the value fetch races the render/segment
+        // load after a viewport jump, a group restore, or a fresh mount).
+        // The pass loop below re-runs the whole fetch while any signal is
+        // still null, instead of committing the '0x0' fallback forever.
+        let passHadNull = false;
+        const fetchValueOnce = async (name: string, fmt: ReturnType<typeof toWasmFormat>) => {
+          const info = await wasmProvider.get_signal_value_at_time(name, cursor.position, fmt);
+          if (info && typeof info === 'object') return info;
+          passHadNull = true;
+          return null;
+        };
+
         // Use treeNodes to get signals in the same order as rendering
         // This ensures cursor values match the displayed signals (including expanded bits)
-        for (const node of treeNodes) {
+        for (let pass = 0; pass < 30 && !cancelled; pass++) {
+          passHadNull = false;
+          rawValues.clear();
+          for (const node of treeNodes) {
           if (node.type !== 'signal' || !node.signal) continue;
           
           const signal = node.signal as Signal & { unique_id: number };
@@ -2606,7 +2636,7 @@ export function WaveformWindow({
                 // enum leaves are fetched as decimal so we can map to a literal.
                 const wasmFmt = toWasmFormat(row.enumLiterals ? 'dec' : row.defaultFormat);
                 try {
-                  const childInfo = await wasmProvider.get_signal_value_at_time(row.queryName, cursor.position, wasmFmt);
+                  const childInfo = await fetchValueOnce(row.queryName, wasmFmt);
                   if (childInfo && typeof childInfo === 'object') {
                     const childStr = (childInfo as any).displayStr || (childInfo as any).display_str || '0';
                     rawValues.set(row.rowKey, childStr);
@@ -2630,7 +2660,7 @@ export function WaveformWindow({
             } else {
               const signalName = signal.fullName || signal.name;
               // 传递 displayFormat 参数，enum 映射为 dec（WASM 不直接支持 enum 格式）
-              const valueInfo = await wasmProvider.get_signal_value_at_time(signalName, cursor.position, toWasmFormat(signalDisplayFormat));
+              const valueInfo = await fetchValueOnce(signalName, toWasmFormat(signalDisplayFormat));
               if (valueInfo && typeof valueInfo === 'object') {
                 // ValueInfo object has displayStr field (camelCase from WASM serde)
                 const displayStr = (valueInfo as any).displayStr || (valueInfo as any).display_str || '0x0';
@@ -2649,10 +2679,15 @@ export function WaveformWindow({
             console.error(`[WaveformWindow] Error getting value for signal ${signal.name}:`, error);
             rawValues.set(signal.unique_id, '0x0');
           }
+          }
+          if (!passHadNull || cancelled) break;
+          await new Promise(r => setTimeout(r, 400));
         }
 
         // 使用 SignalValueManager 批量设置值
-        signalValueManagerRef.current.setValues(rawValues);
+        if (!cancelled) {
+          signalValueManagerRef.current.setValues(rawValues);
+        }
       } else {
         // Mock 模式：从 mock provider 获取信号值
         // Convert string keys to number keys for consistency
@@ -2676,7 +2711,9 @@ export function WaveformWindow({
     };
 
     updateSignalValues();
-  }, [cursor.position, cursor.visible, treeNodes, expandedSignals, useMockData, displayFormat, signalDisplayFormats, signalFormatVersion]);
+
+    return () => { cancelled = true; };
+  }, [cursor.position, cursor.visible, treeNodes, expandedSignals, useMockData, displayFormat, signalDisplayFormats, signalFormatVersion, providerReady]);
 
   const renderTreeConnectors = (parentNodes: { level: number; isLast: boolean }[]) => {
     return parentNodes.map((node, index) => (

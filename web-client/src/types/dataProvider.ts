@@ -39,6 +39,9 @@ export interface SignalInfo {
 
   /** Enum literal mappings (name -> value), used to show literal names on canvas */
   enumLiterals?: Array<{ name: string; value: number }>;
+
+  /** Signed type: DEC display sign-extends */
+  isSigned?: boolean;
 }
 
 /**

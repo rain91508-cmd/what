@@ -7,6 +7,8 @@ import { LargeFileController, type FileMetadata } from '../services/largeFileCon
 import type { WaveformProviderInterface, WasmSignalInfo, DisplayFormat } from '../core/waveformProviderInterface';
 import { useWaveformProvider } from '../contexts/WaveformProviderContext';
 import { buildWasmSignals, getSignalManager } from '../wasm/waveformProvider';
+import { formatEnumValue } from '../core/waveform/signalExpansion';
+import type { EnumLiteral } from '../types/kdb';
 import { useT } from '../i18n';
 
 // Configure monaco loader to use local files
@@ -53,6 +55,7 @@ interface MonacoSourceCodeWindowProps {
   moduleFullName?: string;   // Module full hierarchy name for display
   editorRef?: React.MutableRefObject<editor.IStandaloneCodeEditor | null>;
   onWordClick?: (word: string, lineNumber: number, isDoubleClick: boolean) => void;  // Click handler for word lookup
+  onWordSelectionChange?: (hasWord: boolean) => void;  // Whether the editor cursor sits on a word (enables Find Driver/Definition)
   // Signal value expansion props
   currentTime?: number;  // Current cursor time from waveform tab (LoD0Unit)
   signalRadixMap?: Map<string, DisplayFormat>;  // Signal radix map from waveform tab
@@ -77,6 +80,7 @@ function MonacoSourceCodeWindow({
   moduleFullName,
   editorRef: externalEditorRef,
   onWordClick,
+  onWordSelectionChange,
   currentTime,
   signalRadixMap,
   viewRange,
@@ -118,6 +122,8 @@ function MonacoSourceCodeWindow({
   // looked like "double-click does nothing, no console prints".
   const onWordClickRef = useRef(onWordClick);
   onWordClickRef.current = onWordClick;
+  const onWordSelectionChangeRef = useRef(onWordSelectionChange);
+  onWordSelectionChangeRef.current = onWordSelectionChange;
   const moduleRangeRef = useRef<{ start?: number | null; end?: number | null }>({
     start: moduleStartLine,
     end: moduleEndLine,
@@ -318,6 +324,7 @@ function MonacoSourceCodeWindow({
     width: number;
     msb: number;
     lsb: number;
+    enumLiterals?: EnumLiteral[];
   }>> => {
     const signals: Array<{
       globalId: number;
@@ -326,6 +333,7 @@ function MonacoSourceCodeWindow({
       width: number;
       msb: number;
       lsb: number;
+      enumLiterals?: EnumLiteral[];
     }> = [];
 
     for (const id of identifiers) {
@@ -344,6 +352,7 @@ function MonacoSourceCodeWindow({
               width,
               msb: signal.msb,
               lsb: signal.lsb,
+              enumLiterals: signal.enumLiterals,
             });
           }
         }
@@ -597,8 +606,12 @@ function MonacoSourceCodeWindow({
           width: sig.width,
           displayFormat: (() => {
             const serverName = convertSignalNameForServer(sig.fullName);
-            const mapFormat = signalRadixMap?.get(serverName);
-            return mapFormat || (sig.width > 1 ? 'hex' as const : 'bin' as const);
+            const mapFormat = signalRadixMap?.get(serverName) ?? signalRadixMap?.get(sig.fullName);
+            // 23.2: a KDB-known radix is the annotation's default - an
+            // enum signal defaults to its literals, as in the wave view.
+            const radix = mapFormat || (sig.enumLiterals?.length ? 'enum' as const : (sig.width > 1 ? 'hex' as const : 'bin' as const));
+            // The WASM has no enum format: fetch as dec, map client-side.
+            return radix === 'enum' ? 'dec' as const : radix;
           })(),
         }));
 
@@ -613,6 +626,7 @@ function MonacoSourceCodeWindow({
           width: sig.width,
           drawSigId: sig.draw_sig_id,  // Use correct draw_sig_id from SignalIdManager
           displayFormat: sig.display_format === 'auto' ? undefined : sig.display_format as DisplayFormat,
+          isSigned: sig.is_signed,
         }));
 
         // Define a small viewport around the current time to fetch data
@@ -772,9 +786,13 @@ function MonacoSourceCodeWindow({
       // Calculate server name for display and radix lookup
       const serverName = convertSignalNameForServer(sig.fullName, lastSpaceBeforeBracket);
       
-      // Get radix from waveform tab using server name, or use default
-      const mapFormat = signalRadixMap?.get(serverName);
-      const radix: DisplayFormat = mapFormat || (sig.width > 1 ? 'hex' : 'bin');
+      // Get radix from waveform tab using server name, or use default.
+      // 23.2: a KDB-known radix is the default - an enum signal defaults
+      // to its literals, as in the wave view.
+      const mapFormat = signalRadixMap?.get(serverName) ?? signalRadixMap?.get(sig.fullName);
+      const radix: DisplayFormat = mapFormat || (sig.enumLiterals?.length ? 'enum' : (sig.width > 1 ? 'hex' : 'bin'));
+      // The WASM has no enum format: fetch as dec, map client-side.
+      const fetchRadix = (radix === 'enum' ? 'dec' : radix) as 'hex' | 'bin' | 'oct' | 'dec';
 
       try {
         if (provider && currentTime !== undefined && waveformName) {
@@ -788,7 +806,7 @@ function MonacoSourceCodeWindow({
             name: originalSignalName,
             row: 0,
             width: sig.width,
-            displayFormat: radix as 'hex' | 'bin' | 'oct' | 'dec',
+            displayFormat: fetchRadix,
           };
           
           // Build wasm signal with correct draw_sig_id from SignalIdManager
@@ -802,6 +820,7 @@ function MonacoSourceCodeWindow({
             width: s.width,
             drawSigId: s.draw_sig_id,  // Use correct draw_sig_id from SignalIdManager
             displayFormat: s.display_format === 'auto' ? undefined : s.display_format as DisplayFormat,
+            isSigned: s.is_signed,
           }));
 
           // First attempt: use current spaceBeforeBracket setting
@@ -809,7 +828,7 @@ function MonacoSourceCodeWindow({
             originalSignalName,  // Use ORIGINAL name for cache lookup
             currentTime,
             wasmSignals,
-            radix,
+            fetchRadix,
             signalPrefix,
             serverPrefix,
             lastSpaceBeforeBracket,
@@ -824,7 +843,7 @@ function MonacoSourceCodeWindow({
                 originalSignalName,
                 currentTime,
                 wasmSignals,
-                radix,
+                fetchRadix,
                 signalPrefix,
                 serverPrefix,
                 lastSpaceBeforeBracket,
@@ -838,7 +857,8 @@ function MonacoSourceCodeWindow({
 
           if (valueInfo) {
             // Handle both camelCase (displayStr) and snake_case (display_str) from WASM
-            const displayStr = (valueInfo as any).displayStr || (valueInfo as any).display_str || '0x0';
+            const rawDisplayStr = (valueInfo as any).displayStr || (valueInfo as any).display_str || '0x0';
+            const displayStr = radix === 'enum' ? formatEnumValue(rawDisplayStr, sig.enumLiterals) : rawDisplayStr;
             const valueType = (valueInfo as any).valueType || (valueInfo as any).value_type || 'normal';
             
             signalValues.push({
@@ -1122,6 +1142,21 @@ function MonacoSourceCodeWindow({
     const disposable1 = editor.onMouseDown(handleMouseDown);
     const disposable4 = editor.onMouseDown(handleGlyphMarginClick);
 
+    // Report whether the cursor sits on a word so App can enable the
+    // Navigate > Find Driver / Find Definition items (P2-#1).
+    let lastHasWord: boolean | null = null;
+    const reportWordAtCursor = () => {
+      const model = editor.getModel();
+      const pos = editor.getPosition();
+      const has = !!(model && pos && model.getWordAtPosition(pos));
+      if (has !== lastHasWord) {
+        lastHasWord = has;
+        onWordSelectionChangeRef.current?.(has);
+      }
+    };
+    const disposable5 = editor.onDidChangeCursorPosition(reportWordAtCursor);
+    reportWordAtCursor();
+
     // Handle scroll for large file mode
     const disposable3 = editor.onDidScrollChange(async () => {
       if (!isLargeFileModeRef.current || !largeFileControllerRef.current) return;
@@ -1196,6 +1231,7 @@ function MonacoSourceCodeWindow({
       disposable1.dispose();
       disposable3.dispose();
       disposable4.dispose();
+      disposable5.dispose();
     };
   }, [highlightLine, applyHighlight, content, applyGrayOutDecoration, windowStartLine, toggleLineExpansion, displayModuleIndex, fileId, tabId]);
 

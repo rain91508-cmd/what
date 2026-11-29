@@ -40,6 +40,7 @@ interface OldWasmSignalInfo {
   display_format?: DisplayFormat;
   original_display_format?: string;
   enum_literals?: Array<{ name: string; value: number }>;
+  is_signed?: boolean;
 }
 
 /**
@@ -220,6 +221,7 @@ export class WaveformProviderAdapter {
           }
         : undefined,
       displayFormat: sig.displayFormat,
+      isSigned: sig.isSigned ?? false,
     }));
 
     return this.provider.getSignalValuesAtTransitions({
@@ -343,6 +345,7 @@ export class WaveformProviderAdapter {
       displayFormat: sig.display_format,
       originalDisplayFormat: sig.original_display_format,
       enumLiterals: sig.enum_literals,
+      isSigned: sig.is_signed,
     }));
   }
 

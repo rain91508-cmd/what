@@ -478,6 +478,7 @@ async function handleGetSignalValueAtTime(payload: any, id: number): Promise<voi
           }
         : undefined,
       display_format: sig.displayFormat,
+      is_signed: sig.isSigned ?? false,
     }));
     wasmProvider.set_draw_list(wasmSignals);
   }
@@ -543,6 +544,7 @@ async function handleFindTransitionsAround(payload: any, id: number): Promise<vo
           }
         : undefined,
       display_format: sig.displayFormat,
+      is_signed: sig.isSigned ?? false,
     }));
     wasmProvider.set_draw_list(wasmSignals);
   }
@@ -680,6 +682,7 @@ async function handleFetchAndGetSegments(payload: any, id: number): Promise<void
           }
         : undefined,
       display_format: sig.displayFormat,
+      is_signed: sig.isSigned ?? false,
     }));
     wasmProvider.set_draw_list(wasmSignals);
   }
@@ -785,6 +788,7 @@ async function handleRenderWaveform(payload: any, id: number): Promise<void> {
           : undefined,
         display_format: sig.displayFormat,
         enum_literals: sig.enumLiterals,
+        is_signed: sig.isSigned ?? false,
       }));
       wasmProvider.set_draw_list(wasmSignals);
       // Debug: console.log('[WaveformWorker] Set draw list with', wasmSignals.length, 'signals:', wasmSignals);

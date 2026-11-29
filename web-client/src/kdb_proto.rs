@@ -181,6 +181,9 @@ pub struct SignalDef {
     /// Non-empty for ENUM; name<->value mapping used to display literals.
     #[prost(message, repeated, tag = "12")]
     pub enum_literals: Vec<EnumLiteral>,
+    /// True when the signal's type is signed; DEC display sign-extends.
+    #[prost(bool, tag = "13")]
+    pub is_signed: bool,
 }
 
 /// Signal Instance (stored in global all_signal_insts array)

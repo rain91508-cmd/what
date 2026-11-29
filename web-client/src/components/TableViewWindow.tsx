@@ -535,7 +535,10 @@ export function TableViewWindow({
         searchStartTime: searchStartTime,
         searchEndTime: searchEndTime,
         resultMax: resultMax, // Use user-specified max result count
-        signals: updatedSignals,
+        signals: updatedSignals.map(s => {
+          const fmt = columnRadix[s.name] || s.displayFormat;
+          return { ...s, displayFormat: (fmt === 'enum' ? 'dec' : fmt) as 'hex' | 'bin' | 'oct' | 'dec' };
+        }),
         // Pass LoD parameter
         lod: selectedLoD,
         // Pass early exit parameter
@@ -608,6 +611,20 @@ export function TableViewWindow({
     currentSearchEndTime,
     columnRadix
   ]);
+
+  // Refetch when a column's radix actually changes value, so the new
+  // radix takes effect. (The radix menu previously refetched via
+  // setTimeout with the pre-click closure, formatting with the old
+  // radix — switches appeared to do nothing.)
+  const prevColumnRadixRef = useRef(columnRadix);
+  useEffect(() => {
+    const prev = prevColumnRadixRef.current;
+    prevColumnRadixRef.current = columnRadix;
+    const changed = Object.keys(columnRadix).some(k => prev[k] !== columnRadix[k]);
+    if (changed && accumulatedData && accumulatedData.data.length > 0) {
+      handleFetchData(false);
+    }
+  }, [columnRadix, accumulatedData, handleFetchData]);
 
   // Get total pages
   const totalPages = table.getPageCount();
@@ -978,8 +995,8 @@ export function TableViewWindow({
                                         key={radix}
                                         onClick={() => {
                                           setColumnRadix(prev => ({ ...prev, [columnId]: radix }));
-                                          // Trigger refetch to apply new radix
-                                          setTimeout(() => handleFetchData(false), 0);
+                                          // Refetch happens in the columnRadix effect
+                                          // below, after the new radix has committed.
                                         }}
                                         style={{
                                           padding: '2px 6px',

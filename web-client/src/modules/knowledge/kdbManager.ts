@@ -584,6 +584,7 @@ class KdbManager {
       // Structured-type info (carried through from the SignalDef when present)
       typeName: def.typeName,
       isPacked: def.isPacked,
+      isSigned: def.isSigned,
       arrayDims: def.arrayDims,
       members: def.members,
       enumLiterals: def.enumLiterals,

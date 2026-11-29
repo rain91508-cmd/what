@@ -101,6 +101,28 @@ class WaveformSearchService {
   }
 
   /**
+   * Translate the client's DisplayFormat radix vocabulary to the server's
+   * serde vocabulary (binary/hex/octal/decimal). 'enum' signals are
+   * searched by their numeric (decimal) value.
+   */
+  private toServerRadix(radix: string | undefined): string {
+    switch (radix) {
+      case 'bin': return 'binary';
+      case 'oct': return 'octal';
+      case 'dec': return 'decimal';
+      case 'enum': return 'decimal';
+      // App.handleWaveformSearch already converts to the server
+      // vocabulary before calling this service - pass it through.
+      case 'binary':
+      case 'octal':
+      case 'decimal':
+        return radix;
+      case 'hex':
+      default: return 'hex';
+    }
+  }
+
+  /**
    * Build pattern object for API
    */
   private buildPattern(params: WaveformSearchParams): object {
@@ -109,7 +131,7 @@ class WaveformSearchService {
         return {
           type: 'value',
           value: params.valuePattern || '',
-          radix: params.radix,
+          radix: this.toServerRadix(params.radix),
         };
       
       case 'edge':
@@ -123,14 +145,14 @@ class WaveformSearchService {
           type: 'transition',
           from_value: params.fromValue || '',
           to_value: params.toValue || '',
-          radix: params.radix,
+          radix: this.toServerRadix(params.radix),
         };
       
       default:
         return {
           type: 'value',
           value: params.valuePattern || '',
-          radix: params.radix,
+          radix: this.toServerRadix(params.radix),
         };
     }
   }

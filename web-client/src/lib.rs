@@ -647,8 +647,8 @@ async fn store_kdb_to_indexeddb(mut kdb_data: KnowledgeBase, kdb_id: &str) -> Re
 // indexes into that pool. This keeps the flat-binary, zero-per-record-JS
 // model intact while supporting arbitrary struct/union nesting.
 // ============================================================
-const SIGDEF_REC_SIZE: usize = 58; // fixed SignalDef record size (bytes)
-const SIGDEF_VERSION: u32 = 2;     // per-region layout version
+const SIGDEF_REC_SIZE: usize = 60; // fixed SignalDef record size (bytes)
+const SIGDEF_VERSION: u32 = 3;     // per-region layout version
 const SIGDEF_ARRDIM_SIZE: usize = 12; // array-dim record: size, msb, lsb (all u32)
 // File-level magic for module_signal_defs.bin. Chosen in the high range so it
 // cannot collide with a legacy file's module_count (a small integer).
@@ -713,6 +713,7 @@ fn write_def_record(
     rec[46..50].copy_from_slice(&array_dim_count.to_le_bytes());
     rec[50..54].copy_from_slice(&member_off.to_le_bytes());
     rec[54..58].copy_from_slice(&member_count.to_le_bytes());
+    rec[58] = s.is_signed as u8;
     out[base..base + SIGDEF_REC_SIZE].copy_from_slice(&rec);
 }
 
@@ -842,6 +843,7 @@ mod sigdef_binary_tests {
             let arraydim_count = read_u32(off + 46) as usize;
             let member_off = read_u32(off + 50) as usize;
             let member_count = read_u32(off + 54) as usize;
+            let is_signed = region[off + 58] != 0;
 
             let name = String::from_utf8(region[name_base + name_off..name_base + name_off + name_len].to_vec()).unwrap();
             let type_name = if type_name_len > 0 {
@@ -875,6 +877,8 @@ mod sigdef_binary_tests {
                 msb,
                 lsb,
                 enum_literals: vec![],
+                is_signed: false,
+                is_signed,
             }
         }
 
@@ -898,6 +902,7 @@ mod sigdef_binary_tests {
             msb: 0,
             lsb: 0,
             enum_literals: vec![],
+            is_signed: false,
         }
     }
 
@@ -1027,6 +1032,7 @@ fn create_mock_kdb_data(kdb_id: &str) -> KnowledgeBase {
                         msb: 0,
                         lsb: 0,
                         enum_literals: vec![],
+                        is_signed: false,
                     },
                 ],
                 is_instance: true,
@@ -1055,6 +1061,7 @@ fn create_mock_kdb_data(kdb_id: &str) -> KnowledgeBase {
                         msb: 0,
                         lsb: 0,
                         enum_literals: vec![],
+                        is_signed: false,
                     },
                 ],
                 is_instance: false,

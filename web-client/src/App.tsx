@@ -172,6 +172,7 @@ function App() {
   const [currentWaveName, setCurrentWaveName] = useState<string | null>(null)
   const [currentWaveChecksum, setCurrentWaveChecksum] = useState<string | null>(null)
   const [currentWaveTimeStamp, setCurrentWaveTimeStamp] = useState<number>(0)  // Waveform modification timestamp for CDN cache
+  const [hasSourceWord, setHasSourceWord] = useState<boolean>(false)  // Editor cursor sits on a word (enables Find Driver/Definition)
   const [currentWaveSignalPrefix, setCurrentWaveSignalPrefix] = useState<string>('')  // Local signal prefix (removed from local signal name)
   const [currentWaveSignalServerPrefix, setCurrentWaveSignalServerPrefix] = useState<string>('')  // Server signal prefix (added to server signal name)
   const [currentWaveSignalSpaceBeforeBracket, setCurrentWaveSignalSpaceBeforeBracket] = useState<boolean>(false)  // Whether to add space before [msb:lsb]
@@ -344,22 +345,39 @@ function App() {
   const getSignalRadixMap = useCallback((): Map<string, DisplayFormat> => {
     const radixMap = new Map<string, DisplayFormat>()
 
-    // Find active waveform tab
-    const activeWaveformTab = tabs.find(t =>
+    // The annotation lives on a source tab, so the active tab is usually
+    // NOT the waveform tab: use the active waveform tab when there is
+    // one, else the most recent one (same fallback as the view range).
+    let waveTab = tabs.find(t =>
       t.id === activeTab && t.type === 'waveform'
     )
+    if (!waveTab) {
+      for (let i = tabs.length - 1; i >= 0; i--) {
+        if (tabs[i].type === 'waveform') { waveTab = tabs[i]; break }
+      }
+    }
 
-    if (activeWaveformTab?.signals && activeWaveformTab?.signalDisplayFormats) {
-      for (const signal of activeWaveformTab.signals) {
-        const format = activeWaveformTab.signalDisplayFormats[signal.unique_id]
+    if (waveTab?.signalDisplayFormats) {
+      const sigPrefix = waveTab.signalPrefix ?? currentWaveSignalPrefix
+      const srvPrefix = waveTab.serverPrefix ?? currentWaveSignalServerPrefix
+      const space = waveTab.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket
+      // Iterate the tab's groups: tab.signals is a transient queue that
+      // is empty in steady state (the P0 Remove-Signal trap).
+      for (const signal of collectWaveformTabSignals(waveTab)) {
+        const format = waveTab.signalDisplayFormats[signal.unique_id]
         if (format) {
-          radixMap.set(signal.name, format as DisplayFormat)
+          const fmt = format as DisplayFormat
+          // Monaco looks the map up by the server-form name; keep the
+          // local forms as fallbacks.
+          radixMap.set(convertSignalNameForServer(signal.fullName, sigPrefix, srvPrefix, space), fmt)
+          radixMap.set(signal.fullName, fmt)
+          radixMap.set(signal.name, fmt)
         }
       }
     }
 
     return radixMap
-  }, [tabs, activeTab])
+  }, [tabs, activeTab, currentWaveSignalPrefix, currentWaveSignalServerPrefix, currentWaveSignalSpaceBeforeBracket])
 
   // Get view range from active waveform tab
   const getWaveformViewRange = useCallback((): { start: number; end: number } | undefined => {
@@ -1537,6 +1555,43 @@ function App() {
   }
 
   // Handle KDB selection
+  // Section 23.3: after a KDB load, keep only the bookmarks that still
+  // match the newly loaded KDB (module exists, line inside the module's
+  // display range, stored line content equals the new source line).
+  // Delete the rest and warn in the MessageWindow.
+  const validateBookmarksForCurrentKdb = async () => {
+    const existing = bookmarkManager.getBookmarks()
+    if (!existing.length) return
+    const removed: string[] = []
+    for (const b of existing) {
+      let ok = false
+      try {
+        if (b.moduleIndex > 0) {
+          const range = kdbManager.getDisplayRange(b.moduleIndex)
+          if (range && b.lineNumber >= range.startLine && b.lineNumber <= range.endLine) {
+            const content = await kdbManager.getSourceFileContent(range.fileId)
+            const line = content?.split('\n')[b.lineNumber - 1]
+            ok = line !== undefined && line.trim() === b.lineContent.trim()
+          }
+        } else if (b.fileId !== undefined) {
+          const info = await kdbManager.getSourceFileInfo(b.fileId)
+          if (info) {
+            const content = await kdbManager.getSourceFileContent(b.fileId)
+            const line = content?.split('\n')[b.lineNumber - 1]
+            ok = line !== undefined && line.trim() === b.lineContent.trim()
+          }
+        }
+      } catch { ok = false }
+      if (!ok) {
+        bookmarkManager.deleteBookmark(b.id)
+        removed.push(b.name)
+      }
+    }
+    if (removed.length) {
+      addMessage(`Bookmarks removed (${removed.length}) - they do not match the newly loaded KDB: ${removed.join(', ')}`)
+    }
+  }
+
   const handleKdbSelect = async (kdbName: string, showWaveDialog: boolean = true) => {
     setShowKdbSelectionDialog(false)
     
@@ -1657,6 +1712,9 @@ function App() {
       setCurrentKdbName(kdbName)
       setCurrentKdbChecksum(kdbChecksum)
       localStorage.setItem('currentKdbId', kdbName)
+
+      // 23.3: prune bookmarks that do not match the new KDB
+      await validateBookmarksForCurrentKdb()
       
       // Get parsed KDB details (real data after WASM parsing)
       const designName = await kdbManager.getDesignName()
@@ -1680,6 +1738,7 @@ function App() {
       addMessage('✗ Failed to load KDB')
       addMessage('  Please check browser console for detailed error information')
     }
+    return success
   }
 
   // Open a KDB that is already cached in local IDB/OPFS (no server download)
@@ -1717,6 +1776,10 @@ function App() {
 
     if (success) {
       setKdbLoaded(true)
+
+      // 23.3: prune bookmarks that do not match the new KDB
+      await validateBookmarksForCurrentKdb()
+
       const designName = await kdbManager.getDesignName()
       const header = await kdbManager.getHeader()
       // Show the design name (project title) as the KDB name, falling back to
@@ -1811,6 +1874,33 @@ function App() {
     setCurrentWaveSignalPrefix('')  // Clear previous local prefix
     setCurrentWaveSignalServerPrefix('')  // Clear previous server prefix
     setCurrentWaveSignalSpaceBeforeBracket(false)  // Clear previous space setting
+
+    // Discover the server signal-name form once per waveform, so that
+    // consumers which never add a signal to a waveform tab (source
+    // annotation, waveform search) also fetch with the right names.
+    // Previously this discovery happened only inside the add-signal
+    // flow, and a cold annotation fetched raw local names -> the
+    // server 404'd every tile and the expansion showed 'No data
+    // fetched' (P2-K2). Best-effort: on failure the defaults stay and
+    // the add-signal flow re-discovers as before.
+    void (async () => {
+      try {
+        if (!apiService.isConnected()) return
+        const tops = await kdbManager.getTopLevelModules()
+        for (const top of tops) {
+          const sigs = await kdbManager.getModuleSignals(top.id)
+          if (!sigs.length) continue
+          const sample = sigs.find(s => s.fullName.includes('[')) ?? sigs[0]
+          const r = await tryFindSignalWithPrefixRemoval(waveName, sample.fullName)
+          if (r.found && !r.multipleServerPrefixes && r.serverPrefix !== undefined) {
+            setCurrentWaveSignalPrefix(r.localPrefix ?? '')
+            setCurrentWaveSignalServerPrefix(r.serverPrefix)
+            setCurrentWaveSignalSpaceBeforeBracket(r.spaceBeforeBracket ?? false)
+          }
+          return
+        }
+      } catch { /* best-effort discovery */ }
+    })()
     setCurrentWaveTimeUnit(waveTimeUnit)  // Set time unit from waveform
     setCurrentWaveEndTime(waveEndTime)  // Set end time from waveform
     setCurrentWaveDisplayUnitPerLoD0(displayUnitPerLoD0Unit)  // Set display unit ratio
@@ -2478,6 +2568,7 @@ function App() {
               ? 'enum' as const
               : 'hex' as const,
             enumLiterals: signal.enumLiterals,
+            isSigned: signal.isSigned,
           }
           return { ...tab, tableSignals: [...currentSignals, newSignal] }
         }
@@ -2759,7 +2850,16 @@ function App() {
       }
       // Fallback: heuristic text search across sources (legacy KDBs without a
       // type_definitions table, or types the interpreter could not resolve).
-      const def = await findTypeDefinition(word, activeTabData.fileId ?? undefined);
+      // Signal precedence: if the word IS a signal in the displayed module,
+      // the double-click means "trace driver" (the signal branch below) and
+      // the heuristic must not hijack it - its regex matches any word that
+      // appears within 400 chars after any 'typedef', even inside string
+      // literals (e.g. a $display format string), which covers most signal
+      // names in real files.
+      const wordSignalId = await kdbManager.findSignalByName(lookupModuleIndex, word);
+      const def = wordSignalId
+        ? null
+        : await findTypeDefinition(word, activeTabData.fileId ?? undefined);
       if (def) {
         addMessage(`Jump to type '${word}' definition (line ${def.line})`);
         await setSourceDisplay({
@@ -3563,6 +3663,21 @@ function App() {
     addMessage('Please load a waveform file to view signal data')
   }
 
+  // Every signal currently on a waveform tab. The display list lives in
+  // tab.groups: tab.signals is only a transient queue that WaveformWindow
+  // drains via handleSignalsProcessed once a signal lands in a group, so
+  // in steady state tab.signals is empty even when the tab shows signals.
+  const collectWaveformTabSignals = (tab: Tab): Array<Signal & { unique_id: number }> => {
+    const collected: Array<Signal & { unique_id: number }> = []
+    if (tab.groups) {
+      for (const group of Object.values(tab.groups)) {
+        collected.push(...(group.signals as Array<Signal & { unique_id: number }>))
+      }
+    }
+    collected.push(...((tab.signals || []) as Array<Signal & { unique_id: number }>))
+    return collected
+  }
+
   const handleSignalRemove = (signal: Signal & { unique_id: number }) => {
     // Remove signal from the active waveform tab
     setTabs(prev => prev.map(tab => {
@@ -3570,8 +3685,28 @@ function App() {
         const currentSignals = tab.signals || []
         // 使用 unique_id 精确删除指定的信号实例
         const remainingSignals = currentSignals.filter(s => s.unique_id !== signal.unique_id)
-        if (remainingSignals.length !== currentSignals.length) {
-          return { ...tab, signals: remainingSignals }
+        // The waveform display list is built from tab.groups, so the signal
+        // must be removed from every group as well (mirrors the removal in
+        // WaveformWindow.handleRemoveSignal). Without this, the Waveform
+        // menu's Remove Signal dropped the signal from tab.signals only and
+        // it stayed rendered via its group.
+        let remainingGroups = tab.groups
+        let groupsChanged = false
+        if (remainingGroups) {
+          const nextGroups: typeof remainingGroups = {}
+          for (const [groupId, group] of Object.entries(remainingGroups)) {
+            const filtered = group.signals.filter(s => s.unique_id !== signal.unique_id)
+            if (filtered.length !== group.signals.length) {
+              groupsChanged = true
+              nextGroups[groupId] = { ...group, signals: filtered }
+            } else {
+              nextGroups[groupId] = group
+            }
+          }
+          if (groupsChanged) remainingGroups = nextGroups
+        }
+        if (remainingSignals.length !== currentSignals.length || groupsChanged) {
+          return { ...tab, signals: remainingSignals, groups: remainingGroups }
         }
       }
       return tab
@@ -3670,8 +3805,12 @@ function App() {
         Object.values(groups).forEach(group => {
           if (group.expanded && group.signals) {
             group.signals.forEach(signal => {
-              // Get the display format for this signal from waveform tab
-              const displayFormat = signalDisplayFormats[signal.unique_id] || 'hex'
+              // Get the display format for this signal from waveform tab.
+              // With no explicit format, an enum signal defaults to 'enum'
+              // (the same defaulting the wave view and the panel-add path
+              // apply); anything else falls back to 'hex'.
+              const displayFormat = signalDisplayFormats[signal.unique_id]
+                || ((signal.enumLiterals && signal.enumLiterals.length > 0) ? 'enum' : 'hex')
 
               extractedSignals.push({
                 globalId: signal.globalId,
@@ -3681,6 +3820,7 @@ function App() {
                 drawSigId: signal.globalId,
                 displayFormat: displayFormat as 'hex' | 'bin' | 'oct' | 'dec' | 'enum',
                 enumLiterals: signal.enumLiterals,
+                isSigned: signal.isSigned,
               })
 
               // Also populate columnRadix for the dropdown menu
@@ -4313,6 +4453,7 @@ function App() {
             width: s.width,
             radix: s.displayFormat || 'hex',
             enumLiterals: s.enumLiterals,
+            isSigned: s.isSigned,
           })),
           startTime: tab.tableStartTime || 0,
           endTime: tab.tableEndTime || 0,
@@ -4422,11 +4563,19 @@ function App() {
       // Step 3: Load KDB (auto-load without confirmation)
       if (session.kdb.name) {
         setSessionLoadingMessage(`Loading KDB: ${session.kdb.name}...`)
+        let kdbOk = false
         try {
-          await handleKdbSelect(session.kdb.name, false)
+          kdbOk = await handleKdbSelect(session.kdb.name, false)
         } catch (error) {
-          addMessage(`Failed to load KDB "${session.kdb.name}". Please load KDB manually.`)
-          // Continue without KDB, user can load manually
+          kdbOk = false
+        }
+        if (!kdbOk) {
+          // Without the session's KDB nothing else in the session can be
+          // restored (source tabs, waveform signals and bookmarks all
+          // reference it), so abort instead of marching on to a false
+          // "restored successfully".
+          addMessage(`Failed to load KDB "${session.kdb.name}". Session restore aborted.`)
+          return
         }
       }
 
@@ -4542,6 +4691,7 @@ function App() {
           drawSigId: sig.drawSigId,
           displayFormat: sig.radix,
           enumLiterals: (sig as any).enumLiterals,
+          isSigned: (sig as any).isSigned,
         }))
 
         const newTab: Tab = {
@@ -4825,7 +4975,7 @@ function App() {
         onAddBookmark={handleAddBookmark}
         onFindDriver={() => addMessage('Find Driver: Please double-click a signal in source code view')}
         onFindDefinition={() => addMessage('Find Definition: Please double-click an instance in source code view')}
-        hasSelectedWord={false}
+        hasSelectedWord={activeTabData?.type === 'source' && hasSourceWord}
         // Waveform menu
         onAddSignal={() => {
           if (activeTabData?.type === 'waveform') {
@@ -4835,14 +4985,17 @@ function App() {
           }
         }}
         onRemoveSignal={() => {
-          if (activeTabData?.type === 'waveform' && activeTabData.signals && activeTabData.signals.length > 0) {
-            handleSignalRemove(activeTabData.signals[activeTabData.signals.length - 1] as Signal & { unique_id: number })
-          } else {
-            addMessage('No signal to remove')
+          if (activeTabData?.type === 'waveform') {
+            const allSignals = collectWaveformTabSignals(activeTabData)
+            if (allSignals.length > 0) {
+              handleSignalRemove(allSignals[allSignals.length - 1])
+              return
+            }
           }
+          addMessage('No signal to remove')
         }}
         canAddSignal={activeTabData?.type === 'waveform' && !!currentWaveName}
-        canRemoveSignal={activeTabData?.type === 'waveform' && !!activeTabData?.signals && activeTabData.signals.length > 0}
+        canRemoveSignal={!!activeTabData && activeTabData.type === 'waveform' && collectWaveformTabSignals(activeTabData).length > 0}
       />
 
       {/* Tool Bar */}
@@ -5032,6 +5185,7 @@ function App() {
                     activeTabData.moduleIndex ? kdbManager.calculateModuleFullName(activeTabData.moduleIndex) : undefined}
                   editorRef={monacoEditorRef}
                   onWordClick={handleWordClick}
+                  onWordSelectionChange={setHasSourceWord}
                   currentTime={getLastActiveWaveformCursorTime()}
                   signalRadixMap={getSignalRadixMap()}
 

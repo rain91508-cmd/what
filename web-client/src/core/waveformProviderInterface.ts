@@ -53,6 +53,7 @@ export interface WasmSignalInfo {
   displayFormat?: DisplayFormat;
   originalDisplayFormat?: string;
   enumLiterals?: Array<{ name: string; value: number }>;
+  isSigned?: boolean;
 }
 
 // ==================== Get Signal Values at Transitions Types ====================
@@ -67,6 +68,7 @@ export interface SignalWithFormat {
   width: number;
   drawSigId: number;
   enumLiterals?: Array<{ name: string; value: number }>;
+  isSigned?: boolean;
   bitExtract?: {
     parentName: string;
     msb: number;

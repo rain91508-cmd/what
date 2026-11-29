@@ -105,6 +105,8 @@ pub struct SignalInfo {
     /// Stores (parent_name, bit_range) if this signal should extract bits from parent
     pub bit_extract: Option<(String, (u32, u32))>,  // (parent_name, (msb, lsb))
     pub display_format: Option<String>,  // Display format for this signal
+    #[serde(default)]
+    pub is_signed: bool,  // Signed type: "dec" display sign-extends
 }
 
 /// Viewport configuration
@@ -368,6 +370,8 @@ pub struct SignalWithFormat {
     pub draw_sig_id: u32,
     pub bit_extract: Option<BitExtractInfo>,
     pub display_format: String, // "hex" | "bin" | "oct" | "dec"
+    #[serde(default)]
+    pub is_signed: bool, // Signed type: "dec" display sign-extends
 }
 
 /// Bit extraction information
@@ -638,6 +642,10 @@ pub struct WaveformDataProvider {
     opfs_cache: Arc<OpfsCacheManager>,
     signals_with_id: Vec<SignalWithId>,  // Signals with draw_sig_id
     enable_opfs: bool,  // OPFS cache enabled flag
+    // Lightweight fetch mode: skip OPFS reads and writes (used by the
+    // transition-time collection loop of get_signal_values_at_
+    // transitions, whose data is re-fetched right after anyway).
+    lightweight_fetch: bool,
     current_lod: Option<u32>,  // Current LoD level for bucket size calculation
     display_unit_per_lod0_unit: f64,  // Time unit conversion factor (display unit / LoD0 unit)
     // Signals the server reported as not found (SIGNAL_NOT_FOUND / 404). Tracked so a
@@ -687,6 +695,7 @@ impl WaveformDataProvider {
             opfs_cache,
             signals_with_id: Vec::new(),
             enable_opfs: false,  // Disabled by default
+            lightweight_fetch: false,
             current_lod: None,  // Will be set when fetching data
             display_unit_per_lod0_unit: 1.0,  // Default to 1.0 (no conversion)
             not_found_signals: std::collections::HashSet::new(),
@@ -737,12 +746,14 @@ impl WaveformDataProvider {
         // Set draw list with signals
         let signals: Vec<SignalInfo> = signals_with_id.iter().map(|s| {
             let bit_extract = Self::parse_bit_extract(&s.name);
+            let is_signed = s.is_signed && bit_extract.is_none();
             SignalInfo {
                 name: s.name.clone(),
                 row: s.row,
                 width: s.width,
                 bit_extract,
                 display_format: s.display_format.clone(),
+                is_signed,
             }
         }).collect();
 
@@ -1590,7 +1601,7 @@ impl WaveformDataProvider {
             for signal_name in &signals_to_fetch {
                 // Always check OPFS cache for per-tile data
                 // Signal may exist in memory but only have data for some tiles
-                if let Some(draw_sig_id) = self.get_draw_sig_id(signal_name) {
+                if let Some(draw_sig_id) = self.get_draw_sig_id(signal_name).filter(|_| !self.lightweight_fetch) {
                     let group_id = OpfsCacheManager::get_group_id(draw_sig_id);
                     let block = crate::opfs_cache::DataBlock {
                         lod,
@@ -1664,20 +1675,6 @@ impl WaveformDataProvider {
                                         })
                                         .collect();
 
-                                    // [DEBUG] LoD 0 cache format diagnostic: cached LoD 0 data stores
-                                    // time == 0 (only actual_time is persisted). Count how many are in the
-                                    // "cache zero-time" form vs carrying a real time, so we can confirm the
-                                    // format mismatch that previously dropped all transitions.
-                                    if lod == 0 {
-                                        let total = transitions.len();
-                                        let zero_time = transitions.iter().filter(|t| t.time == 0).count();
-                                        let boundary = transitions.iter().filter(|t| t.time == 0xFFFFFFFFFFFFFFFF).count();
-                                        console_log!(
-                                            "[WASM][DEBUG] cache lod0 read: signal='{}' tile={} total={} time==0={} boundary={} (actual_time sample={:?})",
-                                            signal_name, tile_id, total, zero_time, boundary,
-                                            transitions.iter().take(3).map(|t| t.actual_time).collect::<Vec<_>>()
-                                        );
-                                    }
 
                                     // For LoD 0: use same processing as server fetch
                                     // For LoD 1+: parse into bucket_data
@@ -2157,6 +2154,7 @@ if tile_missing_signals.is_empty() {
                 opfs_cache,  // Shared cache via Arc
                 signals_with_id,
                 enable_opfs,
+                lightweight_fetch: false,
                 current_lod,
                 display_unit_per_lod0_unit: 1.0,
                 not_found_signals: std::collections::HashSet::new(),
@@ -2492,6 +2490,12 @@ if tile_missing_signals.is_empty() {
             .iter()
             .map(|s| (s.name.clone(), s.width))
             .collect();
+
+        // Build signedness lookup map
+        let signed_map: HashMap<String, bool> = signals_format
+            .iter()
+            .map(|s| (s.name.clone(), s.is_signed && s.bit_extract.is_none()))
+            .collect();
         
         // Step 1: Save current state
         let saved_viewport = self.viewport;
@@ -2513,7 +2517,7 @@ if tile_missing_signals.is_empty() {
         
         // Step 3: Fetch data in batches of 10 tiles at a time
         // This prevents requesting too much data at once and causing server timeout
-        const TILES_PER_BATCH: u64 = 10;
+        const TILES_PER_BATCH: u64 = 100;
         let start_tile = search_start_time / tile_span;
         let end_tile = search_end_time / tile_span;
         
@@ -2523,6 +2527,13 @@ if tile_missing_signals.is_empty() {
         let mut current_tile = start_tile;
         let mut real_transition_count = 0;
         let mut is_first_batch = true;
+
+        // Collecting transition times does not need the OPFS cache:
+        // Step 4 re-fetches the collected range through the normal
+        // (cache-populating) path. Fetch lightweight here - the full
+        // per-tile read-merge-write cycle made wide multi-signal
+        // queries exceed the worker's 30 s operation timeout.
+        self.lightweight_fetch = true;
         
         while current_tile <= end_tile && all_times.len() < result_max {
             // Calculate batch range (10 tiles at a time)
@@ -2542,6 +2553,7 @@ if tile_missing_signals.is_empty() {
                 Some((batch_start_time, batch_end_time))
             ).await {
                 // Restore state before returning error
+                self.lightweight_fetch = false;
                 self.viewport = saved_viewport;
                 self.current_lod = saved_lod;
                 return Err(e);
@@ -2605,6 +2617,8 @@ if tile_missing_signals.is_empty() {
             current_tile = batch_end_tile + 1;
         }
         
+        self.lightweight_fetch = false;
+
         // Step 4: Build result for each time point (limited by result_max)
         let times: Vec<u64> = all_times.into_iter().take(result_max).collect();
         
@@ -2653,9 +2667,10 @@ if tile_missing_signals.is_empty() {
                 
                 // Get display format
                 let display_format = format_map.get(name).map(|s| s.as_str()).unwrap_or("hex");
-                
+                let signed = *signed_map.get(name).unwrap_or(&false);
+
                 // Format the value
-                let display_str = self.format_value_with_format(&transition, width, display_format);
+                let display_str = self.format_value_with_format(&transition, width, display_format, signed);
                 
                 // Classify value type
                 let value_type = Self::classify_value_type(&display_str);
@@ -2809,7 +2824,7 @@ if tile_missing_signals.is_empty() {
         let mut found_transition = None;
         
         for (idx, t) in signal_data.transitions.iter().enumerate() {
-            if t.time == target_time {
+            if t.actual_time == target_time {
                 found_transition = Some((idx, true));
                 break;
             }
@@ -2822,7 +2837,7 @@ if tile_missing_signals.is_empty() {
         // Find most recent transition before target_time
         let mut most_recent: Option<&Transition> = None;
         for t in signal_data.transitions.iter() {
-            if t.time < target_time {
+            if t.actual_time < target_time {
                 most_recent = Some(t);
             }
         }
@@ -2849,6 +2864,7 @@ if tile_missing_signals.is_empty() {
         transition: &Transition,
         width: u32,
         display_format: &str,
+        signed: bool,
     ) -> String {
         // Convert raw bytes to string first (same as render functions)
         let raw_str = server_value_to_string(
@@ -2863,7 +2879,7 @@ if tile_missing_signals.is_empty() {
         }
         
         // For multi-bit signals, use the same formatting as render functions
-        self.format_multi_bit_value(&raw_str, width, Some(display_format))
+        self.format_multi_bit_value(&raw_str, width, Some(display_format), signed)
     }
 
     /// Classify value type based on display string
@@ -2935,7 +2951,9 @@ if tile_missing_signals.is_empty() {
             
             // Store in OPFS cache for future use
             // Use draw_sig_ids directly instead of looking up from signal_names
-            self.process_server_chunk_with_ids(tile_data, signal_names, draw_sig_ids).await?;
+            if !self.lightweight_fetch {
+                self.process_server_chunk_with_ids(tile_data, signal_names, draw_sig_ids).await?;
+            }
         }
         
         Ok(())
@@ -3101,6 +3119,11 @@ if tile_missing_signals.is_empty() {
     }
 
     /// Get signal width from signal info
+    fn is_signal_signed(&self, signal_name: &str) -> bool {
+        self.signals.iter().find(|s| s.name == signal_name)
+            .map(|s| s.is_signed).unwrap_or(false)
+    }
+
     fn get_signal_width(&self, signal_name: &str) -> u32 {
         self.signals.iter()
             .find(|s| s.name == signal_name)
@@ -3166,13 +3189,6 @@ if tile_missing_signals.is_empty() {
             })
             .collect();
 
-        // [DEBUG] LoD 0 transition filtering diagnostic
-        console_log!(
-            "[WASM][DEBUG] process_tile_transitions: viewport=[{},{}], start_value={}, normal_transitions={}",
-            viewport_start, viewport_end,
-            if start_value.is_some() { "some" } else { "none" },
-            normal_transitions.len()
-        );
 
         (start_value, normal_transitions)
     }
@@ -3928,10 +3944,6 @@ if tile_missing_signals.is_empty() {
         // member (e.g. 0) draws a spurious 0x0 -> 0x0 "transition" at the parent's
         // first transition time, because `last_value` started as None and the first
         // transition was unconditionally pushed even though it equals the baseline.
-        console_log!(
-            "[WASM][DEBUG] extract_bits_from_transitions: msb={} lsb={} bit_count={} baseline={:?}",
-            msb, lsb, bit_count, baseline
-        );
 
         let mut last_value = baseline;
 
@@ -3945,10 +3957,6 @@ if tile_missing_signals.is_empty() {
             // Only add transition if value changed (or it's the first one)
             if last_value.as_deref() != Some(extracted_str.as_str()) {
                 let extracted_bytes = extracted_str.clone().into_bytes();
-                console_log!(
-                    "[WASM][DEBUG]   extract PUSH: at={} extracted={} last_was={:?}",
-                    t.actual_time, extracted_str, last_value
-                );
                 result.push(Transition {
                     time: t.time,
                     actual_time: t.actual_time,
@@ -3958,10 +3966,6 @@ if tile_missing_signals.is_empty() {
                 });
                 last_value = Some(extracted_str);
             } else {
-                console_log!(
-                    "[WASM][DEBUG]   extract SKIP: at={} extracted={} last_was={:?}",
-                    t.actual_time, extracted_str, last_value
-                );
             }
         }
         result
@@ -4116,7 +4120,7 @@ if tile_missing_signals.is_empty() {
         // Helper to format multi-bit value
         let format_multi_bit = |t: &Transition| -> String {
             let display_str = server_value_to_string(t.value_type, t.value_len, &t.value);
-            self.format_multi_bit_value(&display_str, width, display_format)
+            self.format_multi_bit_value(&display_str, width, display_format, self.is_signal_signed(signal_name))
         };
 
         // If no normal transitions, draw start value across viewport
@@ -4263,20 +4267,6 @@ if tile_missing_signals.is_empty() {
             });
         }
 
-        // [DEBUG] LoD 0 segment generation diagnostic
-        let seg_summary: Vec<String> = segments.iter().map(|s| {
-            format!("[x0={:.1},x1={:.1},val='{}']", s.x0, s.x1, s.value.display_str)
-        }).collect();
-        let trans_summary: Vec<String> = transitions.iter().map(|t| {
-            format!("@{}:{}", t.actual_time, server_value_to_string(t.value_type, t.value_len, &t.value))
-        }).collect();
-        console_log!(
-            "[WASM][DEBUG] generate_normal_segments: signal='{}' width={} viewport=[{},{}] normal_transitions_input={} segments_produced={}\n  transitions: {}\n  segments:   {}",
-            signal_name, width, self.viewport.time_start as u64, self.viewport.time_end as u64,
-            transitions.len(), segments.len(),
-            trans_summary.join(" "),
-            seg_summary.join(" ")
-        );
     }
     /// 
     /// Drawing Rules:
@@ -4300,7 +4290,7 @@ if tile_missing_signals.is_empty() {
         // Helper to format multi-bit value
         let format_multi_bit = |t: &Transition| -> String {
             let display_str = server_value_to_string(t.value_type, t.value_len, &t.value);
-            self.format_multi_bit_value(&display_str, width, display_format)
+            self.format_multi_bit_value(&display_str, width, display_format, self.is_signal_signed(signal_name))
         };
 
         // Separate start value (boundary) from normal transitions
@@ -4448,12 +4438,12 @@ if tile_missing_signals.is_empty() {
 
             // Format min/max values according to display_format
             let min_val_str = if width > 1 {
-                self.format_multi_bit_value(&min_val_raw, width, display_format)
+                self.format_multi_bit_value(&min_val_raw, width, display_format, self.is_signal_signed(signal_name))
             } else {
                 min_val_raw.clone()
             };
             let max_val_str = if width > 1 {
-                self.format_multi_bit_value(&max_val_raw, width, display_format)
+                self.format_multi_bit_value(&max_val_raw, width, display_format, self.is_signal_signed(signal_name))
             } else {
                 max_val_raw.clone()
             };
@@ -4527,7 +4517,7 @@ if tile_missing_signals.is_empty() {
         // Helper to format multi-bit value
         let format_multi_bit = |t: &Transition| -> String {
             let display_str = server_value_to_string(t.value_type, t.value_len, &t.value);
-            self.format_multi_bit_value(&display_str, width, display_format)
+            self.format_multi_bit_value(&display_str, width, display_format, self.is_signal_signed(signal_name))
         };
         
         // Get LoD and calculate bucket size
@@ -4640,12 +4630,12 @@ if tile_missing_signals.is_empty() {
                             let last_val_raw = server_value_to_string(last_trans.value_type, last_trans.value_len, &last_trans.value);
 
                             let first_val_str = if width > 1 {
-                                self.format_multi_bit_value(&first_val_raw, width, display_format)
+                                self.format_multi_bit_value(&first_val_raw, width, display_format, self.is_signal_signed(signal_name))
                             } else {
                                 first_val_raw.clone()
                             };
                             let last_val_str = if width > 1 {
-                                self.format_multi_bit_value(&last_val_raw, width, display_format)
+                                self.format_multi_bit_value(&last_val_raw, width, display_format, self.is_signal_signed(signal_name))
                             } else {
                                 last_val_raw.clone()
                             };
@@ -4819,22 +4809,6 @@ if tile_missing_signals.is_empty() {
             });
         }
 
-        // [DEBUG] LoD 1+ (bucket) segment generation diagnostic, mirroring the
-        // LoD 0 generate_normal_segments debug. `segments` is shared across all
-        // signals, so filter to this signal's own clipped segments.
-        {
-            let this_seg: Vec<String> = segments.iter()
-                .filter(|s| s.signal_name == signal_name)
-                .map(|s| format!("[x0={:.1},x1={:.1},val='{}']", s.x0, s.x1, s.value.display_str))
-                .collect();
-            let n_toggle = bucket_data.iter()
-                .map(|(_, b)| b.values().filter(|bk| bk.has_toggle()).count()).sum::<usize>();
-            console_log!(
-                "[WASM][DEBUG] generate_lod_segments_from_buckets: signal='{}' lod={} bucket_size={} tiles={} toggle_buckets={} full_preclip={} clipped_segments={}\n  segments: {}",
-                signal_name, lod, bucket_size, bucket_data.len(), n_toggle, full_segments_len, this_seg.len(),
-                this_seg.join(" ")
-            );
-        }
     }
 
     /// Merge adjacent segments with the same value to avoid vertical lines at tile boundaries
@@ -5020,7 +4994,7 @@ if tile_missing_signals.is_empty() {
         }
     }
 
-    fn format_multi_bit_value(&self, value: &str, width: u32, display_format: Option<&str>) -> String {
+    fn format_multi_bit_value(&self, value: &str, width: u32, display_format: Option<&str>, signed: bool) -> String {
         // If contains X/Z, return as-is (but uppercase)
         if value.to_uppercase().contains('X') || value.to_uppercase().contains('Z') {
             return value.to_uppercase();
@@ -5106,8 +5080,13 @@ if tile_missing_signals.is_empty() {
                 format!("0o{:o}", num)
             }
             "dec" => {
-                // Decimal: no prefix
-                num.to_string()
+                // Decimal: no prefix. A signed type whose sign bit is set
+                // renders as its two's-complement negative value.
+                if signed && width >= 2 && width <= 64 && num >= (1u64 << (width - 1)) {
+                    ((num as i128) - (1i128 << width)).to_string()
+                } else {
+                    num.to_string()
+                }
             }
             "hex" | "auto" | _ => {
                 // Hex: 0x prefix, pad to ceil(width/4) hex digits
@@ -5243,18 +5222,6 @@ if tile_missing_signals.is_empty() {
     #[wasm_bindgen(js_name = get_signal_value_at_time)]
     pub fn get_signal_value_at_time_js(&self, signal_name: &str, time: f64, display_format: Option<String>) -> JsValue {
         let result = self.get_signal_value_at_time_internal(signal_name, time, display_format.as_deref());
-        // [DEBUG] print cursor value result for comparison with trace segments
-        let dbg = if result.is_null() {
-            "NULL".to_string()
-        } else if let Ok(s) = js_sys::JSON::stringify(&result) {
-            s.as_string().unwrap_or_else(|| "?".to_string())
-        } else {
-            "?".to_string()
-        };
-        console_log!(
-            "[WASM][DEBUG] get_signal_value_at_time_js -> signal='{}' time={} result={}",
-            signal_name, time as u64, dbg
-        );
         result
     }
 
@@ -5280,12 +5247,6 @@ if tile_missing_signals.is_empty() {
         let time_u64 = time as u64;
         let lod = self.current_lod.unwrap_or(0);
 
-        // [DEBUG] cursor value lookup diagnostic
-        console_log!(
-            "[WASM][DEBUG] get_value_at_time_internal: signal='{}' time={} lod={} is_bit_extract={}",
-            signal_name, time_u64, lod,
-            Self::parse_bit_extract(signal_name).is_some()
-        );
 
         // Check if this is a bit extraction signal (same logic as get_segments)
         if let Some((ref parent_name, (msb, lsb))) = Self::parse_bit_extract(signal_name) {
@@ -5305,7 +5266,7 @@ if tile_missing_signals.is_empty() {
                         &parent_data.tile_info, parent_data.width, msb, lsb);
                     let extracted_buckets = self.extract_bits_from_buckets(
                         &parent_data.bucket_data, parent_data.width, msb, lsb);
-                    return self.get_value_from_buckets(parent_name, &extracted_buckets, time_u64, width, signal_display_format, &child_tile_info);
+                    return self.get_value_from_buckets(parent_name, &extracted_buckets, time_u64, width, signal_display_format, &child_tile_info, false);
                 } else {
                     // LoD 0: Extract bits from transitions, then get value
                     // Seed with the member's start value (bit-extracted from the
@@ -5322,7 +5283,7 @@ if tile_missing_signals.is_empty() {
                         });
                     let extracted_transitions = self.extract_bits_from_transitions(
                         &parent_data.transitions, parent_data.width, msb, lsb, baseline);
-                    return self.get_value_from_transitions(&extracted_transitions, time_u64, width, signal_display_format, &child_tile_info);
+                    return self.get_value_from_transitions(&extracted_transitions, time_u64, width, signal_display_format, &child_tile_info, false);
                 }
             }
             return JsValue::NULL;
@@ -5332,10 +5293,10 @@ if tile_missing_signals.is_empty() {
         if let Some(data) = self.signal_data.get(signal_name) {
             if lod > 0 {
                 // LoD 1+: Use bucket-based value lookup
-                return self.get_value_from_buckets(signal_name, &data.bucket_data, time_u64, data.width, signal_display_format, &data.tile_info);
+                return self.get_value_from_buckets(signal_name, &data.bucket_data, time_u64, data.width, signal_display_format, &data.tile_info, self.is_signal_signed(signal_name));
             } else {
                 // LoD 0: Use transitions-based value lookup
-                return self.get_value_from_transitions(&data.transitions, time_u64, data.width, signal_display_format, &data.tile_info);
+                return self.get_value_from_transitions(&data.transitions, time_u64, data.width, signal_display_format, &data.tile_info, self.is_signal_signed(signal_name));
             }
         }
         
@@ -5352,6 +5313,7 @@ if tile_missing_signals.is_empty() {
         width: u32,
         display_format: Option<&str>,
         tile_info: &[(u64, u64, u64, Transition)],
+        signed: bool,
     ) -> JsValue {
         // Step 1: Get start value from tile_info for the tile containing time_u64
         // (same method as generate_normal_segments, but for time_u64 instead of viewport_start)
@@ -5371,7 +5333,7 @@ if tile_missing_signals.is_empty() {
         // Step 3: If no transitions, return start value (same as generate_normal_segments)
         if normal_transitions.is_empty() {
             if let Some(start_val) = start_value {
-                return self.transition_to_value_info(&start_val, width, display_format);
+                return self.transition_to_value_info(&start_val, width, display_format, signed);
             }
             return JsValue::NULL;
         }
@@ -5398,7 +5360,7 @@ if tile_missing_signals.is_empty() {
         };
 
         // Step 6: Convert to ValueInfo
-        self.transition_to_value_info(value_trans, width, display_format)
+        self.transition_to_value_info(value_trans, width, display_format, signed)
     }
     
     /// Get value at time from bucket_data (LoD 1+)
@@ -5411,6 +5373,7 @@ if tile_missing_signals.is_empty() {
         width: u32,
         display_format: Option<&str>,
         tile_info: &[(u64, u64, u64, Transition)],
+        signed: bool,
     ) -> JsValue {
         let lod = self.current_lod.unwrap_or(25);
         let bucket_size = 1u64 << lod;
@@ -5431,7 +5394,7 @@ if tile_missing_signals.is_empty() {
                     signal_name, bucket_data, tile_idx, *tile_start, buckets, bucket_idx, lod, tile_info
                 );
                 
-                return self.transition_to_value_info(&value_transition, width, display_format);
+                return self.transition_to_value_info(&value_transition, width, display_format, signed);
             }
         }
         
@@ -5518,12 +5481,12 @@ if tile_missing_signals.is_empty() {
     }
     
     /// Convert a Transition to ValueInfo
-    fn transition_to_value_info(&self, transition: &Transition, width: u32, display_format: Option<&str>) -> JsValue {
+    fn transition_to_value_info(&self, transition: &Transition, width: u32, display_format: Option<&str>, signed: bool) -> JsValue {
         let value_str = server_value_to_string(transition.value_type, transition.value_len, &transition.value);
         let (value_type, has_xz) = Self::classify_value(&value_str, width);
 
         let display_str = if width > 1 {
-            self.format_multi_bit_value(&value_str, width, display_format)
+            self.format_multi_bit_value(&value_str, width, display_format, signed)
         } else {
             value_str
         };

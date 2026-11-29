@@ -135,6 +135,7 @@ export interface SignalDef {
   msb?: number;             // bit bounds for leaf / packed signals
   lsb?: number;
   enumLiterals?: EnumLiteral[]; // non-empty for ENUM; name<->value mapping
+  isSigned?: boolean; // signed type; DEC display sign-extends
   // Resolved definition site of `typeName`, looked up from the KDB's
   // deduplicated TypeDefinition table. Present only when the type name matches
   // a registered definition (used for "jump to definition").
@@ -260,6 +261,7 @@ export interface Signal {
   unpackedArray?: boolean;
   members?: SignalDef[];
   enumLiterals?: EnumLiteral[]; // non-empty for ENUM; name<->value mapping
+  isSigned?: boolean; // signed type; DEC display sign-extends
 }
 
 /**

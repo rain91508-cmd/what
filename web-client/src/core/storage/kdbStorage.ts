@@ -691,9 +691,9 @@ async function get_module_skeletons(kdbId: string): Promise<Module[]> {
  *    pools, with recursive members (see lib.rs for the exact layout).
  */
 // New-format constants (must match lib.rs).
-const SIGDEF_REC_SIZE = 58;
+const SIGDEF_REC_SIZE = 60;
 const SIGDEF_ARRDIM_SIZE = 12;
-const SIGDEF_VERSION = 2;
+const SIGDEF_VERSION = 3;
 const SIGDEF_FILE_VERSION = 0x4b444453; // "KDES"
 
 async function get_module_signal_defs(moduleId: number, kdbId: string): Promise<SignalDef[]> {
@@ -750,6 +750,7 @@ async function get_module_signal_defs(moduleId: number, kdbId: string): Promise<
     const declLine = rdv.getUint32(off + 17, true);
     const direction = rdv.getInt32(off + 21, true);
     const isPacked = rdv.getUint8(off + 25) !== 0;
+    const isSigned = rdv.getUint8(off + 58) !== 0;
     const msb = rdv.getUint32(off + 26, true);
     const lsb = rdv.getUint32(off + 30, true);
     const typeNameOff = rdv.getUint32(off + 34, true);
@@ -783,7 +784,7 @@ async function get_module_signal_defs(moduleId: number, kdbId: string): Promise<
         if (m) members.push(m);
       }
     }
-    return { name, type, declaration, direction, typeName, isPacked, arrayDims, members, msb, lsb };
+    return { name, type, declaration, direction, typeName, isPacked, isSigned, arrayDims, members, msb, lsb };
   }
 
   if (!isNew) {
@@ -832,6 +833,7 @@ async function get_module_signal_defs(moduleId: number, kdbId: string): Promise<
         direction: 0,
         typeName: undefined,
         isPacked: false,
+        isSigned: false,
         arrayDims: [],
         members: [],
         msb: 0,

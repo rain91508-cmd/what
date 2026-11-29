@@ -61,6 +61,7 @@ export interface ExpandedRow {
   defaultFormat: DisplayFormat;
   /** Enum literal table when this row is an enum leaf. */
   enumLiterals?: EnumLiteral[];
+  isSigned?: boolean;
 }
 
 /** Stable, session-unique negative keys for expanded child rows. */
@@ -176,6 +177,7 @@ function signalFromMember(m: SignalDef, parent: ExpSignal): ExpSignal {
     arrayDims: m.arrayDims,
     members: m.members,
     enumLiterals: m.enumLiterals,
+    isSigned: m.isSigned,
   };
 }
 
@@ -201,6 +203,7 @@ function signalFromArrayElement(parent: ExpSignal, elemW: number): ExpSignal {
     arrayDims: remaining,
     members: parent.members,
     enumLiterals: parent.enumLiterals,
+    isSigned: parent.isSigned,
     unpackedArray: parent.unpackedArray,
     isArrayElement: true,
   };
@@ -424,6 +427,7 @@ function makeChildRow(
     // displayed as a literal. Wiping it to `undefined` here (the old behaviour)
     // is why enriched enums showed raw numeric values.
     enumLiterals: (signal.enumLiterals && signal.enumLiterals.length > 0) ? signal.enumLiterals : undefined,
+    isSigned: signal.isSigned,
   };
 }
 
@@ -515,7 +519,7 @@ export function parseNumericValue(s: string): number | null {
 /** Map a numeric value to its enum literal name, or null if no match. */
 export function enumLiteralFor(value: number, literals?: EnumLiteral[]): string | null {
   if (!literals || literals.length === 0) return null;
-  const lit = literals.find((l) => l.value === value);
+  const lit = literals.find((l) => l.value === value || l.value === (value >>> 0));
   return lit ? lit.name : null;
 }
 

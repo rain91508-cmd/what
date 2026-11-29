@@ -168,6 +168,8 @@ pub struct SignalWithId {
     pub display_format: Option<String>,  // Display format for this signal
     #[serde(skip)]          // Not serialized, computed on demand
     pub bit_extract: Option<(String, (u32, u32))>,  // For bit extraction signals
+    #[serde(default)]
+    pub is_signed: bool,  // Signed type: "dec" display sign-extends
 }
 
 /// Data block identifier (LOD + Tile + Group)
