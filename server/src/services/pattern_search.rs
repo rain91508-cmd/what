@@ -237,8 +237,15 @@ pub fn format_fst_value(
     radix: Radix,
     signal_width: u32,
 ) -> Result<String> {
-    let value_u64 = parse_value_string(raw_value)?;
-    Ok(radix.format_value(value_u64, signal_width))
+    // x/z-carrying values are formatted digit-wise so the x/z digits
+    // survive; formatting must never fail a whole search over one value.
+    if let Some(digits) = raw_to_radix_digits(raw_value, radix, signal_width) {
+        return Ok(digits);
+    }
+    match parse_value_string(raw_value) {
+        Ok(value_u64) => Ok(radix.format_value(value_u64, signal_width)),
+        Err(_) => Ok(raw_value.trim().to_string()),
+    }
 }
 
 /// 从模式中提取 radix
@@ -257,6 +264,107 @@ pub fn get_pattern_radix(pattern: &PatternType) -> Radix {
 /// - `value`: 当前信号值（字符串形式，如 "1010" 或 "A5"）
 /// - `prev_value`: 前一个信号值（用于 Edge 和 Transition 模式）
 /// - `signal_width`: 信号位宽（用于格式化）
+/// Expand a raw FST value string (binary digits, possibly carrying
+/// x/z) into the digit string of the requested radix, preserving x/z
+/// per digit group. Returns None when the raw value is not a binary
+/// digit string (e.g. a real number) or the radix cannot express it
+/// (decimal with x/z present).
+fn raw_to_radix_digits(raw: &str, radix: Radix, signal_width: u32) -> Option<String> {
+    let raw = raw.trim();
+    let digits = raw
+        .strip_prefix("0b")
+        .or_else(|| raw.strip_prefix("0B"))
+        .unwrap_or(raw);
+    if digits.is_empty()
+        || !digits
+            .chars()
+            .all(|c| matches!(c, '0' | '1' | 'x' | 'X' | 'z' | 'Z'))
+    {
+        return None;
+    }
+    let bits: String = digits.chars().map(|c| c.to_ascii_uppercase()).collect();
+    match radix {
+        Radix::Binary => {
+            let w = signal_width as usize;
+            if bits.len() < w {
+                Some(format!("{}{}", "0".repeat(w - bits.len()), bits))
+            } else {
+                Some(bits)
+            }
+        }
+        Radix::Hex | Radix::Octal => {
+            let group = if matches!(radix, Radix::Hex) { 4 } else { 3 };
+            let padded_len = bits.len().div_ceil(group) * group;
+            // Left-pad extension: known-bit values extend with '0', but
+            // an all-unknown value extends with its own unknown digit -
+            // padding '000Z' would turn a Z digit into a mixed 'X'.
+            let pad = if bits.contains(['0', '1']) {
+                "0"
+            } else if bits.contains('X') {
+                "X"
+            } else {
+                "Z"
+            };
+            let padded = format!("{}{}", pad.repeat(padded_len - bits.len()), bits);
+            let mut out = String::new();
+            for chunk in padded.as_bytes().chunks(group) {
+                let s = std::str::from_utf8(chunk).unwrap();
+                if s.chars().all(|c| c == 'X') {
+                    out.push('X');
+                } else if s.chars().all(|c| c == 'Z') {
+                    out.push('Z');
+                } else if s.contains('X') || s.contains('Z') {
+                    // Partially unknown digit: the digit itself is unknown.
+                    out.push('X');
+                } else {
+                    let v = u32::from_str_radix(s, 2).unwrap();
+                    out.push(std::char::from_digit(v, 16).unwrap().to_ascii_uppercase());
+                }
+            }
+            Some(out)
+        }
+        Radix::Decimal => {
+            if bits.contains('X') || bits.contains('Z') {
+                return None;
+            }
+            let v = u64::from_str_radix(&bits, 2).ok()?;
+            Some(v.to_string())
+        }
+    }
+}
+
+/// Match a user pattern against a value's radix digit string. Patterns
+/// without wildcards are left-padded with '0' to the digit width, so
+/// short forms ("5E", "1011110" for an 8-bit signal, "94") match the
+/// full-width digit string. '?' and '*' keep their wildcard meaning;
+/// 'X'/'Z' pattern digits match x/z value digits literally.
+fn pattern_matches_digits(pattern_str: &str, digits: &str) -> bool {
+    let pat = pattern_str.trim().to_uppercase();
+    if !pat.contains('*') && !pat.contains('?') && pat.len() < digits.len() {
+        let padded = format!("{}{}", "0".repeat(digits.len() - pat.len()), pat);
+        return wildcard_match(&padded, digits);
+    }
+    wildcard_match(&pat, digits)
+}
+
+/// Normalize a raw FST value string to an uppercase binary digit
+/// string (0/1/X/Z), or None if it is not one.
+fn normalize_bits(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let digits = raw
+        .strip_prefix("0b")
+        .or_else(|| raw.strip_prefix("0B"))
+        .unwrap_or(raw);
+    if digits.is_empty()
+        || !digits
+            .chars()
+            .all(|c| matches!(c, '0' | '1' | 'x' | 'X' | 'z' | 'Z'))
+    {
+        return None;
+    }
+    Some(digits.chars().map(|c| c.to_ascii_uppercase()).collect())
+}
+
 pub fn value_matches(
     pattern: &PatternType,
     value: &str,
@@ -265,43 +373,64 @@ pub fn value_matches(
 ) -> bool {
     match pattern {
         PatternType::Value { value: pattern_str, radix } => {
-            // 将当前值解析并格式化为指定进制的字符串
+            // Digit-wise match on the raw FST digit string (preserves
+            // x/z); fall back to the legacy numeric formatting for
+            // non-binary inputs (e.g. real values).
+            if let Some(digits) = raw_to_radix_digits(value, *radix, signal_width) {
+                return pattern_matches_digits(pattern_str, &digits);
+            }
             let value_u64 = match parse_value_string(value) {
                 Ok(v) => v,
                 Err(_) => return false,
             };
             let formatted_value = radix.format_value(value_u64, signal_width);
-            
-            // 使用通配符匹配
             wildcard_match(pattern_str, &formatted_value)
         }
-        
+
         PatternType::Edge { edge_type } => {
-            // 需要前一个值才能判断边沿
+            // Bit-wise edge detection on the raw digit strings, so x/z
+            // participate per the ruled semantics:
+            //   Rising  = some bit goes 0/x/z -> 1
+            //   Falling = some bit goes 1/x/z -> 0
+            //   Any     = the digit strings differ
             if let Some(prev) = prev_value {
-                let prev_val = parse_value_string(prev).unwrap_or(0);
-                let curr_val = parse_value_string(value).unwrap_or(0);
-                
-                // 对于多bit信号，检查是否有任意位发生变化
+                let prev_bits = match normalize_bits(prev) {
+                    Some(b) => b,
+                    None => return false,
+                };
+                let curr_bits = match normalize_bits(value) {
+                    Some(b) => b,
+                    None => return false,
+                };
+                let w = prev_bits.len().max(curr_bits.len());
+                let p = format!("{}{}", "0".repeat(w - prev_bits.len()), prev_bits);
+                let c = format!("{}{}", "0".repeat(w - curr_bits.len()), curr_bits);
                 match edge_type {
-                    EdgeType::Rising => {
-                        // 检查是否有位从 0 变为 1
-                        (prev_val ^ curr_val) & curr_val != 0
-                    }
-                    EdgeType::Falling => {
-                        // 检查是否有位从 1 变为 0
-                        (prev_val ^ curr_val) & prev_val != 0
-                    }
-                    EdgeType::Any => prev_val != curr_val,
+                    EdgeType::Rising => p
+                        .chars()
+                        .zip(c.chars())
+                        .any(|(a, b)| b == '1' && matches!(a, '0' | 'X' | 'Z')),
+                    EdgeType::Falling => p
+                        .chars()
+                        .zip(c.chars())
+                        .any(|(a, b)| b == '0' && matches!(a, '1' | 'X' | 'Z')),
+                    EdgeType::Any => p != c,
                 }
             } else {
                 false
             }
         }
-        
+
         PatternType::Transition { from_value, to_value, radix } => {
             // 需要前一个值
             if let Some(prev) = prev_value {
+                if let (Some(prev_digits), Some(curr_digits)) = (
+                    raw_to_radix_digits(prev, *radix, signal_width),
+                    raw_to_radix_digits(value, *radix, signal_width),
+                ) {
+                    return pattern_matches_digits(from_value, &prev_digits)
+                        && pattern_matches_digits(to_value, &curr_digits);
+                }
                 let prev_val = match parse_value_string(prev) {
                     Ok(v) => v,
                     Err(_) => return false,
@@ -310,11 +439,11 @@ pub fn value_matches(
                     Ok(v) => v,
                     Err(_) => return false,
                 };
-                
+
                 // 格式化前值和当前值
                 let formatted_prev = radix.format_value(prev_val, signal_width);
                 let formatted_curr = radix.format_value(curr_val, signal_width);
-                
+
                 // 使用通配符匹配 from_value 和 to_value
                 wildcard_match(from_value, &formatted_prev) &&
                 wildcard_match(to_value, &formatted_curr)
@@ -324,6 +453,7 @@ pub fn value_matches(
         }
     }
 }
+
 
 /// 解析信号值字符串（支持二进制、十六进制、八进制、十进制）
 /// 
