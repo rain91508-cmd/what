@@ -66,7 +66,7 @@ jobs:
         working-directory: web-client
         run: |
           cargo build --target wasm32-unknown-unknown --release
-          wasm-bindgen target/wasm32-unknown-unknown/release/deps/hwda_wasm.wasm \
+          wasm-bindgen target/wasm32-unknown-unknown/release/hwda_wasm.wasm \
             --out-dir wasm-pkg --target web
 
       - name: Setup Node

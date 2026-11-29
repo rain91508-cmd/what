@@ -54,7 +54,7 @@ jobs:
         working-directory: web-client
         run: |
           cargo build --target wasm32-unknown-unknown --release
-          wasm-bindgen target/wasm32-unknown-unknown/release/deps/hwda_wasm.wasm --out-dir wasm-pkg --target web
+          wasm-bindgen target/wasm32-unknown-unknown/release/hwda_wasm.wasm --out-dir wasm-pkg --target web
 
       # 5. Node.js 环境及前端 Vite 依赖
       - name: Setup Node
