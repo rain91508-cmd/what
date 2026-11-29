@@ -145,6 +145,7 @@ struct SignalDefInfo {
     uint32_t msb = 0;          // bit bounds for leaf / packed signals
     uint32_t lsb = 0;
     std::vector<EnumLiteralInfo> enumLiterals;  // non-empty for ENUM
+    bool isSigned = false;  // signed type (DEC display sign-extends)
 };
 
 // Signal instance - specific to each module instance
@@ -182,6 +183,7 @@ struct SignalInfo {
     std::vector<SignalArrayDimInfo> arrayDims;  // outermost first; empty for scalars
     std::vector<SignalDefInfo> members;         // recursive; non-empty for STRUCT/UNION
     std::vector<EnumLiteralInfo> enumLiterals;  // non-empty for ENUM
+    bool isSigned = false;  // signed type (DEC display sign-extends)
 };
 
 struct ModuleInstanceInfo {

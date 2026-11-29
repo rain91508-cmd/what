@@ -14,10 +14,13 @@ DriverAnalyzer::DriverAnalyzer(KdbBuilder& builder, std::unordered_map<std::stri
 
 void DriverAnalyzer::analyzeContinuousAssignments(const UHDM::module_inst* module) {
     if (!module) return;
-    
-    auto contAssigns = module->Cont_assigns();
+
+    collectContAssigns(module->Cont_assigns());
+}
+
+void DriverAnalyzer::collectContAssigns(UHDM::VectorOfcont_assign* contAssigns) {
     if (!contAssigns) return;
-    
+
     for (auto* contAssign : *contAssigns) {
         if (!contAssign) continue;
         
@@ -64,9 +67,20 @@ void DriverAnalyzer::analyzeProceduralAssignments(const UHDM::module_inst* modul
     std::string moduleName(module->VpiFullName());
     VERBOSE_LOG("DEBUG: analyzeProceduralAssignments for module: " << moduleName << "\n");
     
-    // Process all processes (always/initial blocks)
+    // Process all processes (always/initial blocks), including those
+    // inside generate scopes.
     // Note: UHDM uses Process() not Processes()
-    auto* process = module->Process();
+    collectProcesses(module->Process());
+}
+
+void DriverAnalyzer::analyzeGenScope(const UHDM::gen_scope* genScope) {
+    if (!genScope) return;
+    collectContAssigns(genScope->Cont_assigns());
+    collectProcesses(genScope->Process());
+}
+
+void DriverAnalyzer::collectProcesses(UHDM::VectorOfprocess_stmt* process) {
+    // Note: UHDM uses Process() not Processes()
     if (process) {
         VERBOSE_LOG("DEBUG: Found " << process->size() << " processes\n");
         // Process is a VectorOfprocess_stmt
@@ -408,7 +422,32 @@ uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
     // Fallback: resolve by full name (post-commit signalFullNameToId_ holds
     // global IDs, so this is an O(1) hash lookup, not a scan).
     if (!name.empty()) {
-        return builder_.getSignalGlobalIdByName(name);
+        uint64_t id = builder_.getSignalGlobalIdByName(name);
+        if (id != 0) return id;
+        // Generate-scope fallback: a reference from inside a generate
+        // block carries the scope as a bracketed component of its full
+        // name (work@top.genblk[0].sig), while the KDB registers the
+        // signal under the plain module path (work@top.sig). Retry with
+        // bracketed middle components removed.
+        std::string stripped;
+        size_t start = 0;
+        bool changed = false;
+        while (true) {
+            size_t dot = name.find('.', start);
+            std::string comp = name.substr(start, dot == std::string::npos
+                                                 ? std::string::npos
+                                                 : dot - start);
+            bool last = dot == std::string::npos;
+            if (!last && comp.find('[') != std::string::npos) {
+                changed = true;  // drop the generate-scope component
+            } else {
+                if (!stripped.empty()) stripped += '.';
+                stripped += comp;
+            }
+            if (last) break;
+            start = dot + 1;
+        }
+        if (changed) return builder_.getSignalGlobalIdByName(stripped);
     }
     return 0;
 }

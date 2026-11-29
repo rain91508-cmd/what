@@ -79,6 +79,38 @@ static SignalType classifyBuiltinTypespec(const UHDM::typespec* ts) {
     return SignalType::UNKNOWN;
 }
 
+// Signedness of a (possibly referenced / packed-array) typespec.
+// byte/shortint/int/integer/longint are signed by definition; bit/logic
+// only when declared 'signed'; an enum takes its base type's signedness.
+static bool isSignedTypespec(const UHDM::typespec* ts) {
+    const UHDM::typespec* cur = ts;
+    for (int i = 0; i < 8 && cur; ++i) {
+        if (auto* rt = cur->Cast<UHDM::ref_typespec>()) {
+            cur = rt->Actual_typespec();
+            continue;
+        }
+        if (auto* pa = cur->Cast<UHDM::packed_array_typespec>()) {
+            auto* er = pa->Elem_typespec();
+            cur = er ? er->Actual_typespec() : nullptr;
+            continue;
+        }
+        break;
+    }
+    if (!cur) return false;
+    if (cur->Cast<UHDM::byte_typespec>() ||
+        cur->Cast<UHDM::short_int_typespec>() ||
+        cur->Cast<UHDM::int_typespec>() ||
+        cur->Cast<UHDM::integer_typespec>() ||
+        cur->Cast<UHDM::long_int_typespec>()) return true;
+    if (auto* lt = cur->Cast<UHDM::logic_typespec>()) return lt->VpiSigned();
+    if (auto* bt = cur->Cast<UHDM::bit_typespec>()) return bt->VpiSigned();
+    if (auto* et = cur->Cast<UHDM::enum_typespec>()) {
+        auto* base = et->Base_typespec();
+        return base ? isSignedTypespec(base->Actual_typespec()) : false;
+    }
+    return false;
+}
+
 // Collect enum literal (name <-> value) pairs from an enum typespec.
 static void collectEnumLiterals(const UHDM::enum_typespec* et, std::vector<EnumLiteralInfo>& out) {
     if (!et) return;
@@ -502,14 +534,37 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                     if (structKind == SignalType::STRUCT || structKind == SignalType::UNION) {
                         collectStructMembers(actualTs, signalInfo.members);
                     }
+                    signalInfo.isSigned = isSignedTypespec(actualTs);
+                    // Record the (deduplicated) type-definition site. Prefer
+                    // the typespec's own file/line (the real definition); fall
+                    // back to the signal's declaration if unavailable.
+                    KdbSourceLocation defLoc = extractLocation(actualTs);
+                    uint32_t defFile = defLoc.fileId != 0 ? defLoc.fileId : signalInfo.declaration.fileId;
+                    uint32_t defLine = defLoc.fileId != 0 ? defLoc.line : signalInfo.declaration.line;
+                    // Anonymous enum types have no typeName to key the
+                    // literals by, and the client's storage carries enum
+                    // literals only on type definitions. Synthesize a type
+                    // name from the definition site and register it like a
+                    // named typedef, so the client's typeName-based literal
+                    // lookup works unchanged.
+                    if (typeName.empty() && structKind == SignalType::ENUM &&
+                        !signalInfo.enumLiterals.empty()) {
+                        // Neither the typespec nor the declaration carries
+                        // a usable line for the key, so key the synthesized
+                        // name on the typespec object itself: stable for
+                        // revisits of the same anonymous enum, distinct
+                        // across different ones.
+                        auto it = anonEnumTypeNames_.find(actualTs);
+                        if (it == anonEnumTypeNames_.end()) {
+                            typeName = "__anon_enum_" +
+                                       std::to_string(++anonEnumCount_);
+                            anonEnumTypeNames_.emplace(actualTs, typeName);
+                        } else {
+                            typeName = it->second;
+                        }
+                    }
                     if (!typeName.empty()) {
                         signalInfo.typeName = typeName;
-                        // Record the (deduplicated) type-definition site. Prefer
-                        // the typespec's own file/line (the real definition); fall
-                        // back to the signal's declaration if unavailable.
-                        KdbSourceLocation defLoc = extractLocation(actualTs);
-                        uint32_t defFile = defLoc.fileId != 0 ? defLoc.fileId : signalInfo.declaration.fileId;
-                        uint32_t defLine = defLoc.fileId != 0 ? defLoc.line : signalInfo.declaration.line;
                         const std::vector<EnumLiteralInfo>* lits =
                             (signalInfo.type == SignalType::ENUM && !signalInfo.enumLiterals.empty())
                                 ? &signalInfo.enumLiterals : nullptr;
@@ -559,6 +614,15 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                 uint32_t flatW = computeFlattenedBitWidth(
                     net, const_cast<UHDM::module_inst*>(object));
                 if (flatW > 1) { signalInfo.msb = flatW - 1; signalInfo.lsb = 0; }
+            }
+            {
+                const UHDM::typespec* sts = nullptr;
+                if (auto* sln = net->Cast<UHDM::logic_net>()) {
+                    if (auto* rt = sln->Typespec()) sts = rt->Actual_typespec();
+                } else if (auto* san = net->Cast<UHDM::array_net>()) {
+                    if (auto* rt = san->Typespec()) sts = rt->Actual_typespec();
+                }
+                if (sts) signalInfo.isSigned = isSignedTypespec(sts);
             }
 
             uint64_t localIdx = builder_.addSignal(moduleId, signalInfo);
@@ -631,8 +695,31 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
             analyzedDefNames_.insert(defName);
             driverSourceModuleId_[defName] = moduleId;
         }
+        (void)runInternal;
         driverAnalyzer_->analyzePortConnections(object);
     }
+}
+
+void KdbBuildListener::enterGen_scope(const UHDM::gen_scope* object, vpiHandle handle) {
+    // Generate-scope assignments belong to the owner module's driver
+    // analysis: the module's own Cont_assigns()/Process() lists do not
+    // include them, so collect them here, where the traversal delivers
+    // the gen_scope objects directly. The traversal visits gen scopes
+    // during the elaborated instance phase, after the owner
+    // definition's analysis has run, so gate on the owner module's
+    // defName (found via the VpiParent chain) being analyzed.
+    if (!driverTracingEnabled_) return;
+    const UHDM::BaseClass* owner = object;
+    while (owner) {
+        owner = owner->VpiParent();
+        if (owner && owner->VpiType() == vpiModule) break;
+    }
+    if (!owner) return;
+    const auto* ownerModule = owner->Cast<UHDM::module_inst>();
+    if (!ownerModule) return;
+    std::string defName(ownerModule->VpiDefName());
+    if (analyzedDefNames_.find(defName) == analyzedDefNames_.end()) return;
+    driverAnalyzer_->analyzeGenScope(object);
 }
 
 void KdbBuildListener::leaveModule_inst(const UHDM::module_inst* object, vpiHandle handle) {
@@ -841,6 +928,7 @@ void KdbBuildListener::collectStructMembers(const UHDM::typespec* ts, std::vecto
                 actual = elem;
             }
         }
+        m.isSigned = isSignedTypespec(actual);
         if (!actual) {
             m.type = SignalType::UNKNOWN;
         } else if (const UHDM::struct_typespec* sm = actual->Cast<UHDM::struct_typespec>()) {

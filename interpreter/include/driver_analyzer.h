@@ -9,6 +9,8 @@
 
 namespace UHDM {
     class module_inst;
+    class gen_scope;
+    class cont_assign;
     class expr;
     class BaseClass;
     class process_stmt;
@@ -61,6 +63,12 @@ public:
     
     // Analyze procedural assignments in always/initial blocks
     void analyzeProceduralAssignments(const UHDM::module_inst* module);
+
+    // Analyze assignments inside one generate scope. The listener calls
+    // this for each gen_scope the traversal delivers while the enclosing
+    // module's internal analysis runs (gen-scope assignments are not in
+    // the module's own Cont_assigns()/Process() lists).
+    void analyzeGenScope(const UHDM::gen_scope* genScope);
     
     // Analyze port connections from module instances
     void analyzePortConnections(const UHDM::module_inst* module);
@@ -87,6 +95,11 @@ private:
     // least one driver signal reference was found in the expression (false for
     // a pure constant RHS such as `x <= 0;`, which the caller records as a
     // constant/unknown driver instead of dropping the write entirely).
+    // Collect driver edges from one scope's continuous assignments /
+    // processes. Called for the module itself and, via the gen-scope
+    // walker, for every nested generate scope.
+    void collectContAssigns(std::vector<UHDM::cont_assign*>* contAssigns);
+    void collectProcesses(std::vector<UHDM::process_stmt*>* process);
     bool extractRhsSignals(const UHDM::expr* expr, uintptr_t drivenObj,
                            const std::string& drivenName, uint32_t line);
     void processAssignment(const UHDM::assignment* assign);

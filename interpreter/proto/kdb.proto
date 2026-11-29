@@ -106,6 +106,9 @@ message SignalDef {
   uint32 lsb = 11;
   // Non-empty for ENUM; name<->value mapping used to display literals.
   repeated EnumLiteral enum_literals = 12;
+  // True when the signal's type is signed (byte/shortint/int/integer/
+  // longint, or bit/logic declared 'signed'); DEC display sign-extends.
+  bool is_signed = 13;
 }
 
 // Driver location - combines signal ID and source location

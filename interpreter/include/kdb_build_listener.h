@@ -33,6 +33,7 @@ public:
     
     void enterModule_inst(const UHDM::module_inst* object, vpiHandle handle) override;
     void leaveModule_inst(const UHDM::module_inst* object, vpiHandle handle) override;
+    void enterGen_scope(const UHDM::gen_scope* object, vpiHandle handle) override;
 
     // Design entry: walk all packages and register their named typespecs
     // (struct/union/enum typedefs) with their EXACT definition locations.
@@ -84,6 +85,11 @@ private:
     std::vector<bool> moduleStackMarkers_;
     size_t totalModules_;
     size_t totalSignals_;
+    // Synthetic type names for anonymous enum typespecs, keyed by the
+    // typespec object so every signal of one anonymous enum shares one
+    // synthesized typedef (and distinct anonymous enums never collide).
+    std::unordered_map<const UHDM::typespec*, std::string> anonEnumTypeNames_;
+    size_t anonEnumCount_ = 0;
     uint64_t nextPortId_;
     
     std::unordered_map<std::string, uint64_t> currentModuleSignalMap_;

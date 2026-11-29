@@ -363,6 +363,7 @@ uint64_t KdbBuilder::addSignal(uint32_t moduleId, const SignalInfo& signal) {
         def.msb = signal.msb;
         def.lsb = signal.lsb;
         def.enumLiterals = signal.enumLiterals;
+        def.isSigned = signal.isSigned;
         mod->signalDefs.push_back(std::move(def));
     }
 
@@ -1181,6 +1182,7 @@ static void serializeSignalDef(hwda::kdb::SignalDef* protoDef, const SignalDefIn
         pl->set_name(lit.name);
         pl->set_value(lit.value);
     }
+    protoDef->set_is_signed(def.isSigned);
 }
 
 static void deserializeSignalDef(SignalDefInfo& def, const hwda::kdb::SignalDef& protoDef) {
@@ -1213,6 +1215,7 @@ static void deserializeSignalDef(SignalDefInfo& def, const hwda::kdb::SignalDef&
         lit.value = pl.value();
         def.enumLiterals.push_back(lit);
     }
+    def.isSigned = protoDef.is_signed();
 }
 
 static hwda::kdb::PortDirection toProtoPortDirection(PortDirection dir) {
