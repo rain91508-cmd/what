@@ -721,6 +721,35 @@ void KdbBuilder::updateSignalDef(uint32_t moduleId, const std::string& signalNam
     }
 }
 
+void KdbBuilder::upgradeSignalDefMembersFromInstance(
+        const std::string& defModuleName, const std::string& signalName,
+        const std::vector<SignalDefInfo>& members) {
+    if (members.empty()) return;
+    auto it = moduleNameToId_.find(defModuleName);
+    if (it == moduleNameToId_.end()) return;
+    auto* mod = const_cast<ModuleInfo*>(findModuleById(it->second));
+    if (!mod || mod->isInstance) return;
+    // A member whose width never reduced is recorded as msb == lsb == 0,
+    // indistinguishable from a genuine 1-bit member — so compare counts:
+    // the candidate wins only if it leaves strictly fewer members
+    // unresolved, and only when the layout (count and names) matches.
+    auto unresolved = [](const std::vector<SignalDefInfo>& ms) {
+        size_t n = 0;
+        for (const auto& m : ms)
+            if (m.msb == 0 && m.lsb == 0) ++n;
+        return n;
+    };
+    for (auto& def : mod->signalDefs) {
+        if (def.name != signalName) continue;
+        if (def.members.size() != members.size()) return;
+        for (size_t i = 0; i < members.size(); ++i)
+            if (def.members[i].name != members[i].name) return;
+        if (unresolved(members) < unresolved(def.members))
+            def.members = members;
+        return;
+    }
+}
+
 std::string KdbBuilder::calculateSignalFullName(uint32_t moduleId, const std::string& signalName) const {
     const ModuleInfo* module = findModuleById(moduleId);
     return calculateSignalFullName(module, signalName);

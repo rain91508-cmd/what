@@ -345,6 +345,14 @@ public:
     // Update an existing SignalDef with members/arrayDims discovered after
     // initial registration (e.g. port processing added a bare signal, later
     // net processing discovers it's a struct with array dimensions).
+    // Replace a definition's member layout with an instance visit's
+    // collection when the instance resolved strictly more member widths
+    // (definition-visit parameter defaults may be degenerate, e.g. an
+    // all-zero config struct, so parameter-sized member ranges only
+    // reduce against a concrete instance's overrides).
+    void upgradeSignalDefMembersFromInstance(const std::string& defModuleName,
+                                             const std::string& signalName,
+                                             const std::vector<SignalDefInfo>& members);
     void updateSignalDef(uint32_t moduleId, const std::string& signalName,
                          const std::vector<SignalArrayDimInfo>& arrayDims,
                          const std::vector<SignalDefInfo>& members);

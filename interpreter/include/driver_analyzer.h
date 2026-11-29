@@ -15,6 +15,7 @@ namespace UHDM {
     class BaseClass;
     class process_stmt;
     class assignment;
+    class hier_path;
     // NOTE: UHDM::any is a typedef for UHDM::BaseClass (see uhdm_types.h),
     // so it must NOT be forward-declared as a class here. Use UHDM::any /
     // UHDM::BaseClass directly; both are available via <uhdm/uhdm.h>.
@@ -111,6 +112,11 @@ private:
     // global signal ID. Returns 0 if neither resolves.
     uint64_t resolveObj(uintptr_t objKey, const std::string& name);
 
+    // Rebuild the full hierarchical name of a hier_path reference (member
+    // select / hierarchical ref) from the scope currently being analyzed
+    // and the path's local-name elements.
+    std::string hierPathFullName(const UHDM::hier_path* hp);
+
     KdbBuilder& builder_;
     std::unordered_map<std::string, uint64_t>& filePathToId_;
     
@@ -123,6 +129,10 @@ private:
     // per-signal name search.
     std::unordered_map<uintptr_t, uint64_t> uhdmToTempId_;
     
+    // Full name of the module instance / generate scope whose assignments
+    // are currently being collected; hier_path elements are local to it.
+    std::string currentScopePrefix_;
+
     // Raw driver edges collected during the walk, resolved in resolveEdges().
     std::vector<DriverEdge> rawEdges_;
 };

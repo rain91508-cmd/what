@@ -15,6 +15,7 @@ DriverAnalyzer::DriverAnalyzer(KdbBuilder& builder, std::unordered_map<std::stri
 void DriverAnalyzer::analyzeContinuousAssignments(const UHDM::module_inst* module) {
     if (!module) return;
 
+    currentScopePrefix_ = std::string(module->VpiFullName());
     collectContAssigns(module->Cont_assigns());
 }
 
@@ -38,8 +39,15 @@ void DriverAnalyzer::collectContAssigns(UHDM::VectorOfcont_assign* contAssigns) 
             }
             drivenName = std::string(refObj->VpiFullName());
         }
+        if (drivenObj == 0 && drivenName.empty()) {
+            // Member-select / hierarchical LHS arrives as a hier_path of
+            // local-name refs (no Actual_group); rebuild its full name.
+            if (auto* hp = lhs->Cast<UHDM::hier_path>()) {
+                drivenName = hierPathFullName(hp);
+            }
+        }
         if (drivenObj == 0 && drivenName.empty()) continue;
-        
+
         uint32_t line = contAssign->VpiLineNo();
         
         // Record the edge. If RHS exists, each referenced signal becomes a
@@ -65,6 +73,7 @@ void DriverAnalyzer::analyzeProceduralAssignments(const UHDM::module_inst* modul
     if (!module) return;
     
     std::string moduleName(module->VpiFullName());
+    currentScopePrefix_ = moduleName;
     VERBOSE_LOG("DEBUG: analyzeProceduralAssignments for module: " << moduleName << "\n");
     
     // Process all processes (always/initial blocks), including those
@@ -75,6 +84,7 @@ void DriverAnalyzer::analyzeProceduralAssignments(const UHDM::module_inst* modul
 
 void DriverAnalyzer::analyzeGenScope(const UHDM::gen_scope* genScope) {
     if (!genScope) return;
+    currentScopePrefix_ = std::string(genScope->VpiFullName());
     collectContAssigns(genScope->Cont_assigns());
     collectProcesses(genScope->Process());
 }
@@ -337,6 +347,13 @@ void DriverAnalyzer::processAssignment(const UHDM::assignment* assign) {
     }
     
     if (drivenObj == 0 && drivenName.empty()) {
+        // Member-select / hierarchical LHS arrives as a hier_path of
+        // local-name refs (no Actual_group); rebuild its full name.
+        if (auto* hp = lhs->Cast<UHDM::hier_path>()) {
+            drivenName = hierPathFullName(hp);
+        }
+    }
+    if (drivenObj == 0 && drivenName.empty()) {
         VERBOSE_LOG("DEBUG: Assignment has empty LHS name\n");
         return;
     }
@@ -385,6 +402,17 @@ bool DriverAnalyzer::extractRhsSignals(const UHDM::expr* expr, uintptr_t drivenO
         }
     }
     
+    // Member-select / hierarchical reference: the driver is the base
+    // signal the path reduces to (resolveObj strips the member suffix).
+    if (auto* hp = expr->Cast<UHDM::hier_path>()) {
+        std::string name = hierPathFullName(hp);
+        if (!name.empty()) {
+            rawEdges_.push_back({drivenObj, 0, drivenName, name, line});
+            return true;
+        }
+        return false;
+    }
+
     if (auto* op = expr->Cast<UHDM::operation>()) {
         auto* operands = op->Operands();
         if (operands) {
@@ -402,6 +430,20 @@ bool DriverAnalyzer::extractRhsSignals(const UHDM::expr* expr, uintptr_t drivenO
 void DriverAnalyzer::registerSignalObject(const UHDM::BaseClass* obj, uint64_t tempId) {
     if (!obj) return;
     uhdmToTempId_[reinterpret_cast<uintptr_t>(obj)] = tempId;
+}
+
+std::string DriverAnalyzer::hierPathFullName(const UHDM::hier_path* hp) {
+    if (!hp) return std::string();
+    auto elems = hp->Path_elems();
+    if (!elems || elems->empty()) return std::string();
+    std::string name = currentScopePrefix_;
+    for (auto* e : *elems) {
+        if (auto* r = e->Cast<UHDM::ref_obj>()) {
+            if (!name.empty()) name += ".";
+            name += std::string(r->VpiName());
+        }
+    }
+    return name;
 }
 
 uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
@@ -445,7 +487,33 @@ uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
             if (last) break;
             start = dot + 1;
         }
-        if (changed) return builder_.getSignalGlobalIdByName(stripped);
+        if (changed) {
+            uint64_t sid = builder_.getSignalGlobalIdByName(stripped);
+            if (sid != 0) return sid;
+        }
+        // Member/bit-select fallback: an assignment through a select —
+        // `assign s.valid = ...`, `s.field <= ...`, a part-select LHS —
+        // references the MEMBER object (and carries the member as a name
+        // suffix), which is not a registered signal; the driven/driver
+        // signal is the base object. Reduce the name by dropping a
+        // trailing [...] select and then trailing .member components
+        // until a registered signal matches.
+        std::string base = changed ? stripped : name;
+        while (true) {
+            if (!base.empty() && base.back() == ']') {
+                size_t lb = base.rfind('[');
+                if (lb == std::string::npos) break;
+                base = base.substr(0, lb);
+                uint64_t bid = builder_.getSignalGlobalIdByName(base);
+                if (bid != 0) return bid;
+                continue;
+            }
+            size_t dot = base.rfind('.');
+            if (dot == std::string::npos) break;
+            base = base.substr(0, dot);
+            uint64_t bid = builder_.getSignalGlobalIdByName(base);
+            if (bid != 0) return bid;
+        }
     }
     return 0;
 }

@@ -423,6 +423,37 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
             // that port processing didn't capture, then skip addSignal.
             const bool alreadyRegistered = builder_.findSignalByName(netFullName);
 
+            // On instance visits a struct-typed signal arrives as a
+            // struct_net whose member nets carry ELABORATED sizes. Member
+            // widths recorded on the definition come from typespec range
+            // expressions, which do not reduce when the range is sized by
+            // a parameter-struct member (logic [CVA6Cfg.VLEN-1:0]) — in
+            // any context. Harvest the elaborated member widths here and
+            // let the builder upgrade the definition's member layout.
+            if (moduleInfo.isInstance) {
+                if (net->Cast<UHDM::struct_net>()) {
+                    // The struct_net itself is a shell (no member objects,
+                    // no size); the definition visit's retained net for
+                    // this signal carries the typespec. Re-collect the
+                    // members with this instance as context and upgrade.
+                    auto dit2 = defModuleNets_.find(defName);
+                    if (dit2 != defModuleNets_.end()) {
+                        for (const auto& ret : dit2->second) {
+                            if (ret.first != netName) continue;
+                            std::vector<SignalDefInfo> cand;
+                            if (collectMembersForNetObject(
+                                    ret.second,
+                                    const_cast<UHDM::module_inst*>(object),
+                                    cand)) {
+                                builder_.upgradeSignalDefMembersFromInstance(
+                                    defName, netName, cand);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
             // --- Structured (struct/union) and enum/typedef net detection ---
             // A net whose typespec resolves to a struct/union/enum typespec is
             // emitted as a STRUCT/UNION/ENUM SignalDef (recursive members for
@@ -543,7 +574,8 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                         }
                     }
                     if (structKind == SignalType::STRUCT || structKind == SignalType::UNION) {
-                        collectStructMembers(actualTs, signalInfo.members);
+                        collectStructMembers(actualTs, signalInfo.members,
+                                             const_cast<UHDM::module_inst*>(object));
                     }
                     signalInfo.isSigned = isSignedTypespec(actualTs);
                     // Record the (deduplicated) type-definition site. Prefer
@@ -580,6 +612,13 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                             (signalInfo.type == SignalType::ENUM && !signalInfo.enumLiterals.empty())
                                 ? &signalInfo.enumLiterals : nullptr;
                         builder_.registerTypeDefinition(typeName, signalInfo.type, packed, defFile, defLine, findTypeEndLine(defFile, defLine), lits);
+                    }
+                    if (moduleInfo.isInstance) {
+                        // This visit's parameter overrides are concrete;
+                        // if they resolved member widths the definition
+                        // visit's defaults could not, upgrade the def.
+                        builder_.upgradeSignalDefMembersFromInstance(
+                            defName, signalInfo.name, signalInfo.members);
                     }
                     if (alreadyRegistered) {
                         builder_.updateSignalDef(moduleId, signalInfo.name,
@@ -700,6 +739,22 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
                         if (def.name == netName) {
                             signalInfo.type = def.type;
                             signalInfo.declaration = def.declaration;
+                            // Member widths live on the definition, whose
+                            // parameter defaults may be degenerate (an
+                            // all-zero config struct), so parameter-sized
+                            // member ranges only reduce against a concrete
+                            // instance. Re-collect with this instance as
+                            // context and upgrade the definition.
+                            if (!def.members.empty()) {
+                                std::vector<SignalDefInfo> instMembers;
+                                bool okc = collectMembersForNetObject(
+                                        retained.second, moduleContext,
+                                        instMembers);
+                                if (okc) {
+                                    builder_.upgradeSignalDefMembersFromInstance(
+                                        defName, netName, instMembers);
+                                }
+                            }
                             break;
                         }
                     }
@@ -963,7 +1018,34 @@ uint32_t KdbBuildListener::findTypeEndLine(uint32_t fileId, uint32_t startLine) 
     return curLine;  // best-effort if EOF reached first
 }
 
-void KdbBuildListener::collectStructMembers(const UHDM::typespec* ts, std::vector<SignalDefInfo>& out) {
+bool KdbBuildListener::collectMembersForNetObject(const UHDM::BaseClass* netObj,
+                                                  UHDM::BaseClass* ctx,
+                                                  std::vector<SignalDefInfo>& out) {
+    if (!netObj) return false;
+    auto* base = const_cast<UHDM::BaseClass*>(netObj);
+    auto* ln = base->Cast<UHDM::logic_net>();
+    auto* an = ln ? nullptr : base->Cast<UHDM::array_net>();
+    if (!ln && !an) return false;
+    auto* refTs = ln ? ln->Typespec() : an->Typespec();
+    if (!refTs) return false;
+    auto* actual = refTs->Actual_typespec();
+    if (!actual) return false;
+    const UHDM::typespec* actualTs = actual;
+    if (auto* pa = actual->Cast<UHDM::packed_array_typespec>()) {
+        if (auto* er = pa->Elem_typespec())
+            if (auto* et = er->Actual_typespec()) actualTs = et;
+    } else if (auto* ua = actual->Cast<UHDM::array_typespec>()) {
+        if (auto* er = ua->Elem_typespec())
+            if (auto* et = er->Actual_typespec()) actualTs = et;
+    }
+    if (!actualTs->Cast<UHDM::struct_typespec>() &&
+        !actualTs->Cast<UHDM::union_typespec>())
+        return false;
+    collectStructMembers(actualTs, out, ctx);
+    return !out.empty();
+}
+
+void KdbBuildListener::collectStructMembers(const UHDM::typespec* ts, std::vector<SignalDefInfo>& out, UHDM::BaseClass* inst) {
     if (!ts) return;
     const UHDM::struct_typespec* st = ts->Cast<UHDM::struct_typespec>();
     const UHDM::union_typespec* un = st ? nullptr : ts->Cast<UHDM::union_typespec>();
@@ -983,8 +1065,11 @@ void KdbBuildListener::collectStructMembers(const UHDM::typespec* ts, std::vecto
         // a user type are classified by their ELEMENT kind and stay expandable
         // (array-of-struct, array-of-enum, ...). The peeled dimensions are
         // recorded so the waveform can expand one dimension at a time.
+        const UHDM::typespec* prePeel = actual;
+        bool wasPackedArray = false;
         if (actual) {
             if (actual->Cast<UHDM::packed_array_typespec>() || actual->Cast<UHDM::array_typespec>()) {
+                wasPackedArray = actual->Cast<UHDM::packed_array_typespec>() != nullptr;
                 collectArrayDims(actual, m.arrayDims, /*inst=*/nullptr);
                 const UHDM::typespec* elem = nullptr;
                 if (auto* pa = actual->Cast<UHDM::packed_array_typespec>()) {
@@ -1001,11 +1086,11 @@ void KdbBuildListener::collectStructMembers(const UHDM::typespec* ts, std::vecto
         } else if (const UHDM::struct_typespec* sm = actual->Cast<UHDM::struct_typespec>()) {
             m.type = SignalType::STRUCT;
             m.isPacked = sm->VpiPacked();
-            collectStructMembers(actual, m.members);
+            collectStructMembers(actual, m.members, inst);
         } else if (const UHDM::union_typespec* um = actual->Cast<UHDM::union_typespec>()) {
             m.type = SignalType::UNION;
             m.isPacked = um->VpiPacked();
-            collectStructMembers(actual, m.members);
+            collectStructMembers(actual, m.members, inst);
         } else if (auto* lt = actual->Cast<UHDM::logic_typespec>()) {
             m.type = SignalType::LOGIC;
             // logic_typespec carries its own packed range (e.g. [63:0]).
@@ -1048,10 +1133,33 @@ void KdbBuildListener::collectStructMembers(const UHDM::typespec* ts, std::vecto
              ((m.type == SignalType::STRUCT || m.type == SignalType::UNION) &&
               m.isPacked))) {
             uint32_t flatW = computeFlattenedBitWidth(
-                const_cast<UHDM::typespec*>(actual), nullptr);
+                const_cast<UHDM::typespec*>(actual), inst);
             if (flatW > 1) {
                 m.msb = flatW - 1;
                 m.lsb = 0;
+            }
+        }
+        // Plain logic members whose packed range is sized through a
+        // parameter-struct member reference (e.g. `logic [CVA6Cfg.VLEN-1:0]
+        // pc`) defeat the direct range-expression evaluation above, leaving
+        // msb/lsb at the 0 default — indistinguishable from a 1-bit member,
+        // so consumers lay out every following member at the wrong bit
+        // offset. Recover the elaborated width from the typespec, as for
+        // the struct/union/enum members above. (A genuine 1-bit member has
+        // flatW == 1 and is left untouched.)
+        if (m.type == SignalType::LOGIC && m.msb == 0 && m.lsb == 0 &&
+            (m.arrayDims.empty() || wasPackedArray)) {
+            // Size the PRE-PEEL typespec: after the array peel `actual`
+            // is the scalar element, whose size is 1 regardless of the
+            // packed range the member actually carries.
+            uint32_t flatW = computeFlattenedBitWidth(
+                const_cast<UHDM::typespec*>(prePeel ? prePeel : actual), inst);
+            if (flatW > 1) {
+                m.msb = flatW - 1;
+                m.lsb = 0;
+                // A packed range is a width, not an unpacked dimension;
+                // drop any dimension record the peel made for it.
+                if (wasPackedArray) m.arrayDims.clear();
             }
         }
         // For members that are themselves a named struct/union/enum, record the

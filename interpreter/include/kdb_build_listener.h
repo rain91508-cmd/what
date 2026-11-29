@@ -63,7 +63,12 @@ private:
     // Recursively collect members of a struct/union typespec into a flat
     // SignalDefInfo list (nested structs/unions recurse). Used to materialize
     // SystemVerilog `struct`/`union` signals as STRUCT/UNION SignalDefs.
-    void collectStructMembers(const UHDM::typespec* ts, std::vector<SignalDefInfo>& out);
+    void collectStructMembers(const UHDM::typespec* ts, std::vector<SignalDefInfo>& out, UHDM::BaseClass* inst = nullptr);
+    // Resolve a net object's struct/union typespec (peeling array and
+    // reference wrappers, mirroring the structured-net block) and collect
+    // its members against the given evaluation context.
+    bool collectMembersForNetObject(const UHDM::BaseClass* netObj, UHDM::BaseClass* ctx,
+                                    std::vector<SignalDefInfo>& out);
 
     // Extract the user-visible type alias name from a reference/actual typespec
     // (e.g. "req_t", "ariane_pkg::frontend_exception_t"). Empty if anonymous.
