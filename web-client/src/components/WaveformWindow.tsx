@@ -1583,10 +1583,10 @@ export function WaveformWindow({
         timeEnd: viewport.timeEnd,
       };
       
-      // 同时设置 cursor 位置
+      // 同时设置 cursor 位置（精确点击位置，不取整到整数时间单位）
       const canvasWidth = rect.width;
       const clickTime = viewport.timeStart + (x / canvasWidth) * (viewport.timeEnd - viewport.timeStart);
-      setCursor({ position: Math.round(clickTime), visible: true });
+      setCursor({ position: clickTime, visible: true });
     } else {
       // 波形区域：开始选择/缩放拖动
       // 立即设置 cursor 位置（在鼠标按下时刻）
@@ -1674,8 +1674,12 @@ export function WaveformWindow({
 
       // A newer mousedown supersedes this one's (async) snap result; the
       // selection-drag setup below still runs for this mousedown.
+      // No rounding to integer time units: a snapped target is already an
+      // exact transition time, and an unsnapped click must keep the exact
+      // click position (rounding visibly displaces the cursor from the
+      // click at deep zoom, landing it between the flanking transitions).
       if (snapSeq === snapSeqRef.current) {
-        setCursor({ position: Math.round(finalTime), visible: true });
+        setCursor({ position: finalTime, visible: true });
       }
       
       // 开始拖动选择
