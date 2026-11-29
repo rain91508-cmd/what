@@ -2179,7 +2179,7 @@ function App() {
     }
   }
 
-  const handleSignalDoubleClick = (signal: Signal, moduleIndex: number) => {
+  const handleSignalDoubleClick = async (signal: Signal, moduleIndex: number) => {
     console.log('[App] handleSignalDoubleClick called, signal:', signal.name, 'declaration:', signal.declaration, 'moduleIndex:', moduleIndex, 'parentModuleId:', signal.parentModuleId)
     
     if (!signal.declaration) {
@@ -2220,7 +2220,25 @@ function App() {
     }
     
     console.log('[App] Signal display range:', displayStartLine, '-', displayEndLine, 'for parentModuleId:', parentModuleId);
-    
+
+    // Cross-file declaration (e.g. a package parameter imported into this
+    // module): the declaration lives in a different file than the parent
+    // module's definition, so forcing the module display would land on the
+    // declaration's line number in the WRONG file. Show the declaration's
+    // own file instead (file mode), keeping the parent module as context.
+    const defRange = displayModuleIndex > 0 ? kdbManager.getDisplayRange(displayModuleIndex) : null;
+    if (fileId && defRange && defRange.fileId !== fileId) {
+      await setSourceDisplay({
+        displayModuleId: 0,
+        selectedModuleId: displayModuleIndex,
+        startFromLine: line,
+        fileId,
+        addToHistory: true
+      });
+      addMessage(`Jump to ${signal.name} declaration (line ${line})`);
+      return;
+    }
+
     // Check if there's an active source tab
     const activeSourceTab = tabs.find(t => t.type === 'source' && t.id === activeTab)
     
@@ -2319,7 +2337,23 @@ function App() {
     }
     
     console.log('[App] Waveform signal display range:', displayStartLine, '-', displayEndLine, 'for parentModuleId:', parentModuleId);
-    
+
+    // Cross-file declaration: same wrong-file trap as the panel jump —
+    // show the declaration's own file (file mode) instead of the parent
+    // module's file at the declaration's line number.
+    const wfDefRange = displayModuleIndex > 0 ? kdbManager.getDisplayRange(displayModuleIndex) : null;
+    if (fileId && wfDefRange && wfDefRange.fileId !== fileId) {
+      await setSourceDisplay({
+        displayModuleId: 0,
+        selectedModuleId: displayModuleIndex,
+        startFromLine: line,
+        fileId,
+        addToHistory: true
+      });
+      addMessage(`Open source at ${signal.name} declaration (line ${line})`);
+      return;
+    }
+
     // Always create a new source tab (simplified approach)
     const sourceCounter = tabCounters.current.source++;
     const newId = `source-${sourceCounter}`;
