@@ -311,6 +311,17 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
         for (let i = 0; i < group.drivers.length; i++) {
           const driver = group.drivers[i];
           if (!driver.driverFullName) {
+            if (driver.driverSignalGlobalId === 0) {
+              // Constant driver (e.g. `sig <= '0`): there is no driver
+              // signal. Global id 0 is an unrelated real signal and must
+              // never be resolved for name/file — the assignment lives in
+              // the target signal's file (the group's click location).
+              driverManager.updateDriverFullName(group.id, i, '(constant assignment)');
+              if (group.clickLocation.fileId) {
+                driverManager.updateDriverFileId(group.id, i, group.clickLocation.fileId);
+              }
+              continue;
+            }
             const signal = await kdbManager.buildSignal(driver.driverSignalGlobalId);
             if (signal) {
               driverManager.updateDriverFullName(group.id, i, signal.fullName);

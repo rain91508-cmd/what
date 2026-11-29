@@ -270,6 +270,7 @@ export interface Tab {
   fileId?: number | null;       // For source tabs - file ID (for loading file directly when displayModuleIndex is 0)
   startFromLine1?: boolean;     // For source tabs - open from line 1 instead of module start line
   signalDeclarationLine?: number; // For source tabs - jump to signal declaration line
+  jumpSeq?: number;             // For source tabs - bumped on every explicit jump, so a repeat jump to the SAME line still re-reveals it
   moduleStartLine?: number;     // For source tabs - module definition start line (display range)
   moduleEndLine?: number;       // For source tabs - module definition end line (display range)
   // Source navigation history

@@ -50,6 +50,7 @@ interface MonacoSourceCodeWindowProps {
   fileId?: number | null;      // File ID (for loading file directly when displayModuleIndex is 0)
   startFromLine1?: boolean;
   signalDeclarationLine?: number;
+  jumpSeq?: number;  // Bumped on every explicit jump; a repeat jump to the same line must still reveal it
   moduleStartLine?: number;  // Module start line for graying out
   moduleEndLine?: number;    // Module end line for graying out
   moduleFullName?: string;   // Module full hierarchy name for display
@@ -75,6 +76,7 @@ function MonacoSourceCodeWindow({
   fileId,
   startFromLine1,
   signalDeclarationLine,
+  jumpSeq,
   moduleStartLine,
   moduleEndLine,
   moduleFullName,
@@ -1457,7 +1459,7 @@ function MonacoSourceCodeWindow({
       // Always reveal in center for explicit jumps (double-click from hierarchy/signal panel)
       applyHighlight(editorRef.current, signalDeclarationLine, true);
     }
-  }, [signalDeclarationLine, content, applyHighlight, tabId]);
+  }, [signalDeclarationLine, jumpSeq, content, applyHighlight, tabId]);
 
   // Refresh all view zones when language changes
   useEffect(() => {

@@ -805,13 +805,21 @@ function App() {
         if (tab.id !== existingSourceTab.id) return tab;
         const updated = {
           ...tab,
-          // moduleIndex: use selectedModuleId if provided, otherwise displayModuleId (can be 0)
-          moduleIndex: selectedModuleId ?? displayModuleId,
-          // displayModuleIndex: use displayModuleId (can be 0 for file mode)
-          displayModuleIndex: displayModuleId,
+          // moduleIndex: use selectedModuleId if provided, otherwise
+          // displayModuleId (can be 0). When neither is provided (a
+          // fileId-only jump, e.g. a constant-driver jump), PRESERVE the
+          // tab's existing module context — clearing it left moduleIndex
+          // undefined, which silently disabled every later word click /
+          // driver trace from this tab (handleWordClick returns early
+          // when moduleIndex is unset).
+          moduleIndex: selectedModuleId ?? displayModuleId ?? tab.moduleIndex,
+          // displayModuleIndex: use displayModuleId (can be 0 for file
+          // mode); preserve the existing one when not provided.
+          displayModuleIndex: displayModuleId ?? tab.displayModuleIndex,
           // fileId: store for loading file directly when displayModuleIndex is 0
           fileId: effectiveFileId,
           signalDeclarationLine: startFromLine,
+          jumpSeq: (tab.jumpSeq ?? 0) + 1,
           // If display range valid, use it; otherwise undefined (show entire file)
           moduleStartLine: displayRange?.startLine,
           moduleEndLine: displayRange?.endLine,
@@ -851,6 +859,7 @@ function App() {
         displayModuleIndex: displayModuleId,
         fileId: effectiveFileId,  // Store for loading file directly when displayModuleIndex is 0
         signalDeclarationLine: startFromLine,
+        jumpSeq: 1,
         moduleStartLine: displayRange?.startLine,
         moduleEndLine: displayRange?.endLine,
         startFromLine1: !displayRange,
@@ -2225,6 +2234,7 @@ function App() {
               moduleIndex: displayModuleIndex,
               displayModuleIndex: displayModuleIndex,  // Set display module to signal's parent
               signalDeclarationLine: line,
+              jumpSeq: (tab.jumpSeq ?? 0) + 1,
               moduleStartLine: displayStartLine,
               moduleEndLine: displayEndLine,
             } 
@@ -5205,6 +5215,7 @@ function App() {
                   fileId={activeTabData.fileId || null}
                   startFromLine1={activeTabData.startFromLine1}
                   signalDeclarationLine={activeTabData.signalDeclarationLine}
+                  jumpSeq={activeTabData.jumpSeq}
                   moduleStartLine={activeTabData.moduleStartLine}
                   moduleEndLine={activeTabData.moduleEndLine}
                   moduleFullName={activeTabData.displayModuleIndex ? kdbManager.calculateModuleFullName(activeTabData.displayModuleIndex) :
