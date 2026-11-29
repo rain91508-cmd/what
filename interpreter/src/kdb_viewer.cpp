@@ -1,6 +1,7 @@
 #include "kdb_builder.h"
 #include <iostream>
 #include <fstream>
+#include <algorithm>
 #include <functional>
 #include <getopt.h>
 #include <iomanip>

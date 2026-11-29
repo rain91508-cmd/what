@@ -105,3 +105,5 @@ __pycache__/
 *.fst
 .vercel
 .env*
+build-win/
+build-linux/
