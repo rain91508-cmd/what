@@ -154,8 +154,8 @@ struct SignalInstInfo {
     // uint64_t id;  // REMOVED: Use global signal insts array index
     uint32_t localIndex;  // Index within module's signalInsts (0, 1, 2, ...)
     std::string fullName;  // Full hierarchical name (e.g., "work@dut.mem_arvalid")
-    uint32_t msb;
-    uint32_t lsb;
+    uint32_t msb = 0;
+    uint32_t lsb = 0;
     uint32_t parentModuleId;  // Module instance ID that owns this signal
     // Phase 1: Store driver full names (before global IDs are assigned)
     std::vector<std::string> driverSignalFullNames;  // Temporary storage for Phase 1
@@ -171,8 +171,8 @@ struct SignalInfo {
     std::string fullName;
     SignalType type;
     PortDirection direction;
-    uint32_t msb;
-    uint32_t lsb;
+    uint32_t msb = 0;
+    uint32_t lsb = 0;
     KdbSourceLocation declaration;
     uint32_t parentModuleId;
     std::vector<uint64_t> driverSignalIds;
@@ -318,6 +318,10 @@ public:
     // This must be called after all modules are added and linked
     void commitSignalInsts();
     bool isSignalInstsCommitted() const { return signalInstsCommitted_; }
+    // Committed global ID for a collection-time tempId
+    // ((moduleId << 32) | collection-time local index). Filled by
+    // commitSignalInsts(); false when the tempId is unknown.
+    bool tryGlobalIdFromTempId(uint64_t tempId, uint64_t& globalId) const;
     
     // Get global signal instance by global ID
     SignalInstInfo* getGlobalSignalInst(uint64_t globalId);
@@ -453,6 +457,7 @@ private:
     std::unordered_map<std::string, uint32_t> filePathToId_;  // Changed value type
     std::unordered_map<std::string, uint32_t> moduleNameToId_;  // Changed value type
     std::unordered_map<std::string, uint64_t> signalFullNameToId_;  // Now stores global ID after commit
+    std::unordered_map<uint64_t, uint64_t> tempIdToGlobal_;  // Collection-time tempId -> committed global ID
     std::unordered_map<uint32_t, size_t> moduleIdToIndex_;  // Changed key type
     std::unordered_map<uint64_t, size_t> signalIdToIndex_;  // Maps global ID to index in allSignalInsts
     std::unordered_map<uint32_t, size_t> fileIdToIndex_;  // Changed key type

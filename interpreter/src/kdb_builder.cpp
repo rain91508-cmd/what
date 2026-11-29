@@ -435,7 +435,81 @@ void KdbBuilder::buildIndices() {
 // Phase 2: Commit all signal instances to global array
 void KdbBuilder::commitSignalInsts() {
     if (signalInstsCommitted_) return;
-    
+
+    // Alignment pre-pass: an instance's signalInsts must align 1:1 with
+    // its definition's signalDefs — clients pair def[i] with the inst at
+    // signalInstsStartId + i (see ModuleInfo::buildSignalInfo and
+    // getSignalInstsCount). Instance visits under-collect (UHDM presents
+    // only part of an instance's nets), so the collected list is shorter
+    // than the def list and every pairing after the first gap shifts: an
+    // instance signal then reads a neighbour's — or a parameter's —
+    // msb/lsb. Rebuild each instance's list in def order, preferring the
+    // instance's own collected inst for a name (instance-context width
+    // and drivers), then the template module's collected inst (the
+    // definition visit's), then a blank inst. Record each rebuilt
+    // module's old->new local-index permutation so collection-time
+    // tempIds still resolve to the right committed inst below.
+    std::unordered_map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> permByModule;
+    {
+        std::unordered_map<uint32_t, std::string> idToFullName;
+        for (const auto& kv : moduleNameToId_) idToFullName[kv.second] = kv.first;
+        auto nameOf = [](const std::string& modFull, const SignalInstInfo& inst) {
+            std::string prefix = modFull + ".";
+            if (inst.fullName.compare(0, prefix.size(), prefix) == 0)
+                return inst.fullName.substr(prefix.size());
+            auto pos = inst.fullName.rfind('.');
+            return pos == std::string::npos ? inst.fullName
+                                            : inst.fullName.substr(pos + 1);
+        };
+        std::unordered_map<uint32_t, std::vector<SignalInstInfo>> rebuilt;
+        for (uint32_t moduleId = 1; moduleId <= modules_.size(); ++moduleId) {
+            ModuleInfo* mod = const_cast<ModuleInfo*>(findModuleById(moduleId));
+            if (!mod || !mod->isInstance) continue;
+            const auto& defs = mod->getSignalDefs();
+            if (defs.empty()) continue;
+            auto fnIt = idToFullName.find(moduleId);
+            if (fnIt == idToFullName.end()) continue;
+            const std::string& modFull = fnIt->second;
+            std::unordered_map<std::string, const SignalInstInfo*> ownByName;
+            for (const auto& inst : mod->signalInsts)
+                ownByName.emplace(nameOf(modFull, inst), &inst);
+            std::unordered_map<std::string, const SignalInstInfo*> tmplByName;
+            if (mod->defModuleId != 0 && mod->defModuleId != moduleId) {
+                if (const ModuleInfo* tmpl = findModuleById(mod->defModuleId)) {
+                    auto tfn = idToFullName.find(mod->defModuleId);
+                    const std::string& tmplFull =
+                        tfn != idToFullName.end() ? tfn->second : modFull;
+                    for (const auto& inst : tmpl->signalInsts)
+                        tmplByName.emplace(nameOf(tmplFull, inst), &inst);
+                }
+            }
+            std::vector<SignalInstInfo> next;
+            next.reserve(defs.size());
+            auto& perm = permByModule[moduleId];
+            for (size_t i = 0; i < defs.size(); ++i) {
+                SignalInstInfo inst;
+                auto oit = ownByName.find(defs[i].name);
+                auto tit = tmplByName.find(defs[i].name);
+                const SignalInstInfo* src =
+                    oit != ownByName.end() ? oit->second
+                    : tit != tmplByName.end() ? tit->second : nullptr;
+                if (src) inst = *src;
+                if (oit != ownByName.end())
+                    perm.emplace_back(oit->second->localIndex,
+                                      static_cast<uint32_t>(i));
+                inst.localIndex = static_cast<uint32_t>(i);
+                inst.fullName = modFull + "." + defs[i].name;
+                inst.parentModuleId = moduleId;
+                next.push_back(std::move(inst));
+            }
+            rebuilt.emplace(moduleId, std::move(next));
+        }
+        for (auto& kv : rebuilt) {
+            ModuleInfo* mod = const_cast<ModuleInfo*>(findModuleById(kv.first));
+            mod->signalInsts = std::move(kv.second);
+        }
+    }
+
     // First pass: calculate total size and set start IDs
     // Use actual signalInsts.size() for each module to ensure we only allocate for existing signals
     uint32_t currentGlobalId = 0;
@@ -450,6 +524,30 @@ void KdbBuilder::commitSignalInsts() {
         currentGlobalId += count;
     }
     
+    // Fill the collection-time tempId -> committed global ID map while
+    // the per-module lists are still intact. Permuted (rebuilt) modules
+    // use their recorded permutation; every other module is identity.
+    for (uint32_t moduleId = 1; moduleId <= modules_.size(); ++moduleId) {
+        const ModuleInfo* mod = findModuleById(moduleId);
+        if (!mod) continue;
+        auto pit = permByModule.find(moduleId);
+        if (pit != permByModule.end()) {
+            for (const auto& pr : pit->second) {
+                uint64_t tempId = (static_cast<uint64_t>(moduleId) << 32) | pr.first;
+                tempIdToGlobal_[tempId] =
+                    static_cast<uint64_t>(mod->signalInstsStartId) + pr.second;
+            }
+        } else {
+            for (size_t i = 0; i < mod->signalInsts.size(); ++i) {
+                uint64_t tempId = (static_cast<uint64_t>(moduleId) << 32) |
+                                  static_cast<uint32_t>(i);
+                tempIdToGlobal_[tempId] =
+                    static_cast<uint64_t>(mod->signalInstsStartId) +
+                    static_cast<uint32_t>(i);
+            }
+        }
+    }
+
     // Allocate global array
     allSignalInsts_.resize(currentGlobalId);
     
@@ -490,6 +588,13 @@ void KdbBuilder::commitSignalInsts() {
     }
     
     signalInstsCommitted_ = true;
+}
+
+bool KdbBuilder::tryGlobalIdFromTempId(uint64_t tempId, uint64_t& globalId) const {
+    auto it = tempIdToGlobal_.find(tempId);
+    if (it == tempIdToGlobal_.end()) return false;
+    globalId = it->second;
+    return true;
 }
 
 void KdbBuilder::resolveDriverReferences() {

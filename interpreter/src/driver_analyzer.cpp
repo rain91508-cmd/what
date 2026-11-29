@@ -411,12 +411,10 @@ uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
         uint64_t tempId = it->second;
         uint32_t moduleId = static_cast<uint32_t>(tempId >> 32);
         uint32_t localIdx = static_cast<uint32_t>(tempId & 0xFFFFFFFF);
-        const ModuleInfo* mod = builder_.findModuleById(moduleId);
-        if (mod && mod->isSignalInstsCommitted()) {
-            uint64_t globalId = static_cast<uint64_t>(mod->signalInstsStartId) + localIdx;
-            if (globalId < builder_.getAllSignalInsts().size()) {
-                return globalId;
-            }
+        uint64_t globalId = 0;
+        if (builder_.tryGlobalIdFromTempId(tempId, globalId) &&
+            globalId < builder_.getAllSignalInsts().size()) {
+            return globalId;
         }
     }
     // Fallback: resolve by full name (post-commit signalFullNameToId_ holds

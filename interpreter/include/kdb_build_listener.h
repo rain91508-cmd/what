@@ -90,6 +90,12 @@ private:
     // synthesized typedef (and distinct anonymous enums never collide).
     std::unordered_map<const UHDM::typespec*, std::string> anonEnumTypeNames_;
     size_t anonEnumCount_ = 0;
+    // Net objects from each module type's first (definition) visit, keyed
+    // by defName. UHDM presents only part of an instance's nets, so
+    // instance visits re-extract the missing signals' widths from these
+    // objects with the instance as the evaluation context.
+    std::unordered_map<std::string, std::vector<std::pair<std::string, const UHDM::BaseClass*>>> defModuleNets_;
+    std::unordered_set<std::string> retainedDefNames_;
     uint64_t nextPortId_;
     
     std::unordered_map<std::string, uint64_t> currentModuleSignalMap_;

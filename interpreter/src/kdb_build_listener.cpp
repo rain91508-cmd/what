@@ -400,12 +400,23 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
         localIdx++;
     }
 
+    // Retain this visit's net objects under the module type's defName
+    // when this is the first visit for the type (the definition visit,
+    // or the first instance of a nested-only module): later instance
+    // visits use them to recover signals UHDM does not present there.
+    const bool retainNetsForDef =
+        !moduleExists && retainedDefNames_.insert(defName).second;
+
     auto nets = object->Nets();
     if (nets) {
         for (auto* net : *nets) {
             if (!net) continue;
             std::string netName = std::string(net->VpiName());
             std::string netFullName = fullName + "." + netName;
+            if (retainNetsForDef) {
+                defModuleNets_[defName].push_back(
+                    {netName, static_cast<const UHDM::BaseClass*>(net)});
+            }
 
             // The signal may already be registered (added via ports).  Still
             // process the net below to collect struct members and array dims
@@ -659,6 +670,62 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
         }
     }
     
+    // Instance visits under-collect: UHDM's Nets() for an instance omits
+    // many internal nets, so those signals would get no inst for this
+    // instance at all (and the commit-time alignment could only fall
+    // back to definition-visit widths, whose parameter-dependent ranges
+    // often do not reduce against the definition's defaults). Fill the
+    // missing signals in from the definition visit's retained net
+    // objects, evaluating widths with THIS instance as context — its
+    // parameter overrides are concrete. The commit-time alignment pass
+    // orders everything into def order regardless of collection order.
+    if (moduleInfo.isInstance && !moduleExists) {
+        auto dit = defModuleNets_.find(defName);
+        if (dit != defModuleNets_.end()) {
+            const ModuleInfo* defModule = builder_.findModuleByName(defName);
+            UHDM::BaseClass* moduleContext =
+                const_cast<UHDM::module_inst*>(object);
+            for (const auto& retained : dit->second) {
+                const std::string& netName = retained.first;
+                std::string sigFullName = fullName + "." + netName;
+                if (builder_.findSignalByName(sigFullName)) continue;
+                SignalInfo signalInfo;
+                signalInfo.name = netName;
+                signalInfo.fullName = sigFullName;
+                signalInfo.type = SignalType::LOGIC;
+                signalInfo.direction = PortDirection::UNKNOWN;
+                signalInfo.parentModuleId = moduleId;
+                if (defModule) {
+                    for (const auto& def : defModule->signalDefs) {
+                        if (def.name == netName) {
+                            signalInfo.type = def.type;
+                            signalInfo.declaration = def.declaration;
+                            break;
+                        }
+                    }
+                }
+                bool isVec = false;
+                extractBitWidthFromUhdmObject(
+                    const_cast<UHDM::BaseClass*>(retained.second),
+                    signalInfo.msb, signalInfo.lsb, isVec, moduleContext,
+                    nullptr);
+                if (signalInfo.msb == 0 && signalInfo.lsb == 0) {
+                    uint32_t flatW = computeFlattenedBitWidth(
+                        const_cast<UHDM::BaseClass*>(retained.second),
+                        moduleContext);
+                    if (flatW > 1) {
+                        signalInfo.msb = flatW - 1;
+                        signalInfo.lsb = 0;
+                    }
+                }
+                builder_.addSignal(moduleId, signalInfo);
+                totalSignals_++;
+                currentModuleSignalMap_[signalInfo.fullName] = 0;
+                driverAnalyzer_->getSignalMap()[signalInfo.fullName] = 0;
+            }
+        }
+    }
+
     auto modules = object->Modules();
     if (modules) {
         for (auto* mod : *modules) {
