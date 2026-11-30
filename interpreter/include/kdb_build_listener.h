@@ -117,6 +117,11 @@ private:
     //                        source for every other instance of that type.
     std::unordered_set<std::string> analyzedDefNames_;
     std::unordered_map<std::string, uint32_t> driverSourceModuleId_;
+
+    // Generate scopes already collected for driver analysis, keyed by
+    // defName + scope path relative to the owner module (see
+    // enterGen_scope in the .cpp).
+    std::unordered_set<std::string> genScopeSeen_;
     
     DriverAnalyzer* driverAnalyzer_;
 };

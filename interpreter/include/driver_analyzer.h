@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdint>
 
 namespace UHDM {
@@ -69,7 +70,7 @@ public:
     // this for each gen_scope the traversal delivers while the enclosing
     // module's internal analysis runs (gen-scope assignments are not in
     // the module's own Cont_assigns()/Process() lists).
-    void analyzeGenScope(const UHDM::gen_scope* genScope);
+    size_t analyzeGenScope(const UHDM::gen_scope* genScope);
     
     // Analyze port connections from module instances
     void analyzePortConnections(const UHDM::module_inst* module);
@@ -135,6 +136,11 @@ private:
 
     // Raw driver edges collected during the walk, resolved in resolveEdges().
     std::vector<DriverEdge> rawEdges_;
+
+    // Generate scopes (by full name) whose contents analyzeGenScope has
+    // already collected - guards the nested-scope recursion against
+    // scopes the traversal also delivers directly.
+    std::unordered_set<std::string> genScopeAnalyzed_;
 };
 
 }

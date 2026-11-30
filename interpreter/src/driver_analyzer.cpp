@@ -82,11 +82,30 @@ void DriverAnalyzer::analyzeProceduralAssignments(const UHDM::module_inst* modul
     collectProcesses(module->Process());
 }
 
-void DriverAnalyzer::analyzeGenScope(const UHDM::gen_scope* genScope) {
-    if (!genScope) return;
-    currentScopePrefix_ = std::string(genScope->VpiFullName());
+size_t DriverAnalyzer::analyzeGenScope(const UHDM::gen_scope* genScope) {
+    if (!genScope) return 0;
+    std::string fullName(genScope->VpiFullName());
+    if (!genScopeAnalyzed_.insert(fullName).second) return 0;
+    size_t before = rawEdges_.size();
+    currentScopePrefix_ = fullName;
     collectContAssigns(genScope->Cont_assigns());
     collectProcesses(genScope->Process());
+    // Nested generate constructs (a for/if scope inside another scope)
+    // hang off Gen_scope_arrays; the traversal does not deliver every
+    // nested scope to the listener, so walk them here. The visited set
+    // above keeps a scope the traversal DOES deliver from being
+    // collected twice.
+    if (auto* arrays = genScope->Gen_scope_arrays()) {
+        for (auto* arr : *arrays) {
+            if (!arr) continue;
+            if (auto* scopes = arr->Gen_scopes()) {
+                for (auto* child : *scopes) {
+                    analyzeGenScope(child);
+                }
+            }
+        }
+    }
+    return rawEdges_.size() - before;
 }
 
 void DriverAnalyzer::collectProcesses(UHDM::VectorOfprocess_stmt* process) {
@@ -158,6 +177,59 @@ void DriverAnalyzer::analyzePortConnections(const UHDM::module_inst* module) {
             }
         }
         
+        // The parent module's scope path (the sub-instance's full name
+        // minus its last component): concat members live there.
+        size_t lastDot = moduleName.rfind('.');
+        std::string parentScopePrefix = lastDot == std::string::npos
+            ? std::string() : moduleName.substr(0, lastDot);
+
+        // Parent-side references for this connection. Normally a single
+        // ref; a concatenation high_conn (`.d_o({a, b, c})`) expands to
+        // one reference per member so every member signal gets its own
+        // edge - treating the concat as a single reference used to leave
+        // all of its members driverless.
+        std::vector<std::pair<uintptr_t, std::string>> parentRefs;
+        if (highConn) {
+            if (auto* op = highConn->Cast<UHDM::operation>()) {
+                if (op->VpiOpType() == vpiConcatOp || op->VpiOpType() == vpiMultiConcatOp) {
+                    std::vector<UHDM::any*> work;
+                    if (auto* ops = op->Operands()) {
+                        for (auto* o : *ops) work.push_back(o);
+                    }
+                    while (!work.empty()) {
+                        UHDM::any* cur = work.back(); work.pop_back();
+                        if (!cur) continue;
+                        if (auto* rop = cur->Cast<UHDM::ref_obj>()) {
+                            // A concat operand's own VpiFullName is
+                            // rendered as a member path of the connected
+                            // port (work@top.u_leaf.pair_o.cat_a) and its
+                            // Actual_group is the port-side object, so
+                            // neither identifies the member signal. The
+                            // member is the operand's leaf name in the
+                            // PARENT module's scope; resolve by that name
+                            // (no pointer - it would hit the port).
+                            std::string memberName(rop->VpiName());
+                            std::string fullName = parentScopePrefix.empty()
+                                ? memberName
+                                : parentScopePrefix + "." + memberName;
+                            parentRefs.push_back({0, fullName});
+                        } else if (auto* cop = cur->Cast<UHDM::operation>()) {
+                            if ((cop->VpiOpType() == vpiConcatOp ||
+                                 cop->VpiOpType() == vpiMultiConcatOp) && cop->Operands()) {
+                                for (auto* o2 : *cop->Operands()) work.push_back(o2);
+                            }
+                        } else if (auto* hp = cur->Cast<UHDM::hier_path>()) {
+                            std::string n = hierPathFullName(hp);
+                            if (!n.empty()) parentRefs.push_back({0, n});
+                        }
+                    }
+                }
+            }
+        }
+        if (parentRefs.empty() && !parentSignalName.empty()) {
+            parentRefs.push_back({parentObj, parentSignalName});
+        }
+
         // Get the sub-module signal name from low_conn
         std::string subModuleSignalName;
         uintptr_t subModuleObj = 0;
@@ -186,7 +258,7 @@ void DriverAnalyzer::analyzePortConnections(const UHDM::module_inst* module) {
         
         // Process output/inout ports: sub-module output drives parent module signal
         if (portDirection == vpiOutput || portDirection == vpiInout) {
-            if (parentSignalName.empty()) {
+            if (parentRefs.empty()) {
                 VERBOSE_LOG("DEBUG: Empty parent signal name for output port " << portName << "\n");
                 continue;
             }
@@ -197,12 +269,14 @@ void DriverAnalyzer::analyzePortConnections(const UHDM::module_inst* module) {
             // Edge: sub-module output drives parent module signal.
             // Case A (output-port): driver is the sub-instance's own port ->
             // use the driver's declaration line in resolveEdges (flag = true).
-            rawEdges_.push_back({parentObj, subModuleObj, parentSignalName, subModuleSignalName, portLoc.line, true});
+            for (const auto& pr : parentRefs) {
+                rawEdges_.push_back({pr.first, subModuleObj, pr.second, subModuleSignalName, portLoc.line, true});
+            }
         }
         
         // Process input ports: parent module signal drives sub-module input
         if (portDirection == vpiInput || portDirection == vpiInout) {
-            if (parentSignalName.empty()) {
+            if (parentRefs.empty()) {
                 VERBOSE_LOG("DEBUG: Empty parent signal name for input port " << portName << "\n");
                 continue;
             }
@@ -214,7 +288,9 @@ void DriverAnalyzer::analyzePortConnections(const UHDM::module_inst* module) {
             // Case B (input-port): driver is the parent-scope signal. The
             // connection line (instance header) is imprecise, so use the
             // driver's declaration line in resolveEdges (flag = true).
-            rawEdges_.push_back({subModuleObj, parentObj, subModuleSignalName, parentSignalName, portLoc.line, true});
+            for (const auto& pr : parentRefs) {
+                rawEdges_.push_back({subModuleObj, pr.first, subModuleSignalName, pr.second, portLoc.line, true});
+            }
         }
     }
 }
@@ -246,6 +322,36 @@ void DriverAnalyzer::processStmt(const UHDM::BaseClass* stmt) {
         auto stmts = beginBlock->Stmts();
         if (stmts) {
             VERBOSE_LOG("DEBUG: Begin block has " << stmts->size() << " statements\n");
+            for (auto* s : *stmts) {
+                processStmt(s);
+            }
+        }
+    }
+    // Process named begin block (`begin : name ... end`) - a distinct
+    // UHDM class from `begin`, so the cast above does not match it.
+    // Without this branch every assignment inside a named block (the
+    // conventional style for combinational logic in large RTL codebases)
+    // is silently pruned and its signals lose all recorded drivers.
+    else if (auto* namedBegin = stmt->Cast<UHDM::named_begin>()) {
+        auto stmts = namedBegin->Stmts();
+        if (stmts) {
+            for (auto* s : *stmts) {
+                processStmt(s);
+            }
+        }
+    }
+    // Process fork / named fork blocks - same Stmts() walk.
+    else if (auto* forkStmt = stmt->Cast<UHDM::fork_stmt>()) {
+        auto stmts = forkStmt->Stmts();
+        if (stmts) {
+            for (auto* s : *stmts) {
+                processStmt(s);
+            }
+        }
+    }
+    else if (auto* namedFork = stmt->Cast<UHDM::named_fork>()) {
+        auto stmts = namedFork->Stmts();
+        if (stmts) {
             for (auto* s : *stmts) {
                 processStmt(s);
             }
@@ -464,56 +570,85 @@ uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
     if (!name.empty()) {
         uint64_t id = builder_.getSignalGlobalIdByName(name);
         if (id != 0) return id;
-        // Generate-scope fallback: a reference from inside a generate
-        // block carries the scope as a bracketed component of its full
-        // name (work@top.genblk[0].sig), while the KDB registers the
-        // signal under the plain module path (work@top.sig). Retry with
-        // bracketed middle components removed.
-        std::string stripped;
-        size_t start = 0;
-        bool changed = false;
-        while (true) {
-            size_t dot = name.find('.', start);
-            std::string comp = name.substr(start, dot == std::string::npos
-                                                 ? std::string::npos
-                                                 : dot - start);
-            bool last = dot == std::string::npos;
-            if (!last && comp.find('[') != std::string::npos) {
-                changed = true;  // drop the generate-scope component
-            } else {
-                if (!stripped.empty()) stripped += '.';
-                stripped += comp;
-            }
-            if (last) break;
-            start = dot + 1;
-        }
-        if (changed) {
-            uint64_t sid = builder_.getSignalGlobalIdByName(stripped);
-            if (sid != 0) return sid;
-        }
-        // Member/bit-select fallback: an assignment through a select —
-        // `assign s.valid = ...`, `s.field <= ...`, a part-select LHS —
-        // references the MEMBER object (and carries the member as a name
-        // suffix), which is not a registered signal; the driven/driver
-        // signal is the base object. Reduce the name by dropping a
-        // trailing [...] select and then trailing .member components
-        // until a registered signal matches.
-        std::string base = changed ? stripped : name;
-        while (true) {
-            if (!base.empty() && base.back() == ']') {
-                size_t lb = base.rfind('[');
-                if (lb == std::string::npos) break;
-                base = base.substr(0, lb);
-                uint64_t bid = builder_.getSignalGlobalIdByName(base);
+        // Reduction helper: check the name, then repeatedly drop a
+        // trailing [...] select or trailing .member component and
+        // re-check. An assignment through a select - `assign s.valid =
+        // ...`, `s.field <= ...`, a part-select LHS - references the
+        // MEMBER object (carried as a name suffix), which is not a
+        // registered signal; the driven/driver signal is the base
+        // object.
+        auto reduceMembers = [&](const std::string& n0) -> uint64_t {
+            std::string b = n0;
+            while (true) {
+                uint64_t bid = builder_.getSignalGlobalIdByName(b);
                 if (bid != 0) return bid;
-                continue;
+                if (!b.empty() && b.back() == ']') {
+                    size_t lb = b.rfind('[');
+                    if (lb == std::string::npos) return 0;
+                    b = b.substr(0, lb);
+                    continue;
+                }
+                size_t dot = b.rfind('.');
+                if (dot == std::string::npos) return 0;
+                b = b.substr(0, dot);
             }
-            size_t dot = base.rfind('.');
-            if (dot == std::string::npos) break;
-            base = base.substr(0, dot);
-            uint64_t bid = builder_.getSignalGlobalIdByName(base);
-            if (bid != 0) return bid;
+        };
+        std::string base = name;
+        // Member reduction runs BEFORE the generate-scope component
+        // removal below: for a member assign
+        // (work@csr_regfile.rvfi_csr_o.fcsr_q) the middle component is
+        // the struct signal itself, and removing it would wrongly land
+        // on the like-named member signal (fcsr_q).
+        uint64_t mid = reduceMembers(base);
+        if (mid != 0) return mid;
+        // Generate-scope components: a reference collected from inside
+        // generate scopes carries one extra middle component per
+        // enclosing scope INSIDE the signal's own module
+        // (work@top.gen_yes.sig; in an instance path,
+        // work@top.i_sub.gen_lat.sig), while the signal is registered
+        // under its declaration path - scope components that wrap
+        // INSTANCES are part of the registered path and stay. Remove
+        // middle components one at a time, innermost first (member-
+        // reducing each candidate); if no single removal matches,
+        // drop the innermost middle component and retry, which walks
+        // stacked scopes. Member reduction ran first, above: for a
+        // member assign (work@csr_regfile.rvfi_csr_o.fcsr_q) the
+        // middle component is the struct signal itself, and removing
+        // it would wrongly land on the like-named member signal.
+        {
+            auto splitDots = [](const std::string& s) {
+                std::vector<std::string> comps;
+                size_t p = 0;
+                while (true) {
+                    size_t dot = s.find('.', p);
+                    if (dot == std::string::npos) { comps.push_back(s.substr(p)); break; }
+                    comps.push_back(s.substr(p, dot - p));
+                    p = dot + 1;
+                }
+                return comps;
+            };
+            auto joinWithout = [](const std::vector<std::string>& comps, size_t skip) {
+                std::string cand;
+                for (size_t i = 0; i < comps.size(); i++) {
+                    if (i == skip) continue;
+                    if (!cand.empty()) cand += '.';
+                    cand += comps[i];
+                }
+                return cand;
+            };
+            std::string cur = base;
+            for (int iter = 0; iter < 5; iter++) {
+                std::vector<std::string> comps = splitDots(cur);
+                if (comps.size() < 3) break;
+                for (size_t skip = comps.size() - 2; ; --skip) {
+                    uint64_t gid = reduceMembers(joinWithout(comps, skip));
+                    if (gid != 0) return gid;
+                    if (skip == 1) break;
+                }
+                cur = joinWithout(comps, comps.size() - 2);
+            }
         }
+        // (No further fallbacks: the name matches no registered signal.)
     }
     return 0;
 }
@@ -523,7 +658,10 @@ void DriverAnalyzer::resolveEdges() {
     for (const auto& edge : rawEdges_) {
         total++;
         uint64_t drivenGlobal = resolveObj(edge.drivenObj, edge.drivenName);
-        if (drivenGlobal == 0) { unresolved++; continue; }
+        if (drivenGlobal == 0) {
+            VERBOSE_LOG("DEBUG: unresolved driven name: " << edge.drivenName << "\n");
+            unresolved++; continue;
+        }
         
         uint64_t driverGlobal = resolveObj(edge.driverObj, edge.driverName);
         if (driverGlobal != 0) {
@@ -560,6 +698,7 @@ void DriverAnalyzer::clear() {
     currentModuleSignalMap_.clear();
     uhdmToTempId_.clear();
     rawEdges_.clear();
+    genScopeAnalyzed_.clear();
 }
 
 KdbSourceLocation DriverAnalyzer::extractLocation(const UHDM::BaseClass* obj) {

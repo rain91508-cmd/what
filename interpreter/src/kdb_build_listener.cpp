@@ -826,10 +826,11 @@ void KdbBuildListener::enterGen_scope(const UHDM::gen_scope* object, vpiHandle h
     // Generate-scope assignments belong to the owner module's driver
     // analysis: the module's own Cont_assigns()/Process() lists do not
     // include them, so collect them here, where the traversal delivers
-    // the gen_scope objects directly. The traversal visits gen scopes
-    // during the elaborated instance phase, after the owner
-    // definition's analysis has run, so gate on the owner module's
-    // defName (found via the VpiParent chain) being analyzed.
+    // the gen_scope objects directly. Collection is once per distinct
+    // scope per defName (see the dedupe key below), independent of
+    // whether the owner's own analysis has already run: gating on the
+    // owner being analyzed first made collection depend on traversal
+    // order and silently dropped many scopes' drivers.
     if (!driverTracingEnabled_) return;
     const UHDM::BaseClass* owner = object;
     while (owner) {
@@ -840,8 +841,24 @@ void KdbBuildListener::enterGen_scope(const UHDM::gen_scope* object, vpiHandle h
     const auto* ownerModule = owner->Cast<UHDM::module_inst>();
     if (!ownerModule) return;
     std::string defName(ownerModule->VpiDefName());
-    if (analyzedDefNames_.find(defName) == analyzedDefNames_.end()) return;
-    driverAnalyzer_->analyzeGenScope(object);
+    // Dedupe key: defName + this scope's path relative to the owner
+    // module. Every instance of the same def elaborates the same scope
+    // paths, so each distinct scope is collected exactly once per def -
+    // no duplicate edges, and no dependence on the owner's analysis
+    // having run already. The key is consumed only when the scope
+    // actually yields driver edges: the traversal also delivers
+    // unelaborated definition-phase scope shells under the same key
+    // (same defName + relative path, empty content), and a shell must
+    // not block the elaborated scope delivered later under an instance.
+    std::string scopeName(object->VpiFullName());
+    std::string ownerName(ownerModule->VpiFullName());
+    std::string rel = scopeName;
+    if (rel.rfind(ownerName, 0) == 0) rel = rel.substr(ownerName.size());
+    std::string key = defName + "|" + rel;
+    if (genScopeSeen_.count(key)) return;
+    if (driverAnalyzer_->analyzeGenScope(object) > 0) {
+        genScopeSeen_.insert(key);
+    }
 }
 
 void KdbBuildListener::leaveModule_inst(const UHDM::module_inst* object, vpiHandle handle) {
