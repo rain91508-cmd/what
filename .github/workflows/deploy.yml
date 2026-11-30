@@ -89,6 +89,28 @@ jobs:
         working-directory: web-client
         run: npm run build
 
+      # 6b. 若最新 Release 带有示例数据包 (examples_kdb_waves.tar.xz)，
+      # 解包并生成静态清单，一并发布到 dist/kdb_fst/，使 Pages 上的
+      # 客户端可以静态模式打开示例设计；没有数据包则只发布客户端。
+      - name: Bundle example KDB/FST data from latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release-data /tmp/kdb_fst
+          if gh release download --pattern 'examples_kdb_waves.tar.xz' --dir /tmp/release-data; then
+            tar -xJf /tmp/release-data/examples_kdb_waves.tar.xz -C /tmp/release-data
+            find /tmp/release-data -name '*.kdb' -exec cp {} /tmp/kdb_fst/ \;
+            find /tmp/release-data -name '*.fst' -exec cp {} /tmp/kdb_fst/ \;
+            python3 make_static_index.py /tmp/kdb_fst
+            mkdir -p web-client/dist/kdb_fst
+            cp -r /tmp/kdb_fst/. web-client/dist/kdb_fst/
+            echo 'Bundled example data for static mode:'
+            ls web-client/dist/kdb_fst
+          else
+            echo 'Latest release has no examples_kdb_waves.tar.xz asset; deploying the client only.'
+          fi
+
       # 7. GitHub Pages 发布设置
       - name: Setup Pages
         uses: actions/configure-pages@v4
