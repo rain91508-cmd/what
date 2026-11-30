@@ -55,7 +55,7 @@ interface MonacoSourceCodeWindowProps {
   moduleEndLine?: number;    // Module end line for graying out
   moduleFullName?: string;   // Module full hierarchy name for display
   editorRef?: React.MutableRefObject<editor.IStandaloneCodeEditor | null>;
-  onWordClick?: (word: string, lineNumber: number, isDoubleClick: boolean) => void;  // Click handler for word lookup
+  onWordClick?: (word: string, lineNumber: number, isDoubleClick: boolean, isAltKey?: boolean) => void;  // Click handler for word lookup
   onWordSelectionChange?: (hasWord: boolean) => void;  // Whether the editor cursor sits on a word (enables Find Driver/Definition)
   // Signal value expansion props
   currentTime?: number;  // Current cursor time from waveform tab (LoD0Unit)
@@ -1114,9 +1114,10 @@ function MonacoSourceCodeWindow({
       // click count). Fall back to single-click otherwise.
       const isDoubleClick = e.event.detail === 2;
 
-      // Call the callback (live ref, always up to date)
+      // Call the callback (live ref, always up to date). Alt is forwarded so
+      // Alt+double-click can trace loads instead of drivers.
       if (onWordClickRef.current) {
-        onWordClickRef.current(word, lineNumber, isDoubleClick);
+        onWordClickRef.current(word, lineNumber, isDoubleClick, e.event.altKey);
       }
     };
 

@@ -1562,9 +1562,15 @@ export function WaveformWindow({
     if (y < RULER_HEIGHT) return;
     const node = getTreeNodeAtCanvasY(y);
     if (node?.type === 'signal' && node.signal) {
-      onSignalDoubleClick?.(node.signal as Signal & { unique_id: number });
+      // Alt+double-click traces loads, matching the signal-name column;
+      // plain double-click keeps tracing drivers (via onSignalDoubleClick).
+      if (e.altKey && onSignalTraceLoads) {
+        onSignalTraceLoads(node.signal as Signal & { unique_id: number });
+      } else {
+        onSignalDoubleClick?.(node.signal as Signal & { unique_id: number });
+      }
     }
-  }, [getTreeNodeAtCanvasY, onSignalDoubleClick]);
+  }, [getTreeNodeAtCanvasY, onSignalDoubleClick, onSignalTraceLoads]);
 
   const handleCanvasMouseDown = useCallback(async (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!canvasRef.current) return;

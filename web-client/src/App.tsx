@@ -2944,8 +2944,8 @@ function App() {
     return null;
   };
 
-  const handleWordClick = async (word: string, lineNumber: number, isDoubleClick: boolean) => {
-    console.log('[App] handleWordClick:', word, 'line:', lineNumber, 'double:', isDoubleClick);
+  const handleWordClick = async (word: string, lineNumber: number, isDoubleClick: boolean, isAltKey?: boolean) => {
+    console.log('[App] handleWordClick:', word, 'line:', lineNumber, 'double:', isDoubleClick, 'alt:', !!isAltKey);
 
     // Get current active source tab
     const activeTabData = tabs.find(t => t.id === activeTab && t.type === 'source');
@@ -3004,8 +3004,9 @@ function App() {
     }
 
     // Double-click on a known struct/union/custom TYPE NAME -> jump to its
-    // definition. Check this BEFORE the signal branch.
-    if (isDoubleClick) {
+    // definition. Check this BEFORE the signal branch. Alt+double-click is
+    // reserved for load tracing, so it never takes this branch.
+    if (isDoubleClick && !isAltKey) {
       const td = kdbManager.getTypeDefinition(word);
       if (td && td.fileId > 0) {
         addMessage(`Jump to type '${word}' definition (line ${td.startLine})`);
@@ -3049,8 +3050,58 @@ function App() {
       if (signal) {
         setMenuBarInfoText(signal.fullName);
         
-        // For double-click on signal, add to Drivers tab
-        if (isDoubleClick) {
+        // For double-click on signal, add to Drivers tab; Alt+double-click
+        // traces loads instead (Loads tab), mirroring the panel/waveform
+        // entries.
+        if (isDoubleClick && isAltKey) {
+          const loadLocations = await kdbManager.getLoadsBySignalId(signalGlobalId);
+          if (loadLocations && loadLocations.length > 0) {
+            // clickLocation = where the user clicked (same convention as
+            // the driver branch below).
+            let fileId = activeTabData.fileId;
+            let fileName = '';
+            if (!fileId && activeTabData.displayModuleIndex) {
+              const displayModule = kdbManager.getModuleById(activeTabData.displayModuleIndex);
+              if (displayModule?.definition?.fileId) {
+                fileId = displayModule.definition.fileId;
+              }
+            }
+            if (fileId) {
+              const fileInfo = await kdbManager.getFileInfo(fileId);
+              if (fileInfo) {
+                fileName = fileInfo.fullName;
+              }
+            }
+
+            const { loadManager } = await import('./modules/knowledge/loadManager');
+            loadManager.addLoadGroup({
+              sourceSignal: {
+                globalId: signalGlobalId,
+                fullName: signal.fullName,
+                parentModuleId: signal.parentModuleId,
+              },
+              clickLocation: {
+                fileId: fileId || 0,
+                lineNumber: lineNumber,
+                fileName: fileName || 'Unknown',
+              },
+              loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line })),
+            });
+
+            addMessage(`Added ${loadLocations.length} load(s) for signal: ${signal.name}`);
+
+            // Jump to the FIRST load's assignment. No fileId: the line
+            // lives in the load signal's def-module file, which
+            // handleDriverClick resolves from the signal itself.
+            const firstLoad = loadLocations[0];
+            await handleDriverClick({
+              signalGlobalId: firstLoad.loadSignalGlobalId,
+              line: firstLoad.line,
+            });
+          } else {
+            addMessage(`No loads found for signal: ${signal.name}`);
+          }
+        } else if (isDoubleClick) {
           console.log('[App] Getting drivers for signal:', signalGlobalId);
           // Get driver information for this signal
           const driverLocations = await kdbManager.getDriverBySignalId(signalGlobalId);
