@@ -92,6 +92,17 @@ class KDBDownloadManager {
       };
     }
 
+    // Static-server mode: the KDB is a plain file — fetch it via
+    // the URL path, directly (no CORS proxy: the manifest itself
+    // was fetched from the same host).
+    if (apiService.isStaticMode()) {
+      return this.startWorkerWithMessage(
+        { type: 'startUrl', url: apiService.getKdbFileUrl(kdbName), kdbId, corsProxy: '' },
+        kdbName,
+        onProgress,
+      );
+    }
+
     return this.startWorkerWithMessage(
       { type: 'start', kdbName, baseUrl, kdbId },
       kdbName,

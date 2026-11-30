@@ -1569,7 +1569,7 @@ function App() {
     if (isConnected) {
       setServerUrl(apiService.getBaseUrl())
       localStorage.setItem('serverConfig', JSON.stringify({ host, port, useHttps: false }))
-      addMessage(`Connected to server at ${host}:${port}`)
+      addMessage(`Connected to server at ${host}:${port}${apiService.isStaticMode() ? ' (static mode: waveforms are served locally)' : ''}`)
 
       // Load waveform list first
       await loadWaveformList()

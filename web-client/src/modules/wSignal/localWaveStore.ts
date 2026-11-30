@@ -66,7 +66,7 @@ export async function setWaveServedLocally(waveName: string, local: boolean): Pr
   }
 
   if (!(await fileExists(dir, `${waveName}.fst`))) {
-    const url = `${apiService.getBaseUrl()}/api/wave/${encodeURIComponent(waveName)}/file`;
+    const url = apiService.getWaveFileUrl(waveName);
     const response = await fetch(url);
     if (!response.ok) {
       throw new Error(`Failed to download waveform ${waveName}: HTTP ${response.status}`);

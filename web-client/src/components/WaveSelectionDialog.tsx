@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { waveManager } from '../modules/wSignal';
-import { isWaveServedLocally } from '../modules/wSignal/localWaveStore';
+import { isWaveServedLocally, setWaveServedLocally } from '../modules/wSignal/localWaveStore';
 import { apiService } from '../services/api';
 import { useT } from '../i18n';
 
@@ -17,6 +17,9 @@ interface WaveSelectionDialogProps {
 
 export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogProps) {
   const { t } = useT();
+  // Static-server mode: no wave API exists, so local serving is the
+  // only option — the checkbox is forced on and disabled.
+  const staticMode = apiService.isStaticMode();
   const [waves, setWaves] = useState<ServerWaveformInfo[]>([]);
   const [selectedWave, setSelectedWave] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -37,6 +40,10 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
   useEffect(() => {
     let cancelled = false;
     if (selectedWave) {
+      if (staticMode) {
+        setServeLocally(true);
+        return;
+      }
       isWaveServedLocally(selectedWave).then((local) => {
         if (!cancelled) setServeLocally(local);
       });
@@ -106,6 +113,14 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
   const loadWaveInfo = async (waveName: string) => {
     setIsLoadingWaveInfo(true);
     try {
+      // Static-server mode: import the FST locally first — the info
+      // request below is then answered by the local wave core
+      // through the service worker.
+      if (staticMode) {
+        await setWaveServedLocally(waveName, true).catch((err) => {
+          console.warn('[WaveSelectionDialog] Local import failed:', err);
+        });
+      }
       const infoResponse = await apiService.getWaveformInfo(waveName);
       if (infoResponse.status === 'success' && infoResponse.data?.wave_info) {
         const waveInfo = infoResponse.data.wave_info;
@@ -298,10 +313,11 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
                 <input
                   type="checkbox"
                   checked={serveLocally}
+                  disabled={staticMode}
                   onChange={(e) => setServeLocally(e.target.checked)}
                   style={{ marginRight: '6px' }}
                 />
-                <span style={{ fontSize: '12px', fontWeight: 500 }}>Serve locally</span>
+                <span style={{ fontSize: '12px', fontWeight: 500 }}>Serve locally{staticMode ? ' (static server: local only)' : ''}</span>
               </label>
             </div>
 

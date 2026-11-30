@@ -19,6 +19,39 @@ import type {
   ServerWaveFileInfo,
 } from '../types';
 
+// Static-server mode: a plain file host that cannot run the API.
+// The client fetches <base>/kdb_fst/what-index.json (written by
+// make_static_index.py) and synthesizes the list/info responses
+// from it; KDB and FST files are then fetched by plain path, and
+// all waveform data is served locally (see localWaveStore).
+export interface StaticIndexEntry {
+  name: string;
+  path: string;
+  size?: number;
+  checksum?: string;
+}
+
+export interface StaticIndex {
+  kdbs: StaticIndexEntry[];
+  waves: StaticIndexEntry[];
+}
+
+/** Resolve with the first promise that fulfills; reject when all reject. */
+function firstSuccess<T>(promises: Promise<T>[]): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let pending = promises.length;
+    if (pending === 0) {
+      reject(new Error('no promises'));
+      return;
+    }
+    for (const p of promises) {
+      p.then(resolve, () => {
+        if (--pending === 0) reject(new Error('all probes failed'));
+      });
+    }
+  });
+}
+
 interface KdbInfoResponse {
   kdb_info: {
     design_name: string;
@@ -33,6 +66,10 @@ interface KdbInfoResponse {
 class ApiService {
   private baseUrl: string = '';
   private connected = false;
+  private serverMode: 'unknown' | 'api' | 'static' = 'unknown';
+  private staticIndex: StaticIndex | null = null;
+  private detectPromise: Promise<'api' | 'static' | 'unknown'> | null = null;
+  private probedWaveList: WaveListResponse | null = null;
   // Default timeout: 30s for normal requests, 5s for health check
   private requestTimeout = 30000;
 
@@ -40,11 +77,19 @@ class ApiService {
     // Auto-use HTTPS for port 443, otherwise respect useHttps flag
     const protocol = (config.useHttps || config.port === 443) ? 'https' : 'http';
     this.baseUrl = `${protocol}://${config.host}:${config.port}`;
+    this.serverMode = 'unknown';
+    this.staticIndex = null;
+    this.detectPromise = null;
+    this.probedWaveList = null;
   }
 
   clearConfig(): void {
     this.baseUrl = '';
     this.connected = false;
+    this.serverMode = 'unknown';
+    this.staticIndex = null;
+    this.detectPromise = null;
+    this.probedWaveList = null;
   }
 
   isConnected(): boolean {
@@ -57,6 +102,132 @@ class ApiService {
 
   getBaseUrl(): string {
     return this.baseUrl;
+  }
+
+  isStaticMode(): boolean {
+    return this.serverMode === 'static';
+  }
+
+  getServerMode(): 'unknown' | 'api' | 'static' {
+    return this.serverMode;
+  }
+
+  /**
+   * Decide whether the configured server speaks the API or is a
+   * static file host. Both probes run in parallel and the first
+   * SUCCESS wins: a static host 404s the API quickly and an API
+   * server 404s the manifest quickly, so an error must never beat
+   * a slower success.
+   */
+  async detectServerMode(): Promise<'api' | 'static' | 'unknown'> {
+    if (this.serverMode !== 'unknown') return this.serverMode;
+    if (!this.baseUrl) return 'unknown';
+    if (!this.detectPromise) {
+      this.detectPromise = this.runModeDetection();
+    }
+    const mode = await this.detectPromise;
+    if (mode === 'unknown') {
+      // Allow a later retry (e.g. the next health-check tick).
+      this.detectPromise = null;
+    }
+    return mode;
+  }
+
+  private async runModeDetection(): Promise<'api' | 'static' | 'unknown'> {
+    const apiProbe = (async (): Promise<'api'> => {
+      const response = await this.fetchWithTimeout(`${this.baseUrl}/api/wave/list`, 5000);
+      if (!response.ok) throw new Error(`API probe: HTTP ${response.status}`);
+      const body = await response.json();
+      if (!Array.isArray(body?.data?.waves)) {
+        throw new Error('API probe: malformed wave list');
+      }
+      this.probedWaveList = body.data as WaveListResponse;
+      return 'api';
+    })();
+    const staticProbe = (async (): Promise<'static'> => {
+      const response = await this.fetchWithTimeout(`${this.baseUrl}/kdb_fst/what-index.json`, 5000);
+      if (!response.ok) throw new Error(`Static probe: HTTP ${response.status}`);
+      const body = await response.json();
+      if (!body || (!Array.isArray(body.kdbs) && !Array.isArray(body.waves))) {
+        throw new Error('Static probe: malformed index');
+      }
+      this.staticIndex = {
+        kdbs: Array.isArray(body.kdbs) ? body.kdbs : [],
+        waves: Array.isArray(body.waves) ? body.waves : [],
+      };
+      return 'static';
+    })();
+    try {
+      const mode = await firstSuccess([apiProbe, staticProbe]);
+      this.serverMode = mode;
+      if (mode === 'static') this.connected = true;
+      console.log(`[API] Server mode detected: ${mode}`);
+      return mode;
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  private async usesStaticIndex(): Promise<boolean> {
+    if (this.serverMode === 'unknown') {
+      await this.detectServerMode();
+    }
+    return this.serverMode === 'static';
+  }
+
+  private staticKdbList(): ApiResponse<KdbListResponse> {
+    const kdbs = (this.staticIndex?.kdbs ?? []).map((e) => ({
+      name: e.name,
+      file_size: e.size ?? 0,
+      is_valid: true,
+      modified_time: 0,
+      checksum: e.checksum ?? '',
+    }));
+    return {
+      status: 'success',
+      data: { kdbs, summary: { total: kdbs.length, valid: kdbs.length, invalid: 0 } },
+      error: null,
+    };
+  }
+
+  private staticWaveList(): ApiResponse<WaveListResponse> {
+    const waves = (this.staticIndex?.waves ?? []).map((e) => ({
+      name: e.name,
+      file_size: e.size ?? 0,
+      is_valid: true,
+      modified_time: 0,
+      checksum: e.checksum ?? '',
+    }));
+    return {
+      status: 'success',
+      data: { waves, summary: { total: waves.length, valid: waves.length, invalid: 0 } },
+      error: null,
+    };
+  }
+
+  /** URL the KDB download worker should fetch for this KDB. */
+  getKdbFileUrl(kdbName: string): string {
+    if (this.serverMode === 'static') {
+      const entry = this.staticIndex?.kdbs.find((k) => k.name === kdbName);
+      if (entry) return this.resolveStaticPath(entry.path);
+    }
+    return `${this.baseUrl}/api/kdb/${encodeURIComponent(kdbName)}/file`;
+  }
+
+  /** URL the local wave import should fetch for this waveform. */
+  getWaveFileUrl(waveName: string): string {
+    if (this.serverMode === 'static') {
+      const entry = this.staticIndex?.waves.find((w) => w.name === waveName);
+      if (entry) return this.resolveStaticPath(entry.path);
+    }
+    return `${this.baseUrl}/api/wave/${encodeURIComponent(waveName)}/file`;
+  }
+
+  private resolveStaticPath(path: string): string {
+    if (/^https?:\/\//i.test(path)) return path;
+    // Manifest entries are relative paths resolved against the
+    // manifest's own directory: <base>/kdb_fst/.
+    return `${this.baseUrl}/kdb_fst/${path.replace(/^\//, '')}`;
   }
 
   /**
@@ -203,10 +374,35 @@ class ApiService {
 
   // Knowledge Base APIs
   async getKdbList(): Promise<ApiResponse<KdbListResponse>> {
+    if (await this.usesStaticIndex()) return this.staticKdbList();
     return this.request('/api/kdb');
   }
 
   async getKdbInfo(kdbName: string): Promise<ApiResponse<KdbInfoResponse>> {
+    if (await this.usesStaticIndex()) {
+      const entry = this.staticIndex?.kdbs.find((k) => k.name === kdbName);
+      if (!entry) {
+        return {
+          status: 'error',
+          data: null,
+          error: { code: 'NOT_FOUND', message: `KDB not in static index: ${kdbName}` },
+        };
+      }
+      return {
+        status: 'success',
+        data: {
+          kdb_info: {
+            design_name: entry.name,
+            version: '',
+            signal_count: 0,
+            module_count: 0,
+            file_size: entry.size ?? 0,
+            checksum: entry.checksum ?? '',
+          },
+        },
+        error: null,
+      };
+    }
     return this.request(`/api/kdb/${encodeURIComponent(kdbName)}`);
   }
 
@@ -215,13 +411,20 @@ class ApiService {
 
   // Waveform APIs
   async getWaveformList(): Promise<ApiResponse<WaveListResponse>> {
+    if (await this.usesStaticIndex()) return this.staticWaveList();
+    if (this.probedWaveList) {
+      // Reuse the detection probe's response for the first list call.
+      const data = this.probedWaveList;
+      this.probedWaveList = null;
+      return { status: 'success', data, error: null };
+    }
     return this.request('/api/wave/list');
   }
 
   // Check if KDB has changed by comparing checksum.
   // Returns a tri-state: 'changed', 'unchanged', or 'error'.
   async checkKdbChanged(kdbName: string, localChecksum?: string): Promise<{ status: 'changed' | 'unchanged' | 'error'; serverInfo?: ServerKdbFileInfo }> {
-    const response = await this.request<KdbListResponse>('/api/kdb');
+    const response = await this.getKdbList();
     if (response.status !== 'success' || !response.data) {
       return { status: 'error' };
     }
@@ -244,7 +447,7 @@ class ApiService {
   // Check if Waveform has changed by comparing checksum.
   // Returns a tri-state: 'changed', 'unchanged', or 'error'.
   async checkWaveformChanged(waveName: string, localChecksum?: string): Promise<{ status: 'changed' | 'unchanged' | 'error'; serverInfo?: ServerWaveFileInfo }> {
-    const response = await this.request<WaveListResponse>('/api/wave/list');
+    const response = await this.getWaveformList();
     if (response.status !== 'success' || !response.data) {
       return { status: 'error' };
     }
@@ -362,6 +565,24 @@ class ApiService {
 
   // Connection test (short timeout: 5s)
   async testConnection(): Promise<boolean> {
+    if (this.serverMode === 'static') {
+      // A static host has no /health; the fetched manifest is the
+      // liveness proof, and the mode lasts for the session.
+      this.connected = true;
+      return true;
+    }
+    if (this.serverMode === 'unknown') {
+      const mode = await this.detectServerMode();
+      if (mode === 'static') {
+        this.connected = true;
+        return true;
+      }
+      if (mode === 'unknown') {
+        this.connected = false;
+        return false;
+      }
+      // 'api': fall through to the /health probe below.
+    }
     try {
       const response = await this.fetchWithTimeout(`${this.baseUrl}/health`, 5000);
       // Validate content-type to avoid false positives from proxy error pages
