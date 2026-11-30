@@ -6,7 +6,7 @@ use crate::services::pattern_search::{
     value_matches, format_fst_value, get_pattern_radix, Radix,
 };
 use crate::services::fst_reader_cache::FstReaderCache;
-use fst_reader::{FstFilter, FstReader, FstSignalHandle, FstHierarchyEntry, FstSignalValue};
+use fst_reader::{FstFilter, FstReader, FstScopeType, FstSignalHandle, FstHierarchyEntry, FstSignalValue};
 use std::collections::HashMap;
 use std::io::BufReader;
 use std::fs::File;
@@ -254,28 +254,50 @@ fn find_signals(
     reader: &mut FstReader<BufReader<File>>,
     signal_names: &[String],
 ) -> Result<Vec<SignalInfo>> {
+    // scope-tracked exact matching, same as fst_reader_backend.rs:
+    // build each var's full dotted path (every scope extends the path) and require an exact match; any requested
+    // name that does not resolve is a SignalNotFound error.
     let mut signal_infos: Vec<SignalInfo> = Vec::new();
+    let mut scope_stack: Vec<String> = Vec::new();
 
     reader.read_hierarchy(|entry| {
-        if let FstHierarchyEntry::Var { 
-            name, 
-            handle, 
-            length,
-            ..
-        } = entry {
-            // 检查是否匹配请求的信号名（支持部分匹配，因为 FST 中的名称可能没有完整路径）
-            if let Some(matched_name) = signal_names.iter().find(|req| {
-                // 完全匹配或部分匹配（FST 名称是请求名称的后缀）
-                name == **req || req.ends_with(&name.to_string())
-            }) {
-                signal_infos.push(SignalInfo {
-                    name: matched_name.clone(), // 保存原始请求的完整路径
-                    handle: FstSignalHandle::from_index(handle.get_index()),
-                    width: length,
-                });
+        match entry {
+            FstHierarchyEntry::Scope { tpe, name, .. } => {
+                scope_stack.push(name.to_string()); // all scopes extend the path, as fstapi names them
             }
+            FstHierarchyEntry::UpScope => {
+                scope_stack.pop();
+            }
+            FstHierarchyEntry::Var {
+                name,
+                handle,
+                length,
+                ..
+            } => {
+                let full_name = if scope_stack.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{}.{}", scope_stack.join("."), name)
+                };
+                if signal_names.iter().any(|req| req == &full_name) {
+                    signal_infos.push(SignalInfo {
+                        name: full_name,
+                        handle: FstSignalHandle::from_index(handle.get_index()),
+                        width: length,
+                    });
+                }
+            }
+            _ => {}
         }
-    }).map_err(|e| ServerError::Internal(format!("读取层次结构失败: {}", e)))?;
+    }).map_err(|e| ServerError::Internal(format!("读取层次结构失败: {:?}", e)))?;
+
+    let missing: Vec<&String> = signal_names
+        .iter()
+        .filter(|req| !signal_infos.iter().any(|info| &info.name == *req))
+        .collect();
+    if !missing.is_empty() {
+        return Err(ServerError::SignalNotFound(format!("未找到信号: {:?}", missing)));
+    }
 
     Ok(signal_infos)
 }

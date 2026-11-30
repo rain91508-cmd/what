@@ -119,6 +119,59 @@ pub async fn get_wave_info(
     })))
 }
 
+/// 获取波形文件 (支持 HTTP Range)，供客户端本地导入
+pub async fn get_wave_file(
+    State(state): State<ServerState>,
+    Path(waveform_name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response<Body>> {
+    state.stats.record_request(crate::state::RequestType::Wave).await;
+
+    let wave_service = create_wave_service(&state);
+
+    // 解析 Range 头
+    let range = parse_range_header(headers.get("range"))?;
+
+    // 读取文件
+    let (data, file_size, content_length) = wave_service
+        .read_wave_file(&waveform_name, range)
+        .await?;
+
+    // 构建响应
+    let body = Body::from(data);
+    let mut response = Response::new(body);
+
+    response.headers_mut().insert(
+        "content-type",
+        "application/octet-stream".parse().unwrap(),
+    );
+
+    if let Some(len) = content_length {
+        response
+            .headers_mut()
+            .insert("content-length", len.to_string().parse().unwrap());
+    }
+
+    response
+        .headers_mut()
+        .insert("accept-ranges", "bytes".parse().unwrap());
+
+    // 如果有 Range 请求，返回 206 Partial Content
+    if let Some((start, end)) = range {
+        let end_str = end.map(|e| e.to_string()).unwrap_or_default();
+        response.headers_mut().insert(
+            "content-range",
+            format!("bytes {}-{}/{}", start, end_str, file_size)
+                .parse()
+                .unwrap(),
+        );
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+
+    info!("返回波形文件：{} ({} bytes)", waveform_name, file_size);
+    Ok(response)
+}
+
 /// 获取波形中所有信号列表
 pub async fn list_wave_signals(
     State(state): State<ServerState>,

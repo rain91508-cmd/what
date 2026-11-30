@@ -743,6 +743,44 @@ impl WaveService {
         }
     }
 
+    /// 读取波形文件内容 (支持 HTTP Range)，供本地导入使用
+    pub async fn read_wave_file(
+        &self,
+        wave_name: &str,
+        range: Option<(u64, Option<u64>)>,
+    ) -> Result<(Vec<u8>, u64, Option<u64>)> {
+        let wave_path = self.get_wave_path(wave_name)?;
+        let file_size = fs::metadata(&wave_path).await?.len();
+
+        // 计算实际读取范围
+        let (start, end) = match range {
+            Some((start, Some(end))) => {
+                if start >= file_size {
+                    return Err(ServerError::RangeNotSupported(format!(
+                        "起始位置 {} 超出文件大小 {}",
+                        start, file_size
+                    )));
+                }
+                (start, end.min(file_size - 1))
+            }
+            Some((start, None)) => {
+                if start >= file_size {
+                    return Err(ServerError::RangeNotSupported(format!(
+                        "起始位置 {} 超出文件大小 {}",
+                        start, file_size
+                    )));
+                }
+                (start, file_size - 1)
+            }
+            None => (0, file_size - 1),
+        };
+
+        let content = fs::read(&wave_path).await?;
+        let range_content = content[start as usize..=end as usize].to_vec();
+
+        Ok((range_content, file_size, Some(end - start + 1)))
+    }
+
     /// 使用 fst-reader 获取波形文件信息
     async fn get_wave_info_fst_reader(&self, wave_path: &PathBuf, wave_name: &str) -> Result<WaveInfo> {
         use crate::services::fst_backend::{FstReader, create_reader_backend};
@@ -753,16 +791,18 @@ impl WaveService {
         // 获取文件大小
         let file_size = tokio::fs::metadata(wave_path).await.map(|m| m.len()).unwrap_or(0);
         
+        // 时间单位/版本/日期与 fstapi 一致：来自 FST header
+        let time_unit = Self::exponent_to_time_unit(file_info.timescale_exponent);
         Ok(WaveInfo {
             name: wave_name.to_string(),
             file_size,
-            time_unit: "ps".to_string(),  // fst-reader 默认使用 ps
-            time_precision: "1ps".to_string(),
+            time_unit: time_unit.clone(),
+            time_precision: time_unit,
             start_time: file_info.start_time,
             end_time: file_info.end_time,
             signal_count: file_info.signal_count,
-            version: "FST".to_string(),
-            date: String::new(),
+            version: file_info.version.clone(),
+            date: file_info.date.clone(),
         })
     }
 
@@ -982,6 +1022,9 @@ impl WaveService {
                                 parent_node_index: node_index,
                                 members: Vec::new(),
                             });
+                            // fstapi-style full path: struct scopes
+                            // are path components too
+                            scope_name_stack.push(name.to_string());
                         } else {
                             scope_name_stack.push(name.to_string());
                         }
@@ -997,24 +1040,67 @@ impl WaveService {
                             } else {
                                 signals[frame.parent_node_index].members = members;
                             }
+                            scope_name_stack.pop();
                         } else {
                             scope_name_stack.pop();
                         }
                         is_struct_scope.pop();
                     }
-                    FstHierarchyEntry::Var { name, handle, length, .. } => {
+                    FstHierarchyEntry::Var { name, handle, length, tpe, direction, is_alias, .. } => {
                         let full_path = if scope_name_stack.is_empty() {
                             name.to_string()
                         } else {
                             format!("{}.{}", scope_name_stack.join("."), name)
                         };
+                        // fstapi parity: same type/direction string
+                        // tables as list_signals_fstapi, 1-based handle
+                        let signal_type = match tpe {
+                            fst_reader::FstVarType::Event => "VcdEvent",
+                            fst_reader::FstVarType::Integer => "VcdInteger",
+                            fst_reader::FstVarType::Parameter => "VcdParameter",
+                            fst_reader::FstVarType::Real => "VcdReal",
+                            fst_reader::FstVarType::RealParameter => "VcdRealParameter",
+                            fst_reader::FstVarType::Reg => "VcdReg",
+                            fst_reader::FstVarType::Supply0 => "VcdSupply0",
+                            fst_reader::FstVarType::Supply1 => "VcdSupply1",
+                            fst_reader::FstVarType::Time => "VcdTime",
+                            fst_reader::FstVarType::Tri => "VcdTri",
+                            fst_reader::FstVarType::TriAnd => "VcdTriand",
+                            fst_reader::FstVarType::TriOr => "VcdTrior",
+                            fst_reader::FstVarType::TriReg => "VcdTrireg",
+                            fst_reader::FstVarType::Tri0 => "VcdTri0",
+                            fst_reader::FstVarType::Tri1 => "VcdTri1",
+                            fst_reader::FstVarType::Wand => "VcdWand",
+                            fst_reader::FstVarType::Wire => "VcdWire",
+                            fst_reader::FstVarType::Wor => "VcdWor",
+                            fst_reader::FstVarType::Port => "VcdPort",
+                            fst_reader::FstVarType::SparseArray => "VcdSparray",
+                            fst_reader::FstVarType::RealTime => "VcdRealtime",
+                            fst_reader::FstVarType::GenericString => "GenString",
+                            fst_reader::FstVarType::Bit => "SvBit",
+                            fst_reader::FstVarType::Logic => "SvLogic",
+                            fst_reader::FstVarType::Int => "SvInt",
+                            fst_reader::FstVarType::ShortInt => "SvShortint",
+                            fst_reader::FstVarType::LongInt => "SvLongint",
+                            fst_reader::FstVarType::Byte => "SvByte",
+                            fst_reader::FstVarType::Enum => "SvEnum",
+                            fst_reader::FstVarType::ShortReal => "SvShortreal",
+                        };
+                        let direction = match direction {
+                            fst_reader::FstVarDirection::Implicit => "Implicit",
+                            fst_reader::FstVarDirection::Input => "Input",
+                            fst_reader::FstVarDirection::Output => "Output",
+                            fst_reader::FstVarDirection::InOut => "Inout",
+                            fst_reader::FstVarDirection::Buffer => "Buffer",
+                            fst_reader::FstVarDirection::Linkage => "Linkage",
+                        };
                         let leaf = SignalInfo {
-                            handle: handle.get_index() as u32,
+                            handle: handle.get_index() as u32 + 1,
                             name: full_path,
-                            signal_type: "logic".to_string(), // fst-reader 不提供类型信息
+                            signal_type: signal_type.to_string(),
                             width: length.to_owned(),
-                            direction: "internal".to_string(),
-                            is_alias: false,
+                            direction: direction.to_string(),
+                            is_alias,
                             kind: None,
                             type_name: None,
                             is_packed: None,
@@ -1147,10 +1233,14 @@ impl WaveService {
     pub async fn get_signal_info(&self, wave_name: &str, signal_name: &str) -> Result<SignalInfo> {
         let signals = self.list_signals(wave_name).await?;
 
-        for signal in signals {
+        // fst-reader 的列表是嵌套的（struct 成员在 members 中），
+        // 递归查找；fstapi 的扁平列表下行为不变
+        let mut stack: Vec<SignalInfo> = signals;
+        while let Some(signal) = stack.pop() {
             if signal.name == signal_name {
                 return Ok(signal);
             }
+            stack.extend(signal.members);
         }
 
         Err(ServerError::SignalNotFound(signal_name.to_string()))

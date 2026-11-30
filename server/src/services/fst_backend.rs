@@ -31,6 +31,9 @@ pub struct FstFileInfo {
     pub start_time: u64,
     pub end_time: u64,
     pub signal_count: usize,
+    pub version: String,
+    pub date: String,
+    pub timescale_exponent: i8,
 }
 
 /// fstapi 后端实现
@@ -142,6 +145,9 @@ impl FstReader for FstApiBackend {
                 start_time,
                 end_time,
                 signal_count,
+                version: reader.version().unwrap_or("Unknown").to_string(),
+                date: reader.date().unwrap_or("Unknown").to_string(),
+                timescale_exponent: reader.timescale() as i8,
             })
         })
         .await
@@ -162,13 +168,22 @@ impl FstReader for FstReaderBackend {
         time_start: u64,
         time_end: u64,
     ) -> Result<SignalWaveData> {
-        use fst_reader::{FstReader, FstHierarchyEntry, FstSignalHandle};
+        // structural mirror of the fstapi multi-signal pipeline
+        // (generate_lod_from_cached_data in wave_service.rs), which
+        // is this function's only production consumer path
+        // (get_wave_data_multi's per-signal loop): full transition
+        // read, filter to [aligned_start, time_end), start value =
+        // last transition at or before time_start, shared
+        // LodPyramidGenerator over [aligned_start, time_end), and
+        // the start value prepended as BOUNDARY_TIME_START. Signal
+        // ids are the 1-based FST handles, as fstapi reports them.
+        use crate::services::wave_data::{ChunkSerializer, LodConfig, LodPyramidGenerator, SignalValue, SignalValueType, Transition};
+        use fst_reader::{FstHierarchyEntry, FstReader, FstScopeType, FstSignalHandle, FstSignalValue};
         use std::fs::File;
         use std::io::BufReader;
-        
+
         let path = wave_path.clone();
         let signal_name = signal_name.to_string();
-        let lod_level = lod.0;
 
         tokio::task::spawn_blocking(move || {
             let file = File::open(&path)
@@ -177,15 +192,13 @@ impl FstReader for FstReaderBackend {
             let mut reader = FstReader::open(buf_reader)
                 .map_err(|e| ServerError::Internal(format!("无法读取 FST 文件: {:?}", e)))?;
 
-            // 查找信号
-            let mut target_handle: Option<FstSignalHandle> = None;
-            let mut signal_width = 1u32;
+            // 查找信号（作用域跟踪的精确全路径匹配）
+            let mut target: Option<(FstSignalHandle, u32)> = None;
             let mut scope_stack: Vec<String> = Vec::new();
-
             reader.read_hierarchy(|entry| {
                 match entry {
-                    FstHierarchyEntry::Scope { name, .. } => {
-                        scope_stack.push(name.to_string());
+                    FstHierarchyEntry::Scope { tpe, name, .. } => {
+                        scope_stack.push(name.to_string()); // all scopes extend the path, as fstapi names them
                     }
                     FstHierarchyEntry::UpScope => {
                         scope_stack.pop();
@@ -196,160 +209,85 @@ impl FstReader for FstReaderBackend {
                         } else {
                             format!("{}.{}", scope_stack.join("."), name)
                         };
-                        
-                        if full_path == signal_name || 
-                           signal_name.ends_with(&full_path) ||
-                           full_path.ends_with(&signal_name) {
-                            target_handle = Some(FstSignalHandle::from_index(handle.get_index()));
-                            signal_width = length.to_owned();
+                        if full_path == signal_name {
+                            target = Some((FstSignalHandle::from_index(handle.get_index()), length));
                         }
                     }
                     _ => {}
                 }
             }).map_err(|e| ServerError::Internal(format!("读取层次结构失败: {:?}", e)))?;
 
-            let handle = target_handle.ok_or_else(|| {
+            let (handle, width) = target.ok_or_else(|| {
                 ServerError::SignalNotFound(signal_name.clone())
             })?;
+            let width16 = width as u16;
+            let id = handle.get_index() as u32 + 1;
 
-            // Calculate bucket size and align start
-            let bucket_size = if lod_level == 0 { 1 } else { 256u64 << (lod_level - 1) };
+            // 读取完整数据
+            let mut full_signal_data = SignalWaveData::new(id, width16, SignalValueType::Numeric);
+            let full_filter = fst_reader::FstFilter {
+                start: 0,
+                end: None,
+                include: Some(vec![handle.clone()]),
+            };
+            reader.read_signals(&full_filter, |time, _handle, value| {
+                let value_str = match value {
+                    FstSignalValue::String(bytes) => String::from_utf8_lossy(bytes).to_string(),
+                    FstSignalValue::Real(v) => format!("{}", v),
+                };
+                full_signal_data.add_transition(Transition {
+                    time,
+                    value: SignalValue::Numeric(value_str),
+                });
+            }).map_err(|e| ServerError::Internal(format!("读取完整波形数据失败: {:?}", e)))?;
+
+            // 计算对齐后的起始地址
+            let bucket_size = lod.bucket_size() as u64;
             let aligned_start = (time_start / bucket_size) * bucket_size;
 
-            // Use read_pre_start_values to get start value
-            let pre_start_filter = fst_reader::FstFilter {
-                start: 0,
-                end: Some(time_start),
-                include: Some(vec![handle.clone()]),
-            };
-            
-            let pre_start_values = reader.read_pre_start_values(&pre_start_filter)
-                .map_err(|e| ServerError::Internal(format!("读取 pre-start 值失败: {:?}", e)))?;
-            
-            // Get start value
-            let _start_value = pre_start_values.string_values.iter()
-                .find(|v| v.handle == handle)
-                .map(|v| String::from_utf8_lossy(&v.value).to_string())
-                .or_else(|| {
-                    pre_start_values.real_values.iter()
-                        .find(|v| v.handle == handle)
-                        .map(|v| format!("{}", v.value))
+            // 过滤时间范围内的 transitions: [aligned_start, time_end)
+            let mut signal_data = SignalWaveData::new(id, width16, SignalValueType::Numeric);
+            for trans in &full_signal_data.transitions {
+                if trans.time >= aligned_start && trans.time < time_end {
+                    signal_data.add_transition(trans.clone());
+                }
+            }
+
+            // Start Value: time_start 之前（含）的最后一个值
+            let start_value = {
+                let mut last_value = None;
+                for trans in &full_signal_data.transitions {
+                    if trans.time <= time_start {
+                        last_value = Some(trans.value.clone());
+                    } else {
+                        break;
+                    }
+                }
+                last_value.unwrap_or_else(|| {
+                    if width16 == 1 {
+                        SignalValue::Numeric("X".to_string())
+                    } else {
+                        SignalValue::Numeric(format!("b{}", "X".repeat(width16 as usize)))
+                    }
                 })
-                .unwrap_or_else(|| "X".to_string());
-
-            // Use read_range_boundary_values to get first/last
-            let boundary_filter = fst_reader::FstFilter {
-                start: aligned_start,
-                end: Some(time_end),
-                include: Some(vec![handle.clone()]),
             };
-            
-            let boundary_values = reader.read_range_boundary_values(&boundary_filter)
-                .map_err(|e| ServerError::Internal(format!("读取边界值失败: {:?}", e)))?;
-            
-            // Collect all transitions from boundary values
-            let mut all_transitions: Vec<(u64, String)> = Vec::new();
-            
-            if let Some(first) = &boundary_values.first {
-                for val in &first.string_values {
-                    if val.handle == handle {
-                        all_transitions.push((val.time, String::from_utf8_lossy(&val.value).to_string()));
-                    }
-                }
-            }
-            
-            if let Some(last) = &boundary_values.last {
-                for val in &last.string_values {
-                    if val.handle == handle && !all_transitions.iter().any(|(t, _)| *t == val.time) {
-                        all_transitions.push((val.time, String::from_utf8_lossy(&val.value).to_string()));
-                    }
-                }
-            }
-            
-            // Sort transitions by time
-            all_transitions.sort_by_key(|(time, _)| *time);
 
-            // Build result SignalWaveData with LoD transitions
-            let mut result = SignalWaveData::new(
-                handle.get_index() as u32, 
-                signal_width as u16, 
-                SignalValueType::Numeric
-            );
+            // 生成 LoD 数据
+            let mut lod_data = LodPyramidGenerator::new(LodConfig::default())
+                .generate_level_with_range(&signal_data, lod, aligned_start, time_end);
 
-            // Generate LoD transitions using First/Last Bucket algorithm
-            let mut current_bucket_idx: Option<usize> = None;
-            let mut bucket_first: Option<String> = None;
-            let mut bucket_last: Option<String> = None;
-            let mut bucket_has_multiple = false;
+            // 添加 Start Value
+            lod_data.transitions.insert(0, Transition {
+                time: ChunkSerializer::BOUNDARY_TIME_START,
+                value: start_value,
+            });
 
-            for (time, value) in all_transitions.iter() {
-                // For LoD 0, use actual time; for LoD 1+, use bucket index
-                let (trans_idx, should_output) = if lod_level == 0 {
-                    (*time, *time >= aligned_start && *time <= time_end)
-                } else {
-                    let idx = ((*time - aligned_start) / bucket_size) as usize;
-                    (idx as u64, *time >= aligned_start && *time < time_end)
-                };
-
-                if !should_output {
-                    continue;
-                }
-
-                match current_bucket_idx {
-                    None => {
-                        current_bucket_idx = Some(trans_idx as usize);
-                        bucket_first = Some(value.clone());
-                        bucket_last = Some(value.clone());
-                        bucket_has_multiple = false;
-                    }
-                    Some(idx) if trans_idx as usize > idx => {
-                        // Output current bucket
-                        result.add_transition(Transition {
-                            time: idx as u64,
-                            value: crate::services::wave_data::SignalValue::Numeric(bucket_first.clone().unwrap()),
-                        });
-                        
-                        if bucket_has_multiple {
-                            result.add_transition(Transition {
-                                time: idx as u64,
-                                value: crate::services::wave_data::SignalValue::Numeric(bucket_last.clone().unwrap()),
-                            });
-                        }
-
-                        // Start new bucket
-                        current_bucket_idx = Some(trans_idx as usize);
-                        bucket_first = Some(value.clone());
-                        bucket_last = Some(value.clone());
-                        bucket_has_multiple = false;
-                    }
-                    Some(_) => {
-                        bucket_last = Some(value.clone());
-                        bucket_has_multiple = true;
-                    }
-                }
-            }
-
-            // Output last bucket
-            if let Some(idx) = current_bucket_idx {
-                result.add_transition(Transition {
-                    time: idx as u64,
-                    value: crate::services::wave_data::SignalValue::Numeric(bucket_first.clone().unwrap()),
-                });
-                
-                if bucket_has_multiple {
-                    result.add_transition(Transition {
-                        time: idx as u64,
-                        value: crate::services::wave_data::SignalValue::Numeric(bucket_last.clone().unwrap()),
-                    });
-                }
-            }
-
-            Ok::<_, ServerError>(result)
+            Ok::<_, ServerError>(lod_data)
         })
         .await
         .map_err(|e| ServerError::Internal(format!("任务执行失败: {}", e)))?
     }
-    
+
     async fn get_file_info(&self, wave_path: &PathBuf) -> Result<FstFileInfo> {
         use fst_reader::{FstReader, FstHierarchyEntry};
         use std::fs::File;
@@ -380,6 +318,9 @@ impl FstReader for FstReaderBackend {
                 start_time,
                 end_time,
                 signal_count,
+                version: header.version.clone(),
+                date: header.date.clone(),
+                timescale_exponent: header.timescale_exponent,
             })
         })
         .await

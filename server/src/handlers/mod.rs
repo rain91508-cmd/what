@@ -60,6 +60,7 @@ pub fn create_router(state: ServerState) -> Router<ServerState> {
     let wave_routes = Router::new()
         .route("/api/wave/list", get(list_waves))
         .route("/api/wave/:waveform_name/info", get(get_wave_info))
+        .route("/api/wave/:waveform_name/file", get(get_wave_file))
         .route("/api/wave/:waveform_name/signals", get(list_wave_signals))
         .route(
             "/api/wave/:waveform_name/signals/:signal_name/info",
