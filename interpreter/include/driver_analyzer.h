@@ -72,6 +72,16 @@ public:
     // the module's own Cont_assigns()/Process() lists).
     size_t analyzeGenScope(const UHDM::gen_scope* genScope);
     
+    // Set (or clear, with empty strings) the instance->defmodule name
+    // rewrite applied to names collected by the internal analyses. The
+    // listener sets it around the internal analysis of an instance whose
+    // defmodule object was only partially elaborated, and around
+    // gen-scope collection under such an instance.
+    void setNameRewrite(const std::string& from, const std::string& to) {
+        rewriteFrom_ = from;
+        rewriteTo_ = to;
+    }
+
     // Analyze port connections from module instances
     void analyzePortConnections(const UHDM::module_inst* module);
     
@@ -118,6 +128,13 @@ private:
     // and the path's local-name elements.
     std::string hierPathFullName(const UHDM::hier_path* hp);
 
+    // Expand an assignment LHS into the (object, name) targets it drives.
+    // A concatenation LHS (`assign {a, b} = ...`) is an operation node, not
+    // a ref_obj/hier_path; expand it (nested concats included) so every
+    // member receives the edge.
+    void lhsTargets(const UHDM::expr* lhs,
+                    std::vector<std::pair<uintptr_t, std::string>>& out);
+
     KdbBuilder& builder_;
     std::unordered_map<std::string, uint64_t>& filePathToId_;
     
@@ -133,6 +150,16 @@ private:
     // Full name of the module instance / generate scope whose assignments
     // are currently being collected; hier_path elements are local to it.
     std::string currentScopePrefix_;
+
+    // Name rewrite for instance-phase internal analysis: when the
+    // listener analyzes an instance because its defmodule object was
+    // only partially elaborated by the front end, names collected under
+    // the instance's full path (rewriteFrom_) are rewritten to the
+    // defmodule path (rewriteTo_) so the edges land on the defmodule's
+    // signals — the model's canonical home for internal drivers.
+    std::string rewriteFrom_;
+    std::string rewriteTo_;
+    std::string xlateName(const std::string& name);
 
     // Raw driver edges collected during the walk, resolved in resolveEdges().
     std::vector<DriverEdge> rawEdges_;

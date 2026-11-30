@@ -365,6 +365,21 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
     VERBOSE_LOG("DEBUG:   moduleExists=" << (moduleExists ? "true" : "false") << "\n");
 
     if (moduleExists) {
+        // The elaborated top module is delivered a second time as an
+        // "instance" whose full name equals its def name, so it lands
+        // here. Its object is the fully elaborated one — the only place
+        // the root's declaration-assignment cont assigns exist — so run
+        // the first-instance internal analysis on it (name rewrite is
+        // the identity here) even though the module is not re-added.
+        if (driverTracingEnabled_ && moduleInfo.isInstance &&
+            analyzedDefNames_.count(defName) && defModulesSeen_.count(defName) &&
+            !instanceAnalyzedDefNames_.count(defName)) {
+            instanceAnalyzedDefNames_.insert(defName);
+            driverAnalyzer_->setNameRewrite(fullName, defName);
+            driverAnalyzer_->analyzeContinuousAssignments(object);
+            driverAnalyzer_->analyzeProceduralAssignments(object);
+            driverAnalyzer_->setNameRewrite("", "");
+        }
         // Push false to indicate we didn't push to currentModuleStack_
         moduleStackMarkers_.push_back(false);
         return;
@@ -806,16 +821,39 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
         //     instance-local signal of the same name while keeping the source line.
         // Port connections are ALWAYS analyzed (they are instance-specific).
         bool runInternal = false;
+        bool rewriteToDef = false;
         if (!moduleInfo.isInstance) {
             runInternal = true;
+            defModulesSeen_.insert(defName);
         } else if (analyzedDefNames_.find(defName) == analyzedDefNames_.end()) {
             runInternal = true;  // nested-only module: first instance, no defmodule
+        } else if (defModulesSeen_.count(defName) &&
+                   !instanceAnalyzedDefNames_.count(defName)) {
+            // The defmodule object was already analyzed, but the front
+            // end can deliver it only partially elaborated (Surelog's
+            // -mp batch flow: veer's eh2_ifu_bp_ctl defmodule carried
+            // 90 of its ~287 cont assigns and 1 process). The missing
+            // content exists on the elaborated instance objects, so
+            // analyze the first instance as well, rewriting the names
+            // it collects to the defmodule path so the edges land on
+            // the defmodule's signals; resolveEdges dedupes the overlap
+            // with the defmodule's own analysis.
+            runInternal = true;
+            rewriteToDef = true;
+            instanceAnalyzedDefNames_.insert(defName);
         }
         if (runInternal) {
+            if (rewriteToDef) {
+                driverAnalyzer_->setNameRewrite(fullName, defName);
+            }
             driverAnalyzer_->analyzeContinuousAssignments(object);
             driverAnalyzer_->analyzeProceduralAssignments(object);
-            analyzedDefNames_.insert(defName);
-            driverSourceModuleId_[defName] = moduleId;
+            if (rewriteToDef) {
+                driverAnalyzer_->setNameRewrite("", "");
+            } else {
+                analyzedDefNames_.insert(defName);
+                driverSourceModuleId_[defName] = moduleId;
+            }
         }
         (void)runInternal;
         driverAnalyzer_->analyzePortConnections(object);
@@ -843,20 +881,36 @@ void KdbBuildListener::enterGen_scope(const UHDM::gen_scope* object, vpiHandle h
     std::string defName(ownerModule->VpiDefName());
     // Dedupe key: defName + this scope's path relative to the owner
     // module. Every instance of the same def elaborates the same scope
-    // paths, so each distinct scope is collected exactly once per def -
-    // no duplicate edges, and no dependence on the owner's analysis
-    // having run already. The key is consumed only when the scope
-    // actually yields driver edges: the traversal also delivers
-    // unelaborated definition-phase scope shells under the same key
-    // (same defName + relative path, empty content), and a shell must
-    // not block the elaborated scope delivered later under an instance.
+    // paths, so each distinct scope is collected once per def from an
+    // instance delivery — no dependence on the owner's analysis having
+    // run already. Defmodule-phase deliveries never consume the key
+    // (below): the traversal also delivers unelaborated or partially
+    // elaborated scope shells in that phase under the same key, and a
+    // shell must not block the elaborated scope delivered later under
+    // an instance.
     std::string scopeName(object->VpiFullName());
     std::string ownerName(ownerModule->VpiFullName());
     std::string rel = scopeName;
     if (rel.rfind(ownerName, 0) == 0) rel = rel.substr(ownerName.size());
     std::string key = defName + "|" + rel;
     if (genScopeSeen_.count(key)) return;
-    if (driverAnalyzer_->analyzeGenScope(object) > 0) {
+    // Under an instance whose defmodule was only partially elaborated,
+    // collect with the instance->defmodule name rewrite so the edges
+    // land on the defmodule's signals (see enterModule_inst).
+    bool ownerIsInstance = !std::string(ownerModule->VpiName()).empty();
+    bool rewrite = ownerIsInstance && defModulesSeen_.count(defName) > 0;
+    if (rewrite) {
+        driverAnalyzer_->setNameRewrite(ownerName, defName);
+    }
+    size_t genYield = driverAnalyzer_->analyzeGenScope(object);
+    if (rewrite) {
+        driverAnalyzer_->setNameRewrite("", "");
+    }
+    // A defmodule-phase delivery does not consume the key: the front
+    // end may deliver only a partial shell of the scope in that phase,
+    // and the elaborated copy under an instance carries the rest.
+    // resolveEdges dedupes any overlap between the two collections.
+    if (genYield > 0 && ownerIsInstance) {
         genScopeSeen_.insert(key);
     }
 }

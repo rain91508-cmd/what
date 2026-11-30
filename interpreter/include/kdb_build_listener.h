@@ -118,6 +118,15 @@ private:
     std::unordered_set<std::string> analyzedDefNames_;
     std::unordered_map<std::string, uint32_t> driverSourceModuleId_;
 
+    // DefNames whose defmodule object has been entered, and defNames
+    // whose first instance has additionally been analyzed internally
+    // under the instance->defmodule name rewrite. The front end can
+    // deliver a PARTIAL defmodule object (Surelog -mp batch: eh2's
+    // bp_ctl def carried 90 of ~287 cont assigns), whose missing
+    // content exists only on the elaborated instance objects.
+    std::unordered_set<std::string> defModulesSeen_;
+    std::unordered_set<std::string> instanceAnalyzedDefNames_;
+
     // Generate scopes already collected for driver analysis, keyed by
     // defName + scope path relative to the owner module (see
     // enterGen_scope in the .cpp).

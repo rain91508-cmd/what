@@ -5,6 +5,8 @@
 #include <uhdm/vpi_user.h>
 
 #include <iostream>
+#include <set>
+#include <tuple>
 
 namespace hwda {
 namespace interpreter {
@@ -15,8 +17,15 @@ DriverAnalyzer::DriverAnalyzer(KdbBuilder& builder, std::unordered_map<std::stri
 void DriverAnalyzer::analyzeContinuousAssignments(const UHDM::module_inst* module) {
     if (!module) return;
 
-    currentScopePrefix_ = std::string(module->VpiFullName());
+    currentScopePrefix_ = xlateName(std::string(module->VpiFullName()));
     collectContAssigns(module->Cont_assigns());
+    // Net declaration assignments (`wire [3:0] s = {...};`) hang off the
+    // net object itself, not the module's cont-assign list.
+    if (auto* nets = module->Nets()) {
+        for (auto* net : *nets) {
+            if (net) collectContAssigns(net->Cont_assigns());
+        }
+    }
 }
 
 void DriverAnalyzer::collectContAssigns(UHDM::VectorOfcont_assign* contAssigns) {
@@ -28,43 +37,35 @@ void DriverAnalyzer::collectContAssigns(UHDM::VectorOfcont_assign* contAssigns) 
         auto* lhs = contAssign->Lhs();
         auto* rhs = contAssign->Rhs();
         if (!lhs) continue;
-        
-        // Driven signal: resolve via Actual_group() pointer (fast path) and
-        // keep the full name as fallback.
-        uintptr_t drivenObj = 0;
-        std::string drivenName;
-        if (auto* refObj = lhs->Cast<UHDM::ref_obj>()) {
-            if (auto* actual = refObj->Actual_group()) {
-                drivenObj = reinterpret_cast<uintptr_t>(actual);
-            }
-            drivenName = std::string(refObj->VpiFullName());
-        }
-        if (drivenObj == 0 && drivenName.empty()) {
-            // Member-select / hierarchical LHS arrives as a hier_path of
-            // local-name refs (no Actual_group); rebuild its full name.
-            if (auto* hp = lhs->Cast<UHDM::hier_path>()) {
-                drivenName = hierPathFullName(hp);
-            }
-        }
-        if (drivenObj == 0 && drivenName.empty()) continue;
+
+        // Driven signals: a plain ref (pointer fast path + name fallback),
+        // a hier_path member select, or every member of a concat LHS.
+        std::vector<std::pair<uintptr_t, std::string>> targets;
+        lhsTargets(lhs->Cast<UHDM::expr>(), targets);
+        if (targets.empty()) continue;
 
         uint32_t line = contAssign->VpiLineNo();
-        
-        // Record the edge. If RHS exists, each referenced signal becomes a
-        // driver; otherwise this is a constant driver (driverObj = 0). For a
-        // constant RHS (e.g. `assign x = 0;`) there are no signal references,
-        // so record it explicitly as a constant driver at the assignment line.
-        if (rhs) {
-            if (auto* rhsExpr = rhs->Cast<UHDM::expr>()) {
-                bool found = extractRhsSignals(rhsExpr, drivenObj, drivenName, line);
-                if (!found) {
+
+        for (auto& target : targets) {
+            uintptr_t drivenObj = target.first;
+            const std::string& drivenName = target.second;
+            // Record the edge. If RHS exists, each referenced signal becomes
+            // a driver; otherwise this is a constant driver (driverObj = 0).
+            // For a constant RHS (e.g. `assign x = 0;`) there are no signal
+            // references, so record it explicitly as a constant driver at
+            // the assignment line.
+            if (rhs) {
+                if (auto* rhsExpr = rhs->Cast<UHDM::expr>()) {
+                    bool found = extractRhsSignals(rhsExpr, drivenObj, drivenName, line);
+                    if (!found) {
+                        rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
+                    }
+                } else {
                     rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
                 }
             } else {
                 rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
             }
-        } else {
-            rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
         }
     }
 }
@@ -73,7 +74,7 @@ void DriverAnalyzer::analyzeProceduralAssignments(const UHDM::module_inst* modul
     if (!module) return;
     
     std::string moduleName(module->VpiFullName());
-    currentScopePrefix_ = moduleName;
+    currentScopePrefix_ = xlateName(moduleName);
     VERBOSE_LOG("DEBUG: analyzeProceduralAssignments for module: " << moduleName << "\n");
     
     // Process all processes (always/initial blocks), including those
@@ -87,7 +88,7 @@ size_t DriverAnalyzer::analyzeGenScope(const UHDM::gen_scope* genScope) {
     std::string fullName(genScope->VpiFullName());
     if (!genScopeAnalyzed_.insert(fullName).second) return 0;
     size_t before = rawEdges_.size();
-    currentScopePrefix_ = fullName;
+    currentScopePrefix_ = xlateName(fullName);
     collectContAssigns(genScope->Cont_assigns());
     collectProcesses(genScope->Process());
     // Nested generate constructs (a for/if scope inside another scope)
@@ -440,51 +441,42 @@ void DriverAnalyzer::processAssignment(const UHDM::assignment* assign) {
     auto* lhs = assign->Lhs();
     auto* rhs = assign->Rhs();
     if (!lhs) return;
-    
-    // Driven signal: resolve via Actual_group() pointer (fast path), keep name
-    // as fallback.
-    uintptr_t drivenObj = 0;
-    std::string drivenName;
-    if (auto* refObj = lhs->Cast<UHDM::ref_obj>()) {
-        if (auto* actual = refObj->Actual_group()) {
-            drivenObj = reinterpret_cast<uintptr_t>(actual);
-        }
-        drivenName = std::string(refObj->VpiFullName());
-    }
-    
-    if (drivenObj == 0 && drivenName.empty()) {
-        // Member-select / hierarchical LHS arrives as a hier_path of
-        // local-name refs (no Actual_group); rebuild its full name.
-        if (auto* hp = lhs->Cast<UHDM::hier_path>()) {
-            drivenName = hierPathFullName(hp);
-        }
-    }
-    if (drivenObj == 0 && drivenName.empty()) {
+
+    // Driven signals: a plain ref (pointer fast path + name fallback),
+    // a hier_path member select, or every member of a concat LHS.
+    std::vector<std::pair<uintptr_t, std::string>> targets;
+    lhsTargets(lhs->Cast<UHDM::expr>(), targets);
+    if (targets.empty()) {
         VERBOSE_LOG("DEBUG: Assignment has empty LHS name\n");
         return;
     }
-    
+
     uint32_t line = assign->VpiLineNo();
-    VERBOSE_LOG("DEBUG: Processing assignment to " << drivenName << " at line " << line << "\n");
-    
-    // If RHS exists, each referenced signal becomes a driver; otherwise this is
-    // a constant driver (driverObj = 0). For a constant RHS (e.g. `x <= 0;`)
-    // there are no signal references, so record it explicitly as a constant
-    // driver at the assignment line instead of dropping the write.
-    if (rhs) {
-        if (auto* rhsExpr = rhs->Cast<UHDM::expr>()) {
-            bool found = extractRhsSignals(rhsExpr, drivenObj, drivenName, line);
-            if (!found) {
-                VERBOSE_LOG("DEBUG: Assignment RHS is a constant/non-signal expression\n");
+    for (auto& target : targets) {
+        uintptr_t drivenObj = target.first;
+        const std::string& drivenName = target.second;
+        VERBOSE_LOG("DEBUG: Processing assignment to " << drivenName << " at line " << line << "\n");
+
+        // If RHS exists, each referenced signal becomes a driver; otherwise
+        // this is a constant driver (driverObj = 0). For a constant RHS
+        // (e.g. `x <= 0;`) there are no signal references, so record it
+        // explicitly as a constant driver at the assignment line instead of
+        // dropping the write.
+        if (rhs) {
+            if (auto* rhsExpr = rhs->Cast<UHDM::expr>()) {
+                bool found = extractRhsSignals(rhsExpr, drivenObj, drivenName, line);
+                if (!found) {
+                    VERBOSE_LOG("DEBUG: Assignment RHS is a constant/non-signal expression\n");
+                    rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
+                }
+            } else {
+                // RHS present but not modelled as an expr -> constant driver fallback.
                 rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
             }
         } else {
-            // RHS present but not modelled as an expr -> constant driver fallback.
+            VERBOSE_LOG("DEBUG: Assignment has no RHS (constant assignment)\n");
             rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
         }
-    } else {
-        VERBOSE_LOG("DEBUG: Assignment has no RHS (constant assignment)\n");
-        rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
     }
 }
 
@@ -500,6 +492,16 @@ bool DriverAnalyzer::extractRhsSignals(const UHDM::expr* expr, uintptr_t drivenO
             driverObj = reinterpret_cast<uintptr_t>(actual);
         }
         driverName = std::string(refObj->VpiFullName());
+        // Instance-phase collection under a name rewrite: translate the
+        // driver name to the defmodule form and drop the instance-object
+        // pointer (see lhsTargets).
+        {
+            std::string tname = xlateName(driverName);
+            if (tname != driverName) {
+                driverName = tname;
+                driverObj = 0;
+            }
+        }
         if (driverObj != 0 || !driverName.empty()) {
             VERBOSE_LOG("DEBUG: Found RHS signal: " << driverName << " for LHS: " << drivenName 
                       << " at line " << line << "\n");
@@ -552,6 +554,72 @@ std::string DriverAnalyzer::hierPathFullName(const UHDM::hier_path* hp) {
     return name;
 }
 
+std::string DriverAnalyzer::xlateName(const std::string& name) {
+    if (rewriteTo_.empty() || name.empty()) return name;
+    if (name == rewriteFrom_) return rewriteTo_;
+    if (name.size() > rewriteFrom_.size() &&
+        name.compare(0, rewriteFrom_.size(), rewriteFrom_) == 0 &&
+        name[rewriteFrom_.size()] == '.') {
+        return rewriteTo_ + name.substr(rewriteFrom_.size());
+    }
+    return name;
+}
+
+void DriverAnalyzer::lhsTargets(const UHDM::expr* lhs,
+                                std::vector<std::pair<uintptr_t, std::string>>& out) {
+    if (!lhs) return;
+    // Concatenation LHS: an operation node whose operands are the driven
+    // members (nested concats included). Every member receives the edge;
+    // the KDB driver model has no bit-slice granularity, so each member
+    // is recorded with the assign's full RHS signal set.
+    if (auto* op = lhs->Cast<UHDM::operation>()) {
+        int opType = op->VpiOpType();
+        if (opType == vpiConcatOp || opType == vpiMultiConcatOp) {
+            if (auto* operands = op->Operands()) {
+                for (auto* operand : *operands) {
+                    if (auto* sub = operand->Cast<UHDM::expr>()) {
+                        lhsTargets(sub, out);
+                    }
+                }
+            }
+            return;
+        }
+    }
+    uintptr_t obj = 0;
+    std::string name;
+    if (auto* refObj = lhs->Cast<UHDM::ref_obj>()) {
+        if (auto* actual = refObj->Actual_group()) {
+            obj = reinterpret_cast<uintptr_t>(actual);
+        }
+        name = std::string(refObj->VpiFullName());
+    }
+    if (obj == 0 && name.empty()) {
+        if (auto* hp = lhs->Cast<UHDM::hier_path>()) {
+            name = hierPathFullName(hp);
+        }
+    }
+    if (obj == 0 && name.empty()) {
+        // Declaration-initialized net (`wire [3:0] s = {...};`): the
+        // cont assign's LHS is the net object itself, not a ref to it.
+        if (auto* netObj = lhs->Cast<UHDM::net>()) {
+            obj = reinterpret_cast<uintptr_t>(netObj);
+            name = std::string(netObj->VpiFullName());
+        }
+    }
+    if (obj != 0 || !name.empty()) {
+        // Instance-phase collection under a name rewrite: the edge
+        // belongs on the defmodule's signal, so translate the name and
+        // drop the instance-object pointer (it would resolve to the
+        // instance's own signal instead).
+        std::string tname = xlateName(name);
+        if (tname != name) {
+            name = tname;
+            obj = 0;
+        }
+        out.push_back({obj, name});
+    }
+}
+
 uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
     // Fast path: UHDM object pointer -> tempId -> global ID.
     auto it = uhdmToTempId_.find(objKey);
@@ -579,6 +647,7 @@ uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
         // object.
         auto reduceMembers = [&](const std::string& n0) -> uint64_t {
             std::string b = n0;
+            int plainStrips = 0;
             while (true) {
                 uint64_t bid = builder_.getSignalGlobalIdByName(b);
                 if (bid != 0) return bid;
@@ -588,33 +657,43 @@ uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
                     b = b.substr(0, lb);
                     continue;
                 }
+                // Plain trailing components are member names only, and
+                // members nest at most a couple deep (struct in struct).
+                // Stripping further walks up the INSTANCE hierarchy and
+                // can land on an ancestor instance-as-signal
+                // (work@eh2_veer_wrapper.veer absorbed thousands of
+                // bp_ctl edges this way) — a wrong-signal hit, which is
+                // worse than a miss.
+                if (plainStrips >= 2) return 0;
                 size_t dot = b.rfind('.');
                 if (dot == std::string::npos) return 0;
                 b = b.substr(0, dot);
+                plainStrips++;
             }
         };
         std::string base = name;
-        // Member reduction runs BEFORE the generate-scope component
-        // removal below: for a member assign
-        // (work@csr_regfile.rvfi_csr_o.fcsr_q) the middle component is
-        // the struct signal itself, and removing it would wrongly land
-        // on the like-named member signal (fcsr_q).
+        // Member reduction BEFORE generate-scope removal, but bounded
+        // (see reduceMembers): for a member assign
+        // (work@top.probe_o.fld_q) the base signal is the registered
+        // prefix, and removing the middle component instead would land
+        // on a like-named sibling signal (fld_q). The bound is what
+        // makes this order safe for hierarchy paths: reducing
+        // work@eh2_veer_wrapper.veer.ifu.bp.genblk2.sig can strip only
+        // the leaf and the scope component, reaching only unregistered
+        // prefixes — never an ancestor instance-as-signal.
         uint64_t mid = reduceMembers(base);
         if (mid != 0) return mid;
-        // Generate-scope components: a reference collected from inside
-        // generate scopes carries one extra middle component per
+        // Generate-scope component removal: a reference collected from
+        // inside generate scopes carries one extra middle component per
         // enclosing scope INSIDE the signal's own module
         // (work@top.gen_yes.sig; in an instance path,
-        // work@top.i_sub.gen_lat.sig), while the signal is registered
-        // under its declaration path - scope components that wrap
+        // work@top.ifu.bp.genblk2.sig), while the signal is registered
+        // under its declaration path — scope components that wrap
         // INSTANCES are part of the registered path and stay. Remove
-        // middle components one at a time, innermost first (member-
-        // reducing each candidate); if no single removal matches,
-        // drop the innermost middle component and retry, which walks
-        // stacked scopes. Member reduction ran first, above: for a
-        // member assign (work@csr_regfile.rvfi_csr_o.fcsr_q) the
-        // middle component is the struct signal itself, and removing
-        // it would wrongly land on the like-named member signal.
+        // middle components one at a time, innermost first
+        // (member-reducing each candidate); if no single removal
+        // matches, drop the innermost middle component and retry, which
+        // walks stacked scopes.
         {
             auto splitDots = [](const std::string& s) {
                 std::vector<std::string> comps;
@@ -655,6 +734,11 @@ uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
 
 void DriverAnalyzer::resolveEdges() {
     size_t total = 0, viaPointer = 0, viaName = 0, unresolved = 0;
+    // Identical records (same driven signal, driver and line) carry no
+    // extra information; the same internal edge can now be collected
+    // twice (defmodule analysis and first-instance analysis under the
+    // name rewrite), and other paths already produced duplicates.
+    std::set<std::tuple<uint64_t, uint64_t, uint32_t>> seen;
     for (const auto& edge : rawEdges_) {
         total++;
         uint64_t drivenGlobal = resolveObj(edge.drivenObj, edge.drivenName);
@@ -687,6 +771,9 @@ void DriverAnalyzer::resolveEdges() {
                 loc.line = drvSig->declaration.line;
             }
         }
+        if (!seen.insert({drivenGlobal, loc.driverSignalGlobalId, loc.line}).second) {
+            continue;
+        }
         inst->driverLocations.push_back(loc);
     }
     VERBOSE_LOG("[DriverAnalyzer] resolved " << total << " edges: viaPointer=" << viaPointer
@@ -699,6 +786,8 @@ void DriverAnalyzer::clear() {
     uhdmToTempId_.clear();
     rawEdges_.clear();
     genScopeAnalyzed_.clear();
+    rewriteFrom_.clear();
+    rewriteTo_.clear();
 }
 
 KdbSourceLocation DriverAnalyzer::extractLocation(const UHDM::BaseClass* obj) {
