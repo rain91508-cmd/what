@@ -1,0 +1,11 @@
+{
+  "name": "what-wave-core",
+  "version": "0.1.0",
+  "files": [
+    "what_wave_core_bg.wasm",
+    "what_wave_core.js",
+    "what_wave_core.d.ts"
+  ],
+  "browser": "what_wave_core.js",
+  "types": "what_wave_core.d.ts"
+}

@@ -56,6 +56,7 @@ import { ConnectionDialog } from './components/ConnectionDialog'
 import { KdbSelectionDialog } from './components/KdbSelectionDialog'
 import { CachedKdbDialog } from './components/CachedKdbDialog'
 import { WaveSelectionDialog } from './components/WaveSelectionDialog'
+import { setWaveServedLocally } from './modules/wSignal/localWaveStore'
 import { FileChangeDialog } from './components/FileChangeDialog'
 import { MockDataDialog } from './components/MockDataDialog'
 import { OpenKdbUrlDialog } from './components/OpenKdbUrlDialog'
@@ -1833,8 +1834,16 @@ function App() {
 
   // Handle waveform selection
   // Supports optional custom time range from user
-  const handleWaveSelect = async (waveName: string, customRange?: { start: number; end: number }) => {
+  const handleWaveSelect = async (waveName: string, customRange?: { start: number; end: number }, serveLocally?: boolean) => {
     setShowWaveSelectionDialog(false)
+    if (serveLocally !== undefined) {
+      try {
+        await setWaveServedLocally(waveName, serveLocally)
+      } catch (err) {
+        console.error('[App] Failed to set local wave serving:', err)
+        addMessage(`Failed to import waveform ${waveName} for local serving; using the remote server`)
+      }
+    }
     waveManager.setCurrentWaveform(waveName)
     setCurrentWaveform(waveName)
     

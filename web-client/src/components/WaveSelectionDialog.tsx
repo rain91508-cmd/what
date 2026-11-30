@@ -1,5 +1,6 @@
 import { useState, useEffect } from 'react';
 import { waveManager } from '../modules/wSignal';
+import { isWaveServedLocally } from '../modules/wSignal/localWaveStore';
 import { apiService } from '../services/api';
 import { useT } from '../i18n';
 
@@ -10,7 +11,7 @@ interface ServerWaveformInfo {
 }
 
 interface WaveSelectionDialogProps {
-  onSelect: (waveName: string, customRange?: { start: number; end: number }) => void;
+  onSelect: (waveName: string, customRange?: { start: number; end: number }, serveLocally?: boolean) => void;
   onCancel: () => void;
 }
 
@@ -24,6 +25,7 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
 
   // Time range settings (in LoD0 units - time_unit)
   const [useCustomRange, setUseCustomRange] = useState(false);
+  const [serveLocally, setServeLocally] = useState(false);
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
   const [isLoadingWaveInfo, setIsLoadingWaveInfo] = useState(false);
@@ -31,6 +33,16 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
   useEffect(() => {
     loadWaveList();
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (selectedWave) {
+      isWaveServedLocally(selectedWave).then((local) => {
+        if (!cancelled) setServeLocally(local);
+      });
+    }
+    return () => { cancelled = true; };
+  }, [selectedWave]);
 
   const loadWaveList = async () => {
     try {
@@ -142,9 +154,9 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
       if (useCustomRange && startTime && endTime) {
         const start = parseFloat(startTime);
         const end = parseFloat(endTime);
-        onSelect(selectedWave, { start, end });
+        onSelect(selectedWave, { start, end }, serveLocally);
       } else {
-        onSelect(selectedWave);
+        onSelect(selectedWave, undefined, serveLocally);
       }
     }
   };
@@ -153,9 +165,9 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
     if (useCustomRange && startTime && endTime) {
       const start = parseFloat(startTime);
       const end = parseFloat(endTime);
-      onSelect(waveName, { start, end });
+      onSelect(waveName, { start, end }, serveLocally);
     } else {
-      onSelect(waveName);
+      onSelect(waveName, undefined, serveLocally);
     }
   };
 
@@ -275,6 +287,22 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
                   </div>
                 ))
               )}
+            </div>
+
+            {/* Local serving */}
+            <div style={{ borderTop: '1px solid #e0e0e0', paddingTop: '12px', marginTop: '12px' }}>
+              <label
+                style={{ display: 'flex', alignItems: 'center', cursor: 'pointer' }}
+                title="Download the waveform into the browser and serve its data locally"
+              >
+                <input
+                  type="checkbox"
+                  checked={serveLocally}
+                  onChange={(e) => setServeLocally(e.target.checked)}
+                  style={{ marginRight: '6px' }}
+                />
+                <span style={{ fontSize: '12px', fontWeight: 500 }}>Serve locally</span>
+              </label>
             </div>
 
             {/* Time Range Settings */}
