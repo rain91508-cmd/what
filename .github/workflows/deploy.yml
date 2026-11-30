@@ -47,7 +47,7 @@ jobs:
         uses: jetli/wasm-bindgen-action@v0.2.0
         with:
           # 可以指定版本，比如 '0.2.89'，'latest' 代表最新
-          version: 'latest'
+          version: '0.2.130'
 
       # 4. 执行你自己的 Makefile 或编译命令
       - name: Build Rust to Wasm
