@@ -258,6 +258,7 @@ const translations: Translations = {
     wavemarks: '波形標記',
     search: '搜尋',
     drivers: '驅動',
+    loads: '負載',
   },
   messages: {
     appInitialized: '應用程式已初始化',

@@ -11,7 +11,7 @@
 
 import { apiService } from '../../services/api';
 import { indexedDBManager } from '../../core/storage/indexedDB';
-import { get_source_file_content, get_signals_buffer, get_drivers_by_range, get_module_skeletons, get_module_signal_defs } from '../../core/storage/kdbStorage';
+import { get_source_file_content, get_signals_buffer, get_drivers_by_range, get_module_skeletons, get_module_signal_defs, store_loads_opfs, store_loads_index_opfs, get_loads_index_buffer, get_drivers_buffer, get_loads_by_range } from '../../core/storage/kdbStorage';
 import { kdbDownloadManager, type KDBDownloadProgress } from '../../services/kdbDownloadManager';
 import { wasmManager } from '../../wasm';
 import type {
@@ -40,6 +40,11 @@ export interface TreeNode {
 // signals.bin record layout (see kdbStorage.ts / lib.rs):
 //   msb:u32, lsb:u32, parentModuleId:u32, driverStart:u32, driverCount:u16
 const SIGNAL_RECORD_SIZE = 18;
+// drivers.bin record size (driverSignalGlobalId:u64, line:u32) and the
+// loads-index.bin record size (loadStart:u32, loadCount:u32). Loads are
+// derived by inverting drivers; see ensureLoadsIndex/buildLoadsIndex.
+const DRIVER_RECORD_SIZE = 12;
+const LOAD_INDEX_RECORD_SIZE = 8;
 
 class KdbManager {
   private currentKdbId: string | null = null;
@@ -64,6 +69,9 @@ class KdbManager {
   // resident; they are range-read from OPFS drivers.bin only when traced.
   private signalsView: DataView | null = null;
   private signalCount = 0;
+  // Resident loads-index.bin view (loadStart/loadCount per signal), built
+  // by inverting drivers.bin; null when no load index could be built.
+  private loadsIndexView: DataView | null = null;
   // Deduplicated user-defined type definitions (struct/union/enum/typedef),
   // loaded once at startup. Indexed by name for O(1) "jump to definition".
   private typeDefinitions: TypeDefinition[] = [];
@@ -323,6 +331,11 @@ class KdbManager {
       this.signalCount = 0;
       console.warn('[KdbManager] signals.bin not found; no signal instances loaded');
     }
+
+    // Load (or lazily build) the load index: the inversion of drivers.bin
+    // that powers load tracing. Built once per KDB and persisted to OPFS,
+    // so this is a single buffer read on subsequent opens.
+    await this.ensureLoadsIndex();
 
     console.log(`[KdbManager] Loaded ${this.modules.length} modules and ${this.signalCount} signal instances`);
 
@@ -664,6 +677,188 @@ class KdbManager {
       }
       const out = { driverSignalGlobalId: instDriverId, line: dl.line } as import('../../types/kdb').DriverLocation;
       if (!merged.some(m => m.driverSignalGlobalId === out.driverSignalGlobalId && m.line === out.line)) {
+        merged.push(out);
+      }
+    }
+    return merged;
+  }
+
+  // ==================== Load (fanout) index ====================
+
+  /**
+   * Read a signal's (loadStart, loadCount) slice descriptor from the
+   * resident loads-index buffer (synchronous). Null when no load index
+   * is available for this KDB.
+   */
+  private readLoadIndex(globalId: number): { loadStart: number; loadCount: number } | null {
+    if (!this.loadsIndexView || globalId < 0 || globalId >= this.signalCount) return null;
+    const off = globalId * LOAD_INDEX_RECORD_SIZE;
+    return {
+      loadStart: this.loadsIndexView.getUint32(off, true),
+      loadCount: this.loadsIndexView.getUint32(off + 4, true),
+    };
+  }
+
+  /**
+   * Load the persisted load index if present; otherwise build it by
+   * inverting drivers.bin and persist it for future opens. The KDB
+   * format stores only drivers — loads are their exact transpose, so
+   * the index is a pure derivation that works for every KDB, cached
+   * or freshly imported.
+   */
+  private async ensureLoadsIndex(): Promise<void> {
+    this.loadsIndexView = null;
+    if (!this.currentKdbId || !this.signalsView || this.signalCount === 0) return;
+    try {
+      const existing = await get_loads_index_buffer(this.currentKdbId);
+      if (existing && existing.byteLength === this.signalCount * LOAD_INDEX_RECORD_SIZE) {
+        this.loadsIndexView = new DataView(existing);
+        console.log('[KdbManager] Loaded persisted load index');
+        return;
+      }
+      await this.buildLoadsIndex();
+    } catch (e) {
+      console.warn('[KdbManager] Load index unavailable:', e);
+      this.loadsIndexView = null;
+    }
+  }
+
+  /**
+   * Build loads.bin + loads-index.bin by inverting every driver record
+   * (counting sort keyed on the driver signal id). Driver records with
+   * gid 0 (constants) have no dual and are skipped. Runs in chunks so a
+   * multi-million-record KDB does not block the UI for long.
+   */
+  private async buildLoadsIndex(): Promise<void> {
+    if (!this.currentKdbId || !this.signalsView) return;
+    const drvBuf = await get_drivers_buffer(this.currentKdbId);
+    if (!drvBuf) return;
+    const n = this.signalCount;
+    const dv = new DataView(drvBuf);
+    const totalDriverRecords = Math.floor(drvBuf.byteLength / DRIVER_RECORD_SIZE);
+    const readDriverGid = (recIdx: number): number => {
+      const off = recIdx * DRIVER_RECORD_SIZE;
+      const low = dv.getUint32(off, true);
+      const high = dv.getUint32(off + 4, true);
+      return high * 4294967296 + low;
+    };
+    const CHUNK = 262144;
+    const yieldToUi = () => new Promise<void>(r => setTimeout(r, 0));
+
+    // Pass 1: count loads per driver signal.
+    const counts = new Uint32Array(n);
+    for (let driven = 0; driven < n; driven++) {
+      const rec = this.readSignalRecord(driven);
+      if (rec) {
+        const end = Math.min(rec.driverStart + rec.driverCount, totalDriverRecords);
+        for (let k = rec.driverStart; k < end; k++) {
+          const g = readDriverGid(k);
+          if (g > 0 && g < n) counts[g]++;
+        }
+      }
+      if (driven % CHUNK === CHUNK - 1) await yieldToUi();
+    }
+
+    // Prefix sums -> per-signal loadStart.
+    const starts = new Uint32Array(n);
+    let total = 0;
+    for (let i = 0; i < n; i++) { starts[i] = total; total += counts[i]; }
+
+    // Pass 2: scatter (drivenGid, line) into each driver signal's slice.
+    // Iterating driven signals in gid order keeps each slice ordered by
+    // (load gid, line), the dual of the driver layout.
+    const loadsBytes = new Uint8Array(total * DRIVER_RECORD_SIZE);
+    const lv = new DataView(loadsBytes.buffer);
+    const cursor = new Uint32Array(starts);
+    for (let driven = 0; driven < n; driven++) {
+      const rec = this.readSignalRecord(driven);
+      if (rec) {
+        const end = Math.min(rec.driverStart + rec.driverCount, totalDriverRecords);
+        for (let k = rec.driverStart; k < end; k++) {
+          const g = readDriverGid(k);
+          if (g > 0 && g < n) {
+            const pos = cursor[g]++;
+            const off = pos * DRIVER_RECORD_SIZE;
+            lv.setUint32(off, driven, true);
+            lv.setUint32(off + 4, 0, true);
+            lv.setUint32(off + 8, dv.getUint32(k * DRIVER_RECORD_SIZE + 8, true), true);
+          }
+        }
+      }
+      if (driven % CHUNK === CHUNK - 1) await yieldToUi();
+    }
+
+    // Index buffer: loadStart/loadCount per signal.
+    const indexBytes = new Uint8Array(n * LOAD_INDEX_RECORD_SIZE);
+    const iv = new DataView(indexBytes.buffer);
+    for (let i = 0; i < n; i++) {
+      iv.setUint32(i * LOAD_INDEX_RECORD_SIZE, starts[i], true);
+      iv.setUint32(i * LOAD_INDEX_RECORD_SIZE + 4, counts[i], true);
+    }
+
+    await store_loads_opfs(loadsBytes, this.currentKdbId);
+    await store_loads_index_opfs(indexBytes, this.currentKdbId);
+    this.loadsIndexView = new DataView(indexBytes.buffer);
+    console.log(`[KdbManager] Built load index: ${total} load edges over ${n} signals`);
+  }
+
+  /** Parent module id of a signal instance (synchronous), or null. */
+  getSignalParentModuleId(globalId: number): number | null {
+    const rec = this.readSignalRecord(globalId);
+    return rec ? rec.parentModuleId : null;
+  }
+
+  /**
+   * Get load (fanout) information by signal global ID — the dual of
+   * getDriverBySignalId. Returns LoadLocation[]: the signals that READ
+   * this signal, each with the assignment line (which lives in the load
+   * signal's def-module file).
+   *
+   * The def/inst merge mirrors the driver side: internal loads live on
+   * the definition module's insts and are merged at lookup, remapped to
+   * the instance-local signal at the same local index (def and instance
+   * signal lists are parallel). Port-connection loads are stored on the
+   * instance insts directly and need no merge.
+   */
+  async getLoadsBySignalId(signalGlobalId: number): Promise<import('../../types/kdb').LoadLocation[]> {
+    if (!this.currentKdbId) return [];
+    const rec = this.readSignalRecord(signalGlobalId);
+    if (!rec) return [];
+    const ownIdx = this.readLoadIndex(signalGlobalId);
+    const own = ownIdx && ownIdx.loadCount > 0
+      ? await get_loads_by_range(this.currentKdbId, ownIdx.loadStart, ownIdx.loadCount)
+      : [];
+
+    const module = this.getModuleById(rec.parentModuleId);
+    if (!module || !module.isInstance || module.defModuleId <= 0) {
+      return own;
+    }
+    const srcModule = this.getModuleById(module.defModuleId);
+    if (!srcModule || srcModule.signalInstsStartId === module.signalInstsStartId) {
+      return own;
+    }
+    const localIndex = signalGlobalId - module.signalInstsStartId;
+    const srcGlobalId = srcModule.signalInstsStartId + localIndex;
+    const srcIdx = this.readLoadIndex(srcGlobalId);
+    if (!srcIdx || srcIdx.loadCount === 0) {
+      return own;
+    }
+    const srcLoads = await get_loads_by_range(this.currentKdbId, srcIdx.loadStart, srcIdx.loadCount);
+
+    const merged: import('../../types/kdb').LoadLocation[] = [...own];
+    for (const ll of srcLoads) {
+      // Only INTERNAL loads: the load signal lives in the source module
+      // itself (port-connection loads point at sub-instances and are
+      // already recorded per-instance).
+      const ldRec = this.readSignalRecord(ll.loadSignalGlobalId);
+      if (!ldRec) continue;
+      if (ldRec.parentModuleId !== module.defModuleId) continue;
+
+      // Remap to the instance-local signal at the same local index.
+      const ldLocalIdx = ll.loadSignalGlobalId - srcModule.signalInstsStartId;
+      const instLoadId = module.signalInstsStartId + ldLocalIdx;
+      const out = { loadSignalGlobalId: instLoadId, line: ll.line } as import('../../types/kdb').LoadLocation;
+      if (!merged.some(m => m.loadSignalGlobalId === out.loadSignalGlobalId && m.line === out.line)) {
         merged.push(out);
       }
     }

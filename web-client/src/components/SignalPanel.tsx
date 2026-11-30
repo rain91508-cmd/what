@@ -9,7 +9,7 @@ interface SignalPanelProps {
   selectedModuleIndex: number | null;  // 1-based module index
   onSignalAddToWaveform?: (signal: Signal) => void;
   onSignalAddToTableView?: (signal: Signal) => void;  // Called when double-click to add to tableview
-  onSignalDoubleClick?: (signal: Signal, moduleIndex: number) => void;
+  onSignalDoubleClick?: (signal: Signal, moduleIndex: number, options?: { traceLoads?: boolean }) => void;
   onSignalSelect?: (signal: Signal) => void;  // Called when a signal is selected
   activeTabType?: 'source' | 'waveform' | 'tableview' | null;  // Current active tab type
   onSignalDrop?: (signalData: {
@@ -865,7 +865,7 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
                     }
                   }, 200); // 200ms delay to wait for potential double-click
                 }}
-                onDoubleClick={() => {
+                onDoubleClick={(e) => {
                   // Clear the pending click timeout to prevent single-click handler from running
                   if (clickTimeoutRef.current) {
                     clearTimeout(clickTimeoutRef.current);
@@ -878,6 +878,13 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
                   if (selectedSignals.length === 0) {
                     // No signals selected, use current signal
                     selectedSignals.push(signal);
+                  }
+
+                  // Alt+double-click: trace loads of the first selected
+                  // signal (any tab type), the dual of driver tracing.
+                  if (e.altKey && onSignalDoubleClick) {
+                    onSignalDoubleClick(selectedSignals[0], selectedModuleIndex ?? selectedSignals[0].parentModuleId, { traceLoads: true });
+                    return;
                   }
 
                   // If source tab is active or no tab, jump to declaration (will open source tab)

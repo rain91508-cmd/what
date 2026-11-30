@@ -258,6 +258,7 @@ const translations: Translations = {
     wavemarks: 'ウェーブマーク',
     search: '検索',
     drivers: 'ドライバー',
+    loads: 'ロード',
   },
   messages: {
     appInitialized: 'アプリケーションが初期化されました',

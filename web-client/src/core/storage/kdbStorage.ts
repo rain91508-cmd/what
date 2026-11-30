@@ -65,6 +65,16 @@ const SIGNAL_RECORD_SIZE = 18;
 const DRIVER_RECORD_SIZE = 12;
 const SIGNALS_BIN = 'signals.bin';
 const DRIVERS_BIN = 'drivers.bin';
+// Load (fanout) data, derived client-side by inverting drivers.bin:
+//   loads.bin       : LOAD_RECORD_SIZE bytes/record, indexed by loadStart
+//                     loadSignalGlobalId:u64, line:u32 (same layout as drivers)
+//   loads-index.bin : LOAD_INDEX_RECORD_SIZE bytes/record, indexed by signal
+//                     global id — loadStart:u32, loadCount:u32 (u32, not the
+//                     u16 used for driverCount: fanout can exceed 65535)
+const LOAD_RECORD_SIZE = 12;
+const LOAD_INDEX_RECORD_SIZE = 8;
+const LOADS_BIN = 'loads.bin';
+const LOADS_INDEX_BIN = 'loads-index.bin';
 const MODULES_BIN = 'modules.bin';
 const MODULE_SIGNAL_DEFS_BIN = 'module_signal_defs.bin';
 
@@ -605,6 +615,73 @@ async function get_drivers_by_range(
   return out;
 }
 
+/**
+ * Store the flat loads.bin buffer to OPFS. Written once by kdbManager's
+ * load-index build (the inversion of drivers.bin).
+ */
+async function store_loads_opfs(bytes: Uint8Array, kdbId: string): Promise<void> {
+  await writeOpfsBinary(kdbId, LOADS_BIN, bytes);
+  postWorkerHeartbeat();
+}
+
+/**
+ * Store the flat loads-index.bin buffer to OPFS (loadStart/loadCount per
+ * signal global id). Written together with loads.bin.
+ */
+async function store_loads_index_opfs(bytes: Uint8Array, kdbId: string): Promise<void> {
+  await writeOpfsBinary(kdbId, LOADS_INDEX_BIN, bytes);
+  postWorkerHeartbeat();
+}
+
+/**
+ * Read the entire loads-index.bin as an ArrayBuffer (8 bytes/record). The
+ * caller keeps it resident and indexes it by signal global id, mirroring
+ * how signals.bin is held. Returns null when this KDB has no load index
+ * yet (built lazily by kdbManager on first load).
+ */
+async function get_loads_index_buffer(kdbId: string): Promise<ArrayBuffer | null> {
+  return readOpfsWhole(kdbId, LOADS_INDEX_BIN);
+}
+
+/**
+ * Read the entire drivers.bin as an ArrayBuffer. Used once per KDB by
+ * kdbManager to build the load index (the inversion needs every driver
+ * record); per-signal driver queries keep using get_drivers_by_range.
+ */
+async function get_drivers_buffer(kdbId: string): Promise<ArrayBuffer | null> {
+  return readOpfsWhole(kdbId, DRIVERS_BIN);
+}
+
+/**
+ * Read a signal's loads on demand by its (loadStart, loadCount) slice from
+ * loads-index.bin. Mirror of get_drivers_by_range: only that signal's
+ * bytes enter memory. Returns an array of { loadSignalGlobalId, line }.
+ */
+async function get_loads_by_range(
+  kdbId: string,
+  loadStart: number,
+  loadCount: number,
+): Promise<Array<{ loadSignalGlobalId: number; line: number }>> {
+  if (!loadCount) return [];
+  const startByte = loadStart * LOAD_RECORD_SIZE;
+  const endByte = startByte + loadCount * LOAD_RECORD_SIZE;
+  const bytes = await readOpfsRange(kdbId, LOADS_BIN, startByte, endByte);
+  if (!bytes || bytes.byteLength < loadCount * LOAD_RECORD_SIZE) return [];
+
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const out: Array<{ loadSignalGlobalId: number; line: number }> = new Array(loadCount);
+  for (let i = 0; i < loadCount; i++) {
+    const off = i * LOAD_RECORD_SIZE;
+    const low = dv.getUint32(off, true);
+    const high = dv.getUint32(off + 4, true);
+    out[i] = {
+      loadSignalGlobalId: high * 4294967296 + low,
+      line: dv.getUint32(off + 8, true),
+    };
+  }
+  return out;
+}
+
 
 
 /**
@@ -1129,6 +1206,8 @@ if (typeof window !== 'undefined') {
   (window as any).store_knowledge_base = store_knowledge_base;
   (window as any).store_signals_opfs = store_signals_opfs;
   (window as any).store_drivers_opfs = store_drivers_opfs;
+  (window as any).store_loads_opfs = store_loads_opfs;
+  (window as any).store_loads_index_opfs = store_loads_index_opfs;
   (window as any).store_modules_opfs = store_modules_opfs;
   (window as any).store_signal_defs_opfs = store_signal_defs_opfs;
   (window as any).store_source_file_info = store_source_file_info;
@@ -1154,6 +1233,11 @@ export {
   store_knowledge_base,
   store_signals_opfs,
   store_drivers_opfs,
+  store_loads_opfs,
+  store_loads_index_opfs,
+  get_loads_index_buffer,
+  get_drivers_buffer,
+  get_loads_by_range,
   store_modules_opfs,
   store_signal_defs_opfs,
   get_signals_buffer,

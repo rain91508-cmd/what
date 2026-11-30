@@ -155,6 +155,9 @@ interface WaveformWindowProps {
   // Signal trace-driver callback (open new source tab at first driver). Now
   // triggered by double-clicking a signal row in the signal panel.
   onSignalTraceDriver?: (signal: Signal & { unique_id: number }) => void;
+  // Signal trace-loads callback (Alt+double-click on a waveform signal
+  // name): adds a group to the Loads tab and jumps to the first load.
+  onSignalTraceLoads?: (signal: Signal & { unique_id: number }) => void;
   // Message log callback (e.g. to surface zoom/LOD info in the global console)
   onMessage?: (msg: string) => void;
   // Called when a signal was added but the server reported it as not found
@@ -243,6 +246,7 @@ export function WaveformWindow({
   onSignalSelect,
   onSignalDoubleClick,
   onSignalTraceDriver,
+  onSignalTraceLoads,
   onMessage,
   onSignalNotFound,
   activeTabId,
@@ -3293,10 +3297,14 @@ export function WaveformWindow({
                         }}
                         onDoubleClick={(e) => {
                           e.stopPropagation();
-                          onSignalTraceDriver?.(signal);
+                          if (e.altKey && onSignalTraceLoads) {
+                            onSignalTraceLoads(signal);
+                          } else {
+                            onSignalTraceDriver?.(signal);
+                          }
                         }}
                         style={{ cursor: 'pointer' }}
-                        title="Double-click to trace driver, drag to Signal Panel"
+                        title="Double-click to trace driver, Alt+double-click to trace loads, drag to Signal Panel"
                       >
                         {getSignalDisplayName(signal)}
                       </span>

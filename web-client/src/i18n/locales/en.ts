@@ -260,6 +260,7 @@ const translations: Translations = {
     wavemarks: 'Wavemarks',
     search: 'Search',
     drivers: 'Drivers',
+    loads: 'Loads',
   },
   messages: {
     appInitialized: 'Application initialized',

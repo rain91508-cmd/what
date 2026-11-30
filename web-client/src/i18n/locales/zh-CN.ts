@@ -260,6 +260,7 @@ const translations: Translations = {
     wavemarks: '波形标记',
     search: '搜索',
     drivers: '驱动',
+    loads: '负载',
   },
   messages: {
     appInitialized: '应用程序已初始化',

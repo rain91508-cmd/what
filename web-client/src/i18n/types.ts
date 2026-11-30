@@ -294,6 +294,7 @@ export interface Translations {
     wavemarks: string;
     search: string;
     drivers: string;
+    loads: string;
   };
   // Messages
   messages: {

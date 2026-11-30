@@ -2179,7 +2179,50 @@ function App() {
     }
   }
 
-  const handleSignalDoubleClick = async (signal: Signal, moduleIndex: number) => {
+  const handleSignalDoubleClick = async (signal: Signal, moduleIndex: number, options?: { traceLoads?: boolean }) => {
+    // Alt+double-click in the signal panel: trace loads instead of the
+    // declaration jump. Adds a Loads-tab group and jumps to the first
+    // load's assignment.
+    if (options?.traceLoads) {
+      const gid = signal.globalId;
+      if (!gid) {
+        addMessage(`No globalId for signal: ${signal.name}`);
+        return;
+      }
+      const loadLocations = await kdbManager.getLoadsBySignalId(gid);
+      if (!loadLocations || loadLocations.length === 0) {
+        addMessage(`No loads found for signal: ${signal.name}`);
+        return;
+      }
+      const fullSignal = await kdbManager.buildSignal(gid);
+      const { loadManager } = await import('./modules/knowledge/loadManager');
+      let clickFileName = '';
+      const declFileId = fullSignal?.declaration?.fileId || signal.declaration?.fileId || 0;
+      if (declFileId) {
+        const fileInfo = await kdbManager.getFileInfo(declFileId);
+        if (fileInfo) clickFileName = fileInfo.fullName;
+      }
+      loadManager.addLoadGroup({
+        sourceSignal: {
+          globalId: gid,
+          fullName: fullSignal?.fullName || signal.fullName || signal.name,
+          parentModuleId: signal.parentModuleId,
+        },
+        clickLocation: {
+          fileId: declFileId,
+          lineNumber: fullSignal?.declaration?.line || signal.declaration?.line || 0,
+          fileName: clickFileName || 'Unknown',
+        },
+        loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line })),
+      });
+      addMessage(`Added ${loadLocations.length} load(s) for signal: ${signal.name}`);
+      const firstLoad = loadLocations[0];
+      await handleDriverClick({
+        signalGlobalId: firstLoad.loadSignalGlobalId,
+        line: firstLoad.line,
+      });
+      return;
+    }
     console.log('[App] handleSignalDoubleClick called, signal:', signal.name, 'declaration:', signal.declaration, 'moduleIndex:', moduleIndex, 'parentModuleId:', signal.parentModuleId)
     
     if (!signal.declaration) {
@@ -2501,6 +2544,62 @@ function App() {
     addMessage(isConstDriver
       ? `Jump to driver: constant assignment (line ${firstDriver.line})`
       : `Jump to driver: ${driverSignal.name} (line ${firstDriver.line})`);
+  };
+
+  // Trace loads from the waveform (Alt+double-click on a signal name):
+  // the dual of handleWaveformSignalTraceDriver. Adds a group to the
+  // Loads tab and jumps to the first load's assignment.
+  const handleWaveformSignalTraceLoads = async (signal: Signal & { unique_id: number }) => {
+    const signalGlobalId = signal.globalId;
+    if (!signalGlobalId) {
+      addMessage(`No globalId for signal: ${signal.name}`);
+      return;
+    }
+
+    const loadLocations = await kdbManager.getLoadsBySignalId(signalGlobalId);
+    if (!loadLocations || loadLocations.length === 0) {
+      addMessage(`No loads found for signal: ${signal.name}`);
+      return;
+    }
+
+    const fullSignal = await kdbManager.buildSignal(signalGlobalId);
+    if (!fullSignal) {
+      addMessage(`Cannot find signal info for ${signal.name}`);
+      return;
+    }
+
+    const { loadManager } = await import('./modules/knowledge/loadManager');
+    // Declaration lines / names are resolved lazily by the Loads tab
+    // itself (chunked), so a five-figure fanout stays cheap here.
+    let clickFileName = '';
+    if (fullSignal.declaration?.fileId) {
+      const fileInfo = await kdbManager.getFileInfo(fullSignal.declaration.fileId);
+      if (fileInfo) clickFileName = fileInfo.fullName;
+    }
+
+    loadManager.addLoadGroup({
+      sourceSignal: {
+        globalId: signalGlobalId,
+        fullName: fullSignal.fullName,
+        parentModuleId: fullSignal.parentModuleId,
+      },
+      clickLocation: {
+        fileId: fullSignal.declaration?.fileId || 0,
+        lineNumber: fullSignal.declaration?.line || 0,
+        fileName: clickFileName || 'Unknown',
+      },
+      loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line })),
+    });
+
+    addMessage(`Added ${loadLocations.length} load(s) for signal: ${signal.name}`);
+
+    // Jump to the FIRST load's assignment (its line lives in the load
+    // signal's def-module file; handleDriverClick resolves it).
+    const firstLoad = loadLocations[0];
+    await handleDriverClick({
+      signalGlobalId: firstLoad.loadSignalGlobalId,
+      line: firstLoad.line,
+    });
   };
 
   // Calculate module chain from root to target module
@@ -5380,6 +5479,7 @@ function App() {
                 }}
                 onSignalDoubleClick={handleWaveformSignalDoubleClick}
                 onSignalTraceDriver={handleWaveformSignalTraceDriver}
+                onSignalTraceLoads={handleWaveformSignalTraceLoads}
                 onMessage={addMessage}
                 onSignalNotFound={handleSignalNotFoundFromRender}
               />

@@ -258,6 +258,7 @@ const translations: Translations = {
     wavemarks: 'Marques',
     search: 'Recherche',
     drivers: 'Pilotes',
+    loads: 'Charges',
   },
   messages: {
     appInitialized: 'Application initialisée',

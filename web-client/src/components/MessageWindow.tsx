@@ -1,8 +1,10 @@
 import { useRef, useEffect, useState } from 'react';
 import { bookmarkManager, type Bookmark } from '../types/bookmark';
 import { driverManager } from '../modules/knowledge/driverManager';
+import { loadManager } from '../modules/knowledge/loadManager';
 import { kdbManager } from '../modules/knowledge/kdbManager';
 import type { DriverGroup, DriverEntry } from '../types/driver';
+import type { LoadGroup, LoadEntry } from '../types/load';
 import type { Wavemark } from '../types/wavemark';
 import { WAVEMARK_COLORS } from '../types/wavemark';
 import type { SearchResultGroup, SearchResultItem } from '../types/search';
@@ -110,7 +112,7 @@ function DriverFileNameCell({ fileId, width }: { fileId?: number; width: number 
   );
 }
 
-type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers';
+type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | 'loads';
 
 // Default column widths for bookmarks
 const DEFAULT_BOOKMARK_COL_WIDTHS = {
@@ -142,6 +144,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
   const [activeTab, setActiveTab] = useState<TabType>('messages');
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [driverGroups, setDriverGroups] = useState<DriverGroup[]>([]);
+  const [loadGroups, setLoadGroups] = useState<LoadGroup[]>([]);
   const [editingName, setEditingName] = useState<string | null>(null);
   const [editValue, setEditValue] = useState('');
   const [editingWavemark, setEditingWavemark] = useState<string | null>(null);
@@ -175,6 +178,15 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
       setDriverGroups(driverManager.getDriverGroups());
     });
     setDriverGroups(driverManager.getDriverGroups());
+    return unsubscribe;
+  }, []);
+
+  // Subscribe to load changes
+  useEffect(() => {
+    const unsubscribe = loadManager.subscribe(() => {
+      setLoadGroups(loadManager.getLoadGroups());
+    });
+    setLoadGroups(loadManager.getLoadGroups());
     return unsubscribe;
   }, []);
 
@@ -213,7 +225,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     setResizing({ tab, col });
     resizeStartX.current = e.clientX;
     let widths;
-    if (tab === 'drivers') {
+    if (tab === 'drivers' || tab === 'loads') {
       widths = driverColWidths;
     } else if (tab === 'wavemarks') {
       widths = wavemarkColWidths;
@@ -228,7 +240,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     const delta = e.clientX - resizeStartX.current;
     const newWidth = Math.max(50, resizeStartWidth.current + delta);
     
-    if (resizing.tab === 'drivers') {
+    if (resizing.tab === 'drivers' || resizing.tab === 'loads') {
       setDriverColWidths(prev => ({ ...prev, [resizing.col]: newWidth }));
     } else if (resizing.tab === 'wavemarks') {
       setWavemarkColWidths(prev => ({ ...prev, [resizing.col]: newWidth }));
@@ -340,6 +352,122 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     loadDriverInfo();
   }, [driverGroups]);
 
+  // ---- Load tracing (dual of the driver handlers above) ----
+
+  const handleDeleteLoadGroup = (e: React.MouseEvent, id: string) => {
+    e.stopPropagation();
+    loadManager.deleteLoadGroup(id);
+  };
+
+  const handleToggleLoadGroup = (id: string) => {
+    loadManager.toggleGroupExpanded(id);
+  };
+
+  const handleLoadDoubleClick = (load: LoadEntry) => {
+    if (onDriverClick) {
+      onDriverClick({
+        signalGlobalId: load.loadSignalGlobalId,
+        line: load.line,
+        // The load record's line lives in the load signal's own
+        // declaration file (resolved into load.fileId below), the dual
+        // of the driver convention.
+        fileId: load.fileId,
+      });
+    }
+  };
+
+  // Cross-tracing: from any row, trace that signal's drivers or loads
+  // without going back to the signal panel. Adds the group and switches
+  // to the corresponding tab; no source jump (the user picks a row).
+  const traceDriversForSignal = async (gid: number) => {
+    if (gid === 0) return;
+    const driverLocations = await kdbManager.getDriverBySignalId(gid);
+    const sig = await kdbManager.buildSignal(gid);
+    if (!sig) return;
+    let clickFileName = '';
+    if (sig.declaration?.fileId) {
+      const fi = await kdbManager.getFileInfo(sig.declaration.fileId);
+      if (fi) clickFileName = fi.fullName;
+    }
+    driverManager.addDriverGroup({
+      targetSignal: { globalId: gid, fullName: sig.fullName, parentModuleId: sig.parentModuleId },
+      clickLocation: {
+        fileId: sig.declaration?.fileId || 0,
+        lineNumber: sig.declaration?.line || 0,
+        fileName: clickFileName || 'Unknown',
+      },
+      drivers: driverLocations.map(d => ({ driverSignalGlobalId: d.driverSignalGlobalId, line: d.line })),
+    });
+    setActiveTab('drivers');
+  };
+
+  const traceLoadsForSignal = async (gid: number) => {
+    if (gid === 0) return;
+    const loadLocations = await kdbManager.getLoadsBySignalId(gid);
+    const sig = await kdbManager.buildSignal(gid);
+    if (!sig) return;
+    let clickFileName = '';
+    if (sig.declaration?.fileId) {
+      const fi = await kdbManager.getFileInfo(sig.declaration.fileId);
+      if (fi) clickFileName = fi.fullName;
+    }
+    loadManager.addLoadGroup({
+      sourceSignal: { globalId: gid, fullName: sig.fullName, parentModuleId: sig.parentModuleId },
+      clickLocation: {
+        fileId: sig.declaration?.fileId || 0,
+        lineNumber: sig.declaration?.line || 0,
+        fileName: clickFileName || 'Unknown',
+      },
+      loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line })),
+    });
+    setActiveTab('loads');
+  };
+
+  // Resolve load signal info (full name, file id, parent module) in
+  // chunks. Fanout lists can hold thousands of entries, so resolution
+  // is batched: 200 entries per chunk, one manager update per chunk.
+  const loadResolvingRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const resolveLoadInfo = async () => {
+      for (const group of loadGroups) {
+        if (loadResolvingRef.current.has(group.id)) continue;
+        const pending: number[] = [];
+        for (let i = 0; i < group.loads.length; i++) {
+          if (!group.loads[i].loadFullName) pending.push(i);
+        }
+        if (pending.length === 0) continue;
+        loadResolvingRef.current.add(group.id);
+        try {
+          for (let c = 0; c < pending.length; c += 200) {
+            const chunk = pending.slice(c, c + 200);
+            const updates = [] as Array<{ index: number; fullName?: string; fileId?: number; parentModuleId?: number; declarationLine?: number }>;
+            for (const i of chunk) {
+              const entry = group.loads[i];
+              const signal = await kdbManager.buildSignal(entry.loadSignalGlobalId);
+              if (signal) {
+                updates.push({
+                  index: i,
+                  fullName: signal.fullName,
+                  fileId: signal.declaration?.fileId,
+                  parentModuleId: signal.parentModuleId,
+                  declarationLine: signal.declaration?.line,
+                });
+              } else {
+                updates.push({ index: i, fullName: `Signal ${entry.loadSignalGlobalId}` });
+              }
+            }
+            loadManager.updateLoadEntries(group.id, updates);
+            // Yield so a huge group does not starve rendering.
+            await new Promise(r => setTimeout(r, 0));
+          }
+        } finally {
+          loadResolvingRef.current.delete(group.id);
+        }
+      }
+    };
+    resolveLoadInfo();
+  }, [loadGroups]);
+
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
       {/* Tabs */}
@@ -434,6 +562,23 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
           }}
         >
           {t('messageTabs.drivers')} ({driverGroups.length})
+        </div>
+        <div
+          onClick={() => setActiveTab('loads')}
+          style={{
+            padding: '2px 10px',
+            cursor: 'pointer',
+            fontSize: '11px',
+            fontWeight: 600,
+            borderRight: '1px solid #a0b0c0',
+            backgroundColor: activeTab === 'loads' ? '#fff' : 'transparent',
+            color: activeTab === 'loads' ? '#1976d2' : '#333',
+            height: '100%',
+            display: 'flex',
+            alignItems: 'center',
+          }}
+        >
+          {t('messageTabs.loads')} ({loadGroups.length})
         </div>
       </div>
 
@@ -990,7 +1135,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
               </div>
             )}
           </div>
-        ) : (
+        ) : activeTab === 'drivers' ? (
           // Drivers Tab
           <div style={{ overflow: 'auto' }}>
             {driverGroups.length === 0 ? (
@@ -1051,6 +1196,75 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
                         }
                       }}
                       onDriverDoubleClick={(d) => handleDriverDoubleClick(d, group)}
+                      onTraceLoads={(d) => traceLoadsForSignal(d.driverSignalGlobalId)}
+                    />
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        ) : (
+          // Loads Tab
+          <div style={{ overflow: 'auto' }}>
+            {loadGroups.length === 0 ? (
+              <div style={{ color: '#999', padding: '8px', fontSize: '12px' }}>
+                {t('panel.hierarchy.noResults')}
+              </div>
+            ) : (
+              <>
+                {/* Common Header (same columns as the Drivers tab) */}
+                <div
+                  style={{
+                    display: 'flex',
+                    borderBottom: '1px solid #ddd',
+                    fontWeight: 'bold',
+                    fontSize: '11px',
+                    padding: '4px 8px',
+                    color: '#666',
+                    background: '#f5f5f5',
+                    position: 'sticky',
+                    top: 0,
+                    zIndex: 1,
+                  }}
+                >
+                  <div style={{ width: '20px' }}></div>
+                  <div style={{ width: driverColWidths.signal, minWidth: 50, paddingRight: '4px' }}>{t('panel.signal.name')}</div>
+                  <div
+                    style={{ width: '4px', cursor: 'col-resize', background: '#eee' }}
+                    onMouseDown={(e) => handleResizeStart(e, 'loads', 'signal')}
+                  />
+                  <div style={{ width: driverColWidths.file, minWidth: 50, paddingRight: '4px' }}>{t('panel.source.title')}</div>
+                  <div
+                    style={{ width: '4px', cursor: 'col-resize', background: '#eee' }}
+                    onMouseDown={(e) => handleResizeStart(e, 'loads', 'file')}
+                  />
+                  <div style={{ width: driverColWidths.line, minWidth: 40, paddingRight: '4px', textAlign: 'center' }}>{t('panel.source.line')}</div>
+                  <div style={{ width: '4px' }} />
+                  <div style={{ width: '60px', textAlign: 'center' }}>{t('panel.source.title')}</div>
+                  <div style={{ width: '24px' }} />
+                </div>
+
+                {/* Load Groups */}
+                <div style={{ padding: '4px' }}>
+                  {loadGroups.map((group) => (
+                    <LoadGroupComponent
+                      key={group.id}
+                      group={group}
+                      colWidths={driverColWidths}
+                      onToggle={() => handleToggleLoadGroup(group.id)}
+                      onDelete={(e) => handleDeleteLoadGroup(e, group.id)}
+                      onParentDoubleClick={() => {
+                        if (onDriverClick) {
+                          onDriverClick({
+                            signalGlobalId: group.sourceSignal.globalId,
+                            line: group.clickLocation.lineNumber,
+                            fileId: group.clickLocation.fileId,
+                          });
+                        }
+                      }}
+                      onLoadDoubleClick={(d) => handleLoadDoubleClick(d)}
+                      onTraceDrivers={(d) => traceDriversForSignal(d.loadSignalGlobalId)}
+                      onTraceLoads={(d) => traceLoadsForSignal(d.loadSignalGlobalId)}
                     />
                   ))}
                 </div>
@@ -1071,6 +1285,7 @@ interface DriverGroupComponentProps {
   onDelete: (e: React.MouseEvent) => void;
   onParentDoubleClick: () => void;
   onDriverDoubleClick: (driver: DriverEntry) => void;
+  onTraceLoads: (driver: DriverEntry) => void;
 }
 
 function DriverGroupComponent({
@@ -1080,6 +1295,7 @@ function DriverGroupComponent({
   onDelete,
   onParentDoubleClick,
   onDriverDoubleClick,
+  onTraceLoads,
 }: DriverGroupComponentProps) {
   return (
     <div style={{ marginBottom: '2px' }}>
@@ -1234,10 +1450,318 @@ function DriverGroupComponent({
                 {'>'}
               </div>
 
-              {/* Spacer for delete button alignment */}
-              <div style={{ width: '24px' }} />
+              {/* Trace this driver signal's loads */}
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onTraceLoads(driver);
+                }}
+                style={{
+                  width: '24px',
+                  height: '16px',
+                  padding: '0',
+                  fontSize: '10px',
+                  border: 'none',
+                  background: 'transparent',
+                  cursor: 'pointer',
+                  color: '#1976d2',
+                }}
+                title="Trace loads of this signal"
+              >
+                L⇢
+              </button>
             </div>
           ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Load Group Component — the dual of DriverGroupComponent, plus the
+// scale handling fanout lists need: rows are sectioned by the load
+// signal's parent module, a name filter, and chunked rendering
+// (driver lists are dozens of rows; load lists reach five figures).
+interface LoadGroupComponentProps {
+  group: LoadGroup;
+  colWidths: typeof DEFAULT_DRIVER_COL_WIDTHS;
+  onToggle: () => void;
+  onDelete: (e: React.MouseEvent) => void;
+  onParentDoubleClick: () => void;
+  onLoadDoubleClick: (load: LoadEntry) => void;
+  onTraceDrivers: (load: LoadEntry) => void;
+  onTraceLoads: (load: LoadEntry) => void;
+}
+
+const LOAD_RENDER_CHUNK = 300;
+
+function LoadGroupComponent({
+  group,
+  colWidths,
+  onToggle,
+  onDelete,
+  onParentDoubleClick,
+  onLoadDoubleClick,
+  onTraceDrivers,
+  onTraceLoads,
+}: LoadGroupComponentProps) {
+  const [filter, setFilter] = useState('');
+  const [visibleCount, setVisibleCount] = useState(LOAD_RENDER_CHUNK);
+  const [collapsedModules, setCollapsedModules] = useState<Set<number>>(new Set());
+
+  const needle = filter.trim().toLowerCase();
+  const indexed = group.loads
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry }) =>
+      !needle ||
+      (entry.loadFullName ? entry.loadFullName.toLowerCase().includes(needle) : false) ||
+      String(entry.loadSignalGlobalId).includes(needle));
+
+  // Section by parent module, preserving first-appearance order.
+  // Entries whose names have not resolved yet collect under module -1.
+  const sections: Array<{ moduleId: number; entries: Array<{ entry: LoadEntry; index: number }> }> = [];
+  const sectionByModule = new Map<number, { moduleId: number; entries: Array<{ entry: LoadEntry; index: number }> }>();
+  for (const item of indexed) {
+    const mid = item.entry.parentModuleId ?? -1;
+    let sec = sectionByModule.get(mid);
+    if (!sec) {
+      sec = { moduleId: mid, entries: [] };
+      sectionByModule.set(mid, sec);
+      sections.push(sec);
+    }
+    sec.entries.push(item);
+  }
+
+  let rendered = 0;
+  let totalRenderable = 0;
+  for (const sec of sections) {
+    if (!collapsedModules.has(sec.moduleId)) totalRenderable += sec.entries.length;
+  }
+
+  const toggleModule = (mid: number) => {
+    setCollapsedModules(prev => {
+      const next = new Set(prev);
+      if (next.has(mid)) next.delete(mid); else next.add(mid);
+      return next;
+    });
+  };
+
+  return (
+    <div style={{ marginBottom: '2px' }}>
+      {/* Compact Group Header (mirrors the driver group header) */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          padding: '2px 4px',
+          background: '#fafafa',
+          borderBottom: '1px solid #eee',
+          userSelect: 'none',
+          fontSize: '10px',
+          color: '#666',
+        }}
+      >
+        <div
+          style={{ width: '16px', fontSize: '10px', cursor: 'pointer' }}
+          onClick={onToggle}
+        >
+          {group.isExpanded ? '▼' : '▶'}
+        </div>
+
+        <div
+          style={{
+            flex: 1,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+            cursor: 'pointer',
+          }}
+          onDoubleClick={onParentDoubleClick}
+          title="Double-click to navigate to signal"
+        >
+          <span style={{ fontWeight: 'bold', color: '#0d47a1' }}>{group.sourceSignal.fullName}</span>
+          <span style={{ marginLeft: '8px', color: '#999' }}>
+            ({group.loads.length} loads)
+          </span>
+        </div>
+
+        <div style={{ color: '#1976d2', marginRight: '8px' }}>
+          {group.clickLocation.fileName.split('/').pop()}:{group.clickLocation.lineNumber}
+        </div>
+
+        <button
+          onClick={(e) => {
+            e.stopPropagation();
+            onDelete(e);
+          }}
+          style={{
+            width: '16px',
+            height: '16px',
+            padding: '0',
+            fontSize: '10px',
+            border: 'none',
+            background: 'transparent',
+            cursor: 'pointer',
+            color: '#d32f2f',
+          }}
+          title="Delete"
+        >
+          ✕
+        </button>
+      </div>
+
+      {group.isExpanded && (
+        <div>
+          {/* Filter (fanout lists can be huge) */}
+          <div style={{ padding: '2px 4px 2px 24px' }}>
+            <input
+              value={filter}
+              onChange={(e) => { setFilter(e.target.value); setVisibleCount(LOAD_RENDER_CHUNK); }}
+              placeholder="Filter loads by name…"
+              style={{ width: '260px', fontSize: '11px', padding: '1px 4px', border: '1px solid #ccc', borderRadius: '2px' }}
+            />
+            {needle && (
+              <span style={{ marginLeft: '8px', fontSize: '10px', color: '#999' }}>
+                {indexed.length} matching
+              </span>
+            )}
+          </div>
+
+          {sections.map((sec) => {
+            const collapsed = collapsedModules.has(sec.moduleId);
+            const label = sec.moduleId > 0
+              ? kdbManager.calculateModuleFullName(sec.moduleId)
+              : '(resolving…)';
+            return (
+              <div key={sec.moduleId}>
+                {/* Module section header */}
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    padding: '1px 4px 1px 20px',
+                    background: '#f0f4f8',
+                    borderBottom: '1px solid #e8e8e8',
+                    fontSize: '10px',
+                    color: '#555',
+                    userSelect: 'none',
+                  }}
+                >
+                  <div
+                    style={{ width: '14px', fontSize: '9px', cursor: 'pointer' }}
+                    onClick={() => toggleModule(sec.moduleId)}
+                  >
+                    {collapsed ? '▶' : '▼'}
+                  </div>
+                  <div style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={label}>
+                    {label}
+                    <span style={{ marginLeft: '6px', color: '#999' }}>({sec.entries.length})</span>
+                  </div>
+                </div>
+
+                {!collapsed && sec.entries.map(({ entry: load }) => {
+                  if (rendered >= visibleCount) return null;
+                  rendered++;
+                  return (
+                    <div
+                      key={`${load.loadSignalGlobalId}_${load.line}_${rendered}`}
+                      onDoubleClick={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        const target = e.target as HTMLElement;
+                        const isNameColumn = target.closest('.load-signal-name') !== null;
+                        if (isNameColumn && load.loadDeclarationLine) {
+                          onLoadDoubleClick({ ...load, line: load.loadDeclarationLine });
+                        } else {
+                          onLoadDoubleClick(load);
+                        }
+                      }}
+                      onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = '#f5f5f5'; }}
+                      onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = 'transparent'; }}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        padding: '2px 4px',
+                        borderBottom: '1px solid #f5f5f5',
+                        fontSize: '11px',
+                        cursor: 'pointer',
+                        userSelect: 'none',
+                      }}
+                    >
+                      <div style={{ width: '20px' }}></div>
+
+                      <div
+                        className="load-signal-name"
+                        style={{
+                          width: colWidths.signal,
+                          minWidth: 50,
+                          paddingRight: '4px',
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                          color: '#333',
+                        }}
+                        title={load.loadFullName || `Signal ${load.loadSignalGlobalId}${load.loadDeclarationLine ? ` (declared at line ${load.loadDeclarationLine})` : ''}`}
+                      >
+                        {load.loadFullName || `Signal ${load.loadSignalGlobalId}`}
+                      </div>
+
+                      <div style={{ width: '4px' }} />
+
+                      <DriverFileNameCell fileId={load.fileId} width={colWidths.file} />
+
+                      <div style={{ width: '4px' }} />
+
+                      <div
+                        style={{
+                          width: colWidths.line,
+                          minWidth: 40,
+                          paddingRight: '4px',
+                          color: '#1976d2',
+                          textAlign: 'center',
+                        }}
+                      >
+                        {load.line}
+                      </div>
+
+                      <div style={{ width: '4px' }} />
+
+                      <div style={{ width: '60px', textAlign: 'center', fontSize: '10px', color: '#999' }}>
+                        {'<'}
+                      </div>
+
+                      {/* Cross-trace: this load signal's drivers / loads */}
+                      <button
+                        onClick={(e) => { e.stopPropagation(); onTraceDrivers(load); }}
+                        style={{ width: '24px', height: '16px', padding: '0', fontSize: '10px', border: 'none', background: 'transparent', cursor: 'pointer', color: '#1976d2' }}
+                        title="Trace drivers of this signal"
+                      >
+                        D⇢
+                      </button>
+                      <button
+                        onClick={(e) => { e.stopPropagation(); onTraceLoads(load); }}
+                        style={{ width: '24px', height: '16px', padding: '0', fontSize: '10px', border: 'none', background: 'transparent', cursor: 'pointer', color: '#1976d2' }}
+                        title="Trace loads of this signal"
+                      >
+                        L⇢
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })}
+
+          {totalRenderable > visibleCount && (
+            <div style={{ padding: '2px 4px 2px 24px' }}>
+              <button
+                onClick={() => setVisibleCount(c => c + LOAD_RENDER_CHUNK)}
+                style={{ fontSize: '11px', padding: '1px 8px', cursor: 'pointer' }}
+              >
+                Show more ({totalRenderable - visibleCount} remaining)
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

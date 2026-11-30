@@ -167,6 +167,17 @@ export interface DriverLocation {
 }
 
 /**
+ * Load Location - the dual of DriverLocation: this signal is READ BY
+ * loadSignalGlobalId; the reading assignment is at `line` (which lives in
+ * the load signal's def-module file). Not stored in the KDB: derived
+ * client-side by inverting every DriverLocation (see kdbManager).
+ */
+export interface LoadLocation {
+  loadSignalGlobalId: number;
+  line: number;                  // Source line number
+}
+
+/**
  * Signal Instance (stored in global allSignalInsts array)
  * Contains instance-specific information
  * Updated to match proto: SignalInst with driver_locations
