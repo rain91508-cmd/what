@@ -5281,7 +5281,11 @@ if tile_missing_signals.is_empty() {
             space_before_bracket: self.space_before_bracket,
             time_stamp: self.time_stamp,
             display_format: self.display_format.clone(),
-            signals: Vec::new(),
+            // Clone the draw list: the fetch resolves each signal's width
+            // through get_signal_width (self.signals), and an empty list
+            // makes every width 1 — which silently rejects every
+            // bit-extract (member) range in extract_bits_from_transitions.
+            signals: self.signals.clone(),
             viewport: self.viewport,
             canvas_width: self.canvas_width,
             canvas_height: 400.0,
@@ -5326,11 +5330,21 @@ if tile_missing_signals.is_empty() {
                     let extracted: Vec<Transition>;
                     let transitions: &[Transition] = match bit_range {
                         Some((msb, lsb)) => {
+                            // The fetched data's width should already be the
+                            // parent's true width (temp now clones the draw
+                            // list); if it still cannot cover the range, ask
+                            // the render provider, whose draw list is
+                            // authoritative for widths.
+                            let parent_width = if data.width > msb {
+                                data.width
+                            } else {
+                                self.get_signal_width(&fetch_name)
+                            };
                             // Seed with the slice's value at the window start
                             // so a parent transition is only counted when the
                             // slice itself changes (mirrors get_segments).
                             let child_tile_info = Self::extract_bits_from_tile_info(
-                                &data.tile_info, data.width, msb, lsb);
+                                &data.tile_info, parent_width, msb, lsb);
                             let baseline = child_tile_info.iter()
                                 .find(|(ts, te, _, _)| *ts <= start && start < *te)
                                 .or_else(|| child_tile_info.first())
@@ -5338,7 +5352,7 @@ if tile_missing_signals.is_empty() {
                                     server_value_to_string(sv.value_type, sv.value_len, &sv.value)
                                 });
                             extracted = temp.extract_bits_from_transitions(
-                                &data.transitions, data.width, msb, lsb, baseline);
+                                &data.transitions, parent_width, msb, lsb, baseline);
                             &extracted
                         }
                         None => &data.transitions,

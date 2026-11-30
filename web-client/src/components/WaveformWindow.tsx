@@ -1543,7 +1543,7 @@ export function WaveformWindow({
   // 所以 canvas 内的 y 坐标 0 对应的是 Ruler 的顶部
   const RULER_HEIGHT = 20; // 标尺区域高度（在 canvas 内）
   const SIGNAL_ROW_HEIGHT = 24; // 信号行高度，与 CSS 中的 .waveform-signal-item 高度一致
-  const SNAP_THRESHOLD_PX = 5; // 光标吸附范围（屏幕像素，固定值）
+  const SNAP_THRESHOLD_PX = 10; // 光标吸附范围（屏幕像素，固定值）
 
   // 根据 canvas 内的 Y 坐标找到对应的可见 treeNode（考虑 group 占位）
   const getTreeNodeAtCanvasY = (y: number): TreeNode | null => {
@@ -1650,8 +1650,8 @@ export function WaveformWindow({
           const transitions = await wasmProvider.find_transitions_around(signalName, clickTime);
           // Debug: console.log(`[WaveformWindow] Cursor snap: transitions=`, transitions);
           if (transitions && Array.isArray(transitions) && transitions.length >= 2) {
-            const prev = transitions[0] as number | null;
-            const next = transitions[1] as number | null;
+            const prev = (transitions[0] ?? null) as number | null;
+            const next = (transitions[1] ?? null) as number | null;
 
             // Debug: console.log(`[WaveformWindow] Cursor snap: prev=${prev}, next=${next}, clickTime=${clickTime}`);
 

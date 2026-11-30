@@ -193,7 +193,10 @@ export class WaveformProviderAdapter {
 
     // 处理两种可能的返回格式
     if (Array.isArray(result)) {
-      return result as (number | null)[];
+      // WASM serializes Option::None as undefined, not null; normalize so
+      // callers can rely on `!== null` checks (undefined poisons the
+      // distance math with NaN and silently disables one-sided snaps).
+      return (result as unknown[]).map(v => (v ?? null) as number | null);
     }
 
     return [result.prev ?? null, result.next ?? null];
