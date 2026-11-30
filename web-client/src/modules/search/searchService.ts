@@ -103,7 +103,12 @@ export async function performHierarchySearch(
             if (shouldCancel?.()) break;
 
             const signalFullName = `${fullName}.${signal.name}`;
-            const isMatch = wildcardMatch(pattern, signalFullName);
+            // Match the full hierarchical name OR the leaf name:
+            // wildcardMatch is fully anchored, so a plain name like
+            // "btb_update" can never match "cva6.i_frontend.btb_update"
+            // on the full name alone — the leaf check is what makes
+            // plain-name searches work at all.
+            const isMatch = wildcardMatch(pattern, signalFullName) || wildcardMatch(pattern, signal.name);
 
             if (isMatch) {
               console.log(`[SearchService] MATCH: ${signalFullName}`);
@@ -140,7 +145,9 @@ export async function performHierarchySearch(
       // Check this module for match (not just leaf nodes)
       if (!isSignalSearch) {
         console.log(`[SearchService] Checking module: ${fullName}`);
-        const isMatch = wildcardMatch(pattern, fullName);
+        // Full hierarchical name OR leaf (instance) name — see the
+        // signal branch for why the leaf check is required.
+        const isMatch = wildcardMatch(pattern, fullName) || wildcardMatch(pattern, moduleInfo.name);
         console.log(`[SearchService] wildcardMatch("${pattern}", "${fullName}") = ${isMatch}`);
         if (isMatch) {
           console.log(`[SearchService] MATCH (module): ${fullName}`);
