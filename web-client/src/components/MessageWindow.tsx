@@ -548,6 +548,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
         </div>
         <div
           onClick={() => setActiveTab('drivers')}
+          title="Double-click a signal (signal panel, source, or waveform) to trace its drivers"
           style={{
             padding: '2px 10px',
             cursor: 'pointer',
@@ -565,6 +566,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
         </div>
         <div
           onClick={() => setActiveTab('loads')}
+          title="Alt+double-click a signal (signal panel, source, or waveform) to trace its loads"
           style={{
             padding: '2px 10px',
             cursor: 'pointer',
@@ -1480,7 +1482,7 @@ function DriverGroupComponent({
 
 // Load Group Component — the dual of DriverGroupComponent, plus the
 // scale handling fanout lists need: rows are sectioned by the load
-// signal's parent module, a name filter, and chunked rendering
+// signal's parent module, with chunked rendering
 // (driver lists are dozens of rows; load lists reach five figures).
 interface LoadGroupComponentProps {
   group: LoadGroup;
@@ -1505,17 +1507,10 @@ function LoadGroupComponent({
   onTraceDrivers,
   onTraceLoads,
 }: LoadGroupComponentProps) {
-  const [filter, setFilter] = useState('');
   const [visibleCount, setVisibleCount] = useState(LOAD_RENDER_CHUNK);
   const [collapsedModules, setCollapsedModules] = useState<Set<number>>(new Set());
 
-  const needle = filter.trim().toLowerCase();
-  const indexed = group.loads
-    .map((entry, index) => ({ entry, index }))
-    .filter(({ entry }) =>
-      !needle ||
-      (entry.loadFullName ? entry.loadFullName.toLowerCase().includes(needle) : false) ||
-      String(entry.loadSignalGlobalId).includes(needle));
+  const indexed = group.loads.map((entry, index) => ({ entry, index }));
 
   // Section by parent module, preserving first-appearance order.
   // Entries whose names have not resolved yet collect under module -1.
@@ -1612,21 +1607,6 @@ function LoadGroupComponent({
 
       {group.isExpanded && (
         <div>
-          {/* Filter (fanout lists can be huge) */}
-          <div style={{ padding: '2px 4px 2px 24px' }}>
-            <input
-              value={filter}
-              onChange={(e) => { setFilter(e.target.value); setVisibleCount(LOAD_RENDER_CHUNK); }}
-              placeholder="Filter loads by name…"
-              style={{ width: '260px', fontSize: '11px', padding: '1px 4px', border: '1px solid #ccc', borderRadius: '2px' }}
-            />
-            {needle && (
-              <span style={{ marginLeft: '8px', fontSize: '10px', color: '#999' }}>
-                {indexed.length} matching
-              </span>
-            )}
-          </div>
-
           {sections.map((sec) => {
             const collapsed = collapsedModules.has(sec.moduleId);
             const label = sec.moduleId > 0
