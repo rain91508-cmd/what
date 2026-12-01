@@ -44,6 +44,42 @@ async function writeFile(dir: FileSystemDirectoryHandle, name: string, data: Arr
   await writable.close();
 }
 
+/** Progress callback for FST downloads: bytes downloaded so far and
+ * the total from Content-Length (0 when the server sends none). */
+export type WaveDownloadProgress = (downloaded: number, total: number) => void;
+
+/**
+ * Read a fetch response body with progress reporting: stream the
+ * body and invoke onProgress as chunks arrive. Falls back to a
+ * single arrayBuffer() read when the response has no readable
+ * stream.
+ */
+async function readBodyWithProgress(response: Response, onProgress?: WaveDownloadProgress): Promise<ArrayBuffer> {
+  const total = Number(response.headers.get('Content-Length') || 0);
+  const reader = response.body?.getReader();
+  if (!reader) {
+    const data = await response.arrayBuffer();
+    onProgress?.(data.byteLength, total || data.byteLength);
+    return data;
+  }
+  const parts: Uint8Array[] = [];
+  let downloaded = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    parts.push(value);
+    downloaded += value.byteLength;
+    onProgress?.(downloaded, total);
+  }
+  const data = new Uint8Array(downloaded);
+  let offset = 0;
+  for (const part of parts) {
+    data.set(part, offset);
+    offset += part.byteLength;
+  }
+  return data.buffer;
+}
+
 /** Whether the wave is currently marked for local serving. */
 export async function isWaveServedLocally(waveName: string): Promise<boolean> {
   try {
@@ -61,7 +97,7 @@ export async function isWaveServedLocally(waveName: string): Promise<boolean> {
  * looks for. Switching to remote just removes the marker; the
  * downloaded bytes stay cached for a future switch back.
  */
-export async function setWaveServedLocally(waveName: string, local: boolean): Promise<void> {
+export async function setWaveServedLocally(waveName: string, local: boolean, onProgress?: WaveDownloadProgress): Promise<void> {
   const dir = await localWaveDir();
   if (!local) {
     try {
@@ -78,7 +114,7 @@ export async function setWaveServedLocally(waveName: string, local: boolean): Pr
     if (!response.ok) {
       throw new Error(`Failed to download waveform ${waveName}: HTTP ${response.status}`);
     }
-    const data = await response.arrayBuffer();
+    const data = await readBodyWithProgress(response, onProgress);
     await writeFile(dir, `${waveName}.fst`, data);
     console.log(`[LocalWave] Imported ${waveName}.fst (${data.byteLength} bytes) into OPFS`);
   }
@@ -129,7 +165,7 @@ function installBlobBridge(): void {
  * told to forget any previous source for the name first, since
  * the bytes may differ from an earlier import.
  */
-export async function importWaveFromUrl(url: string): Promise<string> {
+export async function importWaveFromUrl(url: string, onProgress?: WaveDownloadProgress): Promise<string> {
   const segment = decodeURIComponent(
     new URL(url).pathname.split('/').filter(Boolean).pop() || ''
   );
@@ -141,7 +177,7 @@ export async function importWaveFromUrl(url: string): Promise<string> {
   if (!response.ok) {
     throw new Error(`Failed to download waveform from ${url}: HTTP ${response.status}`);
   }
-  const data = await response.arrayBuffer();
+  const data = await readBodyWithProgress(response, onProgress);
   const dir = await localWaveDir();
   await writeFile(dir, `${stem}.fst`, data);
   await writeFile(dir, `${stem}.local`, '1');

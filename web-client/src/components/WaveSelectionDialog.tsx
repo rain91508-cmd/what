@@ -14,9 +14,10 @@ interface WaveSelectionDialogProps {
   onSelect: (waveName: string, customRange?: { start: number; end: number }, serveLocally?: boolean) => void;
   onCancel: () => void;
   onOpenLocalFile?: (file: File) => void;
+  onWaveDownloadProgress?: (waveName: string, downloaded: number, total: number) => void;
 }
 
-export function WaveSelectionDialog({ onSelect, onCancel, onOpenLocalFile }: WaveSelectionDialogProps) {
+export function WaveSelectionDialog({ onSelect, onCancel, onOpenLocalFile, onWaveDownloadProgress }: WaveSelectionDialogProps) {
   const { t } = useT();
   // Static-server mode: no wave API exists, so local serving is the
   // only option — the checkbox is forced on and disabled.
@@ -119,7 +120,7 @@ export function WaveSelectionDialog({ onSelect, onCancel, onOpenLocalFile }: Wav
       // request below is then answered by the local wave core
       // through the service worker.
       if (staticMode) {
-        await setWaveServedLocally(waveName, true).catch((err) => {
+        await setWaveServedLocally(waveName, true, (d, t) => onWaveDownloadProgress?.(waveName, d, t)).catch((err) => {
           console.warn('[WaveSelectionDialog] Local import failed:', err);
         });
       }

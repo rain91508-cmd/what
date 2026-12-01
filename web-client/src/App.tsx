@@ -153,6 +153,42 @@ function reportKdbLoadProgress(
   }
 }
 
+// Live-updating Messages-tab progress line for waveform (FST)
+// downloads into OPFS — the local-serving import and the
+// Open-Waveform-URL flow — mirroring the "Downloading KDB: NN%"
+// lines above. When the server sends no Content-Length the line
+// shows megabytes downloaded instead of a percent.
+function reportWaveDownloadProgress(
+  setMessages: Dispatch<SetStateAction<string[]>>,
+  waveName: string,
+  downloaded: number,
+  total: number,
+  state: { lastPercent: number; lastStep: number }
+): void {
+  let label: string
+  if (total > 0) {
+    const percent = Math.round((downloaded / total) * 100)
+    if (percent === state.lastPercent) return
+    state.lastPercent = percent
+    label = `Downloading waveform ${waveName}: ${percent}%`
+  } else {
+    const step = Math.floor(downloaded / 262144)
+    if (step === state.lastStep) return
+    state.lastStep = step
+    label = `Downloading waveform ${waveName}: ${(downloaded / 1048576).toFixed(1)} MB`
+  }
+  setMessages(prev => {
+    const last = prev.length > 0 ? prev[prev.length - 1] : ''
+    if (last.includes(`Downloading waveform ${waveName}:`)) {
+      const updated = prev.slice()
+      updated[updated.length - 1] = `[${new Date().toLocaleTimeString()}] ${label}`
+      return updated
+    }
+    const next = [...prev, `[${new Date().toLocaleTimeString()}] ${label}`]
+    return next.length > 100 ? next.slice(-100) : next
+  })
+}
+
 function App() {
   const { t } = useT()
   const [initialized, setInitialized] = useState(false)
@@ -164,6 +200,16 @@ function App() {
   const [showWaveUrlDialog, setShowWaveUrlDialog] = useState(false)
   const [showWaveSelectionDialog, setShowWaveSelectionDialog] = useState(false)
   const localKdbInputRef = useRef<HTMLInputElement>(null)
+  // Per-wave progress-line state for reportWaveDownloadProgress.
+  const waveProgressRef = useRef(new Map<string, { lastPercent: number; lastStep: number }>())
+  const handleWaveDownloadProgress = (name: string, downloaded: number, total: number) => {
+    let st = waveProgressRef.current.get(name)
+    if (!st) {
+      st = { lastPercent: -1, lastStep: -1 }
+      waveProgressRef.current.set(name, st)
+    }
+    reportWaveDownloadProgress(setMessages, name, downloaded, total, st)
+  }
   const localWaveInputRef = useRef<HTMLInputElement>(null)
   const [messages, setMessages] = useState<string[]>([])
   const [kdbLoaded, setKdbLoaded] = useState(false)
@@ -1844,7 +1890,8 @@ function App() {
   const handleLoadWaveFromUrl = async (url: string) => {
     setShowWaveUrlDialog(false)
     try {
-      const stem = await importWaveFromUrl(url)
+      const stem = await importWaveFromUrl(url, (d, t) =>
+        handleWaveDownloadProgress(url.split('/').pop() || url, d, t))
       await handleWaveSelect(stem)
     } catch (err) {
       console.error('[App] Failed to load waveform from URL:', err)
@@ -1870,7 +1917,8 @@ function App() {
     setShowWaveSelectionDialog(false)
     if (serveLocally !== undefined) {
       try {
-        await setWaveServedLocally(waveName, serveLocally)
+        await setWaveServedLocally(waveName, serveLocally, (d, t) =>
+          handleWaveDownloadProgress(waveName, d, t))
       } catch (err) {
         console.error('[App] Failed to set local wave serving:', err)
         addMessage(`Failed to import waveform ${waveName} for local serving; using the remote server`)
@@ -5686,6 +5734,7 @@ function App() {
           onSelect={handleWaveSelect}
           onCancel={() => setShowWaveSelectionDialog(false)}
           onOpenLocalFile={handleOpenLocalWaveFile}
+          onWaveDownloadProgress={handleWaveDownloadProgress}
         />
       )}
       
