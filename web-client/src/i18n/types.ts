@@ -28,6 +28,7 @@ export interface Translations {
     openCachedKdb: string;
     openKdbUrl: string;
     openLocalKdb: string;
+    openLocalWaveform: string;
     openWaveform: string;
     closeKdb: string;
     closeWaveform: string;

@@ -56,7 +56,7 @@ import { ConnectionDialog } from './components/ConnectionDialog'
 import { KdbSelectionDialog } from './components/KdbSelectionDialog'
 import { CachedKdbDialog } from './components/CachedKdbDialog'
 import { WaveSelectionDialog } from './components/WaveSelectionDialog'
-import { setWaveServedLocally } from './modules/wSignal/localWaveStore'
+import { setWaveServedLocally, registerLocalBlobWave } from './modules/wSignal/localWaveStore'
 import { FileChangeDialog } from './components/FileChangeDialog'
 import { MockDataDialog } from './components/MockDataDialog'
 import { OpenKdbUrlDialog } from './components/OpenKdbUrlDialog'
@@ -161,6 +161,7 @@ function App() {
   const [showKdbUrlDialog, setShowKdbUrlDialog] = useState(false)
   const [showWaveSelectionDialog, setShowWaveSelectionDialog] = useState(false)
   const localKdbInputRef = useRef<HTMLInputElement>(null)
+  const localWaveInputRef = useRef<HTMLInputElement>(null)
   const [messages, setMessages] = useState<string[]>([])
   const [kdbLoaded, setKdbLoaded] = useState(false)
   const [, setWaveforms] = useState<WaveformInfo[]>([])
@@ -1834,6 +1835,20 @@ function App() {
 
   // Handle waveform selection
   // Supports optional custom time range from user
+  // Open a waveform from a local file picked from disk: the file
+  // is registered as a Blob-sourced local wave (no copy is made)
+  // and then opened by name like any other waveform.
+  const handleOpenLocalWaveFile = async (file: File) => {
+    try {
+      const stem = await registerLocalBlobWave(file)
+      await handleWaveSelect(stem)
+    } catch (err) {
+      console.error('[App] Failed to open local waveform file:', err)
+      addMessage(`Failed to open local waveform file: ${file.name}`)
+      setShowWaveSelectionDialog(false)
+    }
+  }
+
   const handleWaveSelect = async (waveName: string, customRange?: { start: number; end: number }, serveLocally?: boolean) => {
     setShowWaveSelectionDialog(false)
     if (serveLocally !== undefined) {
@@ -5169,6 +5184,7 @@ function App() {
         onOpenCachedKdb={() => setShowCachedKdbDialog(true)}
         onOpenKdbUrl={() => setShowKdbUrlDialog(true)}
         onOpenLocalKdb={() => localKdbInputRef.current?.click()}
+        onOpenLocalWaveform={() => localWaveInputRef.current?.click()}
         onOpenWaveList={() => setShowWaveSelectionDialog(true)}
         onCloseKdb={handleCloseKdb}
         onCloseWave={handleCloseWave}
@@ -5596,11 +5612,28 @@ function App() {
         }}
       />
 
+      {/* Hidden file input for "Open Local Waveform" (File menu) */}
+      <input
+        ref={localWaveInputRef}
+        type="file"
+        accept=".fst"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const file = e.target.files && e.target.files[0];
+          // Reset so selecting the same file again re-triggers onChange.
+          e.target.value = '';
+          if (file) {
+            handleOpenLocalWaveFile(file);
+          }
+        }}
+      />
+
       {/* Waveform Selection Dialog */}
       {showWaveSelectionDialog && (
         <WaveSelectionDialog
           onSelect={handleWaveSelect}
           onCancel={() => setShowWaveSelectionDialog(false)}
+          onOpenLocalFile={handleOpenLocalWaveFile}
         />
       )}
       

@@ -19,6 +19,7 @@ const translations: Translations = {
     openCachedKdb: 'Cache-KDB öffnen...',
     openKdbUrl: 'KDB-URL öffnen...',
     openLocalKdb: 'Lokale KDB öffnen...',
+    openLocalWaveform: 'Lokale Wellenform öffnen...',
     openWaveform: 'Wellenform öffnen...',
     closeKdb: 'KDB schließen',
     closeWaveform: 'Wellenform schließen',

@@ -11,6 +11,13 @@
  *                    remote server when it does not.
  *
  * The service worker (public/wave-sw.js) reads the same layout.
+ *
+ * A wave can also be served from a local file the user picked
+ * (registerLocalBlobWave): only a `<name>.blob` marker is written —
+ * no bytes are copied anywhere. The page holds the File and posts
+ * it to the service worker, which reads it demand-paged; after a
+ * worker restart the worker asks via 'what-need-blob' and the page
+ * re-posts it (session-scoped: closing the page ends the source).
  */
 import { apiService } from '../../services/api';
 
@@ -78,4 +85,49 @@ export async function setWaveServedLocally(waveName: string, local: boolean): Pr
 
   await writeFile(dir, `${waveName}.local`, '1');
   console.log(`[LocalWave] ${waveName} is now served locally`);
+}
+
+// ---- picked-file (Blob) waves ----
+
+const pickedFiles = new Map<string, File>();
+let blobBridgeInstalled = false;
+
+function postBlobToWorker(name: string, file: File): void {
+  try {
+    navigator.serviceWorker?.controller?.postMessage({
+      type: 'what-register-blob',
+      wave: name,
+      blob: file,
+    });
+  } catch {
+    /* the worker asks again via what-need-blob when it needs it */
+  }
+}
+
+function installBlobBridge(): void {
+  if (blobBridgeInstalled || !('serviceWorker' in navigator)) return;
+  blobBridgeInstalled = true;
+  navigator.serviceWorker.addEventListener('message', (event) => {
+    const data = event.data || {};
+    if (data.type === 'what-need-blob' && data.wave) {
+      const file = pickedFiles.get(data.wave);
+      if (file) postBlobToWorker(data.wave, file);
+    }
+  });
+}
+
+/**
+ * Register a user-picked .fst file as a locally served wave and
+ * return its wave name (the file's stem). No copy of the file is
+ * made: the worker reads the posted Blob demand-paged.
+ */
+export async function registerLocalBlobWave(file: File): Promise<string> {
+  const stem = file.name.replace(/\.fst$/i, '');
+  pickedFiles.set(stem, file);
+  installBlobBridge();
+  const dir = await localWaveDir();
+  await writeFile(dir, `${stem}.blob`, '1');
+  postBlobToWorker(stem, file);
+  console.log(`[LocalWave] ${stem} is served locally from the picked file (${file.size} bytes)`);
+  return stem;
 }

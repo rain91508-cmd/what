@@ -19,6 +19,7 @@ const translations: Translations = {
     openCachedKdb: 'Открыть кэшированный KDB...',
     openKdbUrl: 'Открыть URL KDB...',
     openLocalKdb: 'Открыть локальный KDB...',
+    openLocalWaveform: 'Открыть локальный сигнал...',
     openWaveform: 'Открыть осциллограмму...',
     closeKdb: 'Закрыть KDB',
     closeWaveform: 'Закрыть осциллограмму',

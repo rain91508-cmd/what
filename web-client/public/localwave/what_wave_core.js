@@ -5,8 +5,31 @@ let wasm_bindgen = (function(exports) {
     }
 
     /**
+     * Cache/source statistics as JSON (diagnostics + regression
+     * checks): {"pages": n, "bytes": n, "sources": n}.
+     * @returns {string}
+     */
+    function core_stats() {
+        let deferred1_0;
+        let deferred1_1;
+        try {
+            const ret = wasm.core_stats();
+            deferred1_0 = ret[0];
+            deferred1_1 = ret[1];
+            return getStringFromWasm0(ret[0], ret[1]);
+        } finally {
+            wasm.__wbindgen_free(deferred1_0, deferred1_1, 1);
+        }
+    }
+    exports.core_stats = core_stats;
+
+    /**
      * Handle one /api/wave/* request exactly as the server would.
-     * Returns a JS object: { status, headers: [[k, v], ...], body: Uint8Array }.
+     * Returns a JS object: { status, headers: [[k, v], ...], body:
+     * Uint8Array }. If the pass hit an uncached page, returns
+     * { status: 0, need: { wave, offset }, headers: [], body: empty }
+     * instead — the host fetches a window starting at `offset`,
+     * calls supply_range, and re-invokes with the same arguments.
      * @param {string} method
      * @param {string} url
      * @param {string | null | undefined} range
@@ -37,12 +60,29 @@ let wasm_bindgen = (function(exports) {
     exports.handle_request = handle_request;
 
     /**
-     * Register an FST's bytes under a wave name (the service worker
-     * calls this after importing the file into OPFS).
+     * Register a wave by name and file length (the service worker
+     * calls this once it knows the wave's byte source — an OPFS file
+     * or a local Blob; both report their size without being read).
      * @param {string} name
+     * @param {number} len
+     */
+    function register_wave(name, len) {
+        const val2 = +len;
+        const ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        wasm.register_wave(ptr0, len0, val2);
+    }
+    exports.register_wave = register_wave;
+
+    /**
+     * Supply bytes the host fetched for a wave after a page miss:
+     * `bytes` covers [offset, offset + bytes.len()) of the file.
+     * @param {string} name
+     * @param {number} offset
      * @param {Uint8Array | number[]} bytes
      */
-    function register_wave(name, bytes) {
+    function supply_range(name, offset, bytes) {
+        const val3 = +offset;
         let ptr0, len0, ptr1, len1;
         try {
             ptr0 = passStringToWasm0(name, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
@@ -54,9 +94,9 @@ let wasm_bindgen = (function(exports) {
             if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
             throw e;
         }
-        wasm.register_wave(ptr0, len0, ptr1, len1);
+        wasm.supply_range(ptr0, len0, val3, ptr1, len1);
     }
-    exports.register_wave = register_wave;
+    exports.supply_range = supply_range;
     function __wbg_get_imports() {
         const import0 = {
             __proto__: null,
@@ -112,6 +152,10 @@ let wasm_bindgen = (function(exports) {
                     state0.a = 0;
                 }
             },
+            __wbg_new_with_length_01b143a7e5dd5a3e: function(arg0) {
+                const ret = new Uint8Array(arg0 >>> 0);
+                return ret;
+            },
             __wbg_push_c9f4893fc209f768: function(arg0, arg1) {
                 const ret = arg0.push(arg1);
                 return ret;
@@ -152,7 +196,7 @@ let wasm_bindgen = (function(exports) {
                 return ret;
             },
             __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 147, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+                // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 143, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
                 const ret = makeMutClosure(arg0, arg1, wasm_bindgen_5250fd6ed7aeca90___convert__closures_____invoke___wasm_bindgen_5250fd6ed7aeca90___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_5250fd6ed7aeca90___JsError___true_);
                 return ret;
             },

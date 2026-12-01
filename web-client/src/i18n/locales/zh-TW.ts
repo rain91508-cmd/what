@@ -19,6 +19,7 @@ const translations: Translations = {
     openCachedKdb: '開啟快取KDB...',
     openKdbUrl: '開啟KDB URL...',
     openLocalKdb: '開啟本地KDB...',
+    openLocalWaveform: '開啟本地波形...',
     openWaveform: '開啟波形...',
     closeKdb: '關閉KDB',
     closeWaveform: '關閉波形',

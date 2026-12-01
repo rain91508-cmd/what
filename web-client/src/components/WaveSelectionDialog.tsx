@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { waveManager } from '../modules/wSignal';
 import { isWaveServedLocally, setWaveServedLocally } from '../modules/wSignal/localWaveStore';
 import { apiService } from '../services/api';
@@ -13,9 +13,10 @@ interface ServerWaveformInfo {
 interface WaveSelectionDialogProps {
   onSelect: (waveName: string, customRange?: { start: number; end: number }, serveLocally?: boolean) => void;
   onCancel: () => void;
+  onOpenLocalFile?: (file: File) => void;
 }
 
-export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogProps) {
+export function WaveSelectionDialog({ onSelect, onCancel, onOpenLocalFile }: WaveSelectionDialogProps) {
   const { t } = useT();
   // Static-server mode: no wave API exists, so local serving is the
   // only option — the checkbox is forced on and disabled.
@@ -25,6 +26,7 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Time range settings (in LoD0 units - time_unit)
   const [useCustomRange, setUseCustomRange] = useState(false);
@@ -319,6 +321,28 @@ export function WaveSelectionDialog({ onSelect, onCancel }: WaveSelectionDialogP
                 />
                 <span style={{ fontSize: '12px', fontWeight: 500 }}>Serve locally{staticMode ? ' (static server: local only)' : ''}</span>
               </label>
+              {onOpenLocalFile && (
+                <div style={{ marginTop: '8px' }}>
+                  <button
+                    onClick={() => fileInputRef.current?.click()}
+                    style={{ fontSize: '12px', padding: '4px 10px', cursor: 'pointer' }}
+                    title="Open an .fst file from this computer and serve it locally (no copy is made)"
+                  >
+                    Open local .fst file…
+                  </button>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    accept=".fst"
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      e.target.value = '';
+                      if (f) onOpenLocalFile(f);
+                    }}
+                  />
+                </div>
+              )}
             </div>
 
             {/* Time Range Settings */}
