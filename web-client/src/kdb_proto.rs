@@ -58,6 +58,14 @@ pub struct DriverLocation {
     pub driver_signal_global_id: u64,
     #[prost(uint32, tag = "2")]
     pub line: u32,
+    /// Assignment kind (proto DriverKind: 0 unknown, 1 blocking,
+    /// 2 nonblocking, 3 cont_assign, 4 port). Absent in old KDBs.
+    #[prost(uint32, tag = "3")]
+    pub kind: u32,
+    /// True when the driving statement sits in an edge-triggered
+    /// process. Nonblocking + edge_triggered is a flop boundary.
+    #[prost(bool, tag = "4")]
+    pub edge_triggered: bool,
 }
 
 /// Module Source Location (with start/end line)

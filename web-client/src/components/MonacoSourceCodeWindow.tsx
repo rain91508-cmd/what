@@ -56,6 +56,7 @@ interface MonacoSourceCodeWindowProps {
   moduleFullName?: string;   // Module full hierarchy name for display
   editorRef?: React.MutableRefObject<editor.IStandaloneCodeEditor | null>;
   onWordClick?: (word: string, lineNumber: number, isDoubleClick: boolean, isAltKey?: boolean) => void;  // Click handler for word lookup
+  onAddToTrace?: (which: 'from' | 'to', word: string, lineNumber: number) => void;  // Context menu: add word as a trace endpoint
   onWordSelectionChange?: (hasWord: boolean) => void;  // Whether the editor cursor sits on a word (enables Find Driver/Definition)
   // Signal value expansion props
   currentTime?: number;  // Current cursor time from waveform tab (LoD0Unit)
@@ -82,6 +83,7 @@ function MonacoSourceCodeWindow({
   moduleFullName,
   editorRef: externalEditorRef,
   onWordClick,
+  onAddToTrace,
   onWordSelectionChange,
   currentTime,
   signalRadixMap,
@@ -124,6 +126,8 @@ function MonacoSourceCodeWindow({
   // looked like "double-click does nothing, no console prints".
   const onWordClickRef = useRef(onWordClick);
   onWordClickRef.current = onWordClick;
+  const onAddToTraceRef = useRef(onAddToTrace);
+  onAddToTraceRef.current = onAddToTrace;
   const onWordSelectionChangeRef = useRef(onWordSelectionChange);
   onWordSelectionChangeRef.current = onWordSelectionChange;
   const moduleRangeRef = useRef<{ start?: number | null; end?: number | null }>({
@@ -1143,6 +1147,37 @@ function MonacoSourceCodeWindow({
 
     // Subscribe to events
     const disposable1 = editor.onMouseDown(handleMouseDown);
+
+    // Trace endpoints: right-clicking a word offers "Add to Trace
+    // From/To" in Monaco's context menu; App resolves the word to a
+    // signal and fills the Trace tab fields.
+    const traceCtxKey = editor.createContextKey<boolean>('whatWordIsSignal', false);
+    let traceCtxWord = '';
+    let traceCtxLine = 0;
+    editor.onContextMenu((e) => {
+      const pos = e.target.position;
+      const model = editor.getModel();
+      const w = pos && model ? model.getWordAtPosition(pos) : null;
+      traceCtxWord = w ? w.word : '';
+      traceCtxLine = pos ? pos.lineNumber : 0;
+      traceCtxKey.set(!!w);
+    });
+    const addTraceAction = (which: 'from' | 'to', label: string, order: number) => {
+      editor.addAction({
+        id: `what.addToTrace.${which}`,
+        label,
+        contextMenuGroupId: 'navigation',
+        contextMenuOrder: order,
+        precondition: 'whatWordIsSignal',
+        run: () => {
+          if (traceCtxWord && onAddToTraceRef.current) {
+            onAddToTraceRef.current(which, traceCtxWord, traceCtxLine);
+          }
+        },
+      });
+    };
+    addTraceAction('from', 'Add to Trace From', 1.51);
+    addTraceAction('to', 'Add to Trace To', 1.52);
     const disposable4 = editor.onMouseDown(handleGlyphMarginClick);
 
     // Report whether the cursor sits on a word so App can enable the

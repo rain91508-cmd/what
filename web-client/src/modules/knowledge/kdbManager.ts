@@ -11,7 +11,7 @@
 
 import { apiService } from '../../services/api';
 import { indexedDBManager } from '../../core/storage/indexedDB';
-import { get_source_file_content, get_signals_buffer, get_drivers_by_range, get_module_skeletons, get_module_signal_defs, store_loads_opfs, store_loads_index_opfs, get_loads_index_buffer, get_drivers_buffer, get_loads_by_range } from '../../core/storage/kdbStorage';
+import { get_source_file_content, get_signals_buffer, get_drivers_by_range, get_module_skeletons, get_module_signal_defs, store_loads_opfs, store_loads_index_opfs, get_loads_index_buffer, get_drivers_buffer, get_loads_buffer, get_loads_by_range } from '../../core/storage/kdbStorage';
 import { kdbDownloadManager, type KDBDownloadProgress } from '../../services/kdbDownloadManager';
 import { wasmManager } from '../../wasm';
 import type {
@@ -43,8 +43,24 @@ const SIGNAL_RECORD_SIZE = 18;
 // drivers.bin record size (driverSignalGlobalId:u64, line:u32) and the
 // loads-index.bin record size (loadStart:u32, loadCount:u32). Loads are
 // derived by inverting drivers; see ensureLoadsIndex/buildLoadsIndex.
-const DRIVER_RECORD_SIZE = 12;
+const DRIVER_RECORD_SIZE = 14;
 const LOAD_INDEX_RECORD_SIZE = 8;
+const LOAD_RECORD_SIZE = 14;
+
+export interface NamedTraceResult {
+  found: boolean;
+  path: Array<import('./pathTracer').TraceHop & { name: string }>;
+  stagesCrossed: number;
+  exploredNodes: number;
+  boundary: Array<{ gid: number; name: string; fromName: string; line: number }>;
+  loops: number[][];
+  loopNames: string[][];
+  truncated: boolean;
+  sawKindData: boolean;
+  mode: 'shortest' | 'all';
+  pathCount: number;
+  trie: import('../../types/trace').TraceTrieNode | null;
+}
 
 class KdbManager {
   private currentKdbId: string | null = null;
@@ -675,7 +691,7 @@ class KdbManager {
       if (drvName) {
         instDriverId = (await this.findSignalByName(rec.parentModuleId, drvName)) ?? 0;
       }
-      const out = { driverSignalGlobalId: instDriverId, line: dl.line } as import('../../types/kdb').DriverLocation;
+      const out = { driverSignalGlobalId: instDriverId, line: dl.line, kind: dl.kind, edgeTriggered: dl.edgeTriggered } as import('../../types/kdb').DriverLocation;
       if (!merged.some(m => m.driverSignalGlobalId === out.driverSignalGlobalId && m.line === out.line)) {
         merged.push(out);
       }
@@ -708,6 +724,7 @@ class KdbManager {
    */
   private async ensureLoadsIndex(): Promise<void> {
     this.loadsIndexView = null;
+    this.traceGraphCache = null;
     if (!this.currentKdbId || !this.signalsView || this.signalCount === 0) return;
     try {
       const existing = await get_loads_index_buffer(this.currentKdbId);
@@ -782,6 +799,8 @@ class KdbManager {
             lv.setUint32(off, driven, true);
             lv.setUint32(off + 4, 0, true);
             lv.setUint32(off + 8, dv.getUint32(k * DRIVER_RECORD_SIZE + 8, true), true);
+            lv.setUint8(off + 12, dv.getUint8(k * DRIVER_RECORD_SIZE + 12));
+            lv.setUint8(off + 13, dv.getUint8(k * DRIVER_RECORD_SIZE + 13));
           }
         }
       }
@@ -857,12 +876,186 @@ class KdbManager {
       // Remap to the instance-local signal at the same local index.
       const ldLocalIdx = ll.loadSignalGlobalId - srcModule.signalInstsStartId;
       const instLoadId = module.signalInstsStartId + ldLocalIdx;
-      const out = { loadSignalGlobalId: instLoadId, line: ll.line } as import('../../types/kdb').LoadLocation;
+      const out = { loadSignalGlobalId: instLoadId, line: ll.line, kind: ll.kind, edgeTriggered: ll.edgeTriggered } as import('../../types/kdb').LoadLocation;
       if (!merged.some(m => m.loadSignalGlobalId === out.loadSignalGlobalId && m.line === out.line)) {
         merged.push(out);
       }
     }
     return merged;
+  }
+
+  // ==================== Path Tracing ====================
+
+  private traceGraphCache: { kdbId: string; index: DataView; loads: DataView } | null = null;
+  private traceLoadsView: DataView | null = null;
+
+  /**
+   * Walk one signal's merged load records (own + def-counterpart internal
+   * loads remapped to this instance), mirroring getLoadsBySignalId exactly.
+   */
+  private forEachMergedLoad(g: number, cb: (target: number, line: number, kind: number, edge: number) => void): void {
+    const idx = this.loadsIndexView!;
+    const loads = this.traceLoadsView!;
+    const start = idx.getUint32(g * LOAD_INDEX_RECORD_SIZE, true);
+    const count = idx.getUint32(g * LOAD_INDEX_RECORD_SIZE + 4, true);
+    const seen = new Set<number>();
+    for (let i = 0; i < count; i++) {
+      const off = (start + i) * LOAD_RECORD_SIZE;
+      const t = loads.getUint32(off, true);
+      const line = loads.getUint32(off + 8, true);
+      seen.add(t * 4294967296 + line);
+      cb(t, line, loads.getUint8(off + 12), loads.getUint8(off + 13));
+    }
+    const rec = this.readSignalRecord(g);
+    if (!rec) return;
+    const module = this.getModuleById(rec.parentModuleId);
+    if (!module || !module.isInstance || module.defModuleId <= 0) return;
+    const srcModule = this.getModuleById(module.defModuleId);
+    if (!srcModule || srcModule.signalInstsStartId === module.signalInstsStartId) return;
+    const srcGid = srcModule.signalInstsStartId + (g - module.signalInstsStartId);
+    if (srcGid < 0 || srcGid >= this.signalCount) return;
+    const sStart = idx.getUint32(srcGid * LOAD_INDEX_RECORD_SIZE, true);
+    const sCount = idx.getUint32(srcGid * LOAD_INDEX_RECORD_SIZE + 4, true);
+    for (let i = 0; i < sCount; i++) {
+      const off = (sStart + i) * LOAD_RECORD_SIZE;
+      const t0 = loads.getUint32(off, true);
+      const ldRec = this.readSignalRecord(t0);
+      if (!ldRec || ldRec.parentModuleId !== module.defModuleId) continue;
+      const t = module.signalInstsStartId + (t0 - srcModule.signalInstsStartId);
+      const line = loads.getUint32(off + 8, true);
+      const key = t * 4294967296 + line;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cb(t, line, loads.getUint8(off + 12), loads.getUint8(off + 13));
+    }
+  }
+
+  /** Build (once per KDB) the merged loads CSR the path tracer walks. */
+  private async getTraceGraph(): Promise<{ index: DataView; loads: DataView } | null> {
+    if (this.traceGraphCache && this.traceGraphCache.kdbId === this.currentKdbId) {
+      return this.traceGraphCache;
+    }
+    if (!this.currentKdbId || !this.loadsIndexView) return null;
+    const loadsBuf = await get_loads_buffer(this.currentKdbId);
+    if (!loadsBuf) return null;
+    this.traceLoadsView = new DataView(loadsBuf);
+    const n = this.signalCount;
+    const counts = new Uint32Array(n);
+    let total = 0;
+    for (let g = 0; g < n; g++) {
+      let c = 0;
+      this.forEachMergedLoad(g, () => { c++; });
+      counts[g] = c;
+      total += c;
+    }
+    const indexView = new DataView(new ArrayBuffer(n * LOAD_INDEX_RECORD_SIZE));
+    const loadsView = new DataView(new ArrayBuffer(total * LOAD_RECORD_SIZE));
+    let cursor = 0;
+    for (let g = 0; g < n; g++) {
+      indexView.setUint32(g * LOAD_INDEX_RECORD_SIZE, cursor, true);
+      indexView.setUint32(g * LOAD_INDEX_RECORD_SIZE + 4, counts[g], true);
+      this.forEachMergedLoad(g, (t, line, kind, edge) => {
+        const off = cursor * LOAD_RECORD_SIZE;
+        loadsView.setUint32(off, t, true);
+        loadsView.setUint32(off + 8, line, true);
+        loadsView.setUint8(off + 12, kind);
+        loadsView.setUint8(off + 13, edge);
+        cursor++;
+      });
+    }
+    this.traceLoadsView = null;
+    console.log(`[KdbManager] Built trace graph: ${total} merged load edges over ${n} signals`);
+    this.traceGraphCache = { kdbId: this.currentKdbId, index: indexView, loads: loadsView };
+    return this.traceGraphCache;
+  }
+
+  /** Resolve a full hierarchical signal name (top.instance...leaf) to a gid. */
+  async resolveSignalByFullName(fullName: string): Promise<number | null> {
+    const name = fullName.trim();
+    const dot = name.lastIndexOf('.');
+    if (dot <= 0 || this.modules.length === 0) return null;
+    const modPath = name.slice(0, dot);
+    const leaf = name.slice(dot + 1).replace(/\[\d+:\d+\]$/, '');
+    for (let id = 1; id <= this.modules.length; id++) {
+      if (this.calculateModuleFullName(id) === modPath) {
+        return this.findSignalByName(id, leaf);
+      }
+    }
+    return null;
+  }
+
+  /** Trace a data-flow path from one signal to another (see pathTracer). */
+  async traceSignalPath(fromId: number, toId: number, maxStages: number, mode: 'shortest' | 'all' = 'shortest'): Promise<NamedTraceResult | null> {
+    const graph = await this.getTraceGraph();
+    if (!graph) return null;
+    const { tracePath, traceAllPaths, buildPathTrie } = await import('./pathTracer');
+    const g = { signalCount: this.signalCount, loadsIndex: graph.index, loads: graph.loads };
+    const base = tracePath(g, fromId, toId, { maxStages });
+    const nameOf = async (gid: number): Promise<string> => {
+      const s = await this.buildSignal(gid);
+      return s ? s.fullName : `#${gid}`;
+    };
+    let paths: import('./pathTracer').TraceHop[][] = [];
+    let flopLeaves: import('./pathTracer').FlopLeaf[] = [];
+    let pathCount = 0;
+    let truncated = base.truncated;
+    let exploredNodes = base.exploredNodes;
+    if (mode === 'all') {
+      const all = traceAllPaths(g, fromId, toId, { maxStages });
+      paths = all.paths;
+      flopLeaves = all.flopLeaves;
+      pathCount = all.paths.length;
+      truncated = truncated || all.truncated;
+      exploredNodes = all.exploredNodes;
+    } else if (base.found) {
+      paths = [base.path];
+      pathCount = 1;
+    }
+    // Name-resolve the trie (one buildSignal per distinct gid).
+    const nameCache = new Map<number, string>();
+    const nameCached = async (gid: number): Promise<string> => {
+      if (!nameCache.has(gid)) nameCache.set(gid, await nameOf(gid));
+      return nameCache.get(gid)!;
+    };
+    const gidTrie = buildPathTrie(paths, flopLeaves);
+    const nameTrie = async (node: import('./pathTracer').TrieNode | null): Promise<import('../../types/trace').TraceTrieNode | null> => {
+      if (!node) return null;
+      const children: import('../../types/trace').TraceTrieNode[] = [];
+      for (const c of node.children) {
+        const named = await nameTrie(c);
+        if (named) children.push(named);
+      }
+      const namedLeaves: Array<{ gid: number; name: string; line: number }> = [];
+      for (const f of node.flopLeaves) {
+        namedLeaves.push({ gid: f.flopGid, name: await nameCached(f.flopGid), line: f.line });
+      }
+      return {
+        gid: node.gid, name: await nameCached(node.gid), line: node.line,
+        kind: node.kind, edgeTriggered: node.edgeTriggered,
+        sequential: node.sequential, stage: node.stage,
+        through: node.through, endsHere: node.endsHere,
+        children, flopLeaves: namedLeaves,
+      };
+    };
+    const trie = await nameTrie(gidTrie);
+    const path = [];
+    for (const hop of base.path) path.push({ ...hop, name: await nameOf(hop.gid) });
+    const boundary = [];
+    for (const b of base.boundaryHits) {
+      boundary.push({ gid: b.gid, name: await nameOf(b.gid), fromName: await nameOf(b.fromGid), line: b.line });
+    }
+    const loopNames: string[][] = [];
+    for (const cyc of base.loops) {
+      const names: string[] = [];
+      for (const gid of cyc) names.push(await nameOf(gid));
+      loopNames.push(names);
+    }
+    return {
+      found: base.found, path, stagesCrossed: base.stagesCrossed,
+      exploredNodes, boundary, loops: base.loops, loopNames,
+      truncated, sawKindData: base.sawKindData || (mode === 'all' ? true : false),
+      mode, pathCount, trie,
+    };
   }
 
   // ==================== On-Demand Loading API ====================

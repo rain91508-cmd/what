@@ -616,12 +616,14 @@ async fn store_kdb_to_indexeddb(mut kdb_data: KnowledgeBase, kdb_id: &str) -> Re
     }
     drop(signals_buf);
 
-    const DRIVER_RECORD_SIZE: usize = 12;
+    const DRIVER_RECORD_SIZE: usize = 14;
     let mut drivers_buf: Vec<u8> = Vec::with_capacity(driver_locs.len() * DRIVER_RECORD_SIZE);
     for (dri, d) in driver_locs.iter().enumerate() {
         keep_heartbeat_alive(dri as u32 + 1, HEARTBEAT_EVERY);
         drivers_buf.extend_from_slice(&d.driver_signal_global_id.to_le_bytes());
         drivers_buf.extend_from_slice(&d.line.to_le_bytes());
+        drivers_buf.push(d.kind as u8);
+        drivers_buf.push(if d.edge_triggered { 1 } else { 0 });
     }
     drop(driver_locs);
 

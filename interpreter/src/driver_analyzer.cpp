@@ -56,15 +56,16 @@ void DriverAnalyzer::collectContAssigns(UHDM::VectorOfcont_assign* contAssigns) 
             // the assignment line.
             if (rhs) {
                 if (auto* rhsExpr = rhs->Cast<UHDM::expr>()) {
-                    bool found = extractRhsSignals(rhsExpr, drivenObj, drivenName, line);
+                    bool found = extractRhsSignals(rhsExpr, drivenObj, drivenName, line,
+                                                   kDriverKindContAssign, false);
                     if (!found) {
-                        rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
+                        rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line, false, kDriverKindContAssign, false});
                     }
                 } else {
-                    rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
+                    rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line, false, kDriverKindContAssign, false});
                 }
             } else {
-                rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
+                rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line, false, kDriverKindContAssign, false});
             }
         }
     }
@@ -271,7 +272,7 @@ void DriverAnalyzer::analyzePortConnections(const UHDM::module_inst* module) {
             // Case A (output-port): driver is the sub-instance's own port ->
             // use the driver's declaration line in resolveEdges (flag = true).
             for (const auto& pr : parentRefs) {
-                rawEdges_.push_back({pr.first, subModuleObj, pr.second, subModuleSignalName, portLoc.line, true});
+                rawEdges_.push_back({pr.first, subModuleObj, pr.second, subModuleSignalName, portLoc.line, true, kDriverKindPort, false});
             }
         }
         
@@ -290,7 +291,7 @@ void DriverAnalyzer::analyzePortConnections(const UHDM::module_inst* module) {
             // connection line (instance header) is imprecise, so use the
             // driver's declaration line in resolveEdges (flag = true).
             for (const auto& pr : parentRefs) {
-                rawEdges_.push_back({subModuleObj, pr.first, subModuleSignalName, pr.second, portLoc.line, true});
+                rawEdges_.push_back({subModuleObj, pr.first, subModuleSignalName, pr.second, portLoc.line, true, kDriverKindPort, false});
             }
         }
     }
@@ -430,13 +431,23 @@ void DriverAnalyzer::processStmt(const UHDM::BaseClass* stmt) {
         VERBOSE_LOG("DEBUG: Found event_control, processing stmt\n");
         auto* eventStmt = eventCtrl->Stmt();
         if (eventStmt) {
+            bool prevContext = edgeTriggeredContext_;
+            edgeTriggeredContext_ = prevContext || eventControlIsEdgeTriggered(eventCtrl);
             processStmt(eventStmt);
+            edgeTriggeredContext_ = prevContext;
         }
     }
 }
 
 void DriverAnalyzer::processAssignment(const UHDM::assignment* assign) {
     if (!assign) return;
+
+    // VpiBlocking() distinguishes `=` from `<=`; combined with the
+    // edge-triggered context this separates flop outputs
+    // (NONBLOCKING in a clocked process) from combinational writes.
+    const uint8_t kind = assign->VpiBlocking() ? kDriverKindBlocking
+                                               : kDriverKindNonBlocking;
+    const bool edge = edgeTriggeredContext_;
     
     auto* lhs = assign->Lhs();
     auto* rhs = assign->Rhs();
@@ -464,24 +475,25 @@ void DriverAnalyzer::processAssignment(const UHDM::assignment* assign) {
         // dropping the write.
         if (rhs) {
             if (auto* rhsExpr = rhs->Cast<UHDM::expr>()) {
-                bool found = extractRhsSignals(rhsExpr, drivenObj, drivenName, line);
+                bool found = extractRhsSignals(rhsExpr, drivenObj, drivenName, line, kind, edge);
                 if (!found) {
                     VERBOSE_LOG("DEBUG: Assignment RHS is a constant/non-signal expression\n");
-                    rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
+                    rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line, false, kind, edge});
                 }
             } else {
                 // RHS present but not modelled as an expr -> constant driver fallback.
-                rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
+                rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line, false, kind, edge});
             }
         } else {
             VERBOSE_LOG("DEBUG: Assignment has no RHS (constant assignment)\n");
-            rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line});
+            rawEdges_.push_back({drivenObj, 0, drivenName, std::string(), line, false, kind, edge});
         }
     }
 }
 
 bool DriverAnalyzer::extractRhsSignals(const UHDM::expr* expr, uintptr_t drivenObj,
-                                       const std::string& drivenName, uint32_t line) {
+                                       const std::string& drivenName, uint32_t line,
+                                       uint8_t kind, bool edgeTriggered) {
     if (!expr) return false;
     
     bool found = false;
@@ -505,7 +517,7 @@ bool DriverAnalyzer::extractRhsSignals(const UHDM::expr* expr, uintptr_t drivenO
         if (driverObj != 0 || !driverName.empty()) {
             VERBOSE_LOG("DEBUG: Found RHS signal: " << driverName << " for LHS: " << drivenName 
                       << " at line " << line << "\n");
-            rawEdges_.push_back({drivenObj, driverObj, drivenName, driverName, line});
+            rawEdges_.push_back({drivenObj, driverObj, drivenName, driverName, line, false, kind, edgeTriggered});
             found = true;
         }
     }
@@ -515,7 +527,7 @@ bool DriverAnalyzer::extractRhsSignals(const UHDM::expr* expr, uintptr_t drivenO
     if (auto* hp = expr->Cast<UHDM::hier_path>()) {
         std::string name = hierPathFullName(hp);
         if (!name.empty()) {
-            rawEdges_.push_back({drivenObj, 0, drivenName, name, line});
+            rawEdges_.push_back({drivenObj, 0, drivenName, name, line, false, kind, edgeTriggered});
             return true;
         }
         return false;
@@ -526,7 +538,7 @@ bool DriverAnalyzer::extractRhsSignals(const UHDM::expr* expr, uintptr_t drivenO
         if (operands) {
             for (auto* operand : *operands) {
                 if (auto* operandExpr = operand->Cast<UHDM::expr>()) {
-                    if (extractRhsSignals(operandExpr, drivenObj, drivenName, line))
+                    if (extractRhsSignals(operandExpr, drivenObj, drivenName, line, kind, edgeTriggered))
                         found = true;
                 }
             }
@@ -732,6 +744,26 @@ uint64_t DriverAnalyzer::resolveObj(uintptr_t objKey, const std::string& name) {
     return 0;
 }
 
+bool DriverAnalyzer::exprContainsEdge(const UHDM::BaseClass* node, int depth) {
+    if (!node || depth > 8) return false;
+    if (auto* op = node->Cast<UHDM::operation>()) {
+        int32_t opType = op->VpiOpType();
+        if (opType == vpiPosedgeOp || opType == vpiNegedgeOp) return true;
+        auto* operands = op->Operands();
+        if (operands) {
+            for (auto* operand : *operands) {
+                if (exprContainsEdge(operand, depth + 1)) return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool DriverAnalyzer::eventControlIsEdgeTriggered(const UHDM::event_control* eventCtrl) {
+    if (!eventCtrl) return false;
+    return exprContainsEdge(eventCtrl->VpiCondition(), 0);
+}
+
 void DriverAnalyzer::resolveEdges() {
     size_t total = 0, viaPointer = 0, viaName = 0, unresolved = 0;
     // Identical records (same driven signal, driver and line) carry no
@@ -759,6 +791,8 @@ void DriverAnalyzer::resolveEdges() {
         DriverLocation loc;
         loc.driverSignalGlobalId = driverGlobal;  // 0 == constant/unknown driver
         loc.line = edge.line;
+        loc.kind = edge.kind;
+        loc.edgeTriggered = edge.edgeTriggered;
         // Port-connection edges (both output-port Case A and input-port Case B):
         // the connection line is either in the wrong file (Case A) or only the
         // imprecise instance-header line (Case B). Rewrite it to the driver

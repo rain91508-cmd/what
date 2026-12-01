@@ -1712,6 +1712,8 @@ void KdbBuilder::toProtobuf(hwda::kdb::KnowledgeBase* kdb) const {
             auto* protoDriverLoc = kdb->add_all_driver_locations();
             protoDriverLoc->set_driver_signal_global_id(driverLoc.driverSignalGlobalId);
             protoDriverLoc->set_line(driverLoc.line);
+            protoDriverLoc->set_kind(static_cast<hwda::kdb::DriverKind>(driverLoc.kind));
+            protoDriverLoc->set_edge_triggered(driverLoc.edgeTriggered);
             ++driverCursor;
         }
     }

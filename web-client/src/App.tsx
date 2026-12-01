@@ -31,6 +31,7 @@ import { isOpfsAvailable } from './utils/opfsUtils'
 
 // Modules
 import { kdbManager } from './modules/knowledge/kdbManager'
+import { traceManager } from './modules/knowledge/traceManager'
 import { waveManager } from './modules/wSignal'
 import { searchManager } from './modules/search/searchManager'
 import { performHierarchySearch, CancelToken } from './modules/search/searchService'
@@ -412,13 +413,13 @@ function App() {
   }, [tabs, activeTab])
   
   // Panel sizes
-  const [hierarchyWidth, setHierarchyWidth] = useState(300)
-  const [signalWidth, setSignalWidth] = useState(250)
+  const [hierarchyWidth, setHierarchyWidth] = useState(380)
+  const [signalWidth, setSignalWidth] = useState(320)
   const [messageHeight, setMessageHeight] = useState(180)
   
   // Left panel visibility state
   const [isLeftPanelVisible, setIsLeftPanelVisible] = useState(true)
-  const savedLeftPanelWidthRef = useRef(550) // Save total width of left panels (hierarchy + signal + splitters)
+  const savedLeftPanelWidthRef = useRef(708) // Save total width of left panels (hierarchy + signal + splitters)
   
   // Ref for main content container to calculate available space
   const mainContentRef = useRef<HTMLDivElement>(null)
@@ -2253,7 +2254,7 @@ function App() {
           lineNumber: fullSignal?.declaration?.line || signal.declaration?.line || 0,
           fileName: clickFileName || 'Unknown',
         },
-        loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line })),
+        loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line, kind: d.kind, edgeTriggered: d.edgeTriggered })),
       });
       addMessage(`Added ${loadLocations.length} load(s) for signal: ${signal.name}`);
       const firstLoad = loadLocations[0];
@@ -2494,6 +2495,8 @@ function App() {
         driverSignalGlobalId: d.driverSignalGlobalId,
         line: d.line,
         driverDeclarationLine: driverSignal?.declaration?.line,
+        kind: d.kind,
+        edgeTriggered: d.edgeTriggered,
       };
     }));
 
@@ -2628,7 +2631,7 @@ function App() {
         lineNumber: fullSignal.declaration?.line || 0,
         fileName: clickFileName || 'Unknown',
       },
-      loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line })),
+      loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line, kind: d.kind, edgeTriggered: d.edgeTriggered })),
     });
 
     addMessage(`Added ${loadLocations.length} load(s) for signal: ${signal.name}`);
@@ -2984,6 +2987,27 @@ function App() {
     return null;
   };
 
+  // Source editor context menu: add the right-clicked signal as a
+  // Trace tab endpoint. Resolution mirrors handleWordClick's preamble
+  // (active source tab's displayed module scope).
+  const handleAddToTrace = async (which: 'from' | 'to', word: string, lineNumber: number) => {
+    const activeTabData = tabs.find(t => t.id === activeTab && t.type === 'source');
+    if (!activeTabData || !activeTabData.moduleIndex) return;
+    const lookupModuleIndex = activeTabData.displayModuleIndex || activeTabData.moduleIndex;
+    if (activeTabData.moduleStartLine && activeTabData.moduleEndLine) {
+      if (lineNumber < activeTabData.moduleStartLine || lineNumber > activeTabData.moduleEndLine) return;
+    }
+    const gid = await kdbManager.findSignalByName(lookupModuleIndex, word);
+    if (!gid) {
+      addMessage(`'${word}' is not a signal in this module - cannot add to trace`);
+      return;
+    }
+    const sig = await kdbManager.buildSignal(gid);
+    if (!sig) return;
+    traceManager.setTraceEndpoint(which, gid, sig.fullName);
+    addMessage(`Trace ${which === 'from' ? 'From' : 'To'}: ${sig.fullName}`);
+  };
+
   const handleWordClick = async (word: string, lineNumber: number, isDoubleClick: boolean, isAltKey?: boolean) => {
     console.log('[App] handleWordClick:', word, 'line:', lineNumber, 'double:', isDoubleClick, 'alt:', !!isAltKey);
 
@@ -3125,7 +3149,7 @@ function App() {
                 lineNumber: lineNumber,
                 fileName: fileName || 'Unknown',
               },
-              loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line })),
+              loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line, kind: d.kind, edgeTriggered: d.edgeTriggered })),
             });
 
             addMessage(`Added ${loadLocations.length} load(s) for signal: ${signal.name}`);
@@ -3182,6 +3206,8 @@ function App() {
                 driverSignalGlobalId: d.driverSignalGlobalId,
                 line: d.line,
                 driverDeclarationLine: driverSignal?.declaration?.line,
+                kind: d.kind,
+                edgeTriggered: d.edgeTriggered,
               };
             }));
             
@@ -5448,6 +5474,7 @@ function App() {
                     activeTabData.moduleIndex ? kdbManager.calculateModuleFullName(activeTabData.moduleIndex) : undefined}
                   editorRef={monacoEditorRef}
                   onWordClick={handleWordClick}
+                  onAddToTrace={handleAddToTrace}
                   onWordSelectionChange={setHasSourceWord}
                   currentTime={getLastActiveWaveformCursorTime()}
                   signalRadixMap={getSignalRadixMap()}

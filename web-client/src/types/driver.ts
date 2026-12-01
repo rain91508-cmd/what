@@ -12,6 +12,10 @@ export interface DriverEntry {
   driverSignalGlobalId: number;
   /** Source line number where driver is located (assignment line) */
   line: number;
+  /** Assignment kind of this edge (proto DriverKind); absent for old KDBs */
+  kind?: number;
+  /** True when the driving statement sits in an edge-triggered process */
+  edgeTriggered?: boolean;
   /** Driver signal declaration line (where signal is defined) */
   driverDeclarationLine?: number;
   /** Driver signal full name (computed) */

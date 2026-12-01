@@ -83,6 +83,16 @@ struct KdbSourceLocation {
 
 // Driver location - combines signal ID and source location
 // Note: no id needed, stored as repeated field in SignalInst
+// Driver edge assignment kind; values match the proto DriverKind
+// enum (hwda::kdb::DRIVER_KIND_*) one-to-one.
+enum DriverKind : uint8_t {
+    kDriverKindUnknown = 0,
+    kDriverKindBlocking = 1,
+    kDriverKindNonBlocking = 2,
+    kDriverKindContAssign = 3,
+    kDriverKindPort = 4,
+};
+
 struct DriverLocation {
     uint64_t driverSignalGlobalId;  // Global ID in allSignalInsts array
     // Source line number. Guaranteed to live in the DRIVER signal's defModule
@@ -93,6 +103,11 @@ struct DriverLocation {
     // the parent scope) this holds the connection/assignment line, which lives
     // in the same file. No fileId stored (keeps KDB small).
     uint32_t line;
+    // Assignment kind of this edge (DriverKind) and whether the
+    // driving statement sits in an edge-triggered process. A
+    // NONBLOCKING edge with edgeTriggered set is a flop boundary.
+    uint8_t kind = kDriverKindUnknown;
+    bool edgeTriggered = false;
 };
 
 struct KdbModuleSourceLocation {

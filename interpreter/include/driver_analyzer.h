@@ -16,6 +16,7 @@ namespace UHDM {
     class BaseClass;
     class process_stmt;
     class assignment;
+    class event_control;
     class hier_path;
     // NOTE: UHDM::any is a typedef for UHDM::BaseClass (see uhdm_types.h),
     // so it must NOT be forward-declared as a class here. Use UHDM::any /
@@ -53,6 +54,12 @@ struct DriverEdge {
     // edges (continuous / procedural assignments) keep their assignment line,
     // which is already precise and lives in the driver's declaration file.
     bool useDriverDeclLine = false;
+    // Assignment kind of this edge (DriverKind, see kdb_builder.h)
+    // and whether the driving statement sits in an edge-triggered
+    // process. Stamped at collection; copied to the KDB DriverLocation
+    // in resolveEdges().
+    uint8_t kind = kDriverKindUnknown;
+    bool edgeTriggered = false;
 };
 
 // DriverAnalyzer - analyzes signal driver relationships from UHDM
@@ -113,7 +120,12 @@ private:
     void collectContAssigns(std::vector<UHDM::cont_assign*>* contAssigns);
     void collectProcesses(std::vector<UHDM::process_stmt*>* process);
     bool extractRhsSignals(const UHDM::expr* expr, uintptr_t drivenObj,
-                           const std::string& drivenName, uint32_t line);
+                           const std::string& drivenName, uint32_t line,
+                           uint8_t kind, bool edgeTriggered);
+    // True when an event control's condition contains a posedge /
+    // negedge operation (i.e. the guarded statement is clocked).
+    bool eventControlIsEdgeTriggered(const UHDM::event_control* eventCtrl);
+    bool exprContainsEdge(const UHDM::BaseClass* node, int depth);
     void processAssignment(const UHDM::assignment* assign);
     void processProcessStmt(const UHDM::process_stmt* process);
     void processStmt(const UHDM::BaseClass* stmt);
@@ -163,6 +175,11 @@ private:
 
     // Raw driver edges collected during the walk, resolved in resolveEdges().
     std::vector<DriverEdge> rawEdges_;
+
+    // True while processStmt() is inside an edge-triggered event
+    // control (@(posedge/negedge ...)); stamped onto every
+    // procedural edge collected there.
+    bool edgeTriggeredContext_ = false;
 
     // Generate scopes (by full name) whose contents analyzeGenScope has
     // already collected - guards the nested-scope recursion against

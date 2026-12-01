@@ -2,6 +2,8 @@ import { useRef, useEffect, useState } from 'react';
 import { bookmarkManager, type Bookmark } from '../types/bookmark';
 import { driverManager } from '../modules/knowledge/driverManager';
 import { loadManager } from '../modules/knowledge/loadManager';
+import { traceManager } from '../modules/knowledge/traceManager';
+import type { TraceGroup, TraceTrieNode } from '../types/trace';
 import { kdbManager } from '../modules/knowledge/kdbManager';
 import type { DriverGroup, DriverEntry } from '../types/driver';
 import type { LoadGroup, LoadEntry } from '../types/load';
@@ -112,7 +114,7 @@ function DriverFileNameCell({ fileId, width }: { fileId?: number; width: number 
   );
 }
 
-type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | 'loads';
+type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | 'loads' | 'trace';
 
 // Default column widths for bookmarks
 const DEFAULT_BOOKMARK_COL_WIDTHS = {
@@ -189,6 +191,58 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     setLoadGroups(loadManager.getLoadGroups());
     return unsubscribe;
   }, []);
+
+  // Trace tab state
+  const [traceGroups, setTraceGroups] = useState<TraceGroup[]>([]);
+  const [traceFrom, setTraceFrom] = useState('');
+  const [traceTo, setTraceTo] = useState('');
+  const [traceStages, setTraceStages] = useState(1);
+  const [traceMode, setTraceMode] = useState<'shortest' | 'all'>('all');
+  const [traceBusy, setTraceBusy] = useState(false);
+  const [traceError, setTraceError] = useState<string | null>(null);
+
+  // Subscribe to trace changes; a pending endpoint (source editor
+  // context menu) fills the field and activates this tab.
+  useEffect(() => {
+    const unsubscribe = traceManager.subscribe(() => {
+      setTraceGroups(traceManager.getTraceGroups());
+      const pending = traceManager.getPendingEndpoint();
+      if (pending) {
+        if (pending.which === 'from') setTraceFrom(pending.name);
+        else setTraceTo(pending.name);
+        setActiveTab('trace');
+        traceManager.clearPendingEndpoint(pending.nonce);
+      }
+    });
+    setTraceGroups(traceManager.getTraceGroups());
+    return unsubscribe;
+  }, []);
+
+  const handleRunTrace = async () => {
+    setTraceError(null);
+    const from = traceFrom.trim();
+    const to = traceTo.trim();
+    if (!from || !to) { setTraceError(t('dialog.tracePath.empty')); return; }
+    setTraceBusy(true);
+    try {
+      const fromId = await kdbManager.resolveSignalByFullName(from);
+      if (fromId === null) { setTraceError(`${t('dialog.tracePath.resolveError')}: ${from}`); return; }
+      const toId = await kdbManager.resolveSignalByFullName(to);
+      if (toId === null) { setTraceError(`${t('dialog.tracePath.resolveError')}: ${to}`); return; }
+      const r = await kdbManager.traceSignalPath(fromId, toId, traceStages, traceMode);
+      if (!r) { setTraceError(t('dialog.tracePath.unavailable')); return; }
+      traceManager.addTraceGroup({
+        fromGid: fromId, toGid: toId, fromName: from, toName: to,
+        maxStages: traceStages, mode: traceMode,
+        found: r.found, pathCount: r.pathCount, truncated: r.truncated,
+        exploredNodes: r.exploredNodes, stagesCrossed: r.stagesCrossed,
+        trie: r.trie, boundary: r.boundary, loops: r.loopNames,
+        sawKindData: r.sawKindData,
+      });
+    } finally {
+      setTraceBusy(false);
+    }
+  };
 
   // Auto scroll to bottom when new messages arrive (only in messages tab)
   useEffect(() => {
@@ -396,7 +450,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
         lineNumber: sig.declaration?.line || 0,
         fileName: clickFileName || 'Unknown',
       },
-      drivers: driverLocations.map(d => ({ driverSignalGlobalId: d.driverSignalGlobalId, line: d.line })),
+      drivers: driverLocations.map(d => ({ driverSignalGlobalId: d.driverSignalGlobalId, line: d.line, kind: d.kind, edgeTriggered: d.edgeTriggered })),
     });
     setActiveTab('drivers');
   };
@@ -418,7 +472,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
         lineNumber: sig.declaration?.line || 0,
         fileName: clickFileName || 'Unknown',
       },
-      loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line })),
+      loads: loadLocations.map(d => ({ loadSignalGlobalId: d.loadSignalGlobalId, line: d.line, kind: d.kind, edgeTriggered: d.edgeTriggered })),
     });
     setActiveTab('loads');
   };
@@ -581,6 +635,24 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
           }}
         >
           {t('messageTabs.loads')} ({loadGroups.length})
+        </div>
+        <div
+          onClick={() => setActiveTab('trace')}
+          title="Trace a signal path (stops at flop boundaries, detects combinational loops)"
+          style={{
+            padding: '2px 10px',
+            cursor: 'pointer',
+            fontSize: '11px',
+            fontWeight: 600,
+            borderRight: '1px solid #a0b0c0',
+            backgroundColor: activeTab === 'trace' ? '#fff' : 'transparent',
+            color: activeTab === 'trace' ? '#1976d2' : '#333',
+            height: '100%',
+            display: 'flex',
+            alignItems: 'center',
+          }}
+        >
+          {t('messageTabs.trace')} ({traceGroups.length})
         </div>
       </div>
 
@@ -1205,7 +1277,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
               </>
             )}
           </div>
-        ) : (
+        ) : activeTab === 'loads' ? (
           // Loads Tab
           <div style={{ overflow: 'auto' }}>
             {loadGroups.length === 0 ? (
@@ -1273,8 +1345,162 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
               </>
             )}
           </div>
+        ) : (
+          // Trace Tab
+          <div style={{ overflow: 'auto', display: 'flex', flexDirection: 'column' }}>
+            <div style={{ padding: '6px', borderBottom: '1px solid #ddd', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                <span style={{ fontSize: '11px', minWidth: '30px' }}>{t('dialog.tracePath.fromShort')}</span>
+                <input type="text" value={traceFrom} onChange={e => setTraceFrom(e.target.value)}
+                  placeholder="work@top.module.signal_a" style={{ flex: 1, fontSize: '11px', padding: '2px 4px' }} />
+                <span style={{ fontSize: '11px', minWidth: '22px' }}>{t('dialog.tracePath.toShort')}</span>
+                <input type="text" value={traceTo} onChange={e => setTraceTo(e.target.value)}
+                  placeholder="work@top.module.signal_b" style={{ flex: 1, fontSize: '11px', padding: '2px 4px' }} />
+              </div>
+              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                <span style={{ fontSize: '11px' }}>{t('dialog.tracePath.stagesLabel')}</span>
+                <select value={traceStages} onChange={e => setTraceStages(Number(e.target.value))}>
+                  <option value={1}>1</option>
+                  <option value={2}>2</option>
+                  <option value={3}>3</option>
+                  <option value={4}>4</option>
+                </select>
+                <select value={traceMode} onChange={e => setTraceMode(e.target.value as 'shortest' | 'all')}>
+                  <option value="shortest">{t('dialog.tracePath.modeShortest')}</option>
+                  <option value="all">{t('dialog.tracePath.modeAll')}</option>
+                </select>
+                <button onClick={() => { void handleRunTrace(); }} disabled={traceBusy} style={{ fontSize: '11px', padding: '2px 10px', cursor: 'pointer' }}>
+                  {t('dialog.tracePath.traceButton')}
+                </button>
+                {traceError && <span style={{ color: '#c00', fontSize: '11px' }}>{traceError}</span>}
+              </div>
+            </div>
+            {traceGroups.length === 0 ? (
+              <div style={{ color: '#999', padding: '8px', fontSize: '12px' }}>
+                {t('dialog.tracePath.hint')}
+              </div>
+            ) : (
+              traceGroups.map(group => (
+                <TraceGroupComponent
+                  key={group.id}
+                  group={group}
+                  onToggle={() => traceManager.toggleGroupExpanded(group.id)}
+                  onDelete={() => traceManager.deleteTraceGroup(group.id)}
+                  onJump={(gid, line) => { if (onDriverClick) onDriverClick({ signalGlobalId: gid, line }); }}
+                />
+              ))
+            )}
+          </div>
         )}
       </div>
+    </div>
+  );
+}
+
+const TRACE_KIND_LABEL: Record<number, string> = {
+  0: '', 1: 'blocking', 2: 'non-blocking', 3: 'assign', 4: 'port',
+};
+
+function TraceTrieNodeView({ node, depth, onJump }: { node: TraceTrieNode; depth: number; onJump: (gid: number, line: number) => void }) {
+  const [expanded, setExpanded] = useState(true);
+  const hasChildren = node.children.length > 0 || node.flopLeaves.length > 0;
+  const grey = node.through === 0;
+  return (
+    <div>
+      <div
+        style={{ display: 'flex', gap: '6px', alignItems: 'baseline', padding: '1px 4px', paddingLeft: `${4 + depth * 14}px`, fontFamily: 'monospace', fontSize: '11px', color: grey ? '#999' : '#222' }}
+        onDoubleClick={() => { if (node.line > 0) onJump(node.gid, node.line); }}
+        title={node.line > 0 ? 'Double-click to jump to the assignment' : undefined}
+      >
+        <span style={{ width: '10px', cursor: 'pointer', flexShrink: 0 }} onClick={() => { if (hasChildren) setExpanded(!expanded); }}>
+          {hasChildren ? (expanded ? '▼' : '▶') : ''}
+        </span>
+        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{node.name}</span>
+        {node.through > 1 && <span style={{ color: '#666' }}>×{node.through}</span>}
+        {node.endsHere > 0 && <span style={{ color: '#2e7d32' }}>✓</span>}
+        {node.sequential && <span style={{ color: '#b06000' }}>flop</span>}
+        {node.kind > 0 && <span style={{ color: '#666' }}>{TRACE_KIND_LABEL[node.kind]}</span>}
+        {node.line > 0 && <span style={{ color: '#999' }}>:{node.line}</span>}
+      </div>
+      {expanded && node.children.map((c, i) => (
+        <TraceTrieNodeView key={i} node={c} depth={depth + 1} onJump={onJump} />
+      ))}
+      {expanded && node.flopLeaves.map((f, i) => (
+        <div
+          key={`flop${i}`}
+          style={{ display: 'flex', gap: '6px', alignItems: 'baseline', padding: '1px 4px', paddingLeft: `${4 + (depth + 1) * 14}px`, fontFamily: 'monospace', fontSize: '11px', color: '#b06000', fontStyle: 'italic' }}
+          onDoubleClick={() => { if (f.line > 0) onJump(f.gid, f.line); }}
+        >
+          <span style={{ width: '10px', flexShrink: 0 }}></span>
+          <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{f.name}</span>
+          <span>flop · blocked</span>
+          {f.line > 0 && <span style={{ color: '#999' }}>:{f.line}</span>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function TraceGroupComponent({ group, onToggle, onDelete, onJump }: {
+  group: TraceGroup;
+  onToggle: () => void;
+  onDelete: () => void;
+  onJump: (gid: number, line: number) => void;
+}) {
+  const { t } = useT();
+  const summary = group.found
+    ? (group.mode === 'all'
+        ? `${group.pathCount} ${t('dialog.tracePath.pathsFound')}`
+        : t('dialog.tracePath.found'))
+      + (group.truncated ? ` · ${t('dialog.tracePath.truncatedNote')}` : '')
+      + (group.stagesCrossed > 0 ? ` · ${group.stagesCrossed} ${t('dialog.tracePath.flopCrossing')}` : '')
+    : `${t('dialog.tracePath.notFound')} · ${group.exploredNodes} ${t('dialog.tracePath.exploredSuffix')}`;
+  return (
+    <div style={{ borderBottom: '1px solid #eee' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '3px 4px', background: '#fafafa', fontSize: '11px', color: '#444', userSelect: 'none' }}>
+        <span style={{ width: '14px', cursor: 'pointer' }} onClick={onToggle}>{group.isExpanded ? '▼' : '▶'}</span>
+        <span style={{ fontFamily: 'monospace', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>
+          {group.fromName} → {group.toName}
+        </span>
+        <span>{group.mode === 'all' ? t('dialog.tracePath.modeAll') : t('dialog.tracePath.modeShortest')}</span>
+        <span>· {group.maxStages} st</span>
+        <span style={{ color: group.found ? '#2e7d32' : '#c00' }}>{summary}</span>
+        <span style={{ cursor: 'pointer', color: '#999', padding: '0 2px' }} onClick={onDelete} title="Delete this trace">×</span>
+      </div>
+      {group.isExpanded && (
+        <div style={{ padding: '2px 0 4px 0' }}>
+          {group.trie && (
+            <TraceTrieNodeView node={group.trie} depth={0} onJump={onJump} />
+          )}
+          {!group.found && group.boundary.length > 0 && (
+            <div style={{ padding: '2px 6px' }}>
+              <div style={{ fontSize: '11px', fontWeight: 600 }}>{t('dialog.tracePath.boundaryTitle')}</div>
+              {group.boundary.map((b, i) => (
+                <div key={i}
+                  style={{ display: 'flex', gap: '6px', fontFamily: 'monospace', fontSize: '11px', padding: '1px 0' }}
+                  onDoubleClick={() => { if (b.line > 0) onJump(b.gid, b.line); }}>
+                  <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.name}</span>
+                  <span style={{ color: '#b06000' }}>flop</span>
+                  {b.line > 0 && <span style={{ color: '#999' }}>:{b.line}</span>}
+                </div>
+              ))}
+            </div>
+          )}
+          {group.loops.length > 0 && (
+            <div style={{ padding: '2px 6px', color: '#c00' }}>
+              <div style={{ fontSize: '11px', fontWeight: 600 }}>{t('dialog.tracePath.loopsTitle')}</div>
+              {group.loops.map((cyc, i) => (
+                <div key={i} style={{ fontFamily: 'monospace', fontSize: '10px', wordBreak: 'break-all' }}>
+                  {cyc.join(' → ')} → {cyc[0]}
+                </div>
+              ))}
+            </div>
+          )}
+          {!group.sawKindData && (
+            <div style={{ fontSize: '10px', color: '#888', padding: '2px 6px' }}>{t('dialog.tracePath.noKindData')}</div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

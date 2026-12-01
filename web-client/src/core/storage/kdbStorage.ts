@@ -60,18 +60,20 @@ interface LineIndexChunk { id: number; offsets: number[]; }
 //   signals.bin : SIGNAL_RECORD_SIZE bytes/record, indexed by signal global id
 //                 msb:u32, lsb:u32, parentModuleId:u32, driverStart:u32, driverCount:u16
 //   drivers.bin : DRIVER_RECORD_SIZE bytes/record, indexed by driverStart
-//                 driverSignalGlobalId:u64, line:u32
+//                 driverSignalGlobalId:u64, line:u32, kind:u8,
+//                 edgeTriggered:u8
 const SIGNAL_RECORD_SIZE = 18;
-const DRIVER_RECORD_SIZE = 12;
+const DRIVER_RECORD_SIZE = 14;
 const SIGNALS_BIN = 'signals.bin';
 const DRIVERS_BIN = 'drivers.bin';
 // Load (fanout) data, derived client-side by inverting drivers.bin:
 //   loads.bin       : LOAD_RECORD_SIZE bytes/record, indexed by loadStart
-//                     loadSignalGlobalId:u64, line:u32 (same layout as drivers)
+//                     loadSignalGlobalId:u64, line:u32, kind:u8,
+//                     edgeTriggered:u8 (same layout as drivers)
 //   loads-index.bin : LOAD_INDEX_RECORD_SIZE bytes/record, indexed by signal
 //                     global id — loadStart:u32, loadCount:u32 (u32, not the
 //                     u16 used for driverCount: fanout can exceed 65535)
-const LOAD_RECORD_SIZE = 12;
+const LOAD_RECORD_SIZE = 14;
 const LOAD_INDEX_RECORD_SIZE = 8;
 const LOADS_BIN = 'loads.bin';
 const LOADS_INDEX_BIN = 'loads-index.bin';
@@ -588,13 +590,13 @@ async function get_signals_buffer(kdbId: string): Promise<ArrayBuffer | null> {
 /**
  * Read a signal's drivers on demand by its (driverStart, driverCount) slice.
  * Only that signal's bytes ever enter memory — this is the lazy "trace driver"
- * path. Returns an array of { driverSignalGlobalId, line }.
+ * path. Returns an array of { driverSignalGlobalId, line, kind, edgeTriggered }.
  */
 async function get_drivers_by_range(
   kdbId: string,
   driverStart: number,
   driverCount: number,
-): Promise<Array<{ driverSignalGlobalId: number; line: number }>> {
+): Promise<Array<{ driverSignalGlobalId: number; line: number; kind: number; edgeTriggered: boolean }>> {
   if (!driverCount) return [];
   const startByte = driverStart * DRIVER_RECORD_SIZE;
   const endByte = startByte + driverCount * DRIVER_RECORD_SIZE;
@@ -602,7 +604,7 @@ async function get_drivers_by_range(
   if (!bytes || bytes.byteLength < driverCount * DRIVER_RECORD_SIZE) return [];
 
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const out: Array<{ driverSignalGlobalId: number; line: number }> = new Array(driverCount);
+  const out: Array<{ driverSignalGlobalId: number; line: number; kind: number; edgeTriggered: boolean }> = new Array(driverCount);
   for (let i = 0; i < driverCount; i++) {
     const off = i * DRIVER_RECORD_SIZE;
     const low = dv.getUint32(off, true);
@@ -610,6 +612,8 @@ async function get_drivers_by_range(
     out[i] = {
       driverSignalGlobalId: high * 4294967296 + low,
       line: dv.getUint32(off + 8, true),
+      kind: dv.getUint8(off + 12),
+      edgeTriggered: dv.getUint8(off + 13) !== 0,
     };
   }
   return out;
@@ -652,16 +656,20 @@ async function get_drivers_buffer(kdbId: string): Promise<ArrayBuffer | null> {
   return readOpfsWhole(kdbId, DRIVERS_BIN);
 }
 
+async function get_loads_buffer(kdbId: string): Promise<ArrayBuffer | null> {
+  return readOpfsWhole(kdbId, LOADS_BIN);
+}
+
 /**
  * Read a signal's loads on demand by its (loadStart, loadCount) slice from
  * loads-index.bin. Mirror of get_drivers_by_range: only that signal's
- * bytes enter memory. Returns an array of { loadSignalGlobalId, line }.
+ * bytes enter memory. Returns an array of { loadSignalGlobalId, line, kind, edgeTriggered }.
  */
 async function get_loads_by_range(
   kdbId: string,
   loadStart: number,
   loadCount: number,
-): Promise<Array<{ loadSignalGlobalId: number; line: number }>> {
+): Promise<Array<{ loadSignalGlobalId: number; line: number; kind: number; edgeTriggered: boolean }>> {
   if (!loadCount) return [];
   const startByte = loadStart * LOAD_RECORD_SIZE;
   const endByte = startByte + loadCount * LOAD_RECORD_SIZE;
@@ -669,7 +677,7 @@ async function get_loads_by_range(
   if (!bytes || bytes.byteLength < loadCount * LOAD_RECORD_SIZE) return [];
 
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const out: Array<{ loadSignalGlobalId: number; line: number }> = new Array(loadCount);
+  const out: Array<{ loadSignalGlobalId: number; line: number; kind: number; edgeTriggered: boolean }> = new Array(loadCount);
   for (let i = 0; i < loadCount; i++) {
     const off = i * LOAD_RECORD_SIZE;
     const low = dv.getUint32(off, true);
@@ -677,6 +685,8 @@ async function get_loads_by_range(
     out[i] = {
       loadSignalGlobalId: high * 4294967296 + low,
       line: dv.getUint32(off + 8, true),
+      kind: dv.getUint8(off + 12),
+      edgeTriggered: dv.getUint8(off + 13) !== 0,
     };
   }
   return out;
@@ -1237,6 +1247,7 @@ export {
   store_loads_index_opfs,
   get_loads_index_buffer,
   get_drivers_buffer,
+  get_loads_buffer,
   get_loads_by_range,
   store_modules_opfs,
   store_signal_defs_opfs,

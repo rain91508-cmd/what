@@ -149,6 +149,32 @@ export interface Translations {
       invalid: string;
       load: string;
     };
+    tracePath: {
+      title: string;
+      fromLabel: string;
+      toLabel: string;
+      stagesLabel: string;
+      traceButton: string;
+      closeButton: string;
+      empty: string;
+      resolveError: string;
+      unavailable: string;
+      found: string;
+      hops: string;
+      flopCrossing: string;
+      notFound: string;
+      exploredSuffix: string;
+      boundaryTitle: string;
+      loopsTitle: string;
+      noKindData: string;
+      fromShort: string;
+      toShort: string;
+      modeShortest: string;
+      modeAll: string;
+      pathsFound: string;
+      truncatedNote: string;
+      hint: string;
+    };
     // Wave Selection
     waveSelection: {
       title: string;
@@ -305,6 +331,7 @@ export interface Translations {
     search: string;
     drivers: string;
     loads: string;
+    trace: string;
   };
   // Messages
   messages: {

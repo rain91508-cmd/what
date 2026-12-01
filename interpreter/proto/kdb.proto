@@ -111,11 +111,28 @@ message SignalDef {
   bool is_signed = 13;
 }
 
+// How a driver edge is created. Recorded per driver location so
+// clients can distinguish combinational paths from flop outputs
+// (path tracing stops at sequential boundaries).
+enum DriverKind {
+  DRIVER_KIND_UNKNOWN = 0;
+  DRIVER_KIND_BLOCKING = 1;      // procedural blocking assignment (=)
+  DRIVER_KIND_NONBLOCKING = 2;   // procedural non-blocking assignment (<=)
+  DRIVER_KIND_CONT_ASSIGN = 3;   // continuous assignment (assign)
+  DRIVER_KIND_PORT = 4;          // module port connection
+}
+
 // Driver location - combines signal ID and source location
 // Note: no id needed, stored as repeated field in SignalInst
 message DriverLocation {
   uint64 driver_signal_global_id = 1;  // Global ID in all_signal_insts array
   uint32 line = 2;  // Source line; always lives in the driver's defModule (declaration) file
+  DriverKind kind = 3;  // Assignment kind of this edge
+  // True when the driving statement sits inside an edge-triggered
+  // process (@(posedge/negedge ...)). Only meaningful for the
+  // procedural kinds: NONBLOCKING + edge_triggered is a flop
+  // boundary; NONBLOCKING without it (e.g. in always_comb) is not.
+  bool edge_triggered = 4;
 }
 
 // Signal instance - specific to each module instance

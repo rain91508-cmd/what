@@ -41,7 +41,7 @@ class LoadManager {
   /**
    * Add a new load group
    */
-  addLoadGroup(info: LoadClickInfo & { loads: Array<{ loadSignalGlobalId: number; line: number; loadDeclarationLine?: number }> }): string {
+  addLoadGroup(info: LoadClickInfo & { loads: Array<{ loadSignalGlobalId: number; line: number; loadDeclarationLine?: number; kind?: number; edgeTriggered?: boolean }> }): string {
     const id = `load_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 
     const group: LoadGroup = {
@@ -51,6 +51,8 @@ class LoadManager {
       loads: info.loads.map(d => ({
         loadSignalGlobalId: d.loadSignalGlobalId,
         line: d.line,
+        kind: d.kind,
+        edgeTriggered: d.edgeTriggered,
       })),
       isExpanded: true,
       createdAt: Date.now(),

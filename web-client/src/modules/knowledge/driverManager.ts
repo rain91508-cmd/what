@@ -40,7 +40,7 @@ class DriverManager {
   /**
    * Add a new driver group
    */
-  addDriverGroup(info: DriverClickInfo & { drivers: Array<{ driverSignalGlobalId: number; line: number; driverDeclarationLine?: number }> }): string {
+  addDriverGroup(info: DriverClickInfo & { drivers: Array<{ driverSignalGlobalId: number; line: number; driverDeclarationLine?: number; kind?: number; edgeTriggered?: boolean }> }): string {
     const id = `driver_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
     
     const group: DriverGroup = {
@@ -50,6 +50,8 @@ class DriverManager {
       drivers: info.drivers.map(d => ({
         driverSignalGlobalId: d.driverSignalGlobalId,
         line: d.line,
+        kind: d.kind,
+        edgeTriggered: d.edgeTriggered,
       })),
       isExpanded: true,
       createdAt: Date.now(),

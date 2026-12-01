@@ -164,6 +164,21 @@ export interface TypeDefinition {
 export interface DriverLocation {
   driverSignalGlobalId: number;  // proto: driver_signal_global_id
   line: number;                  // Source line number
+  kind: DriverKind;              // proto: kind (assignment kind of this edge)
+  edgeTriggered: boolean;        // proto: edge_triggered (driving stmt in a clocked process)
+}
+
+/**
+ * Assignment kind of a driver edge - mirrors the proto DriverKind
+ * enum (interpreter/proto/kdb.proto). A NONBLOCKING edge with
+ * edgeTriggered set is a flop boundary for path tracing.
+ */
+export enum DriverKind {
+  Unknown = 0,
+  Blocking = 1,      // procedural =
+  NonBlocking = 2,   // procedural <=
+  ContAssign = 3,    // continuous assign
+  Port = 4,          // module port connection
 }
 
 /**
@@ -175,6 +190,8 @@ export interface DriverLocation {
 export interface LoadLocation {
   loadSignalGlobalId: number;
   line: number;                  // Source line number
+  kind: DriverKind;              // Assignment kind of the reading edge (dual of the driver edge)
+  edgeTriggered: boolean;        // Driving stmt of the dual driver edge sits in a clocked process
 }
 
 /**

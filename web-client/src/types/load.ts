@@ -15,6 +15,10 @@ export interface LoadEntry {
   loadSignalGlobalId: number;
   /** Source line number of the reading assignment */
   line: number;
+  /** Assignment kind of the reading edge (proto DriverKind); absent for old KDBs */
+  kind?: number;
+  /** True when the reading statement sits in an edge-triggered process */
+  edgeTriggered?: boolean;
   /** Load signal declaration line (where the load signal is defined) */
   loadDeclarationLine?: number;
   /** Load signal full name (computed) */

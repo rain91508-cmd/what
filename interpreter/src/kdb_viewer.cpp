@@ -443,6 +443,8 @@ static std::vector<DriverLocation> getMergedDriverLocations(const KdbBuilder& bu
                     const SignalInfo* drvSig = builder.findSignalById(driverGlobalId);
                     DriverLocation out;
                     out.line = dl.line;  // keep the source (defmodule) line
+                    out.kind = dl.kind;
+                    out.edgeTriggered = dl.edgeTriggered;
                     if (drvSig) {
                         std::string instDriverName = builder.calculateSignalFullName(mod, drvSig->name);
                         out.driverSignalGlobalId = builder.getSignalGlobalIdByName(instDriverName);
