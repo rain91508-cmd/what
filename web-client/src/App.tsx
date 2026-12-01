@@ -56,10 +56,11 @@ import { ConnectionDialog } from './components/ConnectionDialog'
 import { KdbSelectionDialog } from './components/KdbSelectionDialog'
 import { CachedKdbDialog } from './components/CachedKdbDialog'
 import { WaveSelectionDialog } from './components/WaveSelectionDialog'
-import { setWaveServedLocally, registerLocalBlobWave } from './modules/wSignal/localWaveStore'
+import { setWaveServedLocally, registerLocalBlobWave, importWaveFromUrl } from './modules/wSignal/localWaveStore'
 import { FileChangeDialog } from './components/FileChangeDialog'
 import { MockDataDialog } from './components/MockDataDialog'
 import { OpenKdbUrlDialog } from './components/OpenKdbUrlDialog'
+import { OpenWaveUrlDialog } from './components/OpenWaveUrlDialog'
 import { Splitter } from './components/ResizablePanel'
 import { SessionDialog } from './components/SessionDialog'
 import { SessionLoadingOverlay } from './components/SessionLoadingOverlay'
@@ -159,6 +160,7 @@ function App() {
   const [showKdbSelectionDialog, setShowKdbSelectionDialog] = useState(false)
   const [showCachedKdbDialog, setShowCachedKdbDialog] = useState(false)
   const [showKdbUrlDialog, setShowKdbUrlDialog] = useState(false)
+  const [showWaveUrlDialog, setShowWaveUrlDialog] = useState(false)
   const [showWaveSelectionDialog, setShowWaveSelectionDialog] = useState(false)
   const localKdbInputRef = useRef<HTMLInputElement>(null)
   const localWaveInputRef = useRef<HTMLInputElement>(null)
@@ -1835,6 +1837,20 @@ function App() {
 
   // Handle waveform selection
   // Supports optional custom time range from user
+  // Load a waveform from a direct URL (mirrors the KDB URL
+  // flow): download it into OPFS as a locally served wave, then
+  // open it by name.
+  const handleLoadWaveFromUrl = async (url: string) => {
+    setShowWaveUrlDialog(false)
+    try {
+      const stem = await importWaveFromUrl(url)
+      await handleWaveSelect(stem)
+    } catch (err) {
+      console.error('[App] Failed to load waveform from URL:', err)
+      addMessage(`Failed to load waveform from URL: ${url}`)
+    }
+  }
+
   // Open a waveform from a local file picked from disk: the file
   // is registered as a Blob-sourced local wave (no copy is made)
   // and then opened by name like any other waveform.
@@ -5185,6 +5201,7 @@ function App() {
         onOpenKdbUrl={() => setShowKdbUrlDialog(true)}
         onOpenLocalKdb={() => localKdbInputRef.current?.click()}
         onOpenLocalWaveform={() => localWaveInputRef.current?.click()}
+        onOpenWaveUrl={() => setShowWaveUrlDialog(true)}
         onOpenWaveList={() => setShowWaveSelectionDialog(true)}
         onCloseKdb={handleCloseKdb}
         onCloseWave={handleCloseWave}
@@ -5611,6 +5628,14 @@ function App() {
           }
         }}
       />
+
+      {/* Open Waveform from URL Dialog */}
+      {showWaveUrlDialog && (
+        <OpenWaveUrlDialog
+          onConfirm={handleLoadWaveFromUrl}
+          onCancel={() => setShowWaveUrlDialog(false)}
+        />
+      )}
 
       {/* Hidden file input for "Open Local Waveform" (File menu) */}
       <input

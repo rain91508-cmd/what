@@ -27,6 +27,7 @@ export interface Translations {
     openKdb: string;
     openCachedKdb: string;
     openKdbUrl: string;
+    openWaveUrl: string;
     openLocalKdb: string;
     openLocalWaveform: string;
     openWaveform: string;
@@ -133,6 +134,14 @@ export interface Translations {
     };
     // Open KDB from URL
     kdbUrl: {
+      title: string;
+      prompt: string;
+      placeholder: string;
+      empty: string;
+      invalid: string;
+      load: string;
+    };
+    waveUrl: {
       title: string;
       prompt: string;
       placeholder: string;

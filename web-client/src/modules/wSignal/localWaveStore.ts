@@ -121,6 +121,42 @@ function installBlobBridge(): void {
  * return its wave name (the file's stem). No copy of the file is
  * made: the worker reads the posted Blob demand-paged.
  */
+/**
+ * Import a waveform from a direct URL (the File menu's "Open
+ * Waveform URL...", mirroring Open KDB URL): the file is
+ * downloaded into OPFS under the URL filename's stem and marked
+ * for local serving, then opened by name. The service worker is
+ * told to forget any previous source for the name first, since
+ * the bytes may differ from an earlier import.
+ */
+export async function importWaveFromUrl(url: string): Promise<string> {
+  const segment = decodeURIComponent(
+    new URL(url).pathname.split('/').filter(Boolean).pop() || ''
+  );
+  const stem = segment.replace(/\.fst$/i, '');
+  if (!stem) {
+    throw new Error(`Cannot derive a waveform name from URL: ${url}`);
+  }
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to download waveform from ${url}: HTTP ${response.status}`);
+  }
+  const data = await response.arrayBuffer();
+  const dir = await localWaveDir();
+  await writeFile(dir, `${stem}.fst`, data);
+  await writeFile(dir, `${stem}.local`, '1');
+  try {
+    navigator.serviceWorker?.controller?.postMessage({
+      type: 'what-forget-wave',
+      wave: stem,
+    });
+  } catch {
+    /* no controller yet; the worker has nothing to forget */
+  }
+  console.log(`[LocalWave] Imported ${stem}.fst from URL (${data.byteLength} bytes) into OPFS`);
+  return stem;
+}
+
 export async function registerLocalBlobWave(file: File): Promise<string> {
   const stem = file.name.replace(/\.fst$/i, '');
   pickedFiles.set(stem, file);

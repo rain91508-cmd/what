@@ -100,6 +100,13 @@ async function waitForBlob(name) {
 
 self.addEventListener('message', (event) => {
   const data = event.data || {};
+  if (data.type === 'what-forget-wave' && data.wave) {
+    // The wave's bytes were replaced (URL re-import): drop the
+    // held source and the core registration so the next request
+    // re-resolves and re-registers from OPFS.
+    sources.delete(data.wave);
+    registered.delete(data.wave);
+  }
   if (data.type === 'what-register-blob' && data.wave && data.blob) {
     sources.set(data.wave, data.blob);
     const waiter = blobWaiters.get(data.wave);

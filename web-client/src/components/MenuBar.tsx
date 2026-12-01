@@ -10,6 +10,7 @@ interface MenuBarProps {
   onOpenKdbUrl?: () => void;
   onOpenLocalKdb?: () => void;
   onOpenLocalWaveform?: () => void;
+  onOpenWaveUrl?: () => void;
   onOpenWaveList: () => void;
   onCloseKdb: () => void;
   onCloseWave: () => void;
@@ -59,7 +60,7 @@ interface Menu {
 }
 
 export function MenuBar({
-  connected, onConnect, onDisconnect, onOpenKdbList, onOpenCachedKdb, onOpenKdbUrl, onOpenLocalKdb, onOpenLocalWaveform, onOpenWaveList, onCloseKdb, onCloseWave, hasKdbLoaded, hasWaveLoaded, infoText,
+  connected, onConnect, onDisconnect, onOpenKdbList, onOpenCachedKdb, onOpenKdbUrl, onOpenLocalKdb, onOpenLocalWaveform, onOpenWaveUrl, onOpenWaveList, onCloseKdb, onCloseWave, hasKdbLoaded, hasWaveLoaded, infoText,
   onOpenDebugTool, onSaveSession, onRestoreSession, opfsEnabled, onToggleOpfs, memoryCacheEnabled, onToggleMemoryCache, prefetchEnabled, prefetchDisabled, onTogglePrefetch,
   onZoomIn, onZoomOut, onZoomFull, canZoom,
   onHistoryBack, onHistoryForward, canGoBack, canGoForward, onAddBookmark, onFindDriver, onFindDefinition, hasSelectedWord,
@@ -106,6 +107,7 @@ export function MenuBar({
         { label: t('menuItems.openLocalKdb'), onClick: onOpenLocalKdb, disabled: !onOpenLocalKdb },
         { label: t('menuItems.openWaveform'), onClick: onOpenWaveList, disabled: !connected },
         { label: t('menuItems.openLocalWaveform'), onClick: onOpenLocalWaveform, disabled: !onOpenLocalWaveform },
+        { label: t('menuItems.openWaveUrl'), onClick: onOpenWaveUrl, disabled: !onOpenWaveUrl },
         { separator: true, label: '' },
         { label: t('menuItems.closeKdb'), onClick: onCloseKdb, disabled: !hasKdbLoaded },
         { label: t('menuItems.closeWaveform'), onClick: onCloseWave, disabled: !hasWaveLoaded },
