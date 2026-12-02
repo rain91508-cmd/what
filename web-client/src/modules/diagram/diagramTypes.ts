@@ -71,6 +71,20 @@ export interface DiagramBlock {
   groupRoot: number;
 }
 
+/** User-chosen line style (Round-4 ruling: line style is decoration set
+ *  from the right-click menu — nothing is dashed automatically). */
+export type DiagramLinePattern = 'solid' | 'dashed' | 'dotted';
+
+export interface DiagramObjectStyle {
+  pattern?: DiagramLinePattern;
+  color?: string;
+}
+
+/** Colours offered by the right-click style menu (plus "default"). */
+export const DIAGRAM_STYLE_COLORS = [
+  '#f85149', '#f0a35e', '#e3b341', '#3fb950', '#58a6ff', '#bc8cff', '#f778ba',
+];
+
 export interface DiagramState {
   blocks: DiagramBlock[];
   seedModuleId: number | null;
@@ -81,10 +95,16 @@ export interface DiagramState {
   /** Custom wire labels by wire id (Issue-5 ruling: edge names are
    *  editable in place and sticky). */
   wireNames: Record<string, string>;
+  /** User-chosen block border styles by module id (Round-4 ruling:
+   *  right-click menu; saved with the diagram in the session). */
+  blockStyles: Record<number, DiagramObjectStyle>;
+  /** User-chosen wire styles by wire id (Round-4 ruling). */
+  wireStyles: Record<string, DiagramObjectStyle>;
 }
 
 export const EMPTY_DIAGRAM: DiagramState = {
   blocks: [], seedModuleId: null, nextPinSeq: 1, hiddenWires: [], wireNames: {},
+  blockStyles: {}, wireStyles: {},
 };
 
 export function pinDisplayName(pin: DiagramPin): string {

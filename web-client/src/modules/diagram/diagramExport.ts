@@ -10,7 +10,9 @@ import {
   DiagramState, pinDisplayName, pinDirections, pinSpot, pinLabelSpot,
 } from './diagramTypes';
 import {
-  computeRects, pinPoint, spotAnchor, blockDepth, type DiagramWire, type Rect,
+  computeRects, spotAnchor, blockDepth, orthogonalPoints,
+  pathsWithCrossingHops, wireEndpointsFor, patternDashArray,
+  type DiagramWire, type Rect,
 } from './diagramModel';
 
 function esc(s: string): string {
@@ -55,29 +57,16 @@ function bounds(state: DiagramState, rects: Map<number, Rect>): { x: number; y: 
 }
 
 function wireLabel(state: DiagramState, w: DiagramWire): string {
-  return state.wireNames[w.id] ?? w.netName ?? '';
+  // Line names are not drawn by default (issue round 2 #2): only names
+  // the user set explicitly are exported.
+  return state.wireNames[w.id] ?? '';
 }
 
 function wireEndpoints(
   state: DiagramState, rects: Map<number, Rect>, w: DiagramWire,
-): { a: { x: number; y: number }; b: { x: number; y: number } } | null {
+): { a: { x: number; y: number }; aEdge: string; b: { x: number; y: number }; bEdge: string } | null {
   const byId = new Map(state.blocks.map(b => [b.moduleId, b]));
-  const fb = byId.get(w.fromBlock);
-  const tb = byId.get(w.toBlock);
-  const fr = rects.get(w.fromBlock);
-  const tr = rects.get(w.toBlock);
-  if (!fb || !tb || !fr || !tr) return null;
-  const fp = fb.pins.find(p => p.id === w.fromPin);
-  if (!fp) return null;
-  const a = pinPoint(fr, fp, w.fromDir);
-  if (w.toPin) {
-    const tp = tb.pins.find(p => p.id === w.toPin);
-    if (!tp) return null;
-    return { a, b: pinPoint(tr, tp, w.toDir) };
-  }
-  const bx = a.x < tr.x + tr.w / 2 ? tr.x : tr.x + tr.w;
-  const by = Math.min(tr.y + tr.h - 10, Math.max(tr.y + 10, a.y));
-  return { a, b: { x: bx, y: by } };
+  return wireEndpointsFor(w, byId, rects);
 }
 
 const KNOB_COLORS: Record<number, string> = {
@@ -96,24 +85,33 @@ export function exportDiagramSvg(state: DiagramState, wires: DiagramWire[]): voi
     const rect = rects.get(b.moduleId);
     if (!rect) continue;
     const { title, subtitle } = blockTitle(state, b.moduleId);
-    parts.push(`<rect x="${rect.x}" y="${rect.y}" width="${rect.w}" height="${rect.h}" rx="6" fill="#f4f6f8" stroke="#4a5058"/>`);
+    const bs = state.blockStyles?.[b.moduleId];
+    const bDash = patternDashArray(bs?.pattern);
+    parts.push(`<rect x="${rect.x}" y="${rect.y}" width="${rect.w}" height="${rect.h}" rx="6" fill="#f4f6f8" stroke="${bs?.color ?? '#4a5058'}"${bDash ? ` stroke-dasharray="${bDash}"` : ''}/>`);
     parts.push(`<text x="${rect.x + rect.w / 2 + b.labelDx}" y="${rect.y + 17 + b.labelDy}" font-size="12.5" font-weight="600" fill="#111" text-anchor="middle">${esc(title)}</text>`);
     if (subtitle) {
       parts.push(`<text x="${rect.x + rect.w / 2 + b.labelDx}" y="${rect.y + 31 + b.labelDy}" font-size="10" fill="#666" text-anchor="middle">${esc(subtitle)}</text>`);
     }
     parts.push(`<line x1="${rect.x}" y1="${rect.y + 42}" x2="${rect.x + rect.w}" y2="${rect.y + 42}" stroke="#ccc"/>`);
   }
-  for (const w of wires) {
-    const ep = wireEndpoints(state, rects, w);
-    if (!ep) continue;
+  const svgEps = wires.map(w => wireEndpoints(state, rects, w));
+  const svgHopped = pathsWithCrossingHops(svgEps.map(ep =>
+    ep ? orthogonalPoints(ep.a, ep.aEdge, ep.b, ep.bEdge) : []));
+  wires.forEach((w, wi) => {
+    const ep = svgEps[wi];
+    if (!ep) return;
     const { a, b } = ep;
-    const d = Math.max(26, Math.min(130, Math.hypot(b.x - a.x, b.y - a.y) * 0.4));
-    parts.push(`<path d="M ${a.x} ${a.y} C ${a.x + d} ${a.y}, ${b.x - d} ${b.y}, ${b.x} ${b.y}" fill="none" stroke="#666" stroke-width="1.4"${w.netName ? ' stroke-dasharray="5 4"' : ''}/>`);
+    const ws = state.wireStyles?.[w.id];
+    const wDash = patternDashArray(ws?.pattern);
+    parts.push(`<path d="${svgHopped[wi]}" fill="none" stroke="${ws?.color ?? '#666'}" stroke-width="1.4"${wDash ? ` stroke-dasharray="${wDash}"` : ''}/>`);
+    if (!w.toPin) {
+      parts.push(`<circle cx="${b.x}" cy="${b.y}" r="3" fill="#666"/>`);
+    }
     const label = wireLabel(state, w);
     if (label) {
       parts.push(`<text x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 3}" font-size="9" fill="#888" text-anchor="middle">${esc(label)}</text>`);
     }
-  }
+  });
   for (const b of sortedBlocks(state)) {
     const rect = rects.get(b.moduleId);
     if (!rect) continue;
@@ -150,8 +148,11 @@ export function exportDiagramDrawio(state: DiagramState, wires: DiagramWire[]): 
     const value = subtitle
       ? `&lt;b&gt;${esc(title)}&lt;/b&gt;&lt;div&gt;${esc(subtitle)}&lt;/div&gt;`
       : `&lt;b&gt;${esc(title)}&lt;/b&gt;`;
+    const bs = state.blockStyles?.[b.moduleId];
+    const bStyle = `rounded=1;whiteSpace=wrap;html=1;fillColor=#f4f6f8;strokeColor=${bs?.color ?? '#4a5058'};verticalAlign=top;spacingTop=4;`
+      + (bs?.pattern === 'dashed' ? 'dashed=1;' : bs?.pattern === 'dotted' ? 'dashed=1;dashPattern=1 2;' : '');
     cells.push(
-      `<mxCell id="${id}" value="${value}" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f4f6f8;strokeColor=#4a5058;verticalAlign=top;spacingTop=4;" vertex="1" parent="1">` +
+      `<mxCell id="${id}" value="${value}" style="${bStyle}" vertex="1" parent="1">` +
       `<mxGeometry x="${rect.x}" y="${rect.y}" width="${rect.w}" height="${rect.h}" as="geometry"/></mxCell>`);
     for (const pin of b.pins) {
       const labelSpot = pinLabelSpot(pin);
@@ -170,17 +171,18 @@ export function exportDiagramDrawio(state: DiagramState, wires: DiagramWire[]): 
         `<mxGeometry x="${px}" y="${py}" width="${wdt}" height="14" as="geometry"/></mxCell>`);
     }
   }
-  const byId = new Map(state.blocks.map(b => [b.moduleId, b]));
   for (const w of wires) {
     const src = blockCellId.get(w.fromBlock);
     const dst = blockCellId.get(w.toBlock);
     if (!src || !dst) continue;
-    const fb = byId.get(w.fromBlock);
-    const fp = fb?.pins.find(p => p.id === w.fromPin);
-    const label = wireLabel(state, w) || (fp ? pinDisplayName(fp) : '');
+    const label = wireLabel(state, w);
     const id = `e${seq++}`;
+    const ws = state.wireStyles?.[w.id];
+    const wStyle = 'edgeStyle=orthogonalEdgeStyle;rounded=0;jumpStyle=arc;jumpSize=6;html=1;fontSize=9;'
+      + (ws?.color ? `strokeColor=${ws.color};` : '')
+      + (ws?.pattern === 'dashed' ? 'dashed=1;' : ws?.pattern === 'dotted' ? 'dashed=1;dashPattern=1 2;' : '');
     cells.push(
-      `<mxCell id="${id}" value="${esc(label)}" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;fontSize=9;${w.netName ? 'dashed=1;' : ''}" edge="1" parent="1" source="${src}" target="${dst}">` +
+      `<mxCell id="${id}" value="${esc(label)}" style="${wStyle}" edge="1" parent="1" source="${src}" target="${dst}">` +
       `<mxGeometry relative="1" as="geometry"/></mxCell>`);
   }
   const xml = `<mxfile host="app.diagrams.net"><diagram name="Block Diagram"><mxGraphModel><root>` +

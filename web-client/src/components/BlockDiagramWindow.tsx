@@ -18,13 +18,16 @@ import { PortDirection } from '../types/kdb';
 import { kdbManager } from '../modules/knowledge/kdbManager';
 import {
   DiagramState, DiagramBlock, DiagramPin, pinDisplayName, pinDirections,
-  pinSpot, pinLabelSpot, type PinSpot,
+  pinSpot, pinLabelSpot, DIAGRAM_STYLE_COLORS,
+  type PinSpot, type DiagramObjectStyle,
 } from '../modules/diagram/diagramTypes';
 import {
   HEADER_H, computeRects, contentSize, pinPoint, spotAnchor, nearestPinSpot,
   spotToArc, arcToSpot, buildBlock, extensionTargets, computeWires,
   getConnections, busLabel, nextPinId, pinSeqValue, normalizeDiagramState,
   subtreeIds, isAncestor, blockDepth, placeInside, CHILD_INSET_X, CHILD_INSET_Y,
+  orthogonalPath, orthogonalPoints, pathsWithCrossingHops, wireEndpointsFor,
+  arrangeBlockPins, patternDashArray, connectedWireIds,
   type ConnCache, type Rect,
 } from '../modules/diagram/diagramModel';
 import { exportDiagramDrawio, exportDiagramSvg } from '../modules/diagram/diagramExport';
@@ -80,6 +83,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const [selWire, setSelWire] = useState<string | null>(null);
   const [editingBlock, setEditingBlock] = useState<number | null>(null);
   const [editingWire, setEditingWire] = useState<{ id: string; x: number; y: number } | null>(null);
+  const [styleMenu, setStyleMenu] = useState<{
+    kind: 'block' | 'wire'; id: number | string; x: number; y: number;
+    scope: 'segment' | 'net';
+  } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [connVersion, setConnVersion] = useState(0);
   const [, setDwellTick] = useState(0);
@@ -147,6 +154,21 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const hiddenWireSet = useMemo(() => new Set(state.hiddenWires), [state.hiddenWires]);
   const visibleWires = useMemo(
     () => wires.filter(w => !hiddenWireSet.has(w.id)), [wires, hiddenWireSet]);
+  const blockStyles = state.blockStyles ?? {};
+  const wireStyles = state.wireStyles ?? {};
+  /** Net group key per visible wire: the smallest wire id of its drawn
+   *  net (segments chained through shared endpoint signal ids). */
+  const netGroupByWireId = useMemo(() => {
+    const m = new Map<string, string>();
+    const assigned = new Set<string>();
+    for (const w of visibleWires) {
+      if (assigned.has(w.id)) continue;
+      const ids = connectedWireIds(visibleWires, w.id);
+      const key = ids.slice().sort()[0];
+      for (const id of ids) { m.set(id, key); assigned.add(id); }
+    }
+    return m;
+  }, [visibleWires]);
 
   const toCanvas = useCallback((clientX: number, clientY: number) => {
     const rect = svgRef.current!.getBoundingClientRect();
@@ -165,12 +187,39 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       nextPinSeq: Math.max(cur.nextPinSeq, pinSeqValue()),
       hiddenWires: partial.hiddenWires ?? cur.hiddenWires,
       wireNames: partial.wireNames ?? cur.wireNames,
+      blockStyles: partial.blockStyles ?? cur.blockStyles ?? {},
+      wireStyles: partial.wireStyles ?? cur.wireStyles ?? {},
     });
   }, [onChange]);
 
   const commit = useCallback((blocks: DiagramBlock[]) => {
     commitState({ blocks });
   }, [commitState]);
+
+  /** Apply a style patch (null = reset to default) to the style menu's
+   *  target: one block, one wire segment, or the wire's whole drawn net
+   *  (Round-4 ruling). */
+  const applyStyle = (patch: Partial<DiagramObjectStyle> | null) => {
+    if (!styleMenu) return;
+    if (styleMenu.kind === 'block') {
+      const styles = { ...(stateRef.current.blockStyles ?? {}) };
+      const id = styleMenu.id as number;
+      if (patch === null) delete styles[id];
+      else styles[id] = { ...(styles[id] ?? {}), ...patch };
+      commitState({ blockStyles: styles });
+    } else {
+      const ids = styleMenu.scope === 'net'
+        ? connectedWireIds(visibleWires, styleMenu.id as string)
+        : [styleMenu.id as string];
+      const styles = { ...(stateRef.current.wireStyles ?? {}) };
+      for (const id of ids) {
+        if (patch === null) delete styles[id];
+        else styles[id] = { ...(styles[id] ?? {}), ...patch };
+      }
+      commitState({ wireStyles: styles });
+    }
+    setStyleMenu(null);
+  };
 
   const updateBlock = useCallback((moduleId: number, fn: (b: DiagramBlock) => DiagramBlock) => {
     commit(stateRef.current.blocks.map(b => (b.moduleId === moduleId ? fn(b) : b)));
@@ -192,6 +241,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     let blocks = [...stateRef.current.blocks];
     const byId = () => new Map(blocks.map(b => [b.moduleId, b]));
     let changed = 0;
+    const fresh: number[] = [];
 
     const placeNewInside = async (parent: DiagramBlock, moduleId: number) => {
       const nb = await buildBlock(moduleId, 0, 0, cache);
@@ -202,6 +252,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       nb.parentId = parent.moduleId;
       blocks.push(nb);
       changed++;
+      fresh.push(moduleId);
       return nb;
     };
     const rehomeInto = (target: DiagramBlock, parent: DiagramBlock) => {
@@ -255,6 +306,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
             nb.y = (br?.y ?? block.y) - CHILD_INSET_Y;
             nb.parentId = block.parentId;
             blocks.push(nb);
+            fresh.push(parentCand);
             blocks = blocks.map(b =>
               (b.moduleId === block.moduleId ? { ...b, parentId: parentCand } : b));
             parentBlock = nb;
@@ -280,6 +332,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           nb.parentId = block.parentId;
           blocks.push(nb);
           changed++;
+          fresh.push(t);
         }
       }
     }
@@ -287,10 +340,38 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       onMessage(`All modules connected to ${pinDisplayName(pin)} are already drawn`);
       return;
     }
+    // Arrange each freshly drawn block's IOs (round 3, ruled (b)):
+    // barycenter seed + local-search polish against the routed wires.
+    if (fresh.length > 0) {
+      const gids = new Set<number>();
+      for (const b of blocks) for (const p of b.pins) {
+        for (const m of p.members) gids.add(m.gid);
+      }
+      for (const gid of gids) {
+        if (!cache.has(gid)) await getConnections(gid, cache);
+      }
+      const nets = new Set<number>();
+      for (const gid of gids) {
+        const c = cache.get(gid);
+        if (!c) continue;
+        for (const cc of [...c.drivers, ...c.loads]) {
+          if (cc.signalGlobalId > 0 && !gids.has(cc.signalGlobalId)) nets.add(cc.signalGlobalId);
+        }
+      }
+      for (const gid of nets) {
+        if (!cache.has(gid)) await getConnections(gid, cache);
+      }
+      for (const id of fresh) blocks = arrangeBlockPins(blocks, id, cache);
+    }
     commit(blocks);
   }, [commit, onMessage]);
 
   // ---------- pointer interactions ----------
+
+  const arrangeSelected = useCallback(() => {
+    if (selBlock == null) return;
+    commit(arrangeBlockPins(stateRef.current.blocks, selBlock, connCacheRef.current));
+  }, [selBlock, commit]);
 
   const stopDwellTimer = useCallback(() => {
     if (dwellTimerRef.current != null) {
@@ -304,6 +385,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       dragRef.current = { kind: 'pan', sx: e.clientX, sy: e.clientY, tx: view.tx, ty: view.ty };
       (e.target as Element).setPointerCapture(e.pointerId);
       setSelWire(null);
+      setSelBlock(null);
+      setSelPin(null);
     }
   };
 
@@ -616,39 +699,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const wirePath = (
     a: { x: number; y: number }, aEdge: string,
     b: { x: number; y: number }, bEdge: string,
-  ): string => {
-    const n = (edge: string) => edge === 'left' ? { x: -1, y: 0 } : edge === 'right' ? { x: 1, y: 0 }
-      : edge === 'top' ? { x: 0, y: -1 } : { x: 0, y: 1 };
-    const na = n(aEdge), nb = n(bEdge);
-    const d = Math.max(26, Math.min(130, Math.hypot(b.x - a.x, b.y - a.y) * 0.4));
-    return `M ${a.x} ${a.y} C ${a.x + na.x * d} ${a.y + na.y * d}, ${b.x + nb.x * d} ${b.y + nb.y * d}, ${b.x} ${b.y}`;
-  };
+  ): string => orthogonalPath(a, aEdge, b, bEdge);
 
-  const wireEndpoints = (w: (typeof wires)[number]) => {
-    const fb = blocksById.get(w.fromBlock);
-    const tb = blocksById.get(w.toBlock);
-    if (!fb || !tb) return null;
-    const fr = rects.get(w.fromBlock);
-    const tr = rects.get(w.toBlock);
-    if (!fr || !tr) return null;
-    const fp = fb.pins.find(p => p.id === w.fromPin);
-    if (!fp) return null;
-    const a = pinPoint(fr, fp, w.fromDir);
-    const aEdge = pinSpot(fp, w.fromDir).edge;
-    let b: { x: number; y: number };
-    let bEdge: string;
-    if (w.toPin) {
-      const tp = tb.pins.find(p => p.id === w.toPin);
-      if (!tp) return null;
-      b = pinPoint(tr, tp, w.toDir);
-      bEdge = pinSpot(tp, w.toDir).edge;
-    } else {
-      bEdge = a.x < tr.x + tr.w / 2 ? 'left' : 'right';
-      const y = Math.min(tr.y + tr.h - 10, Math.max(tr.y + 10, a.y));
-      b = { x: bEdge === 'left' ? tr.x : tr.x + tr.w, y };
-    }
-    return { a, b, aEdge, bEdge };
-  };
+  const wireEndpoints = (w: (typeof wires)[number]) =>
+    wireEndpointsFor(w, blocksById, rects);
 
   const wireLabel = (w: (typeof wires)[number]): string => {
     const custom = state.wireNames[w.id];
@@ -676,6 +730,18 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     ? wires.filter(w => hiddenWireSet.has(w.id)
         && (w.fromBlock === selBlock || w.toBlock === selBlock))
     : [];
+
+  // Visible wire paths hop over crossings (round 3); hit paths stay
+  // plain polylines.
+  const hoppedByWireId = new Map<string, string>();
+  {
+    const geoms = visibleWires.map(w => {
+      const ep = wireEndpoints(w);
+      return ep ? orthogonalPoints(ep.a, ep.aEdge, ep.b, ep.bEdge) : [];
+    });
+    const hopped = pathsWithCrossingHops(geoms);
+    visibleWires.forEach((w, i) => hoppedByWireId.set(w.id, hopped[i]));
+  }
 
   // Dwell-merge progress for the ring overlay.
   let dwellRing: { x: number; y: number; progress: number } | null = null;
@@ -718,6 +784,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       style={{ position: 'relative', width: '100%', height: '100%', background: '#14161a', overflow: 'hidden' }}
       tabIndex={0}
       onKeyDown={e => {
+        if (e.key === 'Escape' && styleMenu) { setStyleMenu(null); return; }
         if ((e.key === 'Delete' || e.key === 'Backspace')
           && (e.target as HTMLElement).tagName !== 'INPUT') {
           if (selWire) {
@@ -740,6 +807,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         <button onClick={onReseed} title="Rebuild the diagram from the currently selected module">
           Diagram from selected module
         </button>
+        <button onClick={arrangeSelected} disabled={selBlock == null}>Arrange IOs</button>
         <button onClick={deleteSelectedBlock} disabled={selBlock == null}>Delete block</button>
         <div style={{ position: 'relative' }}>
           <button onClick={() => setExportOpen(o => !o)}>Export ▾</button>
@@ -808,9 +876,17 @@ export const BlockDiagramWindow: React.FC<Props> = ({
               <g key={`rect-${b.moduleId}`}>
                 <rect
                   x={rect.x} y={rect.y} width={rect.w} height={rect.h} rx={6}
-                  fill="#1f232a" stroke={isSel ? '#58a6ff' : isHi ? '#d29922' : '#4a5058'}
+                  fill="#1f232a" stroke={isSel ? '#58a6ff' : (blockStyles[b.moduleId]?.color ?? (isHi ? '#d29922' : '#4a5058'))}
                   strokeWidth={isSel ? 2.2 : 1.2}
-                  strokeDasharray={isHi ? '6 3' : undefined}
+                  strokeDasharray={patternDashArray(blockStyles[b.moduleId]?.pattern)}
+                  onContextMenu={e => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSelBlock(b.moduleId);
+                    setSelWire(null);
+                    const r = svgRef.current!.getBoundingClientRect();
+                    setStyleMenu({ kind: 'block', id: b.moduleId, x: e.clientX - r.left, y: e.clientY - r.top, scope: 'net' });
+                  }}
                   style={{ cursor: 'move' }}
                   onPointerDown={e => {
                     e.stopPropagation();
@@ -844,16 +920,19 @@ export const BlockDiagramWindow: React.FC<Props> = ({
             return (
               <g key={w.id}>
                 <path
-                  d={wirePath(ep.a, ep.aEdge, ep.b, ep.bEdge)}
+                  d={hoppedByWireId.get(w.id) ?? wirePath(ep.a, ep.aEdge, ep.b, ep.bEdge)}
                   fill="none"
-                  stroke={isSel ? '#58a6ff' : w.netName ? '#7d8590' : '#9aa4b0'}
+                  stroke={isSel ? '#58a6ff' : (wireStyles[w.id]?.color ?? (w.netName ? '#7d8590' : '#9aa4b0'))}
                   strokeWidth={isSel ? 2.4 : 1.4}
-                  strokeDasharray={w.netName ? '5 4' : undefined}
+                  strokeDasharray={patternDashArray(wireStyles[w.id]?.pattern)}
                   pointerEvents="none"
                 />
                 <path
                   className="wire-hit"
                   data-wire-id={w.id}
+                  data-from-block={w.fromBlock}
+                  data-to-block={w.toBlock}
+                  data-net-group={netGroupByWireId.get(w.id)}
                   d={wirePath(ep.a, ep.aEdge, ep.b, ep.bEdge)}
                   fill="none" stroke="transparent" strokeWidth={12}
                   style={{ cursor: 'pointer' }}
@@ -867,9 +946,17 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                     setSelWire(w.id);
                     setEditingWire({ id: w.id, x: mid.x, y: mid.y });
                   }}
+                  onContextMenu={e => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSelWire(w.id);
+                    setSelPin(null);
+                    const r = svgRef.current!.getBoundingClientRect();
+                    setStyleMenu({ kind: 'wire', id: w.id, x: e.clientX - r.left, y: e.clientY - r.top, scope: 'net' });
+                  }}
                 />
-                {!w.toPin && <circle cx={ep.b.x} cy={ep.b.y} r={3} fill="#7d8590" pointerEvents="none" />}
-                {label && (
+                {!w.toPin && <circle className="wire-dot" cx={ep.b.x} cy={ep.b.y} r={3} fill="#7d8590" pointerEvents="none" />}
+                {label && (state.wireNames[w.id] || isSel) && (
                   <text
                     className="wire-label"
                     x={mid.x} y={mid.y - 3} fontSize={9}
@@ -1094,6 +1181,93 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         />
       )}
 
+      {/* style menu (Round-4 ruling: right-click a block or a wire) */}
+      {styleMenu && (
+        <>
+          <div
+            className="style-menu-backdrop"
+            style={{ position: 'absolute', inset: 0, zIndex: 7 }}
+            onPointerDown={() => setStyleMenu(null)}
+            onContextMenu={e => { e.preventDefault(); setStyleMenu(null); }}
+          />
+          <div
+            className="style-menu"
+            style={{
+              position: 'absolute', zIndex: 8, left: styleMenu.x, top: styleMenu.y,
+              background: '#23262d', border: '1px solid #444', borderRadius: 6,
+              padding: 8, width: 204, boxShadow: '0 4px 14px rgba(0,0,0,0.5)',
+            }}
+          >
+            <div style={{ fontSize: 11, color: '#9aa4b0', marginBottom: 6 }}>
+              {styleMenu.kind === 'block' ? 'Block style' : 'Wire style'}
+            </div>
+            {styleMenu.kind === 'wire' && (
+              <div style={{ display: 'flex', gap: 4, marginBottom: 8 }}>
+                {(['segment', 'net'] as const).map(sc => (
+                  <button
+                    key={sc} type="button" className="style-scope-btn" data-scope={sc}
+                    onClick={() => setStyleMenu({ ...styleMenu, scope: sc })}
+                    style={{
+                      flex: 1, fontSize: 11, padding: '3px 0', borderRadius: 4,
+                      border: '1px solid #444', cursor: 'pointer',
+                      background: styleMenu.scope === sc ? '#2f6fb2' : '#1b1e24',
+                      color: '#e6e9ee',
+                    }}
+                  >{sc === 'segment' ? 'This segment' : 'Whole net'}</button>
+                ))}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 4, marginBottom: 8 }}>
+              {(['solid', 'dashed', 'dotted'] as const).map(p => (
+                <button
+                  key={p} type="button" className="style-pattern-btn" data-pattern={p}
+                  onClick={() => applyStyle({ pattern: p })}
+                  style={{
+                    flex: 1, padding: '4px 0 2px', borderRadius: 4, cursor: 'pointer',
+                    border: '1px solid #444', background: '#1b1e24', color: '#e6e9ee',
+                  }}
+                >
+                  <svg width="30" height="6" style={{ display: 'block', margin: '0 auto' }}>
+                    <line x1="1" y1="3" x2="29" y2="3" stroke="#e6e9ee" strokeWidth="1.6"
+                      strokeDasharray={patternDashArray(p)} />
+                  </svg>
+                  <div style={{ fontSize: 10, textAlign: 'center' }}>{p}</div>
+                </button>
+              ))}
+            </div>
+            <div style={{ display: 'flex', gap: 5, alignItems: 'center', marginBottom: 8 }}>
+              <button
+                type="button" className="style-color-btn" data-color=""
+                onClick={() => applyStyle({ color: undefined })}
+                style={{
+                  fontSize: 10, padding: '2px 6px', borderRadius: 4, cursor: 'pointer',
+                  border: '1px solid #444', background: '#1b1e24', color: '#e6e9ee',
+                }}
+              >Auto</button>
+              {DIAGRAM_STYLE_COLORS.map(c => (
+                <button
+                  key={c} type="button" className="style-color-btn" data-color={c}
+                  onClick={() => applyStyle({ color: c })}
+                  style={{
+                    width: 18, height: 18, borderRadius: '50%', background: c,
+                    border: '1px solid #555', cursor: 'pointer', padding: 0,
+                  }}
+                />
+              ))}
+            </div>
+            <button
+              type="button" className="style-reset-btn"
+              onClick={() => applyStyle(null)}
+              style={{
+                width: '100%', fontSize: 11, padding: '3px 0', borderRadius: 4,
+                border: '1px solid #444', background: '#1b1e24', color: '#e6e9ee',
+                cursor: 'pointer',
+              }}
+            >Default style</button>
+          </div>
+        </>
+      )}
+
       {/* pin editor (Grill 5 + Issue-5 hide) */}
       {selPin && selPinObj && (
         <PinEditor
@@ -1115,6 +1289,8 @@ const PinEditor: React.FC<{
 }> = ({ pin, onClose, onApply, onHide }) => {
   const [name, setName] = useState(pin.customName ?? pin.autoName);
   const [keep, setKeep] = useState<Set<number>>(new Set(pin.members.map(m => m.gid)));
+  const lastIdxRef = React.useRef<number | null>(null);
+  const shiftRef = React.useRef(false);
   return (
     <div style={{
       position: 'absolute', top: 44, right: 8, zIndex: 6, width: 250, maxHeight: '70%',
@@ -1132,14 +1308,29 @@ const PinEditor: React.FC<{
           <div style={{ marginTop: 8, color: '#8a8f98' }}>
             Members that stay in the bus (removed signals form a new IO):
           </div>
-          {pin.members.map(m => (
+          {pin.members.map((m, idx) => (
             <label key={m.gid} style={{ display: 'block', marginTop: 3 }}>
               <input
                 type="checkbox"
+                className="pin-member-check"
                 checked={keep.has(m.gid)}
+                onClick={e => { shiftRef.current = e.shiftKey; }}
                 onChange={e => {
                   const next = new Set(keep);
-                  if (e.target.checked) next.add(m.gid); else next.delete(m.gid);
+                  const apply = (mm: DiagramPin['members'][number]) => {
+                    if (e.target.checked) next.add(mm.gid); else next.delete(mm.gid);
+                  };
+                  // Shift+click applies the same state to the whole
+                  // range from the last clicked row (issue round 2 #5).
+                  if (shiftRef.current && lastIdxRef.current != null) {
+                    const lo = Math.min(lastIdxRef.current, idx);
+                    const hi = Math.max(lastIdxRef.current, idx);
+                    for (let i = lo; i <= hi; i++) apply(pin.members[i]);
+                  } else {
+                    apply(m);
+                  }
+                  shiftRef.current = false;
+                  lastIdxRef.current = idx;
                   setKeep(next);
                 }}
               />{' '}

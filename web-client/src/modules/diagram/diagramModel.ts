@@ -19,7 +19,7 @@ import { kdbManager, type SignalConnection } from '../knowledge/kdbManager';
 import { PortDirection, type SignalDef } from '../../types/kdb';
 import {
   DiagramBlock, DiagramPin, DiagramPinMember, DiagramEdge, DiagramState,
-  PinSpot, pinDirections, pinSpot,
+  PinSpot, pinDirections, pinSpot, pinLabelSpot, type DiagramLinePattern,
 } from './diagramTypes';
 
 export const BLOCK_W = 236;
@@ -549,14 +549,20 @@ export function normalizeDiagramState(s: DiagramState): DiagramState {
   });
   const hiddenWires = Array.isArray(s.hiddenWires) ? s.hiddenWires : [];
   const wireNames = s.wireNames && typeof s.wireNames === 'object' ? s.wireNames : {};
-  if (hiddenWires !== s.hiddenWires || wireNames !== s.wireNames) changed = true;
-  return changed ? { ...s, blocks, hiddenWires, wireNames } : s;
+  const blockStyles = s.blockStyles && typeof s.blockStyles === 'object' ? s.blockStyles : {};
+  const wireStyles = s.wireStyles && typeof s.wireStyles === 'object' ? s.wireStyles : {};
+  if (hiddenWires !== s.hiddenWires || wireNames !== s.wireNames
+    || blockStyles !== s.blockStyles || wireStyles !== s.wireStyles) changed = true;
+  return changed ? { ...s, blocks, hiddenWires, wireNames, blockStyles, wireStyles } : s;
 }
-
 // ---------- wires ----------
 
 export interface DiagramWire {
   id: string;
+  /** Endpoint signal ids (member gid, or the net gid at a dot end) —
+   *  segments of one drawn net chain through shared endpoint ids. */
+  fromGid: number;
+  toGid: number;
   fromBlock: number;
   fromPin: string;
   fromDir: PortDirection;
@@ -565,6 +571,106 @@ export interface DiagramWire {
   toDir: PortDirection;
   /** Set when the far end is a net inside the target block (anchor dot). */
   netName: string | null;
+  /** The anchor dot lies INSIDE the target block: a connection leaving a
+   *  nested block without passing through a parent IO terminates within
+   *  the parent (issue round 2, item 4a). Absent: dot on the block edge. */
+  terminateInside?: boolean;
+}
+
+export interface Pt { x: number; y: number }
+
+/** SVG stroke-dasharray for a user-chosen line pattern (Round-4 ruling). */
+export function patternDashArray(pattern?: DiagramLinePattern): string | undefined {
+  if (pattern === 'dashed') return '6 4';
+  if (pattern === 'dotted') return '2 3';
+  return undefined;
+}
+
+/** Ids of every wire in the same drawn net as `id`: segments chain
+ *  through shared endpoint signal ids (pin to pin across container
+ *  boundaries; a dot end chains through its net gid). */
+export function connectedWireIds(wires: DiagramWire[], id: string): string[] {
+  const byId = new Map(wires.map(w => [w.id, w]));
+  if (!byId.has(id)) return [id];
+  const byEndpoint = new Map<number, string[]>();
+  const pushE = (gid: number, wid: string) => {
+    if (!gid) return;
+    const arr = byEndpoint.get(gid);
+    if (arr) arr.push(wid); else byEndpoint.set(gid, [wid]);
+  };
+  for (const w of wires) { pushE(w.fromGid, w.id); pushE(w.toGid, w.id); }
+  const seen = new Set<string>([id]);
+  const queue = [id];
+  while (queue.length) {
+    const cur = byId.get(queue.pop()!);
+    if (!cur) continue;
+    for (const gid of [cur.fromGid, cur.toGid]) {
+      for (const wid of byEndpoint.get(gid) ?? []) {
+        if (!seen.has(wid)) { seen.add(wid); queue.push(wid); }
+      }
+    }
+  }
+  return [...seen];
+}
+
+/** Point list of an orthogonal (Manhattan) wire: out of `a` along its
+ *  edge normal, ±90° bends only, into `b` along its edge normal
+ *  (issue round 2 #3). */
+export function orthogonalPoints(
+  a: Pt, aEdge: string, b: Pt, bEdge: string,
+): Pt[] {
+  const n = (edge: string) => edge === 'left' ? { x: -1, y: 0 } : edge === 'right' ? { x: 1, y: 0 }
+    : edge === 'top' ? { x: 0, y: -1 } : { x: 0, y: 1 };
+  const stub = 16;
+  const na = n(aEdge), nb = n(bEdge);
+  const a1 = { x: a.x + na.x * stub, y: a.y + na.y * stub };
+  const b1 = { x: b.x + nb.x * stub, y: b.y + nb.y * stub };
+  const pts: Pt[] = [a, a1];
+  const aHoriz = na.y === 0, bHoriz = nb.y === 0;
+  if (aHoriz && bHoriz) {
+    const mx = (a1.x + b1.x) / 2;
+    pts.push({ x: mx, y: a1.y }, { x: mx, y: b1.y });
+  } else if (!aHoriz && !bHoriz) {
+    const my = (a1.y + b1.y) / 2;
+    pts.push({ x: a1.x, y: my }, { x: b1.x, y: my });
+  } else if (aHoriz) {
+    pts.push({ x: b1.x, y: a1.y });
+  } else {
+    pts.push({ x: a1.x, y: b1.y });
+  }
+  pts.push(b1, b);
+  return pts.filter((pt, i) => i === 0 || pt.x !== pts[i - 1].x || pt.y !== pts[i - 1].y);
+}
+
+export function polylinePath(pts: Pt[]): string {
+  return pts.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x} ${pt.y}`).join(' ');
+}
+
+/** Orthogonal (Manhattan) wire path between two anchored endpoints. */
+export function orthogonalPath(
+  a: Pt, aEdge: string, b: Pt, bEdge: string,
+): string {
+  return polylinePath(orthogonalPoints(a, aEdge, b, bEdge));
+}
+
+/** Dot point for a terminate-inside wire: continue from the pin anchor
+ *  `a` in the direction away from the source block's centre until just
+ *  before the ray exits the container rect. */
+export function terminateDotPoint(
+  a: { x: number; y: number }, fromRect: Rect, toRect: Rect,
+): { x: number; y: number } {
+  let dx = a.x - (fromRect.x + fromRect.w / 2);
+  let dy = a.y - (fromRect.y + fromRect.h / 2);
+  const len = Math.hypot(dx, dy) || 1;
+  dx /= len; dy /= len;
+  let t = Infinity;
+  if (dx > 1e-9) t = Math.min(t, (toRect.x + toRect.w - a.x) / dx);
+  if (dx < -1e-9) t = Math.min(t, (toRect.x - a.x) / dx);
+  if (dy > 1e-9) t = Math.min(t, (toRect.y + toRect.h - a.y) / dy);
+  if (dy < -1e-9) t = Math.min(t, (toRect.y - a.y) / dy);
+  if (!isFinite(t) || t <= 0) return { x: a.x + dx * 10, y: a.y + dy * 10 };
+  const back = Math.min(18, t * 0.45);
+  return { x: a.x + dx * (t - back), y: a.y + dy * (t - back) };
 }
 
 export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramWire[] {
@@ -575,6 +681,27 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
       for (const m of p.members) memberPin.set(m.gid, { block: b, pin: p });
     }
   }
+  const chainOf = (id: number): number[] => {
+    const out: number[] = [];
+    let cur: number | null = id;
+    while (cur != null && byModule.has(cur)) {
+      out.push(cur);
+      cur = byModule.get(cur)?.parentId ?? null;
+    }
+    return out;
+  };
+  const lcaOf = (a: number, b: number): number | null => {
+    const ca = new Set(chainOf(a));
+    for (const x of chainOf(b)) if (ca.has(x)) return x;
+    return null;
+  };
+  const connGids = (gid: number): Set<number> => {
+    const s = new Set<number>();
+    const c = cache.get(gid);
+    if (c) for (const x of [...c.drivers, ...c.loads]) s.add(x.signalGlobalId);
+    return s;
+  };
+
   const wires: DiagramWire[] = [];
   const seen = new Set<string>();
   const push = (w: DiagramWire, key: string) => {
@@ -582,6 +709,114 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
     seen.add(key);
     wires.push(w);
   };
+  const dirOf = (pin: DiagramPin, gid: number): PortDirection =>
+    pin.members.find(mm => mm.gid === gid)?.direction ?? PortDirection.UNKNOWN;
+  const pushSegment = (
+    fb: DiagramBlock, fp: DiagramPin, fGid: number,
+    tb: DiagramBlock, tp: DiagramPin, tGid: number, netName: string | null,
+  ) => {
+    const key = [Math.min(fGid, tGid), Math.max(fGid, tGid)].join(':');
+    push({
+      id: key, fromGid: fGid, toGid: tGid,
+      fromBlock: fb.moduleId, fromPin: fp.id, fromDir: dirOf(fp, fGid),
+      toBlock: tb.moduleId, toPin: tp.id, toDir: dirOf(tp, tGid), netName,
+    }, key);
+  };
+  const pushTerminate = (
+    fb: DiagramBlock, fp: DiagramPin, fGid: number,
+    container: DiagramBlock, netGid: number, netName: string | null,
+  ) => {
+    const key = `term:${fGid}:${netGid}:${container.moduleId}`;
+    push({
+      id: key, fromGid: fGid, toGid: netGid,
+      fromBlock: fb.moduleId, fromPin: fp.id, fromDir: dirOf(fp, fGid),
+      toBlock: container.moduleId, toPin: null, toDir: PortDirection.UNKNOWN,
+      netName, terminateInside: true,
+    }, key);
+  };
+  const pushAnchor = (
+    fb: DiagramBlock, fp: DiagramPin, fGid: number,
+    owner: DiagramBlock, netGid: number, netName: string | null,
+  ) => {
+    const key = `anchor:${fGid}:${netGid}`;
+    push({
+      id: key, fromGid: fGid, toGid: netGid,
+      fromBlock: fb.moduleId, fromPin: fp.id, fromDir: dirOf(fp, fGid),
+      toBlock: owner.moduleId, toPin: null, toDir: PortDirection.UNKNOWN, netName,
+    }, key);
+  };
+
+  /** One climb step: endpoint `curGid` (on some block inside x) enters
+   *  parent block x. Returns x's pin carrying the signal — directly, or
+   *  through a net owned by x — or null when no IO of x carries it. */
+  const climbStep = (curGid: number, x: DiagramBlock)
+    : { pin: DiagramPin; gid: number; netName: string | null } | null => {
+    const direct = connGids(curGid);
+    for (const p of x.pins) {
+      for (const m of p.members) {
+        if (direct.has(m.gid)) return { pin: p, gid: m.gid, netName: null };
+      }
+    }
+    const conns = cache.get(curGid);
+    if (conns) {
+      for (const c of [...conns.drivers, ...conns.loads]) {
+        if (c.moduleId !== x.moduleId) continue;
+        const netSet = connGids(c.signalGlobalId);
+        for (const p of x.pins) {
+          for (const m of p.members) {
+            if (netSet.has(m.gid)) {
+              return { pin: p, gid: m.gid, netName: signalLeafName(c.moduleId, c.signalGlobalId) };
+            }
+          }
+        }
+      }
+    }
+    return null;
+  };
+
+  /** Draw a resolved connection (b,p,g) ↔ (fc,fp2,fGid) as boundary-
+   *  respecting segments: every crossed container boundary stops at the
+   *  container pin carrying the signal, or the wire terminates inside
+   *  that container (item 4a). `firstNet` names the net the first hop
+   *  out of b ran through, when it did. */
+  const segmentToPin = (
+    b: DiagramBlock, p: DiagramPin, g: number,
+    fc: DiagramBlock, fp2: DiagramPin, fGid: number, firstNet: string | null,
+  ) => {
+    if (fc.moduleId === b.moduleId) {
+      pushSegment(b, p, g, fc, fp2, fGid, firstNet);
+      return;
+    }
+    const L = lcaOf(b.moduleId, fc.moduleId);
+    let curB = b, curP = p, curG = g, curNet = firstNet;
+    while (curB.moduleId !== L && curB.parentId != null && curB.parentId !== L) {
+      const x = byModule.get(curB.parentId);
+      if (!x) break;
+      const step = climbStep(curG, x);
+      if (!step) {
+        pushTerminate(curB, curP, curG, x, curG,
+          curNet ?? signalLeafName(curB.moduleId, curG));
+        return;
+      }
+      pushSegment(curB, curP, curG, x, step.pin, step.gid, step.netName ?? curNet);
+      curB = x; curP = step.pin; curG = step.gid; curNet = null;
+    }
+    let curC = fc, curQ = fp2, curH = fGid;
+    while (curC.moduleId !== L && curC.parentId != null && curC.parentId !== L) {
+      const x = byModule.get(curC.parentId);
+      if (!x) break;
+      const step = climbStep(curH, x);
+      if (!step) {
+        pushTerminate(curC, curQ, curH, x, curH, signalLeafName(curC.moduleId, curH));
+        return;
+      }
+      pushSegment(curC, curQ, curH, x, step.pin, step.gid, step.netName);
+      curC = x; curQ = step.pin; curH = step.gid;
+    }
+    if (curB.moduleId === curC.moduleId && curP.id === curQ.id) return;
+    pushSegment(curB, curP, curG, curC, curQ, curH, curNet);
+  };
+
   for (const b of blocks) {
     for (const p of b.pins) {
       for (const m of p.members) {
@@ -591,18 +826,12 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
           if (c.signalGlobalId === 0 || c.moduleId === b.moduleId) continue;
           const target = memberPin.get(c.signalGlobalId);
           if (target && target.block.moduleId !== b.moduleId) {
-            const key = [Math.min(m.gid, c.signalGlobalId), Math.max(m.gid, c.signalGlobalId)].join(':');
-            push({
-              id: key, fromBlock: b.moduleId, fromPin: p.id, fromDir: m.direction,
-              toBlock: target.block.moduleId, toPin: target.pin.id,
-              toDir: target.pin.members.find(mm => mm.gid === c.signalGlobalId)?.direction ?? PortDirection.UNKNOWN,
-              netName: null,
-            }, key);
+            segmentToPin(b, p, m.gid, target.block, target.pin, c.signalGlobalId, null);
             continue;
           }
           const ownerBlock = byModule.get(c.moduleId);
           if (!ownerBlock) continue;
-          // Net inside a drawn block: follow it to drawn sibling ports,
+          // Net inside a drawn block: follow it to drawn ports,
           // else anchor the wire on the owner block's edge.
           const netConns = cache.get(c.signalGlobalId);
           let followed = false;
@@ -610,28 +839,360 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
             for (const c2 of [...netConns.drivers, ...netConns.loads]) {
               const t2 = memberPin.get(c2.signalGlobalId);
               if (t2 && t2.block.moduleId !== b.moduleId && t2.block.moduleId !== c.moduleId) {
-                const key = `net:${c.signalGlobalId}:${Math.min(m.gid, c2.signalGlobalId)}:${Math.max(m.gid, c2.signalGlobalId)}`;
-                push({
-                  id: key, fromBlock: b.moduleId, fromPin: p.id, fromDir: m.direction,
-                  toBlock: t2.block.moduleId, toPin: t2.pin.id,
-                  toDir: t2.pin.members.find(mm => mm.gid === c2.signalGlobalId)?.direction ?? PortDirection.UNKNOWN,
-                  netName: signalLeafName(c.moduleId, c.signalGlobalId),
-                }, key);
+                segmentToPin(b, p, m.gid, t2.block, t2.pin, c2.signalGlobalId,
+                  signalLeafName(c.moduleId, c.signalGlobalId));
                 followed = true;
               }
             }
           }
           if (!followed) {
-            const key = `anchor:${m.gid}:${c.signalGlobalId}`;
-            push({
-              id: key, fromBlock: b.moduleId, fromPin: p.id, fromDir: m.direction,
-              toBlock: ownerBlock.moduleId, toPin: null, toDir: PortDirection.UNKNOWN,
-              netName: signalLeafName(c.moduleId, c.signalGlobalId),
-            }, key);
+            const netName = signalLeafName(c.moduleId, c.signalGlobalId);
+            const ownerInSubtree = chainOf(ownerBlock.moduleId).includes(b.moduleId);
+            const parent = b.parentId != null ? byModule.get(b.parentId) : undefined;
+            if (parent && !ownerInSubtree) {
+              // The net leads out of the parent without passing through
+              // a parent IO: terminate within the parent (item 4a).
+              pushTerminate(b, p, m.gid, parent, c.signalGlobalId, netName);
+            } else {
+              pushAnchor(b, p, m.gid, ownerBlock, c.signalGlobalId, netName);
+            }
           }
         }
       }
     }
   }
   return wires;
+}
+
+// ---------- routed geometry: endpoints, crossings, hops ----------
+
+/** The two anchored endpoints of a wire (shared by the canvas, the
+ *  exports, and the IO arranger so all three route identically). */
+export function wireEndpointsFor(
+  w: DiagramWire, byId: Map<number, DiagramBlock>, rects: Map<number, Rect>,
+): { a: Pt; aEdge: string; b: Pt; bEdge: string } | null {
+  const fb = byId.get(w.fromBlock);
+  const tb = byId.get(w.toBlock);
+  if (!fb || !tb) return null;
+  const fr = rects.get(w.fromBlock);
+  const tr = rects.get(w.toBlock);
+  if (!fr || !tr) return null;
+  const fp = fb.pins.find(p => p.id === w.fromPin);
+  if (!fp) return null;
+  const a = pinPoint(fr, fp, w.fromDir);
+  const aEdge = pinSpot(fp, w.fromDir).edge;
+  let b: Pt;
+  let bEdge: string;
+  if (w.toPin) {
+    const tp = tb.pins.find(p => p.id === w.toPin);
+    if (!tp) return null;
+    b = pinPoint(tr, tp, w.toDir);
+    bEdge = pinSpot(tp, w.toDir).edge;
+  } else if (w.terminateInside) {
+    b = terminateDotPoint(a, fr, tr);
+    const dx = (b.x - (tr.x + tr.w / 2)) / (tr.w / 2);
+    const dy = (b.y - (tr.y + tr.h / 2)) / (tr.h / 2);
+    bEdge = Math.abs(dx) > Math.abs(dy) ? (dx < 0 ? 'left' : 'right') : (dy < 0 ? 'top' : 'bottom');
+  } else {
+    bEdge = a.x < tr.x + tr.w / 2 ? 'left' : 'right';
+    const y = Math.min(tr.y + tr.h - 10, Math.max(tr.y + 10, a.y));
+    b = { x: bEdge === 'left' ? tr.x : tr.x + tr.w, y };
+  }
+  return { a, b, aEdge, bEdge };
+}
+
+/** Proper crossing point of two axis-aligned segments (strict interior
+ *  on both; parallel/collinear pairs never cross). */
+function segCrossPoint(p1: Pt, p2: Pt, p3: Pt, p4: Pt): Pt | null {
+  const v1 = p1.x === p2.x, v2 = p3.x === p4.x;
+  if (v1 === v2) return null;
+  const v = v1 ? [p1, p2] : [p3, p4];
+  const h = v1 ? [p3, p4] : [p1, p2];
+  const vx = v[0].x, hy = h[0].y;
+  if (vx <= Math.min(h[0].x, h[1].x) || vx >= Math.max(h[0].x, h[1].x)) return null;
+  if (hy <= Math.min(v[0].y, v[1].y) || hy >= Math.max(v[0].y, v[1].y)) return null;
+  return { x: vx, y: hy };
+}
+
+export function countCrossingsBetween(a: Pt[], b: Pt[]): number {
+  let n = 0;
+  for (let i = 0; i + 1 < a.length; i++) {
+    for (let j = 0; j + 1 < b.length; j++) {
+      if (segCrossPoint(a[i], a[i + 1], b[j], b[j + 1])) n++;
+    }
+  }
+  return n;
+}
+
+/** Does an axis-aligned polyline pass through a rect's interior? */
+export function polylineCrossesRect(pts: Pt[], r: Rect): boolean {
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const p = pts[i], q = pts[i + 1];
+    if (p.x === q.x) {
+      if (p.x > r.x + 0.5 && p.x < r.x + r.w - 0.5) {
+        const lo = Math.max(Math.min(p.y, q.y), r.y);
+        const hi = Math.min(Math.max(p.y, q.y), r.y + r.h);
+        if (hi - lo > 1) return true;
+      }
+    } else if (p.y === q.y) {
+      if (p.y > r.y + 0.5 && p.y < r.y + r.h - 0.5) {
+        const lo = Math.max(Math.min(p.x, q.x), r.x);
+        const hi = Math.min(Math.max(p.x, q.x), r.x + r.w);
+        if (hi - lo > 1) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Render polylines to SVG paths, hopping every vertical segment over
+ *  the horizontal wires it crosses with a small semicircular arc
+ *  (round 3: the vertical line arcs at crossings; endpoints touching a
+ *  line are not crossings). */
+export function pathsWithCrossingHops(polylines: Pt[][]): string[] {
+  const R = 5;
+  type Hop = { seg: number; at: number };
+  const hops: Hop[][] = polylines.map(() => []);
+  for (let i = 0; i < polylines.length; i++) {
+    for (let j = i + 1; j < polylines.length; j++) {
+      const A = polylines[i], B = polylines[j];
+      for (let si = 0; si + 1 < A.length; si++) {
+        for (let sj = 0; sj + 1 < B.length; sj++) {
+          const c = segCrossPoint(A[si], A[si + 1], B[sj], B[sj + 1]);
+          if (!c) continue;
+          if (A[si].x === A[si + 1].x) hops[i].push({ seg: si, at: c.y });
+          else hops[j].push({ seg: sj, at: c.y });
+        }
+      }
+    }
+  }
+  return polylines.map((pts, idx) => {
+    if (pts.length < 2) return polylinePath(pts);
+    const bySeg = new Map<number, number[]>();
+    for (const h of hops[idx]) {
+      const arr = bySeg.get(h.seg) ?? [];
+      arr.push(h.at);
+      bySeg.set(h.seg, arr);
+    }
+    let d = `M ${pts[0].x} ${pts[0].y}`;
+    for (let si = 0; si + 1 < pts.length; si++) {
+      const P = pts[si], Q = pts[si + 1];
+      const segHops = bySeg.get(si);
+      if (!segHops || P.x !== Q.x) { d += ` L ${Q.x} ${Q.y}`; continue; }
+      const dir = Math.sign(Q.y - P.y);
+      const sorted = [...segHops].sort((x, y) => (x - y) * dir);
+      let lastHop: number | null = null;
+      for (const at of sorted) {
+        if (Math.abs(at - P.y) < R + 1 || Math.abs(at - Q.y) < R + 1) continue;
+        if (lastHop != null && Math.abs(at - lastHop) < 2 * R + 2) continue;
+        d += ` L ${P.x} ${at - dir * R}`;
+        d += ` A ${R} ${R} 0 0 ${dir > 0 ? 1 : 0} ${P.x} ${at + dir * R}`;
+        lastHop = at;
+      }
+      d += ` L ${Q.x} ${Q.y}`;
+    }
+    return d;
+  });
+}
+
+// ---------- IO arrangement (round 3, ruled (b)) ----------
+
+const ARRANGE_EDGES: DiagramEdge[] = ['left', 'right', 'top', 'bottom'];
+const THROUGH_BLOCK_COST = 5;
+
+/**
+ * Arrange one block's IO spots to minimize wire crossings: a barycenter
+ * seed (each pin to the edge facing the average of its wires' far
+ * endpoints, ordered along the edge by the targets' positions), then a
+ * local-search polish (adjacent swaps and cross-edge moves) scored on
+ * the actual orthogonal routes — crossings against every other wire
+ * plus through-block passes at a heavier weight. A bus's direction
+ * knobs stay adjacent as one unit; pins without wires keep their edge.
+ * Only the target block's spots change.
+ */
+export function arrangeBlockPins(
+  blocks: DiagramBlock[], targetId: number, cache: ConnCache,
+): DiagramBlock[] {
+  const target = blocks.find(b => b.moduleId === targetId);
+  if (!target) return blocks;
+  const wires = computeWires(blocks, cache);
+  const touching = wires.filter(w => w.fromBlock === targetId || w.toBlock === targetId);
+  if (touching.length === 0) return blocks;
+
+  const byId0 = new Map(blocks.map(b => [b.moduleId, b]));
+  const rects0 = computeRects(blocks);
+  const tRect0 = rects0.get(targetId);
+  if (!tRect0) return blocks;
+
+  interface Unit {
+    pin: DiagramPin;
+    movable: boolean;
+    tx: number;
+    ty: number;
+    homeEdge: DiagramEdge;
+  }
+  const units: Unit[] = [];
+  for (const pin of target.pins) {
+    const mine = touching.filter(w =>
+      (w.fromBlock === targetId && w.fromPin === pin.id)
+      || (w.toBlock === targetId && w.toPin === pin.id));
+    const homeSpot = pinLabelSpot(pin);
+    const homeAnchor = spotAnchor(tRect0, homeSpot);
+    let sx = 0, sy = 0, n = 0;
+    for (const w of mine) {
+      const ep = wireEndpointsFor(w, byId0, rects0);
+      if (!ep) continue;
+      const fp = w.fromBlock === targetId ? ep.b : ep.a;
+      sx += fp.x; sy += fp.y; n++;
+    }
+    if (n === 0) {
+      units.push({ pin, movable: false, tx: homeAnchor.x, ty: homeAnchor.y, homeEdge: homeSpot.edge });
+      continue;
+    }
+    const tx = sx / n, ty = sy / n;
+    const dx = tx - (tRect0.x + tRect0.w / 2);
+    const dy = ty - (tRect0.y + tRect0.h / 2);
+    const edge: DiagramEdge = Math.abs(dx) >= Math.abs(dy)
+      ? (dx < 0 ? 'left' : 'right') : (dy < 0 ? 'top' : 'bottom');
+    units.push({ pin, movable: true, tx, ty, homeEdge: edge });
+  }
+  const movable = units.filter(u => u.movable);
+  if (movable.length === 0) return blocks;
+
+  const keyFor = (u: Unit, edge: DiagramEdge) =>
+    (edge === 'left' || edge === 'right') ? u.ty : u.tx;
+  type Layout = Map<DiagramEdge, Unit[]>;
+  const cloneLayout = (lay: Layout): Layout =>
+    new Map(ARRANGE_EDGES.map(e => [e, [...lay.get(e)!]]));
+  const seedLayout: Layout = new Map(ARRANGE_EDGES.map(e => [e, [] as Unit[]]));
+  for (const u of movable) seedLayout.get(u.homeEdge)!.push(u);
+  for (const e of ARRANGE_EDGES) seedLayout.get(e)!.sort((a, b) => keyFor(a, e) - keyFor(b, e));
+
+  const applyLayout = (lay: Layout): DiagramBlock => {
+    const spotsByPin = new Map<string, Partial<Record<PortDirection, PinSpot>>>();
+    for (const e of ARRANGE_EDGES) {
+      const merged: Unit[] = [...lay.get(e)!];
+      for (const f of units.filter(u => !u.movable && u.homeEdge === e)) {
+        const fk = keyFor(f, e);
+        let idx = merged.findIndex(u => keyFor(u, e) > fk);
+        if (idx < 0) idx = merged.length;
+        merged.splice(idx, 0, f);
+      }
+      const items: Array<{ pin: DiagramPin; dir: PortDirection }> = [];
+      for (const u of merged) {
+        for (const dir of pinDirections(u.pin)) items.push({ pin: u.pin, dir });
+      }
+      items.forEach((it, i) => {
+        const rec = spotsByPin.get(it.pin.id) ?? {};
+        rec[it.dir] = { edge: e, pos: (i + 0.5) / Math.max(1, items.length) };
+        spotsByPin.set(it.pin.id, rec);
+      });
+    }
+    return {
+      ...target,
+      pins: target.pins.map(p => ({
+        ...p,
+        spots: (spotsByPin.get(p.id) ?? {}) as DiagramPin['spots'],
+      })),
+    };
+  };
+
+  // Wires whose geometry can change when the target's spots (and hence
+  // its rect, and its ancestors' rects) change: the target's own wires
+  // plus any wire touching an ancestor. Everything else is scored once.
+  const ancestorIds = new Set<number>();
+  {
+    let cur = target.parentId;
+    while (cur != null && byId0.has(cur)) {
+      ancestorIds.add(cur);
+      cur = byId0.get(cur)?.parentId ?? null;
+    }
+  }
+  const isMoving = (w: DiagramWire) =>
+    w.fromBlock === targetId || w.toBlock === targetId
+    || ancestorIds.has(w.fromBlock) || ancestorIds.has(w.toBlock);
+  const movingWires = wires.filter(isMoving);
+  const mineWires = wires.filter(w => w.fromBlock === targetId || w.toBlock === targetId);
+  const stillLines: Pt[][] = [];
+  for (const w of wires) {
+    if (isMoving(w)) continue;
+    const ep = wireEndpointsFor(w, byId0, rects0);
+    stillLines.push(ep ? orthogonalPoints(ep.a, ep.aEdge, ep.b, ep.bEdge) : []);
+  }
+
+  const evalCost = (trial: DiagramBlock): number => {
+    const trialBlocks = blocks.map(b => (b.moduleId === targetId ? trial : b));
+    const byId = new Map(trialBlocks.map(b => [b.moduleId, b]));
+    const rects = computeRects(trialBlocks);
+    const lineOf = new Map<DiagramWire, Pt[]>();
+    for (const w of movingWires) {
+      const ep = wireEndpointsFor(w, byId, rects);
+      lineOf.set(w, ep ? orthogonalPoints(ep.a, ep.aEdge, ep.b, ep.bEdge) : []);
+    }
+    let cost = 0;
+    mineWires.forEach((w, mi) => {
+      const lw = lineOf.get(w)!;
+      if (lw.length < 2) return;
+      for (const l2 of stillLines) {
+        if (l2.length >= 2) cost += countCrossingsBetween(lw, l2);
+      }
+      for (const w2 of movingWires) {
+        if (w2 === w) continue;
+        const l2 = lineOf.get(w2)!;
+        if (l2.length < 2) continue;
+        // mine×mine pairs count once; mine×other-moving count here.
+        if (mineWires.indexOf(w2) >= 0 && mineWires.indexOf(w2) < mi) continue;
+        cost += countCrossingsBetween(lw, l2);
+      }
+      for (const rb of trialBlocks) {
+        if (rb.moduleId === w.fromBlock || rb.moduleId === w.toBlock) continue;
+        const rr = rects.get(rb.moduleId);
+        if (rr && polylineCrossesRect(lw, rr)) cost += THROUGH_BLOCK_COST;
+      }
+    });
+    return cost;
+  };
+
+  let bestLayout = seedLayout;
+  let bestTrial = applyLayout(seedLayout);
+  let best = evalCost(bestTrial);
+  let evals = 1;
+  const EVAL_CAP = 1200;
+  let stop = false;
+  for (let pass = 0; pass < 8 && !stop; pass++) {
+    let improved = false;
+    for (const e of ARRANGE_EDGES) {
+      const list = bestLayout.get(e)!;
+      for (let i = 0; i + 1 < list.length && !stop; i++) {
+        const trial = cloneLayout(bestLayout);
+        const l = trial.get(e)!;
+        const tmp = l[i]; l[i] = l[i + 1]; l[i + 1] = tmp;
+        const t = applyLayout(trial);
+        const c = evalCost(t);
+        evals++;
+        if (c < best - 1e-9) { best = c; bestLayout = trial; bestTrial = t; improved = true; }
+        if (evals >= EVAL_CAP) stop = true;
+      }
+    }
+    for (const u of movable) {
+      if (stop) break;
+      const fromE = ARRANGE_EDGES.find(e => bestLayout.get(e)!.includes(u))!;
+      for (const e2 of ARRANGE_EDGES) {
+        if (e2 === fromE || stop) continue;
+        const targetLen = bestLayout.get(e2)!.length;
+        for (let idx = 0; idx <= targetLen; idx++) {
+          const trial = cloneLayout(bestLayout);
+          trial.set(fromE, trial.get(fromE)!.filter(x => x !== u));
+          trial.get(e2)!.splice(idx, 0, u);
+          const t = applyLayout(trial);
+          const c = evalCost(t);
+          evals++;
+          if (c < best - 1e-9) { best = c; bestLayout = trial; bestTrial = t; improved = true; }
+          if (evals >= EVAL_CAP) { stop = true; break; }
+        }
+      }
+    }
+    if (!improved) break;
+  }
+  return blocks.map(b => (b.moduleId === targetId ? bestTrial : b));
 }
