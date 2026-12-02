@@ -85,6 +85,9 @@ import { SESSION_VERSION } from './types/session'
 // Types
 import type { Signal } from './types/kdb'
 import type { WaveformInfo, ColumnWidths, TimeConfig, Tab, NavigationHistoryEntry, SignalGroup } from './components/TabPanel'
+import { BlockDiagramWindow } from './components/BlockDiagramWindow'
+import { EMPTY_DIAGRAM, type DiagramState } from './modules/diagram/diagramTypes'
+import { buildBlock as buildDiagramBlock, syncPinSeq, pinSeqValue } from './modules/diagram/diagramModel'
 import { initTimeConfig, parseTimeUnitStr } from './components/TabPanel'
 import type { SignalWithFormat, RawSignalValuesResult, WaveformProviderInterface } from './core/waveformProviderInterface'
 import type { DisplayFormat } from './core/waveformProviderInterface'
@@ -341,6 +344,24 @@ function App() {
   // Dynamic tabs state - each tab has its own data
   // Initialize with empty tabs - no default source or waveform tabs
   const [tabs, setTabs] = useState<Tab[]>([])
+
+  // Block diagram state (owned here so it rides the session save/restore)
+  const [diagramState, setDiagramState] = useState<DiagramState>(EMPTY_DIAGRAM)
+  const diagramStateRef = useRef(diagramState)
+  useEffect(() => { diagramStateRef.current = diagramState }, [diagramState])
+  const handleDiagramReseed = useCallback(async () => {
+    if (selectedModuleIndex == null) {
+      addMessage('Select a module in the hierarchy first')
+      return
+    }
+    try {
+      syncPinSeq(diagramStateRef.current.nextPinSeq || 1)
+      const block = await buildDiagramBlock(selectedModuleIndex, 80, 60, selectedModuleIndex, new Map())
+      setDiagramState({ blocks: [block], seedModuleId: selectedModuleIndex, nextPinSeq: pinSeqValue() })
+    } catch (err) {
+      addMessage(`Failed to build diagram: ${err}`)
+    }
+  }, [selectedModuleIndex])
   const [activeTab, setActiveTab] = useState<string>('')
   // Ref that always mirrors activeTab. Used by addNavigationEntry (called from
   // setTimeout) to avoid stale-closure bugs.
@@ -351,6 +372,7 @@ function App() {
     source: 1,
     waveform: 1,
     tableview: 1,
+    diagram: 1,
   })
   
   // Global counter for waveform signal unique_id (starts from 1, increments forever)
@@ -4078,7 +4100,18 @@ function App() {
 
   // Tab management functions
   // For waveform tabs, optional customRange can be provided by user
-  const handleAddTab = (type: 'source' | 'waveform' | 'tableview', customRange?: { start: number; end: number }) => {
+  const handleAddTab = (type: 'source' | 'waveform' | 'tableview' | 'diagram', customRange?: { start: number; end: number }) => {
+    if (type === 'diagram') {
+      // One diagram per session; seed it from the selection on first open.
+      if (diagramStateRef.current.blocks.length === 0) {
+        void handleDiagramReseed()
+      }
+      const existing = tabs.find(t => t.type === 'diagram')
+      if (existing) {
+        setActiveTab(existing.id)
+        return
+      }
+    }
     // Get the counter for this tab type and increment it
     const counter = tabCounters.current[type]++
     const newId = `${type}-${counter}`
@@ -4176,7 +4209,8 @@ function App() {
       id: newId,
       label: type === 'source' ? `Source ${counter}` :
              type === 'waveform' ? `Waveform ${counter}` :
-             `Table ${counter}`,
+             type === 'tableview' ? `Table ${counter}` :
+             'Diagram',
       type,
       moduleIndex: type === 'source' ? null : undefined,
       signals: isWaveform ? [] : undefined,
@@ -4833,6 +4867,7 @@ function App() {
         activeWaveformTabId: activeTab,
         tableviewTabs: tableviewTabsData,
         activeTableviewTabId: activeTab,
+        diagram: diagramStateRef.current,
         bookmarks: bookmarksData,
         hierarchy: {
           expandedModules: Array.from(expandedModules),
@@ -5047,6 +5082,13 @@ function App() {
         }
 
         restoredTabs.push(newTab)
+      }
+
+      // Step 6c: Restore the block diagram (saved with the session)
+      if (session.diagram && session.diagram.blocks && session.diagram.blocks.length > 0) {
+        setDiagramState(session.diagram)
+        syncPinSeq(session.diagram.nextPinSeq || 1)
+        restoredTabs.push({ id: 'diagram-1', label: 'Diagram', type: 'diagram' })
       }
 
       // Update tab counters based on restored tab IDs
@@ -5360,6 +5402,7 @@ function App() {
         autoCheckEnabled={autoCheckEnabled}
         onAddBookmark={handleAddBookmark}
         onAddTableViewTab={() => handleAddTab('tableview')}
+        onAddDiagramTab={() => handleAddTab('diagram')}
         currentTabType={activeTabData?.type || 'source'}
         currentWaveDisplayUnitPerLoD0={currentWaveDisplayUnitPerLoD0}
         selectedDisplayUnit={selectedDisplayUnit}
@@ -5578,6 +5621,15 @@ function App() {
                     tab.id === activeTabData.id ? { ...tab, tableColumnRadix: radix } : tab
                   ))
                 }}
+              />
+            ) : activeTabData?.type === 'diagram' ? (
+              <BlockDiagramWindow
+                key={activeTabData.id}
+                state={diagramState}
+                onChange={setDiagramState}
+                selectedModuleId={selectedModuleIndex}
+                onReseed={handleDiagramReseed}
+                onMessage={addMessage}
               />
             ) : activeTabData ? (
               <WaveformWindow

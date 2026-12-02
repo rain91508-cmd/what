@@ -47,6 +47,17 @@ const DRIVER_RECORD_SIZE = 14;
 const LOAD_INDEX_RECORD_SIZE = 8;
 const LOAD_RECORD_SIZE = 14;
 
+/** One raw driver/load connection of a signal (block diagram). */
+export interface SignalConnection {
+  signalGlobalId: number;
+  /** Owner module of the connected signal (0 for constants). */
+  moduleId: number;
+  line: number;
+  kind: number;
+  edgeTriggered: boolean;
+  origin: 'own' | 'def';
+}
+
 export interface NamedTraceResult {
   found: boolean;
   path: Array<import('./pathTracer').TraceHop & { name: string }>;
@@ -882,6 +893,73 @@ class KdbManager {
       }
     }
     return merged;
+  }
+
+// ==================== Signal connections (block diagram) ====================
+
+  /**
+   * Raw connection slices for one signal: its own recorded drivers and
+   * loads plus the definition (source) module's counterpart slices,
+   * WITHOUT the internal-only merge getDriverBySignalId/getLoadsBySignalId
+   * apply. Def-slice entries keep their recorded (def-context) signal
+   * ids: source-child instances are shared, so those ids are directly
+   * usable as diagram blocks/wires. The caller classifies each entry by
+   * owner module (see diagramModel.classify).
+   */
+  async getSignalConnections(signalGlobalId: number): Promise<{ drivers: SignalConnection[]; loads: SignalConnection[] }> {
+    const drivers: SignalConnection[] = [];
+    const loads: SignalConnection[] = [];
+    if (!this.currentKdbId) return { drivers, loads };
+    const rec = this.readSignalRecord(signalGlobalId);
+    if (!rec) return { drivers, loads };
+    const ownerOf = (gid: number): number => {
+      if (gid === 0) return 0;
+      const r = this.readSignalRecord(gid);
+      return r ? r.parentModuleId : 0;
+    };
+    const seenD = new Set<string>();
+    const seenL = new Set<string>();
+    const pushDrivers = async (start: number, count: number, origin: 'own' | 'def') => {
+      if (count === 0) return;
+      const list = await get_drivers_by_range(this.currentKdbId!, start, count);
+      for (const dl of list) {
+        const key = `${dl.driverSignalGlobalId}:${dl.line}`;
+        if (seenD.has(key)) continue;
+        seenD.add(key);
+        drivers.push({
+          signalGlobalId: dl.driverSignalGlobalId,
+          moduleId: ownerOf(dl.driverSignalGlobalId),
+          line: dl.line, kind: dl.kind ?? 0, edgeTriggered: !!dl.edgeTriggered, origin,
+        });
+      }
+    };
+    const pushLoads = async (idx: { loadStart: number; loadCount: number } | null, origin: 'own' | 'def') => {
+      if (!idx || idx.loadCount === 0) return;
+      const list = await get_loads_by_range(this.currentKdbId!, idx.loadStart, idx.loadCount);
+      for (const ll of list) {
+        const key = `${ll.loadSignalGlobalId}:${ll.line}`;
+        if (seenL.has(key)) continue;
+        seenL.add(key);
+        loads.push({
+          signalGlobalId: ll.loadSignalGlobalId,
+          moduleId: ownerOf(ll.loadSignalGlobalId),
+          line: ll.line, kind: ll.kind ?? 0, edgeTriggered: !!ll.edgeTriggered, origin,
+        });
+      }
+    };
+    await pushDrivers(rec.driverStart, rec.driverCount, 'own');
+    await pushLoads(this.readLoadIndex(signalGlobalId), 'own');
+    const module = this.getModuleById(rec.parentModuleId);
+    if (module && module.isInstance && module.defModuleId > 0) {
+      const srcModule = this.getModuleById(module.defModuleId);
+      if (srcModule && srcModule.signalInstsStartId !== module.signalInstsStartId) {
+        const srcGlobalId = srcModule.signalInstsStartId + (signalGlobalId - module.signalInstsStartId);
+        const srcRec = this.readSignalRecord(srcGlobalId);
+        if (srcRec) await pushDrivers(srcRec.driverStart, srcRec.driverCount, 'def');
+        await pushLoads(this.readLoadIndex(srcGlobalId), 'def');
+      }
+    }
+    return { drivers, loads };
   }
 
   // ==================== Path Tracing ====================

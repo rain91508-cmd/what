@@ -64,6 +64,7 @@ const translations: Translations = {
     addSourceTab: 'Добавить вкладку исходного кода',
     addWaveformTab: 'Добавить вкладку осциллограммы',
     addTableViewTab: 'Добавить вкладку табличного вида',
+    addDiagramTab: 'Add Diagram Tab',
     addBookmark: 'Добавить закладку',
     refreshCheck: 'Проверка обновления - Проверить, изменились ли KDB/осциллограмма',
     autoCheckOn: 'Автопроверка: ВКЛ',

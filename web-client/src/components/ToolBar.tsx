@@ -78,13 +78,14 @@ interface ToolBarProps {
   waveformFromValueHistory?: string[];
   waveformToValueHistory?: string[];
   onAddTableViewTab?: () => void;
+  onAddDiagramTab?: () => void;
   tableStartTime?: number;
   tableEndTime?: number;
   onTableStartTimeChange?: (time: number) => void;
   onTableEndTimeChange?: (time: number) => void;
   onTableStartTimeChangeWithSpan?: (start: number, end: number) => void;
   onTableTimeApply?: () => void;
-  currentTabType?: 'source' | 'waveform' | 'tableview';
+  currentTabType?: 'source' | 'waveform' | 'tableview' | 'diagram';
   currentWaveDisplayUnitPerLoD0?: number;
 }
 
@@ -141,6 +142,7 @@ export function ToolBar({
   waveformFromValueHistory = [],
   waveformToValueHistory = [],
   onAddTableViewTab,
+  onAddDiagramTab,
   tableStartTime,
   tableEndTime,
   onTableStartTimeChange,
@@ -1165,6 +1167,9 @@ export function ToolBar({
       </button>
       <button className="tool-bar-button" title={t('toolbar.addTableViewTab')} onClick={onAddTableViewTab}>
         <span style={{ fontSize: '12px', fontFamily: 'monospace' }}>📊+</span>
+      </button>
+      <button className="tool-bar-button" title={t('toolbar.addDiagramTab')} onClick={onAddDiagramTab}>
+        <span style={{ fontSize: '12px', fontFamily: 'monospace' }}>▦+</span>
       </button>
       <button className="tool-bar-button" title={t('toolbar.addBookmark')} onClick={onAddBookmark}>
         🔖

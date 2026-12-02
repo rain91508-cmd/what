@@ -64,6 +64,7 @@ const translations: Translations = {
     addSourceTab: 'Add Source Tab',
     addWaveformTab: 'Add Waveform Tab',
     addTableViewTab: 'Add TableView Tab',
+    addDiagramTab: 'Add Diagram Tab',
     addBookmark: 'Add Bookmark',
     refreshCheck: 'Refresh Check - Check if KDB/Waveform has changed',
     autoCheckOn: 'Auto Check: ON',

@@ -64,6 +64,7 @@ const translations: Translations = {
     addSourceTab: '添加源码标签页',
     addWaveformTab: '添加波形标签页',
     addTableViewTab: '添加表格视图标签页',
+    addDiagramTab: 'Add Diagram Tab',
     addBookmark: '添加书签',
     refreshCheck: '刷新检查 - 检查KDB/波形是否已更改',
     autoCheckOn: '自动检查: 开启',

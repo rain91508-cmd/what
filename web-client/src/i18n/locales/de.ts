@@ -64,6 +64,7 @@ const translations: Translations = {
     addSourceTab: 'Quell-Tab hinzufügen',
     addWaveformTab: 'Wellenform-Tab hinzufügen',
     addTableViewTab: 'Tabellenansicht-Tab hinzufügen',
+    addDiagramTab: 'Diagramm-Tab hinzufügen',
     addBookmark: 'Lesezeichen hinzufügen',
     refreshCheck: 'Aktualisierungsprüfung - Prüfen, ob KDB/Wellenform geändert wurde',
     autoCheckOn: 'Automatische Prüfung: AN',

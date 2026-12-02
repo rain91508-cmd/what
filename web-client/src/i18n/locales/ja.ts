@@ -64,6 +64,7 @@ const translations: Translations = {
     addSourceTab: 'ソースタブを追加',
     addWaveformTab: '波形タブを追加',
     addTableViewTab: 'テーブルビュータブを追加',
+    addDiagramTab: 'ダイアグラムタブを追加',
     addBookmark: 'ブックマークを追加',
     refreshCheck: '更新チェック - KDB/波形の変更を確認',
     autoCheckOn: '自動チェック: ON',

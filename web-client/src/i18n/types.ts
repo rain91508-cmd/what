@@ -78,6 +78,7 @@ export interface Translations {
     addSourceTab: string;
     addWaveformTab: string;
     addTableViewTab: string;
+    addDiagramTab: string;
     addBookmark: string;
     refreshCheck: string;
     autoCheckOn: string;

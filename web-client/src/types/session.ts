@@ -123,6 +123,8 @@ export interface Session {
     // Note: timeConfig is now global only, removed from tab-level storage
   }>;
   activeTableviewTabId?: string;
+  // Block diagram state (Grill 12: saved with the session, not the KDB)
+  diagram?: import('../modules/diagram/diagramTypes').DiagramState;
 
   // Bookmarks
   bookmarks: Array<{

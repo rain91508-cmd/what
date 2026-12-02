@@ -64,6 +64,7 @@ const translations: Translations = {
     addSourceTab: 'Ajouter un onglet source',
     addWaveformTab: 'Ajouter un onglet forme d\'onde',
     addTableViewTab: 'Ajouter un onglet vue tableau',
+    addDiagramTab: 'Ajouter un onglet de diagramme',
     addBookmark: 'Ajouter un signet',
     refreshCheck: 'Vérification de l\'actualisation - Vérifier si KDB/forme d\'onde a changé',
     autoCheckOn: 'Vérification auto: ON',
