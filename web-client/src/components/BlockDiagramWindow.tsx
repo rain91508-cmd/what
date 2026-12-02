@@ -2,9 +2,9 @@
  * Block diagram tab: a nested SVG canvas of module blocks.
  *
  * Blocks show their ports as draggable IO pins (buses grouped by the
- * Grill-1 rule, one knob spot per direction class). Double-clicking a
- * knob opens an inside/outside menu (or extends directly when only
- * one side connects) — inside modules are drawn nested in this
+ * Grill-1 rule, one knob spot per direction class). Right-clicking a
+ * knob opens an inside/outside menu listing the connected modules
+ * (pick one, or Draw all) — inside modules are drawn nested in this
  * block's rectangle (Issue-2 ruling: true nesting). Dragging an IO moves
  * it (a bus's knobs move together); holding it over another IO for two
  * seconds merges them (Issue-1 ruling: dwell merge). Blocks resize by
@@ -98,9 +98,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   } | null>(null);
   const [extendMenu, setExtendMenu] = useState<{
     x: number; y: number; block: DiagramBlock; pin: DiagramPin;
-    dir: PortDirection;
+    dir: PortDirection; inner: number[]; outer: number[];
   } | null>(null);
   const [routeSel, setRouteSel] = useState<{ wireId: string; index: number } | null>(null);
+  const [canUndo, setCanUndo] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [connVersion, setConnVersion] = useState(0);
   const [, setDwellTick] = useState(0);
@@ -198,6 +199,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     if (stale.length) {
       const next = { ...routes };
       for (const id of stale) delete next[id];
+      suppressUndoRef.current = true;
       commitState({ wireRoutes: next });
     }
   }, [wires]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -211,9 +213,67 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     };
   }, []);
 
+  // Revert stack (round 6): commitState pushes the pre-change state;
+  // a drag gesture pushes the snapshot taken at its pointerdown, once.
+  // The stack is in-memory only and clears when the diagram is
+  // replaced from outside (reseed / session restore).
+  const undoStackRef = useRef<DiagramState[]>([]);
+  const pendingUndoRef = useRef<DiagramState | null>(null);
+  const dragSnapRef = useRef<DiagramState | null>(null);
+  const suppressUndoRef = useRef(false);
+  const lastSelfRef = useRef<DiagramState>(state);
+  const pushUndo = (snap: DiagramState) => {
+    const st = undoStackRef.current;
+    if (st[st.length - 1] === snap) return;
+    st.push(snap);
+    if (st.length > 50) st.shift();
+    setCanUndo(true);
+  };
+  useEffect(() => {
+    if (lastSelfRef.current !== state) {
+      undoStackRef.current = [];
+      pendingUndoRef.current = null;
+      dragSnapRef.current = null;
+      lastSelfRef.current = state;
+      setCanUndo(false);
+    }
+  }, [state]);
+
+  const moduleLeafName = (moduleId: number): string => {
+    const name = kdbManager.getModuleById(moduleId)?.name ?? `#${moduleId}`;
+    const i = name.lastIndexOf('.');
+    return i >= 0 ? name.slice(i + 1) : name;
+  };
+
+  const revertLast = useCallback(() => {
+    const prev = undoStackRef.current.pop();
+    if (!prev) return;
+    setCanUndo(undoStackRef.current.length > 0);
+    pendingUndoRef.current = null;
+    dragSnapRef.current = null;
+    lastSelfRef.current = prev;
+    if (selBlock != null && !prev.blocks.some(b => b.moduleId === selBlock)) {
+      setSelBlock(null);
+    }
+    setSelPin(null);
+    setSelWire(null);
+    setRouteSel(null);
+    onChange(prev);
+  }, [onChange, selBlock]);
+
   const commitState = useCallback((partial: Partial<DiagramState>) => {
     const cur = stateRef.current;
-    onChange({
+    if (suppressUndoRef.current) {
+      suppressUndoRef.current = false;
+    } else {
+      // The pre-change snapshot: the gesture's pointerdown snapshot,
+      // else the snapshot already pushed for this drag, else now.
+      const snap = pendingUndoRef.current ?? dragSnapRef.current ?? cur;
+      pushUndo(snap);
+      if (dragRef.current) dragSnapRef.current = snap;
+      pendingUndoRef.current = null;
+    }
+    const nextState: DiagramState = {
       blocks: partial.blocks ?? cur.blocks,
       seedModuleId: partial.seedModuleId !== undefined ? partial.seedModuleId : cur.seedModuleId,
       nextPinSeq: Math.max(cur.nextPinSeq, pinSeqValue()),
@@ -222,7 +282,9 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       blockStyles: partial.blockStyles ?? cur.blockStyles ?? {},
       wireStyles: partial.wireStyles ?? cur.wireStyles ?? {},
       wireRoutes: partial.wireRoutes ?? cur.wireRoutes ?? {},
-    });
+    };
+    lastSelfRef.current = nextState;
+    onChange(nextState);
   }, [onChange]);
 
   const commit = useCallback((blocks: DiagramBlock[]) => {
@@ -311,6 +373,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
 
   const doExtend = useCallback(async (
     block: DiagramBlock, pin: DiagramPin, dir: PortDirection, side: 'inner' | 'outer',
+    onlyModule?: number,
   ) => {
     const cache = connCacheRef.current;
     const { modules, parentCandidates } = await extensionTargets(block, pin, dir, side, cache);
@@ -320,6 +383,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         : `No module outside connects to ${pinDisplayName(pin)}`);
       return;
     }
+    // Round 6, ruling (a): the picker can restrict the extension to
+    // one chosen module instead of the whole fan-out.
+    const drawModules = onlyModule != null
+      ? modules.filter(m => m === onlyModule) : modules;
     let blocks = [...stateRef.current.blocks];
     const byId = () => new Map(blocks.map(b => [b.moduleId, b]));
     let changed = 0;
@@ -355,7 +422,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     };
 
     if (side === 'inner') {
-      for (const t of modules) {
+      for (const t of drawModules) {
         if (t === block.moduleId) continue;
         if (isAncestor(blocks, t, block.moduleId)) continue;
         const ex = byId().get(t);
@@ -368,7 +435,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       }
     } else {
       const parentCand = parentCandidates.find(t => modules.includes(t));
-      const siblings = modules.filter(t => t !== parentCand);
+      let siblings = modules.filter(t => t !== parentCand);
+      if (onlyModule != null) {
+        // Picking a sibling still wraps it in its parent; picking the
+        // parent itself draws no siblings.
+        siblings = onlyModule === parentCand
+          ? [] : siblings.filter(t => t === onlyModule);
+      }
       let parentBlock: DiagramBlock | null = null;
       if (parentCand != null) {
         const cur = block.parentId != null ? byId().get(block.parentId) : undefined;
@@ -463,6 +536,9 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   }, []);
 
   const onPointerDown = (e: React.PointerEvent) => {
+    if (e.button === 0 && pendingUndoRef.current == null) {
+      pendingUndoRef.current = stateRef.current;
+    }
     if (e.target === svgRef.current) {
       dragRef.current = { kind: 'pan', sx: e.clientX, sy: e.clientY, tx: view.tx, ty: view.ty };
       (e.target as Element).setPointerCapture(e.pointerId);
@@ -477,6 +553,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     e: React.PointerEvent, block: DiagramBlock, pin: DiagramPin, dir: PortDirection,
   ) => {
     e.stopPropagation();
+    if (e.button !== 0) return;
     const rect = rects.get(block.moduleId);
     if (!rect) return;
     const origSpots = new Map<PortDirection, PinSpot>();
@@ -659,6 +736,11 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const onPointerUp = () => {
     const drag = dragRef.current;
     dragRef.current = null;
+    // A gesture that committed nothing (pan, plain selection) leaves
+    // its snapshot equal to the current state; drop it unconsumed
+    // only when the next commit is not part of this gesture — the
+    // commit in this same handler already consumed it above.
+    if (!drag) pendingUndoRef.current = null;
     stopDwellTimer();
     if (!drag) return;
     if (drag.kind === 'block' && !drag.moved) {
@@ -672,6 +754,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         mergePins(drag.moduleId, drag.pinId, drag.dwellTarget);
       }
     }
+    dragSnapRef.current = null;
   };
 
   const onWheel = (e: React.WheelEvent) => {
@@ -887,10 +970,24 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     <div
       style={{ position: 'relative', width: '100%', height: '100%', background: '#14161a', overflow: 'hidden' }}
       tabIndex={0}
+      onPointerDownCapture={e => {
+        // Snapshot BEFORE any child handler runs: the drag starters
+        // (block rect, knob, resize/route handles) stopPropagation,
+        // so a bubble-phase snapshot on the SVG never sees them.
+        if (e.button === 0 && pendingUndoRef.current == null) {
+          pendingUndoRef.current = stateRef.current;
+        }
+      }}
       onKeyDown={e => {
         if (e.key === 'Escape' && (styleMenu || extendMenu)) {
           setStyleMenu(null);
           setExtendMenu(null);
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && (e.key === 'z' || e.key === 'Z')
+          && (e.target as HTMLElement).tagName !== 'INPUT') {
+          e.preventDefault();
+          revertLast();
           return;
         }
         if ((e.key === 'Delete' || e.key === 'Backspace')
@@ -920,6 +1017,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         </button>
         <button onClick={arrangeSelected} disabled={selBlock == null}>Arrange IOs</button>
         <button onClick={deleteSelectedBlock} disabled={selBlock == null}>Delete block</button>
+        <button
+          onClick={revertLast} disabled={!canUndo}
+          title="Revert the last diagram action (Ctrl+Z)"
+        >↩ Revert</button>
         <div style={{ position: 'relative' }}>
           <button onClick={() => setExportOpen(o => !o)}>Export ▾</button>
           {exportOpen && (
@@ -937,7 +1038,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           )}
         </div>
         <span style={{ color: '#8a8f98', fontSize: 11 }}>
-          Drag an IO to move it, hold it on another IO for 2s to merge · Double-click a knob
+          Drag an IO to move it, hold it on another IO for 2s to merge · Right-click a knob
           to extend inside or outside · Double-click a wire to add a turn point
         </span>
       </div>
@@ -1182,7 +1283,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                             fill={KNOB_COLORS[dir]} stroke="#101216" strokeWidth={1}
                             style={{ cursor: 'pointer' }}
                             onPointerDown={e => startPinDrag(e, b, pin, dir)}
-                            onDoubleClick={e => {
+                            onContextMenu={e => {
+                              e.preventDefault();
                               e.stopPropagation();
                               const cx = e.clientX, cy = e.clientY;
                               void (async () => {
@@ -1191,25 +1293,30 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                                   extensionTargets(b, pin, dir, 'inner', cache),
                                   extensionTargets(b, pin, dir, 'outer', cache),
                                 ]);
-                                const hasIn = inT.modules.length > 0;
-                                const hasOut = outT.modules.length > 0;
-                                if (hasIn && hasOut) {
-                                  const r = svgRef.current!.getBoundingClientRect();
-                                  setExtendMenu({
-                                    x: cx - r.left, y: cy - r.top,
-                                    block: b, pin, dir,
-                                  });
-                                } else if (hasIn) {
-                                  void doExtend(b, pin, dir, 'inner');
-                                } else if (hasOut) {
-                                  void doExtend(b, pin, dir, 'outer');
-                                } else {
+                                const inner = inT.modules;
+                                const outer = outT.modules;
+                                if (inner.length === 0 && outer.length === 0) {
                                   onMessage(`No module inside or outside connects to ${pinDisplayName(pin)}`);
+                                  return;
                                 }
+                                // Nothing to choose (one side, one
+                                // module): extend directly. Otherwise
+                                // the menu lists the modules (ruling a).
+                                if (inner.length + outer.length === 1) {
+                                  const side = inner.length ? 'inner' : 'outer';
+                                  void doExtend(b, pin, dir, side,
+                                    (inner[0] ?? outer[0]));
+                                  return;
+                                }
+                                const r = svgRef.current!.getBoundingClientRect();
+                                setExtendMenu({
+                                  x: cx - r.left, y: cy - r.top,
+                                  block: b, pin, dir, inner, outer,
+                                });
                               })();
                             }}
                           >
-                            <title>{`${DIR_NAMES[dir]} — double-click to extend inside or outside; drag to move the IO`}</title>
+                            <title>{`${DIR_NAMES[dir]} — right-click to extend inside or outside; drag to move the IO`}</title>
                           </circle>
                         );
                       })}
@@ -1359,7 +1466,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         />
       )}
 
-      {/* extend menu (Round-5, item 2: both directions available) */}
+      {/* extend menu (round 6: right-click a knob; per-side module
+          picker, ruling (a)) */}
       {extendMenu && (
         <>
           <div
@@ -1375,23 +1483,53 @@ export const BlockDiagramWindow: React.FC<Props> = ({
               background: '#23262d', border: '1px solid #444', borderRadius: 6,
               padding: 6, display: 'flex', flexDirection: 'column', gap: 4,
               boxShadow: '0 4px 14px rgba(0,0,0,0.5)',
+              maxHeight: 330, overflowY: 'auto', minWidth: 168,
             }}
           >
-            {(['inner', 'outer'] as const).map(side => (
-              <button
-                key={side} type="button" className="extend-menu-btn" data-side={side}
-                onClick={() => {
-                  const m = extendMenu;
-                  setExtendMenu(null);
-                  void doExtend(m.block, m.pin, m.dir, side);
-                }}
-                style={{
-                  fontSize: 11, padding: '4px 10px', borderRadius: 4,
-                  border: '1px solid #444', background: '#1b1e24', color: '#e6e9ee',
-                  cursor: 'pointer', textAlign: 'left',
-                }}
-              >{side === 'inner' ? 'Extend inside' : 'Extend outside'}</button>
-            ))}
+            {(['inner', 'outer'] as const).map(side => {
+              const mods = side === 'inner' ? extendMenu.inner : extendMenu.outer;
+              if (mods.length === 0) return null;
+              const btnStyle = {
+                fontSize: 11, padding: '4px 10px', borderRadius: 4,
+                border: '1px solid #444', background: '#1b1e24', color: '#e6e9ee',
+                cursor: 'pointer', textAlign: 'left',
+              } as const;
+              return (
+                <div key={side} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                  <div
+                    className="extend-menu-header"
+                    style={{
+                      fontSize: 10, color: '#8b949e', padding: '2px 4px',
+                      textTransform: 'uppercase', letterSpacing: 0.5,
+                    }}
+                  >{side === 'inner' ? 'Extend inside' : 'Extend outside'}</div>
+                  {mods.map(mid => (
+                    <button
+                      key={mid} type="button" className="extend-menu-btn"
+                      data-side={side} data-module={mid}
+                      onClick={() => {
+                        const m = extendMenu;
+                        setExtendMenu(null);
+                        void doExtend(m.block, m.pin, m.dir, side, mid);
+                      }}
+                      style={btnStyle}
+                    >{moduleLeafName(mid)}</button>
+                  ))}
+                  {mods.length > 1 && (
+                    <button
+                      type="button" className="extend-menu-btn"
+                      data-side={side} data-module="all"
+                      onClick={() => {
+                        const m = extendMenu;
+                        setExtendMenu(null);
+                        void doExtend(m.block, m.pin, m.dir, side);
+                      }}
+                      style={btnStyle}
+                    >{`Draw all (${mods.length})`}</button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         </>
       )}
