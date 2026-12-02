@@ -551,9 +551,11 @@ export function normalizeDiagramState(s: DiagramState): DiagramState {
   const wireNames = s.wireNames && typeof s.wireNames === 'object' ? s.wireNames : {};
   const blockStyles = s.blockStyles && typeof s.blockStyles === 'object' ? s.blockStyles : {};
   const wireStyles = s.wireStyles && typeof s.wireStyles === 'object' ? s.wireStyles : {};
+  const wireRoutes = s.wireRoutes && typeof s.wireRoutes === 'object' ? s.wireRoutes : {};
   if (hiddenWires !== s.hiddenWires || wireNames !== s.wireNames
-    || blockStyles !== s.blockStyles || wireStyles !== s.wireStyles) changed = true;
-  return changed ? { ...s, blocks, hiddenWires, wireNames, blockStyles, wireStyles } : s;
+    || blockStyles !== s.blockStyles || wireStyles !== s.wireStyles
+    || wireRoutes !== s.wireRoutes) changed = true;
+  return changed ? { ...s, blocks, hiddenWires, wireNames, blockStyles, wireStyles, wireRoutes } : s;
 }
 // ---------- wires ----------
 
@@ -584,6 +586,50 @@ export function patternDashArray(pattern?: DiagramLinePattern): string | undefin
   if (pattern === 'dashed') return '6 4';
   if (pattern === 'dotted') return '2 3';
   return undefined;
+}
+
+/** Polyline for a wire with user-placed turn points (Round-5 ruling
+ *  (b)): the stored waypoints are joined by single corners — horizontal
+ *  first, except the first leg out of a top/bottom pin and the last leg
+ *  into a left/right pin, which leave/enter along the pin's normal.
+ *  segLeg[i] is the sequence leg (sequence = [a, ...waypoints, b]) the
+ *  rendered segment i belongs to; route editing maps a dragged segment
+ *  back to the stored points it slides. With no waypoints this is the
+ *  auto orthogonal route and segLeg is empty. */
+export function routedPointsTagged(
+  a: Pt, aEdge: string, b: Pt, bEdge: string, waypoints: Pt[] | undefined,
+): { pts: Pt[]; segLeg: number[] } {
+  if (!waypoints || waypoints.length === 0) {
+    return { pts: orthogonalPoints(a, aEdge, b, bEdge), segLeg: [] };
+  }
+  const seq = [a, ...waypoints, b];
+  const pts: Pt[] = [a];
+  const segLeg: number[] = [];
+  const pushPt = (p: Pt, leg: number) => {
+    const last = pts[pts.length - 1];
+    if (last.x === p.x && last.y === p.y) return;
+    pts.push(p);
+    segLeg.push(leg);
+  };
+  for (let i = 0; i + 1 < seq.length; i++) {
+    const p = seq[i], q = seq[i + 1];
+    if (p.x !== q.x && p.y !== q.y) {
+      const first = i === 0, lastLeg = i + 1 === seq.length - 1;
+      let corner: Pt;
+      if (first && (aEdge === 'top' || aEdge === 'bottom')) corner = { x: p.x, y: q.y };
+      else if (lastLeg && (bEdge === 'left' || bEdge === 'right')) corner = { x: p.x, y: q.y };
+      else corner = { x: q.x, y: p.y };
+      pushPt(corner, i);
+    }
+    pushPt(q, i);
+  }
+  return { pts, segLeg };
+}
+
+export function routedPoints(
+  a: Pt, aEdge: string, b: Pt, bEdge: string, waypoints: Pt[] | undefined,
+): Pt[] {
+  return routedPointsTagged(a, aEdge, b, bEdge, waypoints).pts;
 }
 
 /** Ids of every wire in the same drawn net as `id`: segments chain

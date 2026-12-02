@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { waveManager } from '../modules/wSignal';
-import { isWaveServedLocally, setWaveServedLocally } from '../modules/wSignal/localWaveStore';
+import { isWaveServedLocally } from '../modules/wSignal/localWaveStore';
 import { apiService } from '../services/api';
 import { useT } from '../i18n';
 
@@ -17,7 +17,7 @@ interface WaveSelectionDialogProps {
   onWaveDownloadProgress?: (waveName: string, downloaded: number, total: number) => void;
 }
 
-export function WaveSelectionDialog({ onSelect, onCancel, onOpenLocalFile, onWaveDownloadProgress }: WaveSelectionDialogProps) {
+export function WaveSelectionDialog({ onSelect, onCancel, onOpenLocalFile }: WaveSelectionDialogProps) {
   const { t } = useT();
   // Static-server mode: no wave API exists, so local serving is the
   // only option — the checkbox is forced on and disabled.
@@ -116,13 +116,13 @@ export function WaveSelectionDialog({ onSelect, onCancel, onOpenLocalFile, onWav
   const loadWaveInfo = async (waveName: string) => {
     setIsLoadingWaveInfo(true);
     try {
-      // Static-server mode: import the FST locally first — the info
-      // request below is then answered by the local wave core
-      // through the service worker.
+      // Static-server mode: NEVER download from here — an FST is
+      // downloaded only when the user confirms the wave (the submit
+      // path in App). The info request below can be answered by the
+      // local wave core only for a wave that is already local.
       if (staticMode) {
-        await setWaveServedLocally(waveName, true, (d, t) => onWaveDownloadProgress?.(waveName, d, t)).catch((err) => {
-          console.warn('[WaveSelectionDialog] Local import failed:', err);
-        });
+        const alreadyLocal = await isWaveServedLocally(waveName).catch(() => false);
+        if (!alreadyLocal) return;
       }
       const infoResponse = await apiService.getWaveformInfo(waveName);
       if (infoResponse.status === 'success' && infoResponse.data?.wave_info) {

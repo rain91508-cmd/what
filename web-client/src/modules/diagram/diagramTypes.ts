@@ -100,11 +100,14 @@ export interface DiagramState {
   blockStyles: Record<number, DiagramObjectStyle>;
   /** User-chosen wire styles by wire id (Round-4 ruling). */
   wireStyles: Record<string, DiagramObjectStyle>;
+  /** User-placed turn points per wire id, in canvas coordinates
+   *  (Round-5 ruling (b): manual wire routing). */
+  wireRoutes: Record<string, { x: number; y: number }[]>;
 }
 
 export const EMPTY_DIAGRAM: DiagramState = {
   blocks: [], seedModuleId: null, nextPinSeq: 1, hiddenWires: [], wireNames: {},
-  blockStyles: {}, wireStyles: {},
+  blockStyles: {}, wireStyles: {}, wireRoutes: {},
 };
 
 export function pinDisplayName(pin: DiagramPin): string {

@@ -3,9 +3,9 @@
  *
  * Blocks show their ports as draggable IO pins (buses grouped by the
  * Grill-1 rule, one knob spot per direction class). Double-clicking a
- * knob's inner half extends to the modules inside — drawn nested in
- * this block's rectangle — and the outer half to the parent/sibling
- * modules outside (Issue-2 ruling: true nesting). Dragging an IO moves
+ * knob opens an inside/outside menu (or extends directly when only
+ * one side connects) — inside modules are drawn nested in this
+ * block's rectangle (Issue-2 ruling: true nesting). Dragging an IO moves
  * it (a bus's knobs move together); holding it over another IO for two
  * seconds merges them (Issue-1 ruling: dwell merge). Blocks resize by
  * their edges (Issue-3 ruling). IOs and wires can be hidden and are
@@ -28,7 +28,8 @@ import {
   subtreeIds, isAncestor, blockDepth, placeInside, CHILD_INSET_X, CHILD_INSET_Y,
   orthogonalPath, orthogonalPoints, pathsWithCrossingHops, wireEndpointsFor,
   arrangeBlockPins, patternDashArray, connectedWireIds,
-  type ConnCache, type Rect,
+  routedPoints, routedPointsTagged, polylinePath,
+  type ConnCache, type Rect, type Pt, type DiagramWire,
 } from '../modules/diagram/diagramModel';
 import { exportDiagramDrawio, exportDiagramSvg } from '../modules/diagram/diagramExport';
 
@@ -67,6 +68,14 @@ type Drag =
       dwellTarget: string | null; dwellSince: number;
     }
   | {
+      kind: 'routePoint'; wireId: string; index: number;
+      startPts: { x: number; y: number }[]; sx: number; sy: number;
+    }
+  | {
+      kind: 'routeSeg'; wireId: string; leg: number; horizontal: boolean;
+      startPts: { x: number; y: number }[]; sx: number; sy: number;
+    }
+  | {
       kind: 'resize'; moduleId: number; handle: string;
       sx: number; sy: number; origX: number; origY: number;
       origRect: Rect; childBox: { minX: number; minY: number; maxX: number; maxY: number } | null;
@@ -87,6 +96,11 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     kind: 'block' | 'wire'; id: number | string; x: number; y: number;
     scope: 'segment' | 'net';
   } | null>(null);
+  const [extendMenu, setExtendMenu] = useState<{
+    x: number; y: number; block: DiagramBlock; pin: DiagramPin;
+    dir: PortDirection;
+  } | null>(null);
+  const [routeSel, setRouteSel] = useState<{ wireId: string; index: number } | null>(null);
   const [exportOpen, setExportOpen] = useState(false);
   const [connVersion, setConnVersion] = useState(0);
   const [, setDwellTick] = useState(0);
@@ -156,6 +170,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     () => wires.filter(w => !hiddenWireSet.has(w.id)), [wires, hiddenWireSet]);
   const blockStyles = state.blockStyles ?? {};
   const wireStyles = state.wireStyles ?? {};
+  const wireRoutes = state.wireRoutes ?? {};
   /** Net group key per visible wire: the smallest wire id of its drawn
    *  net (segments chained through shared endpoint signal ids). */
   const netGroupByWireId = useMemo(() => {
@@ -169,6 +184,23 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     }
     return m;
   }, [visibleWires]);
+
+  // Prune stored routes whose wire was live in this session and has
+  // since disappeared. Routes are never pruned before their wire has
+  // been seen (the connection cache warms asynchronously at load).
+  const seenWiresRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const live = new Set(wires.map(w => w.id));
+    const seen = seenWiresRef.current;
+    const routes = stateRef.current.wireRoutes ?? {};
+    const stale = Object.keys(routes).filter(id => seen.has(id) && !live.has(id));
+    for (const id of live) seen.add(id);
+    if (stale.length) {
+      const next = { ...routes };
+      for (const id of stale) delete next[id];
+      commitState({ wireRoutes: next });
+    }
+  }, [wires]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toCanvas = useCallback((clientX: number, clientY: number) => {
     const rect = svgRef.current!.getBoundingClientRect();
@@ -189,6 +221,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       wireNames: partial.wireNames ?? cur.wireNames,
       blockStyles: partial.blockStyles ?? cur.blockStyles ?? {},
       wireStyles: partial.wireStyles ?? cur.wireStyles ?? {},
+      wireRoutes: partial.wireRoutes ?? cur.wireRoutes ?? {},
     });
   }, [onChange]);
 
@@ -219,6 +252,55 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       commitState({ wireStyles: styles });
     }
     setStyleMenu(null);
+  };
+
+  // ---------- manual wire routing (Round-5 ruling (b)) ----------
+
+  const setWireRoute = (wireId: string, pts: { x: number; y: number }[]) => {
+    const routes = { ...(stateRef.current.wireRoutes ?? {}) };
+    if (pts.length === 0) delete routes[wireId];
+    else routes[wireId] = pts;
+    commitState({ wireRoutes: routes });
+  };
+
+  /** A wire's editing geometry: its stored turn points, or the auto
+   *  route's interior corners materialized as turn points. */
+  const wireGeometry = (w: DiagramWire) => {
+    const ep = wireEndpointsFor(w, blocksById, rects);
+    if (!ep) return null;
+    const stored = (stateRef.current.wireRoutes ?? {})[w.id];
+    const base = stored
+      ?? orthogonalPoints(ep.a, ep.aEdge, ep.b, ep.bEdge).slice(1, -1);
+    return { ep, base, tagged: routedPointsTagged(ep.a, ep.aEdge, ep.b, ep.bEdge, base) };
+  };
+
+  const nearestSeg = (pts: Pt[], pt: Pt) => {
+    let best = -1, bestD = Infinity, proj = pt;
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const p = pts[i], q = pts[i + 1];
+      const cx = Math.max(Math.min(pt.x, Math.max(p.x, q.x)), Math.min(p.x, q.x));
+      const cy = Math.max(Math.min(pt.y, Math.max(p.y, q.y)), Math.min(p.y, q.y));
+      const d = Math.hypot(pt.x - cx, pt.y - cy);
+      if (d < bestD) { bestD = d; best = i; proj = { x: cx, y: cy }; }
+    }
+    return { index: best, dist: bestD, proj };
+  };
+
+  const addRoutePoint = (w: DiagramWire, clientX: number, clientY: number) => {
+    const g = wireGeometry(w);
+    if (!g) return;
+    const pt = toCanvas(clientX, clientY);
+    const hit = nearestSeg(g.tagged.pts, pt);
+    if (hit.index < 0) return;
+    const next = [...g.base];
+    next.splice(g.tagged.segLeg[hit.index] ?? 0, 0, hit.proj);
+    setWireRoute(w.id, next);
+  };
+
+  const deleteRoutePoint = (wireId: string, index: number) => {
+    const cur = stateRef.current.wireRoutes?.[wireId] ?? [];
+    setWireRoute(wireId, cur.filter((_, i) => i !== index));
+    setRouteSel(null);
   };
 
   const updateBlock = useCallback((moduleId: number, fn: (b: DiagramBlock) => DiagramBlock) => {
@@ -387,6 +469,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       setSelWire(null);
       setSelBlock(null);
       setSelPin(null);
+      setRouteSel(null);
     }
   };
 
@@ -488,6 +571,24 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       } else if (candidate == null) {
         drag.dwellSince = performance.now();
       }
+    } else if (drag.kind === 'routePoint') {
+      const next = drag.startPts.map(p => ({ ...p }));
+      next[drag.index] = {
+        x: drag.startPts[drag.index].x + (pt.x - drag.sx),
+        y: drag.startPts[drag.index].y + (pt.y - drag.sy),
+      };
+      setWireRoute(drag.wireId, next);
+    } else if (drag.kind === 'routeSeg') {
+      const next = drag.startPts.map(p => ({ ...p }));
+      for (const j of [drag.leg, drag.leg + 1]) {
+        if (j < 1 || j > next.length) continue;
+        if (drag.horizontal) {
+          next[j - 1] = { ...next[j - 1], y: drag.startPts[j - 1].y + (pt.y - drag.sy) };
+        } else {
+          next[j - 1] = { ...next[j - 1], x: drag.startPts[j - 1].x + (pt.x - drag.sx) };
+        }
+      }
+      setWireRoute(drag.wireId, next);
     } else if (drag.kind === 'resize') {
       const block = blocksById.get(drag.moduleId);
       if (!block) return;
@@ -734,10 +835,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   // Visible wire paths hop over crossings (round 3); hit paths stay
   // plain polylines.
   const hoppedByWireId = new Map<string, string>();
+  const polyByWireId = new Map<string, Pt[]>();
   {
     const geoms = visibleWires.map(w => {
       const ep = wireEndpoints(w);
-      return ep ? orthogonalPoints(ep.a, ep.aEdge, ep.b, ep.bEdge) : [];
+      const pts = ep ? routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge, wireRoutes[w.id]) : [];
+      polyByWireId.set(w.id, pts);
+      return pts;
     });
     const hopped = pathsWithCrossingHops(geoms);
     visibleWires.forEach((w, i) => hoppedByWireId.set(w.id, hopped[i]));
@@ -784,10 +888,17 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       style={{ position: 'relative', width: '100%', height: '100%', background: '#14161a', overflow: 'hidden' }}
       tabIndex={0}
       onKeyDown={e => {
-        if (e.key === 'Escape' && styleMenu) { setStyleMenu(null); return; }
+        if (e.key === 'Escape' && (styleMenu || extendMenu)) {
+          setStyleMenu(null);
+          setExtendMenu(null);
+          return;
+        }
         if ((e.key === 'Delete' || e.key === 'Backspace')
           && (e.target as HTMLElement).tagName !== 'INPUT') {
-          if (selWire) {
+          if (routeSel) {
+            e.preventDefault();
+            deleteRoutePoint(routeSel.wireId, routeSel.index);
+          } else if (selWire) {
             e.preventDefault();
             hideWire(selWire);
           } else if (selPin) {
@@ -826,8 +937,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           )}
         </div>
         <span style={{ color: '#8a8f98', fontSize: 11 }}>
-          Drag an IO to move it, hold it on another IO for 2s to merge · Double-click a knob:
-          inner half = modules inside, outer half = modules outside
+          Drag an IO to move it, hold it on another IO for 2s to merge · Double-click a knob
+          to extend inside or outside · Double-click a wire to add a turn point
         </span>
       </div>
 
@@ -933,18 +1044,37 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                   data-from-block={w.fromBlock}
                   data-to-block={w.toBlock}
                   data-net-group={netGroupByWireId.get(w.id)}
-                  d={wirePath(ep.a, ep.aEdge, ep.b, ep.bEdge)}
+                  d={polylinePath(polyByWireId.get(w.id) ?? [])}
                   fill="none" stroke="transparent" strokeWidth={12}
                   style={{ cursor: 'pointer' }}
+                  onPointerDown={e => {
+                    const g = wireGeometry(w);
+                    if (!g || g.base.length === 0) return;
+                    const pt = toCanvas(e.clientX, e.clientY);
+                    const hit = nearestSeg(g.tagged.pts, pt);
+                    if (hit.index < 0 || hit.dist > 8) return;
+                    e.stopPropagation();
+                    setSelWire(w.id);
+                    setSelPin(null);
+                    setRouteSel(null);
+                    dragRef.current = {
+                      kind: 'routeSeg', wireId: w.id,
+                      leg: g.tagged.segLeg[hit.index],
+                      horizontal: g.tagged.pts[hit.index].y === g.tagged.pts[hit.index + 1].y,
+                      startPts: g.base.map(p => ({ ...p })), sx: pt.x, sy: pt.y,
+                    };
+                  }}
                   onClick={e => {
                     e.stopPropagation();
                     setSelWire(w.id);
                     setSelPin(null);
+                    setRouteSel(null);
                   }}
                   onDoubleClick={e => {
                     e.stopPropagation();
                     setSelWire(w.id);
-                    setEditingWire({ id: w.id, x: mid.x, y: mid.y });
+                    setSelPin(null);
+                    addRoutePoint(w, e.clientX, e.clientY);
                   }}
                   onContextMenu={e => {
                     e.preventDefault();
@@ -1054,13 +1184,32 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                             onPointerDown={e => startPinDrag(e, b, pin, dir)}
                             onDoubleClick={e => {
                               e.stopPropagation();
-                              const pt = toCanvas(e.clientX, e.clientY);
-                              const inner = pt.x > rect.x && pt.x < rect.x + rect.w
-                                && pt.y > rect.y && pt.y < rect.y + rect.h;
-                              void doExtend(b, pin, dir, inner ? 'inner' : 'outer');
+                              const cx = e.clientX, cy = e.clientY;
+                              void (async () => {
+                                const cache = connCacheRef.current;
+                                const [inT, outT] = await Promise.all([
+                                  extensionTargets(b, pin, dir, 'inner', cache),
+                                  extensionTargets(b, pin, dir, 'outer', cache),
+                                ]);
+                                const hasIn = inT.modules.length > 0;
+                                const hasOut = outT.modules.length > 0;
+                                if (hasIn && hasOut) {
+                                  const r = svgRef.current!.getBoundingClientRect();
+                                  setExtendMenu({
+                                    x: cx - r.left, y: cy - r.top,
+                                    block: b, pin, dir,
+                                  });
+                                } else if (hasIn) {
+                                  void doExtend(b, pin, dir, 'inner');
+                                } else if (hasOut) {
+                                  void doExtend(b, pin, dir, 'outer');
+                                } else {
+                                  onMessage(`No module inside or outside connects to ${pinDisplayName(pin)}`);
+                                }
+                              })();
                             }}
                           >
-                            <title>{`${DIR_NAMES[dir]} — double-click inside the block to extend inward, outside to extend outward; drag to move the IO`}</title>
+                            <title>{`${DIR_NAMES[dir]} — double-click to extend inside or outside; drag to move the IO`}</title>
                           </circle>
                         );
                       })}
@@ -1070,6 +1219,35 @@ export const BlockDiagramWindow: React.FC<Props> = ({
               </g>
             );
           })}
+
+          {/* route-point handles of the selected wire (Round-5):
+              topmost, so no other wire's hit path can steal a drag */}
+          {selWire && (wireRoutes[selWire] ?? []).map((p, i) => (
+            <rect
+              key={`rp-${selWire}-${i}`}
+              className="route-point"
+              data-wire-id={selWire}
+              data-point-index={i}
+              x={p.x - 3.5} y={p.y - 3.5} width={7} height={7}
+              fill={routeSel?.wireId === selWire && routeSel.index === i ? '#f0a35e' : '#e6e9ee'}
+              stroke="#101216" strokeWidth={1}
+              style={{ cursor: 'move' }}
+              onPointerDown={e => {
+                e.stopPropagation();
+                setRouteSel({ wireId: selWire, index: i });
+                const pt = toCanvas(e.clientX, e.clientY);
+                dragRef.current = {
+                  kind: 'routePoint', wireId: selWire, index: i,
+                  startPts: (wireRoutes[selWire] ?? []).map(q => ({ ...q })),
+                  sx: pt.x, sy: pt.y,
+                };
+              }}
+              onDoubleClick={e => {
+                e.stopPropagation();
+                deleteRoutePoint(selWire, i);
+              }}
+            />
+          ))}
 
           {/* dwell-merge progress ring (Issue-1) */}
           {dwellRing && (
@@ -1181,6 +1359,43 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         />
       )}
 
+      {/* extend menu (Round-5, item 2: both directions available) */}
+      {extendMenu && (
+        <>
+          <div
+            className="extend-menu-backdrop"
+            style={{ position: 'absolute', inset: 0, zIndex: 7 }}
+            onPointerDown={() => setExtendMenu(null)}
+            onContextMenu={e => { e.preventDefault(); setExtendMenu(null); }}
+          />
+          <div
+            className="extend-menu"
+            style={{
+              position: 'absolute', zIndex: 8, left: extendMenu.x, top: extendMenu.y,
+              background: '#23262d', border: '1px solid #444', borderRadius: 6,
+              padding: 6, display: 'flex', flexDirection: 'column', gap: 4,
+              boxShadow: '0 4px 14px rgba(0,0,0,0.5)',
+            }}
+          >
+            {(['inner', 'outer'] as const).map(side => (
+              <button
+                key={side} type="button" className="extend-menu-btn" data-side={side}
+                onClick={() => {
+                  const m = extendMenu;
+                  setExtendMenu(null);
+                  void doExtend(m.block, m.pin, m.dir, side);
+                }}
+                style={{
+                  fontSize: 11, padding: '4px 10px', borderRadius: 4,
+                  border: '1px solid #444', background: '#1b1e24', color: '#e6e9ee',
+                  cursor: 'pointer', textAlign: 'left',
+                }}
+              >{side === 'inner' ? 'Extend inside' : 'Extend outside'}</button>
+            ))}
+          </div>
+        </>
+      )}
+
       {/* style menu (Round-4 ruling: right-click a block or a wire) */}
       {styleMenu && (
         <>
@@ -1255,6 +1470,43 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                 />
               ))}
             </div>
+            {styleMenu.kind === 'wire' && (
+              <button
+                type="button" className="style-rename-btn"
+                onClick={() => {
+                  const w = visibleWires.find(x => x.id === styleMenu.id);
+                  const ep = w ? wireEndpoints(w) : null;
+                  setStyleMenu(null);
+                  if (w && ep) {
+                    setSelWire(w.id);
+                    setEditingWire({
+                      id: w.id,
+                      x: (ep.a.x + ep.b.x) / 2, y: (ep.a.y + ep.b.y) / 2,
+                    });
+                  }
+                }}
+                style={{
+                  width: '100%', fontSize: 11, padding: '3px 0', borderRadius: 4,
+                  border: '1px solid #444', background: '#1b1e24', color: '#e6e9ee',
+                  cursor: 'pointer', marginBottom: 6,
+                }}
+              >Rename wire</button>
+            )}
+            {styleMenu.kind === 'wire'
+              && ((wireRoutes[styleMenu.id as string]?.length ?? 0) > 0) && (
+              <button
+                type="button" className="style-reset-route-btn"
+                onClick={() => {
+                  setWireRoute(styleMenu.id as string, []);
+                  setStyleMenu(null);
+                }}
+                style={{
+                  width: '100%', fontSize: 11, padding: '3px 0', borderRadius: 4,
+                  border: '1px solid #444', background: '#1b1e24', color: '#e6e9ee',
+                  cursor: 'pointer', marginBottom: 6,
+                }}
+              >Reset route</button>
+            )}
             <button
               type="button" className="style-reset-btn"
               onClick={() => applyStyle(null)}

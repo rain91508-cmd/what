@@ -10,8 +10,8 @@ import {
   DiagramState, pinDisplayName, pinDirections, pinSpot, pinLabelSpot,
 } from './diagramTypes';
 import {
-  computeRects, spotAnchor, blockDepth, orthogonalPoints,
-  pathsWithCrossingHops, wireEndpointsFor, patternDashArray,
+  computeRects, spotAnchor, blockDepth,
+  pathsWithCrossingHops, wireEndpointsFor, patternDashArray, routedPoints,
   type DiagramWire, type Rect,
 } from './diagramModel';
 
@@ -95,8 +95,8 @@ export function exportDiagramSvg(state: DiagramState, wires: DiagramWire[]): voi
     parts.push(`<line x1="${rect.x}" y1="${rect.y + 42}" x2="${rect.x + rect.w}" y2="${rect.y + 42}" stroke="#ccc"/>`);
   }
   const svgEps = wires.map(w => wireEndpoints(state, rects, w));
-  const svgHopped = pathsWithCrossingHops(svgEps.map(ep =>
-    ep ? orthogonalPoints(ep.a, ep.aEdge, ep.b, ep.bEdge) : []));
+  const svgHopped = pathsWithCrossingHops(svgEps.map((ep, i) =>
+    ep ? routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge, state.wireRoutes?.[wires[i].id]) : []));
   wires.forEach((w, wi) => {
     const ep = svgEps[wi];
     if (!ep) return;
@@ -181,9 +181,13 @@ export function exportDiagramDrawio(state: DiagramState, wires: DiagramWire[]): 
     const wStyle = 'edgeStyle=orthogonalEdgeStyle;rounded=0;jumpStyle=arc;jumpSize=6;html=1;fontSize=9;'
       + (ws?.color ? `strokeColor=${ws.color};` : '')
       + (ws?.pattern === 'dashed' ? 'dashed=1;' : ws?.pattern === 'dotted' ? 'dashed=1;dashPattern=1 2;' : '');
+    const wps = state.wireRoutes?.[w.id] ?? [];
+    const geom = wps.length
+      ? `<mxGeometry relative="1" as="geometry"><Array as="points">${wps.map(p => `<mxPoint x="${p.x}" y="${p.y}"/>`).join('')}</Array></mxGeometry>`
+      : `<mxGeometry relative="1" as="geometry"/>`;
     cells.push(
       `<mxCell id="${id}" value="${esc(label)}" style="${wStyle}" edge="1" parent="1" source="${src}" target="${dst}">` +
-      `<mxGeometry relative="1" as="geometry"/></mxCell>`);
+      `${geom}</mxCell>`);
   }
   const xml = `<mxfile host="app.diagrams.net"><diagram name="Block Diagram"><mxGraphModel><root>` +
     `<mxCell id="0"/><mxCell id="1" parent="0"/>${cells.join('')}</root></mxGraphModel></diagram></mxfile>`;
