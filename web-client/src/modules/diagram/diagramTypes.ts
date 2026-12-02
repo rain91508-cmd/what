@@ -1,11 +1,16 @@
 /**
  * Block diagram state (see the Diagram tab).
  *
- * The diagram is a flat canvas of module blocks. Each block shows the
- * module instance's ports as IO pins on its perimeter; pins with several
- * member signals are buses. All state here is plain JSON so it can ride
- * the session save/restore (Grill 12: saved with the session, not in the
- * KDB).
+ * The diagram is a nested canvas of module blocks: a block drawn by
+ * inner extension lives inside its parent block's rectangle (Issue-2
+ * ruling: true nesting). Each block shows the module instance's ports
+ * as IO pins on its perimeter; pins with several member signals are
+ * buses. A bus carries one knob spot per direction class present
+ * (Issue-4 ruling); the spots are independent positions, but dragging
+ * any part of a bus moves all of its spots together.
+ *
+ * All state here is plain JSON so it can ride the session save/restore
+ * (Grill 12: saved with the session, not in the KDB).
  */
 import { PortDirection } from '../../types/kdb';
 
@@ -20,6 +25,12 @@ export interface DiagramPinMember {
 
 export type DiagramEdge = 'left' | 'right' | 'top' | 'bottom';
 
+export interface PinSpot {
+  edge: DiagramEdge;
+  /** Position along the edge, 0..1. */
+  pos: number;
+}
+
 export interface DiagramPin {
   id: string;
   members: DiagramPinMember[];
@@ -28,23 +39,35 @@ export interface DiagramPin {
    *  user renamed the pin (customName wins, Grill 12). */
   autoName: string;
   customName?: string;
-  edge: DiagramEdge;
-  /** Position along the edge, 0..1. */
-  pos: number;
+  /** Knob position per direction class present in the pin. A pin's
+   *  label sits at its first direction's spot. */
+  spots: Partial<Record<PortDirection, PinSpot>>;
 }
 
 export interface DiagramBlock {
   moduleId: number;
   x: number;
   y: number;
+  /** User-resized rectangle size (Issue-3 ruling). When absent, the
+   *  size is derived from the block's pins; a container's derived size
+   *  always grows to enclose its children. */
+  w?: number;
+  h?: number;
   customName?: string;
-  /** Name-label offset from its default spot above the block (Grill 11). */
+  /** Name-label offset from its default spot (Grill 11). */
   labelDx: number;
   labelDy: number;
   pins: DiagramPin[];
-  /** Module id of this block's hierarchy-group root (Grill 9): a block
-   *  drawn by inner extension inherits the extending block's group; any
-   *  other block is its own root. Dragging is bounded by the group. */
+  /** IOs the user hid (Issue-5 ruling): removed from `pins`, restorable
+   *  from the selected block's hidden list. */
+  hiddenPins: DiagramPin[];
+  /** Module id of the block this block is nested inside, or null when
+   *  the block sits on the canvas. Set by the extension that drew the
+   *  block (inner extension nests into the extender; outer extension
+   *  wraps the extender in its new parent). */
+  parentId: number | null;
+  /** Legacy Grill-9 group root, kept so older saved sessions parse;
+   *  unused since nesting landed. */
   groupRoot: number;
 }
 
@@ -52,9 +75,17 @@ export interface DiagramState {
   blocks: DiagramBlock[];
   seedModuleId: number | null;
   nextPinSeq: number;
+  /** Ids of wires the user hid (Issue-5 ruling), restorable from the
+   *  selected block's hidden list. */
+  hiddenWires: string[];
+  /** Custom wire labels by wire id (Issue-5 ruling: edge names are
+   *  editable in place and sticky). */
+  wireNames: Record<string, string>;
 }
 
-export const EMPTY_DIAGRAM: DiagramState = { blocks: [], seedModuleId: null, nextPinSeq: 1 };
+export const EMPTY_DIAGRAM: DiagramState = {
+  blocks: [], seedModuleId: null, nextPinSeq: 1, hiddenWires: [], wireNames: {},
+};
 
 export function pinDisplayName(pin: DiagramPin): string {
   return pin.customName ?? pin.autoName;
@@ -66,4 +97,21 @@ export function pinDirections(pin: DiagramPin): PortDirection[] {
     if (pin.members.some(m => m.direction === d)) out.push(d);
   }
   return out;
+}
+
+/** The spot a direction's knob occupies; falls back to the first spot. */
+export function pinSpot(pin: DiagramPin, dir: PortDirection): PinSpot {
+  const s = pin.spots[dir];
+  if (s) return s;
+  for (const d of pinDirections(pin)) {
+    const s2 = pin.spots[d];
+    if (s2) return s2;
+  }
+  return { edge: 'left', pos: 0.5 };
+}
+
+/** The spot the pin's label sits at (its first direction's spot). */
+export function pinLabelSpot(pin: DiagramPin): PinSpot {
+  const dirs = pinDirections(pin);
+  return pinSpot(pin, dirs[0] ?? PortDirection.INPUT);
 }

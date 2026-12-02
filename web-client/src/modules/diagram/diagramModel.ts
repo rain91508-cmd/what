@@ -1,7 +1,8 @@
 /**
  * Block diagram model: builds blocks from KDB modules, groups ports into
  * buses (Grill 1), classifies signal connections as inner / outer / local
- * (Grills 2-4), and derives the wires between drawn blocks.
+ * (Grills 2-4), derives block rectangles under true nesting (Issue-2
+ * ruling), and derives the wires between drawn blocks.
  *
  * Connection classification (the direction rule): for a port g of module
  * M and a connected signal h owned by module O -
@@ -17,7 +18,8 @@
 import { kdbManager, type SignalConnection } from '../knowledge/kdbManager';
 import { PortDirection, type SignalDef } from '../../types/kdb';
 import {
-  DiagramBlock, DiagramPin, DiagramPinMember, DiagramEdge,
+  DiagramBlock, DiagramPin, DiagramPinMember, DiagramEdge, DiagramState,
+  PinSpot, pinDirections, pinSpot,
 } from './diagramTypes';
 
 export const BLOCK_W = 236;
@@ -25,6 +27,14 @@ export const HEADER_H = 42;
 const PIN_TOP = HEADER_H + 8;
 const PIN_BOTTOM_PAD = 8;
 export const PIN_ROW_H = 19;
+/** Padding a container keeps around its children when it auto-grows. */
+const EXT_PAD = 16;
+/** Where auto-placed children go inside a container: right of the
+ *  container's own left-edge pin labels, below its header. */
+export const CHILD_INSET_X = 118;
+export const CHILD_INSET_Y = HEADER_H + 12;
+
+export interface Rect { x: number; y: number; w: number; h: number }
 
 export interface ConnSets {
   drivers: SignalConnection[];
@@ -124,18 +134,27 @@ export async function classify(
   return out;
 }
 
+export interface ExtensionTargets {
+  modules: number[];
+  /** For outer extension: modules reached directly (the containing
+   *  parent side), as opposed to siblings reached through a net hop. */
+  parentCandidates: number[];
+}
+
 /** Modules a pin knob's double-click would draw (Grills 3 + 4). */
 export async function extensionTargets(
   block: DiagramBlock, pin: DiagramPin, knobDir: PortDirection,
   side: 'inner' | 'outer', cache: ConnCache,
-): Promise<number[]> {
+): Promise<ExtensionTargets> {
   const targets = new Set<number>();
+  const parentCandidates = new Set<number>();
   for (const m of pin.members) {
     if (m.direction !== knobDir) continue;
     const cl = await classify(block.moduleId, m.gid, m.direction, cache);
     const map = side === 'inner' ? cl.inner : cl.outer;
     for (const t of map.keys()) targets.add(t);
     if (side === 'outer') {
+      for (const t of cl.outer.keys()) parentCandidates.add(t);
       // One transparent hop through a parent-side net to the sibling
       // ports behind it.
       for (const netGid of cl.outerNets) {
@@ -152,7 +171,8 @@ export async function extensionTargets(
     }
   }
   targets.delete(block.moduleId);
-  return [...targets];
+  parentCandidates.delete(block.moduleId);
+  return { modules: [...targets], parentCandidates: [...parentCandidates] };
 }
 
 // ---------- grouping (Grill 1) ----------
@@ -250,7 +270,7 @@ export function syncPinSeq(next: number): void {
 }
 
 export async function buildBlock(
-  moduleId: number, x: number, y: number, groupRoot: number, cache: ConnCache,
+  moduleId: number, x: number, y: number, cache: ConnCache,
 ): Promise<DiagramBlock> {
   const module = kdbManager.getModuleById(moduleId);
   if (!module) throw new Error(`module ${moduleId} not found`);
@@ -274,74 +294,263 @@ export async function buildBlock(
     : [];
   const pins: DiagramPin[] = groups.map(g => {
     const first = g.members[0];
-    const edge: DiagramEdge = first.direction === PortDirection.INPUT ? 'left' : 'right';
     return {
       id: nextPinId(),
       members: g.members.map(({ gid, name, direction, msb, lsb }) =>
         ({ gid, name, direction, msb, lsb })),
       autoName: g.prefix !== null ? busLabel(g.prefix) : first.name,
-      edge,
-      pos: 0,
+      spots: {},
     };
   });
-  for (const edge of ['left', 'right'] as const) {
-    const onEdge = pins.filter(p => p.edge === edge);
-    onEdge.forEach((p, i) => { p.pos = (i + 0.5) / Math.max(1, onEdge.length); });
+  // Default arrangement (Issue-4 amendment): IO items — one per pin and
+  // direction class — spread half-and-half over the left and right
+  // edges in declaration order. No direction-to-side rule; the user can
+  // drag any item anywhere afterwards.
+  const items: Array<{ pin: DiagramPin; dir: PortDirection }> = [];
+  for (const pin of pins) {
+    for (const dir of pinDirections(pin)) items.push({ pin, dir });
   }
-  return { moduleId, x, y, labelDx: 0, labelDy: 0, pins, groupRoot };
+  const leftCount = Math.ceil(items.length / 2);
+  const perEdge: Record<'left' | 'right', Array<{ pin: DiagramPin; dir: PortDirection }>> = {
+    left: items.slice(0, leftCount),
+    right: items.slice(leftCount),
+  };
+  for (const edge of ['left', 'right'] as const) {
+    const list = perEdge[edge];
+    list.forEach((it, i) => {
+      it.pin.spots[it.dir] = { edge, pos: (i + 0.5) / Math.max(1, list.length) };
+    });
+  }
+  return {
+    moduleId, x, y, labelDx: 0, labelDy: 0, pins,
+    hiddenPins: [], parentId: null, groupRoot: moduleId,
+  };
+}
+
+// ---------- hierarchy over blocks ----------
+
+export function childrenOf(blocks: DiagramBlock[], moduleId: number): DiagramBlock[] {
+  return blocks.filter(b => b.parentId === moduleId);
+}
+
+/** The block itself plus every block nested inside it, transitively. */
+export function subtreeIds(blocks: DiagramBlock[], moduleId: number): Set<number> {
+  const out = new Set<number>([moduleId]);
+  const queue = [moduleId];
+  while (queue.length > 0) {
+    const cur = queue.pop()!;
+    for (const b of blocks) {
+      if (b.parentId === cur && !out.has(b.moduleId)) {
+        out.add(b.moduleId);
+        queue.push(b.moduleId);
+      }
+    }
+  }
+  return out;
+}
+
+/** True when `anc` contains `desc` through the parent chain. */
+export function isAncestor(blocks: DiagramBlock[], anc: number, desc: number): boolean {
+  const byId = new Map(blocks.map(b => [b.moduleId, b]));
+  let cur = byId.get(desc)?.parentId ?? null;
+  const seen = new Set<number>();
+  while (cur != null && !seen.has(cur)) {
+    if (cur === anc) return true;
+    seen.add(cur);
+    cur = byId.get(cur)?.parentId ?? null;
+  }
+  return false;
+}
+
+/** Nesting depth of a block (0 = on the canvas). */
+export function blockDepth(blocks: DiagramBlock[], moduleId: number): number {
+  const byId = new Map(blocks.map(b => [b.moduleId, b]));
+  let d = 0;
+  let cur = byId.get(moduleId)?.parentId ?? null;
+  const seen = new Set<number>();
+  while (cur != null && !seen.has(cur)) {
+    d++;
+    seen.add(cur);
+    cur = byId.get(cur)?.parentId ?? null;
+  }
+  return d;
 }
 
 // ---------- geometry ----------
 
-export function blockHeight(b: DiagramBlock): number {
-  const left = b.pins.filter(p => p.edge === 'left').length;
-  const right = b.pins.filter(p => p.edge === 'right').length;
-  const top = b.pins.filter(p => p.edge === 'top').length;
-  const bottom = b.pins.filter(p => p.edge === 'bottom').length;
-  const rows = Math.max(left, right, 1);
-  return PIN_TOP + rows * PIN_ROW_H + PIN_BOTTOM_PAD + (top + bottom > 0 ? 6 : 0);
+/** Size a block needs for its own pins alone. */
+export function contentSize(b: DiagramBlock): { w: number; h: number } {
+  const counts: Record<DiagramEdge, number> = { left: 0, right: 0, top: 0, bottom: 0 };
+  for (const p of b.pins) {
+    for (const dir of pinDirections(p)) counts[pinSpot(p, dir).edge]++;
+  }
+  const rows = Math.max(counts.left, counts.right, 1);
+  return {
+    w: BLOCK_W,
+    h: PIN_TOP + rows * PIN_ROW_H + PIN_BOTTOM_PAD
+      + (counts.top + counts.bottom > 0 ? 6 : 0),
+  };
 }
 
-/** Anchor point (center of the knob stack) of a pin on the block edge. */
-export function pinPoint(b: DiagramBlock, pin: DiagramPin): { x: number; y: number } {
-  const h = blockHeight(b);
-  switch (pin.edge) {
-    case 'left': return { x: b.x, y: b.y + PIN_TOP + pin.pos * (h - PIN_TOP - PIN_BOTTOM_PAD) };
-    case 'right': return { x: b.x + BLOCK_W, y: b.y + PIN_TOP + pin.pos * (h - PIN_TOP - PIN_BOTTOM_PAD) };
-    case 'top': return { x: b.x + 24 + pin.pos * (BLOCK_W - 48), y: b.y };
-    case 'bottom': return { x: b.x + 24 + pin.pos * (BLOCK_W - 48), y: b.y + h };
+/**
+ * Effective rectangle of every block: its stored position, sized by its
+ * resize override or its pin content, and always grown to enclose its
+ * children (Issue-2 ruling: containers enclose their descendants).
+ */
+export function computeRects(blocks: DiagramBlock[]): Map<number, Rect> {
+  const byId = new Map(blocks.map(b => [b.moduleId, b]));
+  const kids = new Map<number, DiagramBlock[]>();
+  for (const b of blocks) {
+    if (b.parentId != null && byId.has(b.parentId)) {
+      const arr = kids.get(b.parentId) ?? [];
+      arr.push(b);
+      kids.set(b.parentId, arr);
+    }
   }
+  const memo = new Map<number, Rect>();
+  const visiting = new Set<number>();
+  const rectOf = (b: DiagramBlock): Rect => {
+    const hit = memo.get(b.moduleId);
+    if (hit) return hit;
+    if (visiting.has(b.moduleId)) {
+      const c = contentSize(b);
+      return { x: b.x, y: b.y, w: b.w ?? c.w, h: b.h ?? c.h };
+    }
+    visiting.add(b.moduleId);
+    const c = contentSize(b);
+    let w = b.w ?? c.w;
+    let h = b.h ?? c.h;
+    for (const child of kids.get(b.moduleId) ?? []) {
+      const rc = rectOf(child);
+      w = Math.max(w, rc.x + rc.w - b.x + EXT_PAD);
+      h = Math.max(h, rc.y + rc.h - b.y + EXT_PAD);
+    }
+    visiting.delete(b.moduleId);
+    const r = { x: b.x, y: b.y, w, h };
+    memo.set(b.moduleId, r);
+    return r;
+  };
+  for (const b of blocks) rectOf(b);
+  return memo;
+}
+
+/** Anchor point of a spot on a block rectangle. */
+export function spotAnchor(rect: Rect, spot: PinSpot): { x: number; y: number } {
+  switch (spot.edge) {
+    case 'left': return { x: rect.x, y: rect.y + PIN_TOP + spot.pos * (rect.h - PIN_TOP - PIN_BOTTOM_PAD) };
+    case 'right': return { x: rect.x + rect.w, y: rect.y + PIN_TOP + spot.pos * (rect.h - PIN_TOP - PIN_BOTTOM_PAD) };
+    case 'top': return { x: rect.x + 24 + spot.pos * (rect.w - 48), y: rect.y };
+    case 'bottom': return { x: rect.x + 24 + spot.pos * (rect.w - 48), y: rect.y + rect.h };
+  }
+}
+
+/** Anchor point of one direction's knob of a pin. */
+export function pinPoint(
+  rect: Rect, pin: DiagramPin, dir: PortDirection,
+): { x: number; y: number } {
+  return spotAnchor(rect, pinSpot(pin, dir));
 }
 
 /** Nearest perimeter position for a point (for pin dragging). */
 export function nearestPinSpot(
-  b: DiagramBlock, px: number, py: number,
-): { edge: DiagramEdge; pos: number } {
-  const h = blockHeight(b);
-  const y0 = b.y + PIN_TOP, y1 = b.y + h - PIN_BOTTOM_PAD;
-  const x0 = b.x + 24, x1 = b.x + BLOCK_W - 24;
+  rect: Rect, px: number, py: number,
+): PinSpot {
+  const y0 = rect.y + PIN_TOP, y1 = rect.y + rect.h - PIN_BOTTOM_PAD;
+  const x0 = rect.x + 24, x1 = rect.x + rect.w - 24;
   const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
-  const cands: Array<{ edge: DiagramEdge; pos: number; d: number }> = [
-    { edge: 'left', pos: clamp01((py - y0) / (y1 - y0)), d: Math.abs(px - b.x) },
-    { edge: 'right', pos: clamp01((py - y0) / (y1 - y0)), d: Math.abs(px - (b.x + BLOCK_W)) },
-    { edge: 'top', pos: clamp01((px - x0) / (x1 - x0)), d: Math.abs(py - b.y) },
-    { edge: 'bottom', pos: clamp01((px - x0) / (x1 - x0)), d: Math.abs(py - (b.y + h)) },
+  const cands: Array<PinSpot & { d: number }> = [
+    { edge: 'left', pos: clamp01((py - y0) / (y1 - y0)), d: Math.abs(px - rect.x) },
+    { edge: 'right', pos: clamp01((py - y0) / (y1 - y0)), d: Math.abs(px - (rect.x + rect.w)) },
+    { edge: 'top', pos: clamp01((px - x0) / (x1 - x0)), d: Math.abs(py - rect.y) },
+    { edge: 'bottom', pos: clamp01((px - x0) / (x1 - x0)), d: Math.abs(py - (rect.y + rect.h)) },
   ];
   cands.sort((a, b2) => a.d - b2.d);
   return { edge: cands[0].edge, pos: cands[0].pos };
 }
 
-/** Place a new block beside `from`, on `side`, avoiding overlaps. */
-export function placeBeside(
-  from: DiagramBlock, side: 'left' | 'right', existing: DiagramBlock[],
+// Perimeter arc-length over the pin area, clockwise from the top edge.
+// Used to translate all of a bus's spots rigidly when any of them is
+// dragged (Issue-4 amendment: a bus's knobs drag together).
+function arcSegments(rect: Rect): { top: number; side: number; total: number } {
+  const top = Math.max(1, rect.w - 48);
+  const side = Math.max(1, rect.h - PIN_TOP - PIN_BOTTOM_PAD);
+  return { top, side, total: 2 * (top + side) };
+}
+
+export function spotToArc(rect: Rect, spot: PinSpot): number {
+  const { top, side } = arcSegments(rect);
+  switch (spot.edge) {
+    case 'top': return spot.pos * top;
+    case 'right': return top + spot.pos * side;
+    case 'bottom': return top + side + (1 - spot.pos) * top;
+    case 'left': return top + side + top + (1 - spot.pos) * side;
+  }
+}
+
+export function arcToSpot(rect: Rect, arc: number): PinSpot {
+  const { top, side, total } = arcSegments(rect);
+  let s = ((arc % total) + total) % total;
+  const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+  if (s < top) return { edge: 'top', pos: clamp01(s / top) };
+  s -= top;
+  if (s < side) return { edge: 'right', pos: clamp01(s / side) };
+  s -= side;
+  if (s < top) return { edge: 'bottom', pos: clamp01(1 - s / top) };
+  s -= top;
+  return { edge: 'left', pos: clamp01(1 - s / side) };
+}
+
+/** First free spot inside a container for an auto-placed child. */
+export function placeInside(
+  blocks: DiagramBlock[], parent: DiagramBlock, childW: number, childH: number,
 ): { x: number; y: number } {
-  const gap = 96;
-  const x = side === 'left' ? from.x - BLOCK_W - gap : from.x + BLOCK_W + gap;
-  let y = from.y;
-  const overlaps = (yy: number) => existing.some(b =>
-    Math.abs(b.x - x) < BLOCK_W + 12 && yy < b.y + blockHeight(b) + 12 && yy + 120 > b.y);
-  for (let i = 0; i < 60 && overlaps(y); i++) y += 36;
+  const rects = computeRects(blocks);
+  const pr = rects.get(parent.moduleId) ?? { x: parent.x, y: parent.y, w: BLOCK_W, h: 100 };
+  const x = pr.x + CHILD_INSET_X;
+  let y = pr.y + CHILD_INSET_Y;
+  const siblings = blocks
+    .filter(b => b.parentId === parent.moduleId)
+    .map(b => rects.get(b.moduleId))
+    .filter((r): r is Rect => !!r);
+  for (let i = 0; i < 200; i++) {
+    const hit = siblings.find(r =>
+      x < r.x + r.w + 10 && x + childW + 10 > r.x && y < r.y + r.h + 10 && y + childH + 10 > r.y);
+    if (!hit) break;
+    y = hit.y + hit.h + 18;
+  }
   return { x, y };
+}
+
+// ---------- session migration ----------
+
+/** Migrate a state saved by an older build (pins carried a single
+ *  edge/pos; blocks had no parentId/hiddenPins) to the current shape. */
+export function normalizeDiagramState(s: DiagramState): DiagramState {
+  let changed = false;
+  const fixPin = (p: DiagramPin): DiagramPin => {
+    if (p.spots && Object.keys(p.spots).length > 0) return p;
+    changed = true;
+    const old = p as unknown as { edge?: DiagramEdge; pos?: number };
+    const spots: DiagramPin['spots'] = {};
+    for (const d of pinDirections(p)) {
+      spots[d] = { edge: old.edge ?? 'left', pos: old.pos ?? 0.5 };
+    }
+    const { edge: _e, pos: _p, ...rest } = p as unknown as Record<string, unknown>;
+    return { ...(rest as unknown as DiagramPin), spots };
+  };
+  const blocks = s.blocks.map(b => {
+    let nb = b;
+    if (!Array.isArray(nb.hiddenPins)) { nb = { ...nb, hiddenPins: [] }; changed = true; }
+    if (nb.parentId === undefined) { nb = { ...nb, parentId: null }; changed = true; }
+    const pins = nb.pins.map(fixPin);
+    const hiddenPins = nb.hiddenPins.map(fixPin);
+    if (pins !== nb.pins || hiddenPins !== nb.hiddenPins) nb = { ...nb, pins, hiddenPins };
+    return nb;
+  });
+  const hiddenWires = Array.isArray(s.hiddenWires) ? s.hiddenWires : [];
+  const wireNames = s.wireNames && typeof s.wireNames === 'object' ? s.wireNames : {};
+  if (hiddenWires !== s.hiddenWires || wireNames !== s.wireNames) changed = true;
+  return changed ? { ...s, blocks, hiddenWires, wireNames } : s;
 }
 
 // ---------- wires ----------
@@ -386,8 +595,7 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
             push({
               id: key, fromBlock: b.moduleId, fromPin: p.id, fromDir: m.direction,
               toBlock: target.block.moduleId, toPin: target.pin.id,
-              toDir: c.signalGlobalId === 0 ? PortDirection.UNKNOWN
-                : (target.pin.members.find(mm => mm.gid === c.signalGlobalId)?.direction ?? PortDirection.UNKNOWN),
+              toDir: target.pin.members.find(mm => mm.gid === c.signalGlobalId)?.direction ?? PortDirection.UNKNOWN,
               netName: null,
             }, key);
             continue;
