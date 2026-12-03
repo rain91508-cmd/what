@@ -29,7 +29,7 @@ import {
   orthogonalPath, orthogonalPoints, pathsWithCrossingHops, wireEndpointsFor,
   arrangeBlockPins, patternDashArray, connectedWireIds,
   connPairKey, allDrawnPairs,
-  routedPoints, routedPointsTagged, polylinePath,
+  routedPoints, routedPointsTagged, polylinePath, PIN_EDGE_MARGIN,
   type ConnCache, type Rect, type Pt, type DiagramWire,
 } from '../modules/diagram/diagramModel';
 import { exportDiagramDrawio, exportDiagramSvg } from '../modules/diagram/diagramExport';
@@ -60,6 +60,7 @@ type Drag =
   | {
       kind: 'block'; moduleId: number; dx: number; dy: number; moved: boolean;
       startPos: Map<number, { x: number; y: number }>;
+      startRoutes: Map<string, { x: number; y: number }[]>;
       parentRect: Rect | null; selfRect: Rect;
     }
   | { kind: 'label'; moduleId: number; dx: number; dy: number }
@@ -82,6 +83,11 @@ type Drag =
       sx: number; sy: number; origX: number; origY: number;
       origRect: Rect; childBox: { minX: number; minY: number; maxX: number; maxY: number } | null;
       parentRect: Rect | null;
+      origSpots: Map<string, PinSpot>;
+      pinAbs: {
+        minTBX: number | null; maxTBX: number | null;
+        minLRY: number | null; maxLRY: number | null;
+      };
     }
   | null;
 
@@ -123,6 +129,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<Drag>(null);
   const dwellTimerRef = useRef<number | null>(null);
+  const dwellArcRef = useRef<SVGCircleElement | null>(null);
   const suppressPinClickRef = useRef(0);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -300,6 +307,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       wireRoutes: partial.wireRoutes ?? cur.wireRoutes ?? {},
       shownConns: partial.shownConns !== undefined
         ? partial.shownConns : cur.shownConns,
+      spotVersion: partial.spotVersion ?? cur.spotVersion,
     };
     lastSelfRef.current = nextState;
     onChange(nextState);
@@ -614,7 +622,18 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     };
     (e.target as Element).setPointerCapture(e.pointerId);
     stopDwellTimer();
-    dwellTimerRef.current = window.setInterval(() => setDwellTick(t => t + 1), 50);
+    dwellTimerRef.current = window.setInterval(() => {
+      // Imperative arc update only — a state re-render every 50 ms
+      // can saturate the main thread on large diagrams and starve
+      // the pointer events the dwell itself depends on.
+      const drag = dragRef.current;
+      const el = dwellArcRef.current;
+      if (!drag || drag.kind !== 'pin' || !drag.dwellTarget || !el) return;
+      const c = 2 * Math.PI * 10;
+      const pr = Math.min(1, (performance.now() - drag.dwellSince) / DWELL_MS);
+      el.setAttribute('stroke-dasharray', `${pr * c} ${c}`);
+      el.setAttribute('stroke', pr >= 1 ? '#f0a35e' : '#58a6ff');
+    }, 50);
   };
 
   const onPointerMove = (e: React.PointerEvent) => {
@@ -646,10 +665,19 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       if (Math.abs(ddx) + Math.abs(ddy) > 0.5) drag.moved = true;
       if (ddx || ddy) {
         const pos = drag.startPos;
-        commit(stateRef.current.blocks.map(b => {
+        const movedBlocks = stateRef.current.blocks.map(b => {
           const s = pos.get(b.moduleId);
           return s ? { ...b, x: s.x + ddx, y: s.y + ddy } : b;
-        }));
+        });
+        if (drag.startRoutes.size) {
+          const wireRoutes = { ...(stateRef.current.wireRoutes ?? {}) };
+          for (const [id, pts] of drag.startRoutes) {
+            wireRoutes[id] = pts.map(q => ({ x: q.x + ddx, y: q.y + ddy }));
+          }
+          commitState({ blocks: movedBlocks, wireRoutes });
+        } else {
+          commit(movedBlocks);
+        }
       }
     } else if (drag.kind === 'label') {
       updateBlock(drag.moduleId, b => ({
@@ -758,7 +786,52 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         const minH = cb ? cb.maxY + 16 - ny : minH0;
         nh = Math.max(nh, Math.max(minH0, minH));
       }
-      updateBlock(drag.moduleId, b => ({ ...b, x: nx, y: ny, w: nw, h: nh }));
+      // Pin floors (round-10): the moving edge may not cross a pin
+      // on the parallel edges — it stops a margin short of the
+      // nearest pin position.
+      const pa = drag.pinAbs;
+      if (drag.handle.includes('w') && pa.minTBX != null) {
+        nx = Math.min(nx, pa.minTBX - PIN_EDGE_MARGIN);
+        nw = drag.origX + o.w - nx;
+      }
+      if (drag.handle.includes('e') && pa.maxTBX != null) {
+        nw = Math.max(nw, pa.maxTBX + PIN_EDGE_MARGIN - nx);
+      }
+      if (drag.handle.includes('n') && pa.minLRY != null) {
+        ny = Math.min(ny, pa.minLRY - PIN_EDGE_MARGIN);
+        nh = drag.origY + o.h - ny;
+      }
+      if (drag.handle.includes('s') && pa.maxLRY != null) {
+        nh = Math.max(nh, pa.maxLRY + PIN_EDGE_MARGIN - ny);
+      }
+      // Anchoring (round-10): when the west/north edge moves, the
+      // parallel edges' pins shift their offsets by the same delta,
+      // so their position relative to the opposite (stationary)
+      // edge — their absolute position — does not change.
+      const shiftX = nx - drag.origX;
+      const shiftY = ny - drag.origY;
+      updateBlock(drag.moduleId, b => {
+        let pins = b.pins;
+        if (shiftX || shiftY) {
+          pins = b.pins.map(pin => {
+            const spots = { ...pin.spots };
+            for (const d of pinDirections(pin)) {
+              const orig = drag.origSpots.get(`${pin.id}:${d}`);
+              if (!orig) continue;
+              const sp = { ...orig };
+              if (shiftX && (sp.edge === 'top' || sp.edge === 'bottom')) {
+                sp.pos = orig.pos - shiftX;
+              }
+              if (shiftY && (sp.edge === 'left' || sp.edge === 'right')) {
+                sp.pos = orig.pos - shiftY;
+              }
+              spots[d] = sp;
+            }
+            return { ...pin, spots };
+          });
+        }
+        return { ...b, x: nx, y: ny, w: nw, h: nh, pins };
+      });
     }
   };
 
@@ -799,6 +872,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     // commit in this same handler already consumed it above.
     if (!drag) pendingUndoRef.current = null;
     stopDwellTimer();
+    // The dwell ring renders from dragRef; with the interval stopped
+    // nothing would repaint, leaving the ring frozen on screen after
+    // a cancelled dwell. Force one repaint with the drag cleared.
+    setDwellTick(t => t + 1);
     if (!drag) return;
     if (drag.kind === 'block' && !drag.moved) {
       setSelBlock(drag.moduleId);
@@ -1100,27 +1177,44 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         </span>
       </div>
 
-      {/* hidden items of the selected block (Issue-5) */}
-      {selBlockObj && (selBlockObj.hiddenPins.length > 0 || selHiddenWires.length > 0) && (
+      {/* IO panel of the selected block (Issue-5, round-10):
+          every IO with a draw/hide toggle, plus hidden wires. */}
+      {selBlockObj && (
         <div style={{
           position: 'absolute', top: 44, left: 8, zIndex: 5, width: 264, maxHeight: '60%',
           overflowY: 'auto', background: '#23262d', border: '1px solid #444', borderRadius: 6,
-          padding: 8, color: '#e6e9ee', fontSize: 12,
+          padding: 8, color: '#e6e9ee', fontSize: 12, pointerEvents: 'none',
         }}>
-          <strong>Hidden in {selBlockObj.customName
+          {/* wheel-scroll strip: the panel body is click-through so
+              it never blocks the canvas knobs it overlays */}
+          <div style={{
+            position: 'absolute', top: 0, right: 0, width: 14, height: '100%',
+            pointerEvents: 'auto',
+          }} />
+          <strong>IOs of {selBlockObj.customName
             ?? kdbManager.getModuleById(selBlockObj.moduleId)?.name ?? 'block'}</strong>
+          {selBlockObj.pins.map(p => (
+            <div key={p.id} className="io-item" data-name={pinDisplayName(p)}
+              style={{ display: 'flex', justifyContent: 'space-between', marginTop: 5, gap: 6 }}>
+              <span>IO · {pinDisplayName(p)}{p.members.length > 1 ? ` ×${p.members.length}` : ''}</span>
+              <button style={{ pointerEvents: 'auto' }}
+                onClick={() => hidePin(selBlockObj.moduleId, p.id)}>Hide</button>
+            </div>
+          ))}
           {selBlockObj.hiddenPins.map(p => (
             <div key={p.id} className="hidden-item" data-name={pinDisplayName(p)}
               style={{ display: 'flex', justifyContent: 'space-between', marginTop: 5, gap: 6 }}>
               <span>IO · {pinDisplayName(p)}{p.members.length > 1 ? ` ×${p.members.length}` : ''}</span>
-              <button onClick={() => unhidePin(selBlockObj.moduleId, p.id)}>Unhide</button>
+              <button style={{ pointerEvents: 'auto' }}
+                onClick={() => unhidePin(selBlockObj.moduleId, p.id)}>Unhide</button>
             </div>
           ))}
           {selHiddenWires.map(w => (
             <div key={w.id} className="hidden-item" data-name={wireListName(w)}
               style={{ display: 'flex', justifyContent: 'space-between', marginTop: 5, gap: 6 }}>
               <span>Wire · {wireListName(w)}</span>
-              <button onClick={() => unhideWire(w.id)}>Unhide</button>
+              <button style={{ pointerEvents: 'auto' }}
+                onClick={() => unhideWire(w.id)}>Unhide</button>
             </div>
           ))}
         </div>
@@ -1132,6 +1226,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
         onWheel={onWheel}
       >
         <g transform={`translate(${view.tx},${view.ty}) scale(${view.k})`}>
@@ -1166,10 +1261,21 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                       if (sub.has(bb.moduleId)) startPos.set(bb.moduleId, { x: bb.x, y: bb.y });
                     }
                     const parentRect = b.parentId != null ? rects.get(b.parentId) ?? null : null;
+                    // Stored routes whose wire runs entirely inside
+                    // the dragged subtree travel with it; a wire
+                    // with only one end inside keeps its points.
+                    const startRoutes = new Map<string, { x: number; y: number }[]>();
+                    for (const w of wires) {
+                      const pts = state.wireRoutes?.[w.id];
+                      if (pts && pts.length
+                        && sub.has(w.fromBlock) && sub.has(w.toBlock)) {
+                        startRoutes.set(w.id, pts.map(q => ({ ...q })));
+                      }
+                    }
                     dragRef.current = {
                       kind: 'block', moduleId: b.moduleId,
                       dx: pt.x - b.x, dy: pt.y - b.y, moved: false,
-                      startPos, parentRect, selfRect: rect,
+                      startPos, startRoutes, parentRect, selfRect: rect,
                     };
                     (e.target as Element).setPointerCapture(e.pointerId);
                   }}
@@ -1419,7 +1525,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
             <g pointerEvents="none">
               <circle cx={dwellRing.x} cy={dwellRing.y} r={10} fill="none"
                 stroke="#3a3f47" strokeWidth={3} />
-              <circle cx={dwellRing.x} cy={dwellRing.y} r={10} fill="none"
+              <circle ref={dwellArcRef} cx={dwellRing.x} cy={dwellRing.y} r={10} fill="none"
                 stroke={dwellRing.progress >= 1 ? '#f0a35e' : '#58a6ff'} strokeWidth={3}
                 strokeDasharray={`${dwellRing.progress * 2 * Math.PI * 10} ${2 * Math.PI * 10}`}
                 transform={`rotate(-90 ${dwellRing.x} ${dwellRing.y})`} />
@@ -1458,10 +1564,32 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                         } : null;
                         const parentRect = block.parentId != null
                           ? rects.get(block.parentId) ?? null : null;
+                        const origSpots = new Map<string, PinSpot>();
+                        const pinAbs = {
+                          minTBX: null as number | null,
+                          maxTBX: null as number | null,
+                          minLRY: null as number | null,
+                          maxLRY: null as number | null,
+                        };
+                        for (const pin of block.pins) {
+                          for (const d of pinDirections(pin)) {
+                            const sp = pinSpot(pin, d);
+                            origSpots.set(`${pin.id}:${d}`, { ...sp });
+                            const a = spotAnchor(rect, sp);
+                            if (sp.edge === 'top' || sp.edge === 'bottom') {
+                              pinAbs.minTBX = pinAbs.minTBX == null ? a.x : Math.min(pinAbs.minTBX, a.x);
+                              pinAbs.maxTBX = pinAbs.maxTBX == null ? a.x : Math.max(pinAbs.maxTBX, a.x);
+                            } else {
+                              pinAbs.minLRY = pinAbs.minLRY == null ? a.y : Math.min(pinAbs.minLRY, a.y);
+                              pinAbs.maxLRY = pinAbs.maxLRY == null ? a.y : Math.max(pinAbs.maxLRY, a.y);
+                            }
+                          }
+                        }
                         dragRef.current = {
                           kind: 'resize', moduleId: selBlock, handle: hd.id,
                           sx: pt.x, sy: pt.y, origX: block.x, origY: block.y,
                           origRect: rect, childBox, parentRect,
+                          origSpots, pinAbs,
                         };
                         (e.target as Element).setPointerCapture(e.pointerId);
                       }}

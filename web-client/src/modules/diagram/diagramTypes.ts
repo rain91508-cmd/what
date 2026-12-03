@@ -26,8 +26,15 @@ export interface DiagramPinMember {
 export type DiagramEdge = 'left' | 'right' | 'top' | 'bottom';
 
 export interface PinSpot {
+  // pos: absolute offset in px along the edge's pin segment,
+  // measured from the segment's start corner (top for the vertical
+  // edges, left for the horizontal ones). Round-10: spots used to
+  // be 0..1 fractions of the segment; DiagramState.spotVersion
+  // distinguishes the two (absent/1 = fractions, 2 = absolute).
   edge: DiagramEdge;
-  /** Position along the edge, 0..1. */
+  /** Offset along the edge in px from the segment's start corner
+   *  (round-10; older saves stored a 0..1 fraction — see
+   *  DiagramState.spotVersion). */
   pos: number;
 }
 
@@ -110,11 +117,15 @@ export interface DiagramState {
   /** User-placed turn points per wire id, in canvas coordinates
    *  (Round-5 ruling (b): manual wire routing). */
   wireRoutes: Record<string, { x: number; y: number }[]>;
+  /** Pin-spot encoding: absent/1 = 0..1 fractions (pre-round-10
+   *  saves), 2 = absolute px offsets. normalizeDiagramState
+   *  migrates old states. */
+  spotVersion?: number;
 }
 
 export const EMPTY_DIAGRAM: DiagramState = {
   blocks: [], seedModuleId: null, nextPinSeq: 1, hiddenWires: [], wireNames: {},
-  blockStyles: {}, wireStyles: {}, wireRoutes: {},
+  blockStyles: {}, wireStyles: {}, wireRoutes: {}, spotVersion: 2,
 };
 
 export function pinDisplayName(pin: DiagramPin): string {

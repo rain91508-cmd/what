@@ -338,10 +338,13 @@ export async function buildBlock(
     left: items.slice(0, leftCount),
     right: items.slice(leftCount),
   };
+  const sideLen = Math.max(leftCount, perEdge.right.length, 1) * PIN_ROW_H;
   for (const edge of ['left', 'right'] as const) {
     const list = perEdge[edge];
     list.forEach((it, i) => {
-      it.pin.spots[it.dir] = { edge, pos: (i + 0.5) / Math.max(1, list.length) };
+      it.pin.spots[it.dir] = {
+        edge, pos: (i + 0.5) / Math.max(1, list.length) * sideLen,
+      };
     });
   }
   return {
@@ -463,13 +466,23 @@ export function computeRects(blocks: DiagramBlock[]): Map<number, Rect> {
   return memo;
 }
 
+/** Length (px) of the pin segment along one edge of a rect. */
+export function edgeSegLen(rect: Rect, edge: DiagramEdge): number {
+  return edge === 'left' || edge === 'right'
+    ? Math.max(1, rect.h - PIN_TOP - PIN_BOTTOM_PAD)
+    : Math.max(1, rect.w - 48);
+}
+
+/** Margin (px) the moving edge must keep from a pin when resizing. */
+export const PIN_EDGE_MARGIN = 14;
+
 /** Anchor point of a spot on a block rectangle. */
 export function spotAnchor(rect: Rect, spot: PinSpot): { x: number; y: number } {
   switch (spot.edge) {
-    case 'left': return { x: rect.x, y: rect.y + PIN_TOP + spot.pos * (rect.h - PIN_TOP - PIN_BOTTOM_PAD) };
-    case 'right': return { x: rect.x + rect.w, y: rect.y + PIN_TOP + spot.pos * (rect.h - PIN_TOP - PIN_BOTTOM_PAD) };
-    case 'top': return { x: rect.x + 24 + spot.pos * (rect.w - 48), y: rect.y };
-    case 'bottom': return { x: rect.x + 24 + spot.pos * (rect.w - 48), y: rect.y + rect.h };
+    case 'left': return { x: rect.x, y: rect.y + PIN_TOP + spot.pos };
+    case 'right': return { x: rect.x + rect.w, y: rect.y + PIN_TOP + spot.pos };
+    case 'top': return { x: rect.x + 24 + spot.pos, y: rect.y };
+    case 'bottom': return { x: rect.x + 24 + spot.pos, y: rect.y + rect.h };
   }
 }
 
@@ -486,12 +499,12 @@ export function nearestPinSpot(
 ): PinSpot {
   const y0 = rect.y + PIN_TOP, y1 = rect.y + rect.h - PIN_BOTTOM_PAD;
   const x0 = rect.x + 24, x1 = rect.x + rect.w - 24;
-  const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+  const clampSeg = (v: number, len: number) => Math.min(len, Math.max(0, v));
   const cands: Array<PinSpot & { d: number }> = [
-    { edge: 'left', pos: clamp01((py - y0) / (y1 - y0)), d: Math.abs(px - rect.x) },
-    { edge: 'right', pos: clamp01((py - y0) / (y1 - y0)), d: Math.abs(px - (rect.x + rect.w)) },
-    { edge: 'top', pos: clamp01((px - x0) / (x1 - x0)), d: Math.abs(py - rect.y) },
-    { edge: 'bottom', pos: clamp01((px - x0) / (x1 - x0)), d: Math.abs(py - (rect.y + rect.h)) },
+    { edge: 'left', pos: clampSeg(py - y0, y1 - y0), d: Math.abs(px - rect.x) },
+    { edge: 'right', pos: clampSeg(py - y0, y1 - y0), d: Math.abs(px - (rect.x + rect.w)) },
+    { edge: 'top', pos: clampSeg(px - x0, x1 - x0), d: Math.abs(py - rect.y) },
+    { edge: 'bottom', pos: clampSeg(px - x0, x1 - x0), d: Math.abs(py - (rect.y + rect.h)) },
   ];
   cands.sort((a, b2) => a.d - b2.d);
   return { edge: cands[0].edge, pos: cands[0].pos };
@@ -509,24 +522,24 @@ function arcSegments(rect: Rect): { top: number; side: number; total: number } {
 export function spotToArc(rect: Rect, spot: PinSpot): number {
   const { top, side } = arcSegments(rect);
   switch (spot.edge) {
-    case 'top': return spot.pos * top;
-    case 'right': return top + spot.pos * side;
-    case 'bottom': return top + side + (1 - spot.pos) * top;
-    case 'left': return top + side + top + (1 - spot.pos) * side;
+    case 'top': return spot.pos;
+    case 'right': return top + spot.pos;
+    case 'bottom': return top + side + (top - spot.pos);
+    case 'left': return top + side + top + (side - spot.pos);
   }
 }
 
 export function arcToSpot(rect: Rect, arc: number): PinSpot {
   const { top, side, total } = arcSegments(rect);
   let s = ((arc % total) + total) % total;
-  const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
-  if (s < top) return { edge: 'top', pos: clamp01(s / top) };
+  const clampSeg = (v: number, len: number) => Math.min(len, Math.max(0, v));
+  if (s < top) return { edge: 'top', pos: clampSeg(s, top) };
   s -= top;
-  if (s < side) return { edge: 'right', pos: clamp01(s / side) };
+  if (s < side) return { edge: 'right', pos: clampSeg(s, side) };
   s -= side;
-  if (s < top) return { edge: 'bottom', pos: clamp01(1 - s / top) };
+  if (s < top) return { edge: 'bottom', pos: clampSeg(top - s, top) };
   s -= top;
-  return { edge: 'left', pos: clamp01(1 - s / side) };
+  return { edge: 'left', pos: clampSeg(side - s, side) };
 }
 
 /** First free spot inside a container for an auto-placed child. */
@@ -576,6 +589,27 @@ export function normalizeDiagramState(s: DiagramState): DiagramState {
     if (pins !== nb.pins || hiddenPins !== nb.hiddenPins) nb = { ...nb, pins, hiddenPins };
     return nb;
   });
+  // Round-10 migration: fraction-era spots become absolute px
+  // offsets. Rect sizes depend only on per-edge pin counts, never
+  // on pos, so the pre-migration rects give exact segment lengths.
+  if (s.spotVersion !== 2) {
+    const rects = computeRects(blocks);
+    for (let bi = 0; bi < blocks.length; bi++) {
+      const b = blocks[bi];
+      const r = rects.get(b.moduleId);
+      if (!r) continue;
+      const conv = (p: DiagramPin): DiagramPin => {
+        const spots: DiagramPin['spots'] = {};
+        for (const d of pinDirections(p)) {
+          const sp = pinSpot(p, d);
+          spots[d] = { edge: sp.edge, pos: sp.pos * edgeSegLen(r, sp.edge) };
+        }
+        return { ...p, spots };
+      };
+      blocks[bi] = { ...b, pins: b.pins.map(conv), hiddenPins: b.hiddenPins.map(conv) };
+    }
+    changed = true;
+  }
   const hiddenWires = Array.isArray(s.hiddenWires) ? s.hiddenWires : [];
   const wireNames = s.wireNames && typeof s.wireNames === 'object' ? s.wireNames : {};
   const blockStyles = s.blockStyles && typeof s.blockStyles === 'object' ? s.blockStyles : {};
@@ -584,7 +618,9 @@ export function normalizeDiagramState(s: DiagramState): DiagramState {
   if (hiddenWires !== s.hiddenWires || wireNames !== s.wireNames
     || blockStyles !== s.blockStyles || wireStyles !== s.wireStyles
     || wireRoutes !== s.wireRoutes) changed = true;
-  return changed ? { ...s, blocks, hiddenWires, wireNames, blockStyles, wireStyles, wireRoutes } : s;
+  return changed
+    ? { ...s, blocks, hiddenWires, wireNames, blockStyles, wireStyles, wireRoutes, spotVersion: 2 }
+    : s;
 }
 // ---------- wires ----------
 
@@ -1183,7 +1219,10 @@ export function arrangeBlockPins(
       }
       items.forEach((it, i) => {
         const rec = spotsByPin.get(it.pin.id) ?? {};
-        rec[it.dir] = { edge: e, pos: (i + 0.5) / Math.max(1, items.length) };
+        rec[it.dir] = {
+          edge: e,
+          pos: (i + 0.5) / Math.max(1, items.length) * edgeSegLen(tRect0, e),
+        };
         spotsByPin.set(it.pin.id, rec);
       });
     }
