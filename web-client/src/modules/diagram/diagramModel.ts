@@ -139,6 +139,10 @@ export interface ExtensionTargets {
   /** For outer extension: modules reached directly (the containing
    *  parent side), as opposed to siblings reached through a net hop. */
   parentCandidates: number[];
+  /** Pin-to-pin connection pairs per target module (Round-7 Thread
+   *  A): [clicked member gid, far member gid]. Net-mediated targets
+   *  contribute the pairs to the pins behind the net (the hop). */
+  pairMap: Map<number, Array<[number, number]>>;
 }
 
 /** Modules a pin knob's double-click would draw (Grills 3 + 4). */
@@ -148,11 +152,24 @@ export async function extensionTargets(
 ): Promise<ExtensionTargets> {
   const targets = new Set<number>();
   const parentCandidates = new Set<number>();
+  const pairMap = new Map<number, Array<[number, number]>>();
+  const addPair = (t: number, from: number, to: number) => {
+    const arr = pairMap.get(t) ?? [];
+    if (!arr.some(([a, b2]) => a === from && b2 === to)) arr.push([from, to]);
+    pairMap.set(t, arr);
+  };
   for (const m of pin.members) {
     if (m.direction !== knobDir) continue;
     const cl = await classify(block.moduleId, m.gid, m.direction, cache);
     const map = side === 'inner' ? cl.inner : cl.outer;
     for (const t of map.keys()) targets.add(t);
+    for (const [t, gids] of map) {
+      for (const f of gids) {
+        // Net gids are not pin endpoints; their pin pairs come from
+        // the hop scan below.
+        if (!cl.outerNets.includes(f)) addPair(t, m.gid, f);
+      }
+    }
     if (side === 'outer') {
       for (const t of cl.outer.keys()) parentCandidates.add(t);
       // One transparent hop through a parent-side net to the sibling
@@ -165,6 +182,7 @@ export async function extensionTargets(
           if (o2 === block.moduleId || o2 === defModuleId(block.moduleId)) continue;
           if ((await portDirectionOf(o2, c2.signalGlobalId)) !== PortDirection.UNKNOWN) {
             targets.add(o2);
+            addPair(o2, m.gid, c2.signalGlobalId);
           }
         }
       }
@@ -172,7 +190,12 @@ export async function extensionTargets(
   }
   targets.delete(block.moduleId);
   parentCandidates.delete(block.moduleId);
-  return { modules: [...targets], parentCandidates: [...parentCandidates] };
+  pairMap.delete(block.moduleId);
+  return {
+    modules: [...targets],
+    parentCandidates: [...parentCandidates],
+    pairMap,
+  };
 }
 
 // ---------- grouping (Grill 1) ----------
@@ -420,9 +443,15 @@ export function computeRects(blocks: DiagramBlock[]): Map<number, Rect> {
     const c = contentSize(b);
     let w = b.w ?? c.w;
     let h = b.h ?? c.h;
+    // Thread B ruling (a): children are inset 118 px from the left
+    // edge for the left IO names; a block with right-edge IOs needs
+    // the same room on the right, or a grown child covers them.
+    const rightReserve = b.pins.some(pp =>
+      pinDirections(pp).some(d => pinSpot(pp, d).edge === 'right'))
+      ? CHILD_INSET_X : EXT_PAD;
     for (const child of kids.get(b.moduleId) ?? []) {
       const rc = rectOf(child);
-      w = Math.max(w, rc.x + rc.w - b.x + EXT_PAD);
+      w = Math.max(w, rc.x + rc.w - b.x + rightReserve);
       h = Math.max(h, rc.y + rc.h - b.y + EXT_PAD);
     }
     visiting.delete(b.moduleId);
@@ -719,7 +748,57 @@ export function terminateDotPoint(
   return { x: a.x + dx * (t - back), y: a.y + dy * (t - back) };
 }
 
-export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramWire[] {
+/** Key of a pin-to-pin connection pair (order-free). */
+export function connPairKey(a: number, b: number): string {
+  return [Math.min(a, b), Math.max(a, b)].join(':');
+}
+
+/** Every pin-to-pin connection pair between the drawn blocks, as
+ *  computeWires would resolve them unfiltered. Used to snapshot a
+ *  legacy diagram's derived wires into an explicit shown-set at its
+ *  first extension (Round-7 Thread A). */
+export function allDrawnPairs(blocks: DiagramBlock[], cache: ConnCache): string[] {
+  const byModule = new Map(blocks.map(b => [b.moduleId, b]));
+  const memberPin = new Map<number, { block: DiagramBlock; pin: DiagramPin }>();
+  for (const b of blocks) {
+    for (const p of b.pins) {
+      for (const m of p.members) memberPin.set(m.gid, { block: b, pin: p });
+    }
+  }
+  const out = new Set<string>();
+  for (const b of blocks) {
+    for (const p of b.pins) {
+      for (const m of p.members) {
+        const conns = cache.get(m.gid);
+        if (!conns) continue;
+        for (const c of [...conns.drivers, ...conns.loads]) {
+          if (c.signalGlobalId === 0 || c.moduleId === b.moduleId) continue;
+          const target = memberPin.get(c.signalGlobalId);
+          if (target && target.block.moduleId !== b.moduleId) {
+            out.add(connPairKey(m.gid, c.signalGlobalId));
+            continue;
+          }
+          if (!byModule.has(c.moduleId)) continue;
+          const netConns = cache.get(c.signalGlobalId);
+          if (!netConns) continue;
+          for (const c2 of [...netConns.drivers, ...netConns.loads]) {
+            const t2 = memberPin.get(c2.signalGlobalId);
+            if (t2 && t2.block.moduleId !== b.moduleId
+              && t2.block.moduleId !== c.moduleId) {
+              out.add(connPairKey(m.gid, c2.signalGlobalId));
+            }
+          }
+        }
+      }
+    }
+  }
+  return [...out];
+}
+
+export function computeWires(
+  blocks: DiagramBlock[], cache: ConnCache,
+  shown?: Set<string> | null,
+): DiagramWire[] {
   const byModule = new Map(blocks.map(b => [b.moduleId, b]));
   const memberPin = new Map<number, { block: DiagramBlock; pin: DiagramPin }>();
   for (const b of blocks) {
@@ -766,29 +845,6 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
       id: key, fromGid: fGid, toGid: tGid,
       fromBlock: fb.moduleId, fromPin: fp.id, fromDir: dirOf(fp, fGid),
       toBlock: tb.moduleId, toPin: tp.id, toDir: dirOf(tp, tGid), netName,
-    }, key);
-  };
-  const pushTerminate = (
-    fb: DiagramBlock, fp: DiagramPin, fGid: number,
-    container: DiagramBlock, netGid: number, netName: string | null,
-  ) => {
-    const key = `term:${fGid}:${netGid}:${container.moduleId}`;
-    push({
-      id: key, fromGid: fGid, toGid: netGid,
-      fromBlock: fb.moduleId, fromPin: fp.id, fromDir: dirOf(fp, fGid),
-      toBlock: container.moduleId, toPin: null, toDir: PortDirection.UNKNOWN,
-      netName, terminateInside: true,
-    }, key);
-  };
-  const pushAnchor = (
-    fb: DiagramBlock, fp: DiagramPin, fGid: number,
-    owner: DiagramBlock, netGid: number, netName: string | null,
-  ) => {
-    const key = `anchor:${fGid}:${netGid}`;
-    push({
-      id: key, fromGid: fGid, toGid: netGid,
-      fromBlock: fb.moduleId, fromPin: fp.id, fromDir: dirOf(fp, fGid),
-      toBlock: owner.moduleId, toPin: null, toDir: PortDirection.UNKNOWN, netName,
     }, key);
   };
 
@@ -840,8 +896,9 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
       if (!x) break;
       const step = climbStep(curG, x);
       if (!step) {
-        pushTerminate(curB, curP, curG, x, curG,
-          curNet ?? signalLeafName(curB.moduleId, curG));
+        // No IO of x carries the signal: the connection runs into
+        // x's internal logic and is not drawn (Round-7 issue 2: only
+        // IO-to-IO segments are drawn).
         return;
       }
       pushSegment(curB, curP, curG, x, step.pin, step.gid, step.netName ?? curNet);
@@ -853,7 +910,6 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
       if (!x) break;
       const step = climbStep(curH, x);
       if (!step) {
-        pushTerminate(curC, curQ, curH, x, curH, signalLeafName(curC.moduleId, curH));
         return;
       }
       pushSegment(curC, curQ, curH, x, step.pin, step.gid, step.netName);
@@ -872,7 +928,9 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
           if (c.signalGlobalId === 0 || c.moduleId === b.moduleId) continue;
           const target = memberPin.get(c.signalGlobalId);
           if (target && target.block.moduleId !== b.moduleId) {
-            segmentToPin(b, p, m.gid, target.block, target.pin, c.signalGlobalId, null);
+            if (!shown || shown.has(connPairKey(m.gid, c.signalGlobalId))) {
+              segmentToPin(b, p, m.gid, target.block, target.pin, c.signalGlobalId, null);
+            }
             continue;
           }
           const ownerBlock = byModule.get(c.moduleId);
@@ -885,24 +943,18 @@ export function computeWires(blocks: DiagramBlock[], cache: ConnCache): DiagramW
             for (const c2 of [...netConns.drivers, ...netConns.loads]) {
               const t2 = memberPin.get(c2.signalGlobalId);
               if (t2 && t2.block.moduleId !== b.moduleId && t2.block.moduleId !== c.moduleId) {
+                if (shown && !shown.has(connPairKey(m.gid, c2.signalGlobalId))) {
+                  continue;
+                }
                 segmentToPin(b, p, m.gid, t2.block, t2.pin, c2.signalGlobalId,
                   signalLeafName(c.moduleId, c.signalGlobalId));
                 followed = true;
               }
             }
           }
-          if (!followed) {
-            const netName = signalLeafName(c.moduleId, c.signalGlobalId);
-            const ownerInSubtree = chainOf(ownerBlock.moduleId).includes(b.moduleId);
-            const parent = b.parentId != null ? byModule.get(b.parentId) : undefined;
-            if (parent && !ownerInSubtree) {
-              // The net leads out of the parent without passing through
-              // a parent IO: terminate within the parent (item 4a).
-              pushTerminate(b, p, m.gid, parent, c.signalGlobalId, netName);
-            } else {
-              pushAnchor(b, p, m.gid, ownerBlock, c.signalGlobalId, netName);
-            }
-          }
+          // Not followed to a drawn pin: the net stays inside its
+          // owner block's logic — nothing is drawn (Round-7 issue 2).
+          void followed;
         }
       }
     }
@@ -1058,10 +1110,11 @@ const THROUGH_BLOCK_COST = 5;
  */
 export function arrangeBlockPins(
   blocks: DiagramBlock[], targetId: number, cache: ConnCache,
+  shown?: Set<string> | null,
 ): DiagramBlock[] {
   const target = blocks.find(b => b.moduleId === targetId);
   if (!target) return blocks;
-  const wires = computeWires(blocks, cache);
+  const wires = computeWires(blocks, cache, shown);
   const touching = wires.filter(w => w.fromBlock === targetId || w.toBlock === targetId);
   if (touching.length === 0) return blocks;
 

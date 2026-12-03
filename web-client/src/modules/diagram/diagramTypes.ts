@@ -92,6 +92,13 @@ export interface DiagramState {
   /** Ids of wires the user hid (Issue-5 ruling), restorable from the
    *  selected block's hidden list. */
   hiddenWires: string[];
+  /** Connection pairs ("minGid:maxGid") the user has chosen to
+   *  draw, added by extension actions only (Round-7 Thread-A ruling
+   *  (a): a block's wires are NOT all drawn when it is drawn — only
+   *  the clicked IO's connections are). Absent = a diagram saved
+   *  before this rule existed: all connections are derived, and the
+   *  first extension snapshots them into an explicit set. */
+  shownConns?: string[];
   /** Custom wire labels by wire id (Issue-5 ruling: edge names are
    *  editable in place and sticky). */
   wireNames: Record<string, string>;

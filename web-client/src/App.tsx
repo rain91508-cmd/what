@@ -357,7 +357,7 @@ function App() {
     try {
       syncPinSeq(diagramStateRef.current.nextPinSeq || 1)
       const block = await buildDiagramBlock(selectedModuleIndex, 80, 60, new Map())
-      setDiagramState({ blocks: [block], seedModuleId: selectedModuleIndex, nextPinSeq: pinSeqValue(), hiddenWires: [], wireNames: {}, blockStyles: {}, wireStyles: {}, wireRoutes: {} })
+      setDiagramState({ blocks: [block], seedModuleId: selectedModuleIndex, nextPinSeq: pinSeqValue(), hiddenWires: [], wireNames: {}, blockStyles: {}, wireStyles: {}, wireRoutes: {}, shownConns: [] })
     } catch (err) {
       addMessage(`Failed to build diagram: ${err}`)
     }

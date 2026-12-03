@@ -28,6 +28,7 @@ import {
   subtreeIds, isAncestor, blockDepth, placeInside, CHILD_INSET_X, CHILD_INSET_Y,
   orthogonalPath, orthogonalPoints, pathsWithCrossingHops, wireEndpointsFor,
   arrangeBlockPins, patternDashArray, connectedWireIds,
+  connPairKey, allDrawnPairs,
   routedPoints, routedPointsTagged, polylinePath,
   type ConnCache, type Rect, type Pt, type DiagramWire,
 } from '../modules/diagram/diagramModel';
@@ -74,6 +75,7 @@ type Drag =
   | {
       kind: 'routeSeg'; wireId: string; leg: number; horizontal: boolean;
       startPts: { x: number; y: number }[]; sx: number; sy: number;
+      committed: boolean;
     }
   | {
       kind: 'resize'; moduleId: number; handle: string;
@@ -83,10 +85,23 @@ type Drag =
     }
   | null;
 
+// Issue 4 (2026-12-03): the tab panel unmounts this component when
+// the user switches tabs, which used to reset the zoom/pan view and
+// wipe the revert history. Both live in module-level stores so they
+// survive the unmount; the diagram state itself is unaffected (it
+// lives in App). The undo stack still clears when the diagram is
+// replaced from outside (reseed / session restore) via the
+// lastSelfRef effect inside the component.
+const viewStore: { view: { k: number; tx: number; ty: number } } = {
+  view: { k: 1, tx: 30, ty: 20 },
+};
+const undoStore: { stack: DiagramState[] } = { stack: [] };
+
 export const BlockDiagramWindow: React.FC<Props> = ({
   state, onChange, selectedModuleId, onReseed, onMessage,
 }) => {
-  const [view, setView] = useState({ k: 1, tx: 30, ty: 20 });
+  const [view, setView] = useState(() => viewStore.view);
+  useEffect(() => { viewStore.view = view; }, [view]);
   const [selBlock, setSelBlock] = useState<number | null>(null);
   const [selPin, setSelPin] = useState<{ moduleId: number; pinId: string } | null>(null);
   const [selWire, setSelWire] = useState<string | null>(null);
@@ -101,7 +116,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     dir: PortDirection; inner: number[]; outer: number[];
   } | null>(null);
   const [routeSel, setRouteSel] = useState<{ wireId: string; index: number } | null>(null);
-  const [canUndo, setCanUndo] = useState(false);
+  const [canUndo, setCanUndo] = useState(() => undoStore.stack.length > 0);
   const [exportOpen, setExportOpen] = useState(false);
   const [connVersion, setConnVersion] = useState(0);
   const [, setDwellTick] = useState(0);
@@ -164,8 +179,9 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   }, [state.blocks]);
 
   const wires = useMemo(
-    () => computeWires(state.blocks, connCacheRef.current),
-    [state.blocks, connVersion]); // eslint-disable-line react-hooks/exhaustive-deps
+    () => computeWires(state.blocks, connCacheRef.current,
+      state.shownConns ? new Set(state.shownConns) : null),
+    [state.blocks, connVersion, state.shownConns]); // eslint-disable-line react-hooks/exhaustive-deps
   const hiddenWireSet = useMemo(() => new Set(state.hiddenWires), [state.hiddenWires]);
   const visibleWires = useMemo(
     () => wires.filter(w => !hiddenWireSet.has(w.id)), [wires, hiddenWireSet]);
@@ -217,7 +233,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   // a drag gesture pushes the snapshot taken at its pointerdown, once.
   // The stack is in-memory only and clears when the diagram is
   // replaced from outside (reseed / session restore).
-  const undoStackRef = useRef<DiagramState[]>([]);
+  const undoStackRef = { current: undoStore.stack };
   const pendingUndoRef = useRef<DiagramState | null>(null);
   const dragSnapRef = useRef<DiagramState | null>(null);
   const suppressUndoRef = useRef(false);
@@ -231,7 +247,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   };
   useEffect(() => {
     if (lastSelfRef.current !== state) {
-      undoStackRef.current = [];
+      undoStackRef.current.length = 0;
       pendingUndoRef.current = null;
       dragSnapRef.current = null;
       lastSelfRef.current = state;
@@ -282,6 +298,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       blockStyles: partial.blockStyles ?? cur.blockStyles ?? {},
       wireStyles: partial.wireStyles ?? cur.wireStyles ?? {},
       wireRoutes: partial.wireRoutes ?? cur.wireRoutes ?? {},
+      shownConns: partial.shownConns !== undefined
+        ? partial.shownConns : cur.shownConns,
     };
     lastSelfRef.current = nextState;
     onChange(nextState);
@@ -376,7 +394,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     onlyModule?: number,
   ) => {
     const cache = connCacheRef.current;
-    const { modules, parentCandidates } = await extensionTargets(block, pin, dir, side, cache);
+    // Legacy snapshot (Thread A): a diagram without a shown-set
+    // derives all its wires; its first extension freezes that derived
+    // set so later extensions curate from the same starting point.
+    const legacyShown = stateRef.current.shownConns == null
+      ? allDrawnPairs(stateRef.current.blocks, cache) : null;
+    const { modules, parentCandidates, pairMap } =
+      await extensionTargets(block, pin, dir, side, cache);
     if (modules.length === 0) {
       onMessage(side === 'inner'
         ? `No module inside connects to ${pinDisplayName(pin)}`
@@ -491,7 +515,29 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         }
       }
     }
-    if (changed === 0) {
+    // Thread A (a): the shown-set gains exactly the clicked IO's
+    // pairs to the modules this extension drew (or that were already
+    // drawn — extending through another IO adds its wire too).
+    const drawnIds = new Set(blocks.map(b => b.moduleId));
+    const effective = new Set<number>(drawModules);
+    if (side === 'outer') {
+      const pc = parentCandidates.find(t => modules.includes(t));
+      if (pc != null) effective.add(pc);
+    }
+    const nextShown = new Set(
+      stateRef.current.shownConns ?? legacyShown ?? []);
+    let pairsAdded = 0;
+    for (const [t, pairs] of pairMap) {
+      if (!effective.has(t) || !drawnIds.has(t)) continue;
+      for (const [a, b2] of pairs) {
+        const key = connPairKey(a, b2);
+        if (!nextShown.has(key)) {
+          nextShown.add(key);
+          pairsAdded++;
+        }
+      }
+    }
+    if (changed === 0 && pairsAdded === 0) {
       onMessage(`All modules connected to ${pinDisplayName(pin)} are already drawn`);
       return;
     }
@@ -516,16 +562,19 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       for (const gid of nets) {
         if (!cache.has(gid)) await getConnections(gid, cache);
       }
-      for (const id of fresh) blocks = arrangeBlockPins(blocks, id, cache);
+      for (const id of fresh) blocks = arrangeBlockPins(blocks, id, cache, nextShown);
     }
-    commit(blocks);
-  }, [commit, onMessage]);
+    commitState({ blocks, shownConns: [...nextShown] });
+  }, [commitState, onMessage]);
 
   // ---------- pointer interactions ----------
 
   const arrangeSelected = useCallback(() => {
     if (selBlock == null) return;
-    commit(arrangeBlockPins(stateRef.current.blocks, selBlock, connCacheRef.current));
+    commit(arrangeBlockPins(stateRef.current.blocks, selBlock,
+      connCacheRef.current,
+      stateRef.current.shownConns
+        ? new Set(stateRef.current.shownConns) : null));
   }, [selBlock, commit]);
 
   const stopDwellTimer = useCallback(() => {
@@ -656,6 +705,14 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       };
       setWireRoute(drag.wireId, next);
     } else if (drag.kind === 'routeSeg') {
+      // A press that barely moves is a selection click, not a
+      // routing gesture: commit nothing until the pointer has
+      // travelled 5 screen px, so a jitter click cannot freeze the
+      // wire's auto route into stored waypoints.
+      if (!drag.committed) {
+        if (Math.hypot(pt.x - drag.sx, pt.y - drag.sy) * view.k < 5) return;
+        drag.committed = true;
+      }
       const next = drag.startPts.map(p => ({ ...p }));
       for (const j of [drag.leg, drag.leg + 1]) {
         if (j < 1 || j > next.length) continue;
@@ -1163,6 +1220,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                       leg: g.tagged.segLeg[hit.index],
                       horizontal: g.tagged.pts[hit.index].y === g.tagged.pts[hit.index + 1].y,
                       startPts: g.base.map(p => ({ ...p })), sx: pt.x, sy: pt.y,
+                      committed: false,
                     };
                   }}
                   onClick={e => {
