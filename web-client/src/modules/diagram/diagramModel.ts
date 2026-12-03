@@ -1163,6 +1163,32 @@ export function computeWires(
 
 // ---------- routed geometry: endpoints, crossings, hops ----------
 
+/** Midpoint of a polyline by arc length. Round 14: a wire's
+ *  label sits at the midpoint of its DRAWN path, so the text
+ *  follows when the route is dragged — the endpoint midpoint
+ *  stayed behind at the knobs and often was not on the wire at
+ *  all. */
+export function pathMidpoint(pts: Pt[]): Pt | null {
+  if (pts.length === 0) return null;
+  let total = 0;
+  for (let i = 1; i < pts.length; i++) {
+    total += Math.abs(pts[i].x - pts[i - 1].x)
+           + Math.abs(pts[i].y - pts[i - 1].y);
+  }
+  let rest = total / 2;
+  for (let i = 1; i < pts.length; i++) {
+    const dx = pts[i].x - pts[i - 1].x;
+    const dy = pts[i].y - pts[i - 1].y;
+    const len = Math.abs(dx) + Math.abs(dy);
+    if (rest <= len) {
+      const t = len === 0 ? 0 : rest / len;
+      return { x: pts[i - 1].x + dx * t, y: pts[i - 1].y + dy * t };
+    }
+    rest -= len;
+  }
+  return pts[pts.length - 1];
+}
+
 /** The two anchored endpoints of a wire (shared by the canvas, the
  *  exports, and the IO arranger so all three route identically). */
 export function wireEndpointsFor(

@@ -12,6 +12,7 @@ import {
 import {
   computeRects, spotAnchor, blockDepth,
   pathsWithCrossingHops, wireEndpointsFor, patternDashArray, routedPoints,
+  pathMidpoint,
   type DiagramWire, type Rect,
 } from './diagramModel';
 
@@ -95,8 +96,9 @@ export function exportDiagramSvg(state: DiagramState, wires: DiagramWire[]): voi
     parts.push(`<line x1="${rect.x}" y1="${rect.y + 42}" x2="${rect.x + rect.w}" y2="${rect.y + 42}" stroke="#ccc"/>`);
   }
   const svgEps = wires.map(w => wireEndpoints(state, rects, w));
-  const svgHopped = pathsWithCrossingHops(svgEps.map((ep, i) =>
-    ep ? routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge, state.wireRoutes?.[wires[i].id]) : []));
+  const svgPts = svgEps.map((ep, i) =>
+    ep ? routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge, state.wireRoutes?.[wires[i].id]) : []);
+  const svgHopped = pathsWithCrossingHops(svgPts);
   wires.forEach((w, wi) => {
     const ep = svgEps[wi];
     if (!ep) return;
@@ -109,7 +111,10 @@ export function exportDiagramSvg(state: DiagramState, wires: DiagramWire[]): voi
     }
     const label = wireLabel(state, w);
     if (label) {
-      parts.push(`<text x="${(a.x + b.x) / 2}" y="${(a.y + b.y) / 2 - 3}" font-size="9" fill="#888" text-anchor="middle">${esc(label)}</text>`);
+      const midP = pathMidpoint(svgPts[wi]);
+      const mx = midP ? midP.x : (a.x + b.x) / 2;
+      const my = midP ? midP.y : (a.y + b.y) / 2;
+      parts.push(`<text x="${mx}" y="${my - 3}" font-size="9" fill="#888" text-anchor="middle">${esc(label)}</text>`);
     }
   });
   for (const b of sortedBlocks(state)) {

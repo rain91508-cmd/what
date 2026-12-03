@@ -32,6 +32,7 @@ import {
   arrangeBlockPins, patternDashArray, connectedWireIds,
   connPairKey, allDrawnPairs,
   routedPoints, routedPointsTagged, polylinePath, PIN_EDGE_MARGIN, PIN_ROW_H,
+  pathMidpoint,
   type ConnCache, type Rect, type Pt, type DiagramWire,
 } from '../modules/diagram/diagramModel';
 import { exportDiagramDrawio, exportDiagramSvg } from '../modules/diagram/diagramExport';
@@ -63,6 +64,10 @@ type Drag =
       kind: 'block'; moduleId: number; dx: number; dy: number; moved: boolean;
       startPos: Map<number, { x: number; y: number }>;
       startRoutes: Map<string, { x: number; y: number }[]>;
+      startFollow: Map<string, {
+        pts: { x: number; y: number }[];
+        fromIn: boolean; toIn: boolean; aEdge: string; bEdge: string;
+      }>;
       parentRect: Rect | null; selfRect: Rect;
     }
   | { kind: 'label'; moduleId: number; dx: number; dy: number }
@@ -715,10 +720,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           const s = pos.get(b.moduleId);
           return s ? { ...b, x: s.x + ddx, y: s.y + ddy } : b;
         });
-        if (drag.startRoutes.size) {
+        if (drag.startRoutes.size || drag.startFollow.size) {
           const wireRoutes = { ...(stateRef.current.wireRoutes ?? {}) };
           for (const [id, pts] of drag.startRoutes) {
             wireRoutes[id] = pts.map(q => ({ x: q.x + ddx, y: q.y + ddy }));
+          }
+          for (const [id, f] of drag.startFollow) {
+            wireRoutes[id] = followWirePoints(f, ddx, ddy);
           }
           commitState({ blocks: movedBlocks, wireRoutes });
         } else {
@@ -1192,6 +1200,54 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     b: { x: number; y: number }, bEdge: string,
   ): string => orthogonalPath(a, aEdge, b, bEdge);
 
+  // Round 14 (issue 2, ruling a): when a block drag moves only
+  // ONE end of a routed wire, the turn points at the moved end
+  // follow it — the maximal run of stored points sharing that
+  // end's routing channel translates by the drag delta,
+  // absorbing any fixed point the run sweeps past; the interior
+  // and the far end stay put, so no stub forms at the moved pin.
+  const followRun = (
+    pts: { x: number; y: number }[], fromStart: boolean,
+    edge: string, ddx: number, ddy: number,
+  ): { x: number; y: number }[] => {
+    const vertical = edge === 'left' || edge === 'right';
+    const n = pts.length;
+    const order = Array.from({ length: n },
+      (_, i) => (fromStart ? i : n - 1 - i));
+    const chan = (p: { x: number; y: number }) => (vertical ? p.x : p.y);
+    const axis = (p: { x: number; y: number }) => (vertical ? p.y : p.x);
+    const c0 = chan(pts[order[0]]);
+    let runLen = 1;
+    while (runLen < n && chan(pts[order[runLen]]) === c0) runLen++;
+    const dAxis = vertical ? ddy : ddx;
+    if (dAxis !== 0) {
+      let endAxis = axis(pts[order[runLen - 1]]);
+      while (runLen < n) {
+        const aN = axis(pts[order[runLen]]);
+        const swept = dAxis > 0
+          ? (aN > endAxis && aN <= endAxis + dAxis)
+          : (aN < endAxis && aN >= endAxis + dAxis);
+        if (!swept) break;
+        endAxis = aN;
+        runLen++;
+      }
+    }
+    return pts.map((p, i) => {
+      const rank = fromStart ? i : n - 1 - i;
+      return rank < runLen ? { x: p.x + ddx, y: p.y + ddy } : { ...p };
+    });
+  };
+  const followWirePoints = (
+    f: { pts: { x: number; y: number }[]; fromIn: boolean;
+         toIn: boolean; aEdge: string; bEdge: string },
+    ddx: number, ddy: number,
+  ): { x: number; y: number }[] => {
+    let pts = f.pts;
+    if (f.fromIn) pts = followRun(pts, true, f.aEdge, ddx, ddy);
+    if (f.toIn) pts = followRun(pts, false, f.bEdge, ddx, ddy);
+    return pts;
+  };
+
   const wireEndpoints = (w: (typeof wires)[number]) =>
     wireEndpointsFor(w, blocksById, rects);
 
@@ -1437,20 +1493,38 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                     }
                     const parentRect = b.parentId != null ? rects.get(b.parentId) ?? null : null;
                     // Stored routes whose wire runs entirely inside
-                    // the dragged subtree travel with it; a wire
-                    // with only one end inside keeps its points.
+                    // the dragged subtree travel with it (round 9);
+                    // a wire with only one end inside follows at
+                    // that end (round 14, ruling a).
                     const startRoutes = new Map<string, { x: number; y: number }[]>();
+                    const startFollow = new Map<string, {
+                      pts: { x: number; y: number }[];
+                      fromIn: boolean; toIn: boolean;
+                      aEdge: string; bEdge: string;
+                    }>();
                     for (const w of wires) {
                       const pts = state.wireRoutes?.[w.id];
-                      if (pts && pts.length
-                        && sub.has(w.fromBlock) && sub.has(w.toBlock)) {
+                      if (!pts || !pts.length) continue;
+                      const fIn = sub.has(w.fromBlock);
+                      const tIn = sub.has(w.toBlock);
+                      if (fIn && tIn) {
                         startRoutes.set(w.id, pts.map(q => ({ ...q })));
+                      } else if (fIn || tIn) {
+                        const ep = wireEndpoints(w);
+                        if (ep) {
+                          startFollow.set(w.id, {
+                            pts: pts.map(q => ({ ...q })),
+                            fromIn: fIn, toIn: tIn,
+                            aEdge: ep.aEdge, bEdge: ep.bEdge,
+                          });
+                        }
                       }
                     }
                     dragRef.current = {
                       kind: 'block', moduleId: b.moduleId,
                       dx: pt.x - b.x, dy: pt.y - b.y, moved: false,
-                      startPos, startRoutes, parentRect, selfRect: rect,
+                      startPos, startRoutes, startFollow,
+                      parentRect, selfRect: rect,
                     };
                     (e.target as Element).setPointerCapture(e.pointerId);
                   }}
@@ -1465,7 +1539,11 @@ export const BlockDiagramWindow: React.FC<Props> = ({
             const ep = wireEndpoints(w);
             if (!ep) return null;
             const label = wireLabel(w);
-            const mid = { x: (ep.a.x + ep.b.x) / 2, y: (ep.a.y + ep.b.y) / 2 };
+            // Round 14 (issue 1): the label sits at the midpoint
+            // of the DRAWN path, so it follows when the route is
+            // dragged; the endpoint midpoint stayed at the knobs.
+            const mid = pathMidpoint(polyByWireId.get(w.id) ?? [])
+              ?? { x: (ep.a.x + ep.b.x) / 2, y: (ep.a.y + ep.b.y) / 2 };
             const isSel = selWire === w.id;
             return (
               <g key={w.id}>

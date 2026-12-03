@@ -290,7 +290,7 @@ drawn.
 - Wire name labels are **not drawn by default**; a label shows only for
   a user-set custom name, or while the wire is selected.
 
-### 8.4 Manual routing (round 5, ruled (b); rounds 8–9)
+### 8.4 Manual routing (round 5, ruled (b); rounds 8–9, 12, 14)
 
 - Double-clicking a wire segment adds a **turn point** there.
   Double-clicking an unrouted wire materializes its auto-route corners
@@ -317,8 +317,23 @@ drawn.
   threshold, the full delta from the drag start applies.
 - When a block drag moves a subtree, the stored turn points of every
   wire whose **both** ends are inside the dragged subtree translate by
-  the same delta; wires with only one end inside keep their points
-  fixed to the canvas (round 9).
+  the same delta (round 9).
+- When only **one** end of a routed wire is inside the dragged
+  subtree, the turn points at the moved end follow it (round 14,
+  ruled (a)): the maximal run of stored points sharing that end's
+  routing channel translates by the drag delta, absorbing any
+  fixed point the run sweeps past; the interior and the far end
+  stay put. The leg into the moved pin therefore keeps its shape
+  — no stub forms at the pin; one junction corner may appear
+  where the followed run rejoins the fixed remainder. (Before
+  round 14, such wires kept all their points fixed to the
+  canvas, and the re-attachment leg jogged immediately at the
+  moved pin.)
+- A wire's **label** sits at the arc-length midpoint of its
+  drawn path (round 14), on canvas and in the SVG export, so
+  the text follows when segments or turn points are dragged.
+  (Before round 14 it sat at the midpoint of the two endpoint
+  knobs and stayed behind — often not on the wire at all.)
 
 ## 9. Block operations
 
@@ -446,13 +461,13 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 76 cases, all passing) plus
+a real server and the cva6 KDB; 78 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
-user-found issue in rounds 1–13 is pinned by at least one case.
+user-found issue in rounds 1–14 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
 C910 KDB (49 member wires collapse to one bus wire).
 
-Known coverage gaps (as of round 13):
+Known coverage gaps (as of round 14):
 
 1. **Bus split**: a single-member removal and the new IO's
    placement (next available slot, clear of every other knob) are
@@ -506,6 +521,7 @@ Rounds (user-reported issues, grilled where marked):
 | 11 | c910 set, all ruled as recommended: (a) pin-as-one-item spread (a bus's knobs stay together, named); (a) split-off IO to the next slot on the same edge, no inherited companion; (a) 5 screen-px pin-drag dead zone; (a) wire stub removed — the knob is the endpoint; (b) bus drags translate rigidly in the plane with perimeter re-projection (the posed arc-shear mechanism: one perimeter-arc delta moves a left-edge knob up around the top corner and a right-edge knob down around the bottom); (a) arrange-before-place + sibling push-down + top-level neighbour shift |
 | 12 | Directives: wire segment drags never create segments (first/last legs constrained to the pin's departure axis, channel slides as one run); pin editor gains Select all / Deselect all; extend menu moves from right click to LEFT click on the knob; split-off IO takes the next AVAILABLE slot on the same edge with a full row of clearance (block grows if the edge is full) — the round-11 next-slot rule landed it exactly on the next pin's knob |
 | 13 | Directives: a bus-to-bus connection draws as ONE bus wire (member wires merge per endpoint pin/direction pair; different IOs stay separate); coincident knobs in saved diagrams heal on load |
+| 14 | Wire label moves to the drawn path's arc-length midpoint (canvas + SVG export); block drags: a routed wire with only one end in the dragged subtree follows at that end (channel run + sweep absorption), ruled (a) over whole-route-follows and drop-route |
 
 ## Appendix B — Key parameters
 
