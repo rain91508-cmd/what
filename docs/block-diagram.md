@@ -123,20 +123,36 @@ owned by module `O`:
   carries **one knob spot per direction class present**.
 - Dragging any part of a bus — label or any knob — moves **all** of its
   spots together as a rigid set, preserving their relative arrangement.
-  Knobs are drag handles in their own right.
+  Knobs are drag handles in their own right. The set translates
+  **rigidly in the plane**: each spot's drag-start anchor moves by the
+  pointer's (dx, dy) and is re-projected onto the perimeter against
+  the drag-start rectangle (round 11). It is *not* a translation
+  along the perimeter arc — arc translation shears a pair whose
+  knobs sit on different edges (one knob rounds a corner while the
+  other slides the wrong way along its edge).
+- Pin drags (label or knob) have a **5 screen-px dead zone**: below
+  it nothing moves and the merge dwell cannot arm, so a plain click
+  merely selects the pin (round 11).
 - Default arrangement (round-1 amendment 2): IO items spread half and
-  half over the left and right edges in declaration order; a bus
-  contributes one item per direction knob, so its knobs may land in
-  different halves. There is **no direction-to-side rule**; the spread
-  is a default only, never forced — the user can drag any IO to any
-  edge.
+  half over the left and right edges in declaration order. The item
+  is the **pin**: all of a bus's direction knobs stay consecutive on
+  the same edge, and the pin's name labels that group — a companion
+  knob never sits alone and nameless on another edge (round 11,
+  superseding the per-knob spread). There is **no direction-to-side
+  rule**; the spread is a default only, never forced — the user can
+  drag any IO to any edge.
 
 ### 5.3 Editing (Grill 5; round-1 Issue 1; round-2 item 5)
 
 - The pin editor lists a bus's members with checkboxes; **Shift-click
   selects a range** (the range takes the clicked checkbox's new state).
 - **Split**: signals removed from a bus form **one new bus together**
-  (not one pin each, not singles), placed beside the original.
+  (not one pin each, not singles). The new IO takes the **next slot
+  on the same edge** as the source pin, immediately after the
+  source's last knob on that edge — one row per direction knob of
+  the removed members — and carries knobs only for the removed
+  members' directions, all on that edge; it never inherits a
+  companion knob on another edge from the source bus (round 11).
 - **Merge**: dragging one pin onto another merges them into one bus —
   but only after a **2-second dwell**: the dragged pin must be held
   within 16 px of the target for the full 2 s, with a progress ring
@@ -195,6 +211,14 @@ that driven connection.
   with a 118 px inset on the left (room for the parent's left IO names)
   and, when the block has any IO on its right edge, a symmetric 118 px
   reserve on the right (round-7 Thread B).
+- A newly drawn block is **arranged before it is finally placed**:
+  provisional placement, IO arrangement at the provisional size,
+  then re-placement at the arranged size. After placement, drawn
+  siblings inside the affected parent are pushed clear of each
+  other, and a top-level block that has grown into a canvas
+  neighbour shifts that neighbour — with its whole subtree —
+  aside, cascading; a new sub-block never overlaps a sibling or a
+  neighbour (round 11).
 - Dragging a container carries its contents. A nested block's drag is
   clamped inside its parent.
 - Deleting a container **promotes its children out one level** (they
@@ -229,8 +253,12 @@ drawn.
 
 ### 8.3 Routing and crossing hops (rounds 2–3)
 
-- Wires are **orthogonal polylines** (segments at ±90°), leaving each
-  knob along its edge normal with a 16 px stub.
+- Wires are **orthogonal polylines** (segments at ±90°). The wire's
+  endpoints **are the knobs themselves** — there is no stub: the
+  first and last segments leave along the edge normal and turn at
+  the routing channel, so moving an IO never spawns a spurious
+  segment from a stub-end direction knob (round 11; the 16 px stub
+  of rounds 2–10 is removed).
 - At every proper vertical×horizontal crossing, the **vertical** wire
   hops over the horizontal one with a semicircular arc (radius 5 px).
   Endpoints touching do not count as crossings. The same path builder
@@ -381,15 +409,15 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 65 cases, all passing) plus
+a real server and the cva6 KDB; 71 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
-user-found issue in rounds 1–10 is pinned by at least one case.
+user-found issue in rounds 1–11 is pinned by at least one case.
 
-Known coverage gaps (as of round 10):
+Known coverage gaps (as of round 11):
 
-1. **Bus split**: applying a member removal and verifying the removed
-   signals form one new bus is not asserted (the editor's range
-   selection is).
+1. **Bus split**: a single-member removal and the new IO's placement
+   are asserted (round 11); that several removed signals form ONE
+   new bus together is still not asserted.
 2. **Spot migration**: no case loads a pre-round-10 saved session and
    verifies pin positions survive the fraction→absolute conversion.
 3. **Reload restore**: session save/restore is covered through the
@@ -435,6 +463,7 @@ Rounds (user-reported issues, grilled where marked):
 | 8 | Route-freeze fix (user-approved): 5 px commit threshold on segment drags |
 | 9 | Routed wires move with their parent block (both-ends rule); dwell ring clears on cancel |
 | 10 | Resize anchoring via absolute pin offsets + 14 px pin margin; IO panel for any selected block |
+| 11 | c910 set, all ruled as recommended: (a) pin-as-one-item spread (a bus's knobs stay together, named); (a) split-off IO to the next slot on the same edge, no inherited companion; (a) 5 screen-px pin-drag dead zone; (a) wire stub removed — the knob is the endpoint; (b) bus drags translate rigidly in the plane with perimeter re-projection (the posed arc-shear mechanism: one perimeter-arc delta moves a left-edge knob up around the top corner and a right-edge knob down around the bottom); (a) arrange-before-place + sibling push-down + top-level neighbour shift |
 
 ## Appendix B — Key parameters
 
@@ -447,8 +476,9 @@ Rounds (user-reported issues, grilled where marked):
 | Container padding | 16 px | `diagramModel.ts` |
 | Merge dwell | 2 s within 16 px | `BlockDiagramWindow.tsx` |
 | Crossing hop radius | 5 px | `diagramModel.ts` |
-| Wire stub length | 16 px | `diagramModel.ts` |
+| Wire stub length | none — the knob is the endpoint (round 11) | `diagramModel.ts` |
 | Route-drag commit threshold | 5 screen px | `BlockDiagramWindow.tsx` |
+| Pin-drag commit threshold | 5 screen px | `BlockDiagramWindow.tsx` |
 | Resize pin margin | 14 px | `diagramModel.ts` (`PIN_EDGE_MARGIN`) |
 | Arrangement cost | crossings + 5 × through-block; ≤8 passes, ≤1200 evals | `diagramModel.ts` |
 | Undo stack cap | 50 | `BlockDiagramWindow.tsx` |

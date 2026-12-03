@@ -23,13 +23,14 @@ import {
 } from '../modules/diagram/diagramTypes';
 import {
   HEADER_H, computeRects, contentSize, pinPoint, spotAnchor, nearestPinSpot,
-  spotToArc, arcToSpot, buildBlock, extensionTargets, computeWires,
+  buildBlock, extensionTargets, computeWires,
   getConnections, busLabel, nextPinId, pinSeqValue, normalizeDiagramState,
-  subtreeIds, isAncestor, blockDepth, placeInside, CHILD_INSET_X, CHILD_INSET_Y,
+  subtreeIds, isAncestor, blockDepth, placeInside, resolveChildOverlaps,
+  shiftNeighboursAside, CHILD_INSET_X, CHILD_INSET_Y,
   orthogonalPath, orthogonalPoints, pathsWithCrossingHops, wireEndpointsFor,
   arrangeBlockPins, patternDashArray, connectedWireIds,
   connPairKey, allDrawnPairs,
-  routedPoints, routedPointsTagged, polylinePath, PIN_EDGE_MARGIN,
+  routedPoints, routedPointsTagged, polylinePath, PIN_EDGE_MARGIN, PIN_ROW_H,
   type ConnCache, type Rect, type Pt, type DiagramWire,
 } from '../modules/diagram/diagramModel';
 import { exportDiagramDrawio, exportDiagramSvg } from '../modules/diagram/diagramExport';
@@ -66,7 +67,10 @@ type Drag =
   | { kind: 'label'; moduleId: number; dx: number; dy: number }
   | {
       kind: 'pin'; moduleId: number; pinId: string; grabbedDir: PortDirection;
-      startArc: number; origSpots: Map<PortDirection, PinSpot>; moved: boolean;
+      sx: number; sy: number; startPt: { x: number; y: number };
+      startRect: Rect;
+      startAnchors: Map<PortDirection, { x: number; y: number }>;
+      committed: boolean; moved: boolean;
       dwellTarget: string | null; dwellSince: number;
     }
   | {
@@ -423,6 +427,9 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     const byId = () => new Map(blocks.map(b => [b.moduleId, b]));
     let changed = 0;
     const fresh: number[] = [];
+    // Children placed provisionally now and re-placed at their final
+    // (post-arrangement) size below — round-11 issue 6.
+    const deferred: Array<{ moduleId: number; parentId: number }> = [];
 
     const placeNewInside = async (parent: DiagramBlock, moduleId: number) => {
       const nb = await buildBlock(moduleId, 0, 0, cache);
@@ -434,6 +441,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       blocks.push(nb);
       changed++;
       fresh.push(moduleId);
+      deferred.push({ moduleId, parentId: parent.moduleId });
       return nb;
     };
     const rehomeInto = (target: DiagramBlock, parent: DiagramBlock) => {
@@ -572,6 +580,40 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       }
       for (const id of fresh) blocks = arrangeBlockPins(blocks, id, cache, nextShown);
     }
+    // Round-11 issue 6: IO arrangement can change a fresh block's
+    // size after it was placed, so re-place the deferred children at
+    // their final size, re-check the affected parents for sibling
+    // overlaps, and shift canvas neighbours aside when a grown
+    // top-level block now covers them — creating a sub-block must
+    // leave nothing overlapping.
+    if (deferred.length > 0 || fresh.length > 0) {
+      for (const d of deferred) {
+        const parent = blocks.find(b => b.moduleId === d.parentId);
+        const nb = blocks.find(b => b.moduleId === d.moduleId);
+        if (!parent || !nb) continue;
+        const cs = contentSize(nb);
+        const pos = placeInside(blocks, parent, cs.w, cs.h, d.moduleId);
+        blocks = blocks.map(b => (b.moduleId === d.moduleId
+          ? { ...b, x: pos.x, y: pos.y } : b));
+      }
+      const parentIds = new Set<number>(deferred.map(d => d.parentId));
+      if (side === 'inner') parentIds.add(block.moduleId);
+      for (const pid of parentIds) blocks = resolveChildOverlaps(blocks, pid);
+      const rootOf = (id: number): number => {
+        let cur: number | null = id;
+        const seen = new Set<number>();
+        while (cur != null && !seen.has(cur)) {
+          seen.add(cur);
+          const b = blocks.find(x => x.moduleId === cur);
+          if (!b || b.parentId == null) return cur;
+          cur = b.parentId;
+        }
+        return id;
+      };
+      const roots = new Set<number>([rootOf(block.moduleId)]);
+      for (const f of fresh) roots.add(rootOf(f));
+      for (const r of roots) blocks = shiftNeighboursAside(blocks, r);
+    }
     commitState({ blocks, shownConns: [...nextShown] });
   }, [commitState, onMessage]);
 
@@ -613,11 +655,14 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     if (e.button !== 0) return;
     const rect = rects.get(block.moduleId);
     if (!rect) return;
-    const origSpots = new Map<PortDirection, PinSpot>();
-    for (const d of pinDirections(pin)) origSpots.set(d, pinSpot(pin, d));
+    const startAnchors = new Map<PortDirection, { x: number; y: number }>();
+    for (const d of pinDirections(pin)) {
+      startAnchors.set(d, spotAnchor(rect, pinSpot(pin, d)));
+    }
     dragRef.current = {
       kind: 'pin', moduleId: block.moduleId, pinId: pin.id, grabbedDir: dir,
-      startArc: spotToArc(rect, pinSpot(pin, dir)), origSpots, moved: false,
+      sx: e.clientX, sy: e.clientY, startPt: toCanvas(e.clientX, e.clientY),
+      startRect: rect, startAnchors, committed: false, moved: false,
       dwellTarget: null, dwellSince: 0,
     };
     (e.target as Element).setPointerCapture(e.pointerId);
@@ -690,17 +735,27 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       if (!rect) return;
       const pin = block.pins.find(p => p.id === drag.pinId);
       if (!pin) return;
+      // Round-11 issue 3: a pin drag commits nothing until the
+      // pointer has travelled 5 screen px — a plain click selects
+      // the pin without nudging it, and the merge dwell cannot arm.
+      if (!drag.committed) {
+        if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < 5) return;
+        drag.committed = true;
+      }
       drag.moved = true;
-      // Rigid translation of every spot of the pin along the perimeter
-      // (Issue-4 amendment: a bus's knobs drag together).
-      const arc = spotToArc(rect, nearestPinSpot(rect, pt.x, pt.y));
-      let delta = arc - drag.startArc;
-      const total = 2 * ((rect.w - 48) + (rect.h - HEADER_H - 8 - 8));
-      if (delta > total / 2) delta -= total;
-      if (delta < -total / 2) delta += total;
+      // Round-11 issue 5: the pin's spots translate rigidly IN THE
+      // PLANE by the pointer's displacement from the drag start, each
+      // re-projected onto the perimeter against the drag-start rect
+      // (Issue-4 amendment: a bus's knobs drag together). The old
+      // perimeter-arc translation sheared a bus whose knobs sit on
+      // different edges — one arc delta sent the left knob up around
+      // the top corner and the right knob down around the bottom
+      // (repro_r11_drag.js).
+      const dx = pt.x - drag.startPt.x;
+      const dy = pt.y - drag.startPt.y;
       const newSpots: DiagramPin['spots'] = {};
-      for (const [d, s] of drag.origSpots) {
-        newSpots[d] = arcToSpot(rect, spotToArc(rect, s) + delta);
+      for (const [d, a0] of drag.startAnchors) {
+        newSpots[d] = nearestPinSpot(drag.startRect, a0.x + dx, a0.y + dy);
       }
       const newPin = { ...pin, spots: newSpots };
       updateBlock(block.moduleId, b => ({
@@ -990,16 +1045,24 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           }
           auto = busLabel(pfx);
         }
-        // The split-off IO starts at the original pin's spots, nudged
-        // along the perimeter so the two don't sit exactly on top.
-        const rect = rects.get(moduleId);
-        const spots: DiagramPin['spots'] = {};
-        for (const d of pinDirections({ ...pin, members: removed })) {
-          const s = pin.spots[d] ?? pinLabelSpot(pin);
-          spots[d] = rect
-            ? arcToSpot(rect, spotToArc(rect, s) + 22)
-            : { edge: s.edge, pos: Math.min(1, s.pos + 0.05) };
+        // Round-11 issue 2: the split-off IO takes the next slot on
+        // the SAME edge as the source pin, immediately after the
+        // source's last knob on that edge — one row per direction
+        // knob of its own, all on that edge. (The old code copied the
+        // source's per-direction spots with a +22 px perimeter nudge,
+        // which could wrap around a corner, and inherited a phantom
+        // companion on another edge whenever the source bus's knobs
+        // were split across edges.)
+        const srcSpot = pinLabelSpot(pin);
+        let lastPos = srcSpot.pos;
+        for (const d of pinDirections(pin)) {
+          const s = pin.spots[d];
+          if (s && s.edge === srcSpot.edge) lastPos = Math.max(lastPos, s.pos);
         }
+        const spots: DiagramPin['spots'] = {};
+        pinDirections({ ...pin, members: removed }).forEach((d, i) => {
+          spots[d] = { edge: srcSpot.edge, pos: lastPos + (i + 1) * PIN_ROW_H };
+        });
         pins.push({
           id: nextPinId(),
           members: removed,

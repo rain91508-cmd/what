@@ -325,27 +325,32 @@ export async function buildBlock(
       spots: {},
     };
   });
-  // Default arrangement (Issue-4 amendment): IO items — one per pin and
-  // direction class — spread half-and-half over the left and right
-  // edges in declaration order. No direction-to-side rule; the user can
-  // drag any item anywhere afterwards.
-  const items: Array<{ pin: DiagramPin; dir: PortDirection }> = [];
-  for (const pin of pins) {
-    for (const dir of pinDirections(pin)) items.push({ pin, dir });
-  }
-  const leftCount = Math.ceil(items.length / 2);
-  const perEdge: Record<'left' | 'right', Array<{ pin: DiagramPin; dir: PortDirection }>> = {
-    left: items.slice(0, leftCount),
-    right: items.slice(leftCount),
+  // Default arrangement (Issue-4 amendment; round-11 issue 1): IO
+  // items spread half-and-half over the left and right edges in
+  // declaration order — one item per PIN, so every direction knob of
+  // a bus sits consecutive on the same edge, next to the pin's label
+  // (a pin's name is drawn only at its first direction's knob; the
+  // old per-direction spread could strand a companion knob on the
+  // opposite edge with no name). No direction-to-side rule; the user
+  // can drag any pin anywhere afterwards.
+  const rowsOf = (list: DiagramPin[]) =>
+    list.reduce((n, p) => n + pinDirections(p).length, 0);
+  const leftPins = Math.ceil(pins.length / 2);
+  const perEdge: Record<'left' | 'right', DiagramPin[]> = {
+    left: pins.slice(0, leftPins),
+    right: pins.slice(leftPins),
   };
-  const sideLen = Math.max(leftCount, perEdge.right.length, 1) * PIN_ROW_H;
+  const sideLen = Math.max(rowsOf(perEdge.left), rowsOf(perEdge.right), 1) * PIN_ROW_H;
   for (const edge of ['left', 'right'] as const) {
     const list = perEdge[edge];
-    list.forEach((it, i) => {
-      it.pin.spots[it.dir] = {
-        edge, pos: (i + 0.5) / Math.max(1, list.length) * sideLen,
-      };
-    });
+    const rows = Math.max(1, rowsOf(list));
+    let row = 0;
+    for (const pin of list) {
+      for (const dir of pinDirections(pin)) {
+        pin.spots[dir] = { edge, pos: (row + 0.5) / rows * sideLen };
+        row++;
+      }
+    }
   }
   return {
     moduleId, x, y, labelDx: 0, labelDy: 0, pins,
@@ -545,13 +550,14 @@ export function arcToSpot(rect: Rect, arc: number): PinSpot {
 /** First free spot inside a container for an auto-placed child. */
 export function placeInside(
   blocks: DiagramBlock[], parent: DiagramBlock, childW: number, childH: number,
+  excludeId?: number,
 ): { x: number; y: number } {
   const rects = computeRects(blocks);
   const pr = rects.get(parent.moduleId) ?? { x: parent.x, y: parent.y, w: BLOCK_W, h: 100 };
   const x = pr.x + CHILD_INSET_X;
   let y = pr.y + CHILD_INSET_Y;
   const siblings = blocks
-    .filter(b => b.parentId === parent.moduleId)
+    .filter(b => b.parentId === parent.moduleId && b.moduleId !== excludeId)
     .map(b => rects.get(b.moduleId))
     .filter((r): r is Rect => !!r);
   for (let i = 0; i < 200; i++) {
@@ -561,6 +567,81 @@ export function placeInside(
     y = hit.y + hit.h + 18;
   }
   return { x, y };
+}
+
+/** Push-down re-check inside one container (round-11 issue 6): in
+ *  top-to-bottom order, any child whose rect overlaps an
+ *  already-placed sibling is moved below it (with its whole subtree),
+ *  so a child that grew after placement — e.g. IO arrangement changed
+ *  its height — cannot stay on top of the sibling beneath it. */
+export function resolveChildOverlaps(
+  blocks: DiagramBlock[], parentId: number,
+): DiagramBlock[] {
+  const kids = blocks.filter(b => b.parentId === parentId);
+  if (kids.length < 2) return blocks;
+  const rects = computeRects(blocks);
+  const ordered = [...kids].sort((a, b) => (a.y - b.y) || (a.x - b.x));
+  const placed: Rect[] = [];
+  const shift = new Map<number, number>(); // subtree root -> dy
+  for (const kid of ordered) {
+    const r = rects.get(kid.moduleId);
+    if (!r) continue;
+    let y = kid.y;
+    for (let i = 0; i < 200; i++) {
+      const hit = placed.find(p =>
+        kid.x < p.x + p.w + 10 && kid.x + r.w + 10 > p.x
+        && y < p.y + p.h + 10 && y + r.h + 10 > p.y);
+      if (!hit) break;
+      y = hit.y + hit.h + 18;
+    }
+    if (y !== kid.y) shift.set(kid.moduleId, y - kid.y);
+    placed.push({ x: kid.x, y, w: r.w, h: r.h });
+  }
+  if (shift.size === 0) return blocks;
+  let out = blocks;
+  for (const [root, dy] of shift) {
+    const sub = subtreeIds(out, root);
+    out = out.map(b => (sub.has(b.moduleId) ? { ...b, y: b.y + dy } : b));
+  }
+  return out;
+}
+
+/** When a top-level block's rect has grown over an unrelated canvas
+ *  neighbour (round-11 issue 6), shift the neighbour — with its whole
+ *  subtree — right until it clears the grown block, cascading past
+ *  any further top-level block it would land on. The grown block
+ *  itself never moves. */
+export function shiftNeighboursAside(
+  blocks: DiagramBlock[], rootId: number,
+): DiagramBlock[] {
+  let out = blocks;
+  for (let pass = 0; pass < 10; pass++) {
+    const rects = computeRects(out);
+    const root = rects.get(rootId);
+    if (!root) return out;
+    const tops = out.filter(b => b.parentId == null && b.moduleId !== rootId)
+      .map(b => ({ b, r: rects.get(b.moduleId) }))
+      .filter((h): h is { b: DiagramBlock; r: Rect } => !!h.r);
+    const overlaps = (a: Rect, c: Rect) =>
+      a.x < c.x + c.w && a.x + a.w > c.x && a.y < c.y + c.h && a.y + a.h > c.y;
+    const hits = tops.filter(h => overlaps(root, h.r))
+      .sort((a, b) => a.r.x - b.r.x);
+    if (hits.length === 0) return out;
+    for (const h of hits) {
+      let dx = root.x + root.w + 24 - h.r.x;
+      // Cascade: don't land the shifted neighbour on a third block.
+      for (let i = 0; i < 50; i++) {
+        const moved: Rect = { ...h.r, x: h.r.x + dx };
+        const hit2 = tops.find(t => t.b.moduleId !== h.b.moduleId && overlaps(moved, t.r));
+        if (!hit2) break;
+        dx = hit2.r.x + hit2.r.w + 24 - h.r.x;
+      }
+      if (dx <= 0) continue;
+      const sub = subtreeIds(out, h.b.moduleId);
+      out = out.map(b => (sub.has(b.moduleId) ? { ...b, x: b.x + dx } : b));
+    }
+  }
+  return out;
 }
 
 // ---------- session migration ----------
@@ -726,16 +807,18 @@ export function connectedWireIds(wires: DiagramWire[], id: string): string[] {
 
 /** Point list of an orthogonal (Manhattan) wire: out of `a` along its
  *  edge normal, ±90° bends only, into `b` along its edge normal
- *  (issue round 2 #3). */
+ *  (issue round 2 #3). Round-11 issue 4: there is no stub — the wire
+ *  starts and ends at the pin knobs themselves; the first/last
+ *  segments still leave along the edge normal but turn at the
+ *  routing channel instead of at a fixed offset point. */
 export function orthogonalPoints(
   a: Pt, aEdge: string, b: Pt, bEdge: string,
 ): Pt[] {
   const n = (edge: string) => edge === 'left' ? { x: -1, y: 0 } : edge === 'right' ? { x: 1, y: 0 }
     : edge === 'top' ? { x: 0, y: -1 } : { x: 0, y: 1 };
-  const stub = 16;
   const na = n(aEdge), nb = n(bEdge);
-  const a1 = { x: a.x + na.x * stub, y: a.y + na.y * stub };
-  const b1 = { x: b.x + nb.x * stub, y: b.y + nb.y * stub };
+  const a1 = a;
+  const b1 = b;
   const pts: Pt[] = [a, a1];
   const aHoriz = na.y === 0, bHoriz = nb.y === 0;
   if (aHoriz && bHoriz) {
