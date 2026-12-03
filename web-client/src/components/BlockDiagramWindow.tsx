@@ -23,6 +23,7 @@ import {
 } from '../modules/diagram/diagramTypes';
 import {
   HEADER_H, computeRects, contentSize, pinPoint, spotAnchor, nearestPinSpot,
+  edgeSegLen,
   buildBlock, extensionTargets, computeWires,
   getConnections, busLabel, nextPinId, pinSeqValue, normalizeDiagramState,
   subtreeIds, isAncestor, blockDepth, placeInside, resolveChildOverlaps,
@@ -80,7 +81,7 @@ type Drag =
   | {
       kind: 'routeSeg'; wireId: string; leg: number; horizontal: boolean;
       startPts: { x: number; y: number }[]; sx: number; sy: number;
-      committed: boolean;
+      committed: boolean; aEdge: string; bEdge: string;
     }
   | {
       kind: 'resize'; moduleId: number; handle: string;
@@ -796,13 +797,47 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         if (Math.hypot(pt.x - drag.sx, pt.y - drag.sy) * view.k < 5) return;
         drag.committed = true;
       }
+      if (drag.startPts.length === 0) return;
+      const dx = pt.x - drag.sx, dy = pt.y - drag.sy;
       const next = drag.startPts.map(p => ({ ...p }));
-      for (const j of [drag.leg, drag.leg + 1]) {
-        if (j < 1 || j > next.length) continue;
-        if (drag.horizontal) {
-          next[j - 1] = { ...next[j - 1], y: drag.startPts[j - 1].y + (pt.y - drag.sy) };
-        } else {
-          next[j - 1] = { ...next[j - 1], x: drag.startPts[j - 1].x + (pt.x - drag.sx) };
+      if (drag.leg === 0 || drag.leg >= drag.startPts.length) {
+        // First/last leg: one end is the pin itself, so the free
+        // waypoint may only slide ALONG the pin's departure axis.
+        // Moving it perpendicular to the edge normal breaks the
+        // leg's orthogonality, and the route builder then inserts
+        // a compensating corner — a new segment the user never
+        // drew (round 12 issue 1). The maximal run of waypoints
+        // from this end that shares the departure-axis coordinate
+        // (the routing channel) slides together, so the channel
+        // stays aligned; a waypoint whose next leg is already
+        // diagonal slides alone (its corner count cannot change).
+        const first = drag.leg === 0;
+        const e = first ? drag.aEdge : drag.bEdge;
+        const horiz = e === 'left' || e === 'right';
+        const delta = horiz ? dx : dy;
+        if (delta !== 0) {
+          const coord = (p: Pt) => (horiz ? p.x : p.y);
+          const i0 = first ? 0 : drag.startPts.length - 1;
+          const target = coord(drag.startPts[i0]);
+          let i = i0;
+          for (;;) {
+            next[i] = horiz
+              ? { ...next[i], x: drag.startPts[i].x + delta }
+              : { ...next[i], y: drag.startPts[i].y + delta };
+            const ni = first ? i + 1 : i - 1;
+            if (ni < 0 || ni >= drag.startPts.length) break;
+            if (coord(drag.startPts[ni]) !== target) break;
+            i = ni;
+          }
+        }
+      } else {
+        for (const j of [drag.leg, drag.leg + 1]) {
+          if (j < 1 || j > next.length) continue;
+          if (drag.horizontal) {
+            next[j - 1] = { ...next[j - 1], y: drag.startPts[j - 1].y + dy };
+          } else {
+            next[j - 1] = { ...next[j - 1], x: drag.startPts[j - 1].x + dx };
+          }
         }
       }
       setWireRoute(drag.wireId, next);
@@ -1034,6 +1069,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           customName: newName !== (p.customName ?? p.autoName) ? newName : p.customName,
         };
       }).filter(p => p.members.length > 0);
+      let grownSize: { w?: number; h?: number } = {};
       if (removed.length > 0) {
         let auto = removed[0].name;
         if (removed.length > 1) {
@@ -1045,23 +1081,64 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           }
           auto = busLabel(pfx);
         }
-        // Round-11 issue 2: the split-off IO takes the next slot on
-        // the SAME edge as the source pin, immediately after the
-        // source's last knob on that edge — one row per direction
-        // knob of its own, all on that edge. (The old code copied the
-        // source's per-direction spots with a +22 px perimeter nudge,
-        // which could wrap around a corner, and inherited a phantom
-        // companion on another edge whenever the source bus's knobs
-        // were split across edges.)
-        const srcSpot = pinLabelSpot(pin);
-        let lastPos = srcSpot.pos;
-        for (const d of pinDirections(pin)) {
-          const s = pin.spots[d];
-          if (s && s.edge === srcSpot.edge) lastPos = Math.max(lastPos, s.pos);
+        // Round-11 issue 2, refined by round-12 issue 4: the
+        // split-off IO goes on the SAME edge as the source pin,
+        // after the source's remaining knobs — at the next
+        // AVAILABLE position: each of its knobs keeps a full row
+        // (PIN_ROW_H) of clearance from every knob already on that
+        // edge, so it never lands on top of another IO. (The
+        // round-11 rule placed it exactly one row after the
+        // source's last knob, which is usually the NEXT pin's
+        // first knob — the two knobs coincided, and the coincident
+        // knob read as a stray companion with nothing in it.) If
+        // the edge has no room, the IO appends after the last
+        // knob on the edge and the block grows to fit it.
+        const edge = pinLabelSpot(pin).edge;
+        const srcAfter = pins.find(p => p.id === pinId);
+        const occupied: number[] = [];
+        for (const p of pins) {
+          for (const d of pinDirections(p)) {
+            const s = p.spots[d];
+            if (s && s.edge === edge) occupied.push(s.pos);
+          }
+        }
+        let anchorPos = pinLabelSpot(pin).pos;
+        if (srcAfter) {
+          for (const d of pinDirections(srcAfter)) {
+            const s = srcAfter.spots[d];
+            if (s && s.edge === edge) {
+              anchorPos = Math.max(anchorPos, s.pos);
+            }
+          }
+        }
+        const newDirs = pinDirections({ ...pin, members: removed });
+        const rect = rects.get(moduleId);
+        const segLen = rect ? edgeSegLen(rect, edge) : 0;
+        const fitsAt = (start: number) => {
+          for (let j = 0; j < newDirs.length; j++) {
+            const p = start + j * PIN_ROW_H;
+            if (occupied.some(q => Math.abs(p - q) < PIN_ROW_H)) return false;
+          }
+          return true;
+        };
+        let start = -1;
+        for (let s = anchorPos + PIN_ROW_H;
+             s + (newDirs.length - 1) * PIN_ROW_H <= segLen; s += 1) {
+          if (fitsAt(s)) { start = s; break; }
+        }
+        if (start < 0) {
+          start = (occupied.length ? Math.max(...occupied) : anchorPos)
+            + PIN_ROW_H;
+          const end = start + (newDirs.length - 1) * PIN_ROW_H;
+          if (rect && end > segLen) {
+            grownSize = edge === 'left' || edge === 'right'
+              ? { h: rect.h + (end - segLen) }
+              : { w: rect.w + (end - segLen) };
+          }
         }
         const spots: DiagramPin['spots'] = {};
-        pinDirections({ ...pin, members: removed }).forEach((d, i) => {
-          spots[d] = { edge: srcSpot.edge, pos: lastPos + (i + 1) * PIN_ROW_H };
+        newDirs.forEach((d, i) => {
+          spots[d] = { edge, pos: start + i * PIN_ROW_H };
         });
         pins.push({
           id: nextPinId(),
@@ -1070,10 +1147,43 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           spots,
         });
       }
-      return { ...b, pins };
+      return { ...b, pins, ...grownSize };
     });
     setSelPin(null);
   }, [updateBlock, rects]);
+
+  // The IO extend menu (round-6 picker). Round 12: opened by a
+  // LEFT click on the knob (was right click) — a press that
+  // actually drags still drags; the click that follows a moved
+  // drag is suppressed by suppressPinClickRef.
+  const openExtendMenu = async (
+    b: DiagramBlock, pin: DiagramPin, dir: PortDirection,
+    cx: number, cy: number,
+  ) => {
+    const cache = connCacheRef.current;
+    const [inT, outT] = await Promise.all([
+      extensionTargets(b, pin, dir, 'inner', cache),
+      extensionTargets(b, pin, dir, 'outer', cache),
+    ]);
+    const inner = inT.modules;
+    const outer = outT.modules;
+    if (inner.length === 0 && outer.length === 0) {
+      onMessage(`No module inside or outside connects to ${pinDisplayName(pin)}`);
+      return;
+    }
+    // Nothing to choose (one side, one module): extend directly.
+    // Otherwise the menu lists the modules (ruling a).
+    if (inner.length + outer.length === 1) {
+      const side = inner.length ? 'inner' : 'outer';
+      void doExtend(b, pin, dir, side, (inner[0] ?? outer[0]));
+      return;
+    }
+    const r = svgRef.current!.getBoundingClientRect();
+    setExtendMenu({
+      x: cx - r.left, y: cy - r.top,
+      block: b, pin, dir, inner, outer,
+    });
+  };
 
   // ---------- rendering helpers ----------
 
@@ -1386,6 +1496,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                     setRouteSel(null);
                     dragRef.current = {
                       kind: 'routeSeg', wireId: w.id,
+                      aEdge: g.ep.aEdge, bEdge: g.ep.bEdge,
                       leg: g.tagged.segLeg[hit.index],
                       horizontal: g.tagged.pts[hit.index].y === g.tagged.pts[hit.index + 1].y,
                       startPts: g.base.map(p => ({ ...p })), sx: pt.x, sy: pt.y,
@@ -1510,40 +1621,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                             fill={KNOB_COLORS[dir]} stroke="#101216" strokeWidth={1}
                             style={{ cursor: 'pointer' }}
                             onPointerDown={e => startPinDrag(e, b, pin, dir)}
-                            onContextMenu={e => {
-                              e.preventDefault();
+                            onClick={e => {
                               e.stopPropagation();
-                              const cx = e.clientX, cy = e.clientY;
-                              void (async () => {
-                                const cache = connCacheRef.current;
-                                const [inT, outT] = await Promise.all([
-                                  extensionTargets(b, pin, dir, 'inner', cache),
-                                  extensionTargets(b, pin, dir, 'outer', cache),
-                                ]);
-                                const inner = inT.modules;
-                                const outer = outT.modules;
-                                if (inner.length === 0 && outer.length === 0) {
-                                  onMessage(`No module inside or outside connects to ${pinDisplayName(pin)}`);
-                                  return;
-                                }
-                                // Nothing to choose (one side, one
-                                // module): extend directly. Otherwise
-                                // the menu lists the modules (ruling a).
-                                if (inner.length + outer.length === 1) {
-                                  const side = inner.length ? 'inner' : 'outer';
-                                  void doExtend(b, pin, dir, side,
-                                    (inner[0] ?? outer[0]));
-                                  return;
-                                }
-                                const r = svgRef.current!.getBoundingClientRect();
-                                setExtendMenu({
-                                  x: cx - r.left, y: cy - r.top,
-                                  block: b, pin, dir, inner, outer,
-                                });
-                              })();
+                              if (performance.now() - suppressPinClickRef.current < 350) return;
+                              void openExtendMenu(b, pin, dir, e.clientX, e.clientY);
                             }}
                           >
-                            <title>{`${DIR_NAMES[dir]} — right-click to extend inside or outside; drag to move the IO`}</title>
+                            <title>{`${DIR_NAMES[dir]} — click to extend inside or outside; drag to move the IO`}</title>
                           </circle>
                         );
                       })}
@@ -1946,6 +2030,16 @@ const PinEditor: React.FC<{
         <>
           <div style={{ marginTop: 8, color: '#8a8f98' }}>
             Members that stay in the bus (removed signals form a new IO):
+          </div>
+          <div style={{ marginTop: 4, display: 'flex', gap: 6 }}>
+            <button
+              className="pin-select-all"
+              onClick={() => setKeep(new Set(pin.members.map(m => m.gid)))}
+            >Select all</button>
+            <button
+              className="pin-deselect-all"
+              onClick={() => setKeep(new Set())}
+            >Deselect all</button>
           </div>
           {pin.members.map((m, idx) => (
             <label key={m.gid} style={{ display: 'block', marginTop: 3 }}>

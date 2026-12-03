@@ -146,13 +146,21 @@ owned by module `O`:
 
 - The pin editor lists a bus's members with checkboxes; **Shift-click
   selects a range** (the range takes the clicked checkbox's new state).
+  **Select all** / **Deselect all** buttons set every checkbox at
+  once (round 12).
 - **Split**: signals removed from a bus form **one new bus together**
-  (not one pin each, not singles). The new IO takes the **next slot
-  on the same edge** as the source pin, immediately after the
-  source's last knob on that edge — one row per direction knob of
-  the removed members — and carries knobs only for the removed
-  members' directions, all on that edge; it never inherits a
-  companion knob on another edge from the source bus (round 11).
+  (not one pin each, not singles). The new IO takes the **next
+  available slot on the same edge** as the source pin, after the
+  source's remaining knobs: each of its knobs keeps a full row
+  (PIN_ROW_H) of clearance from every knob already on that edge, so
+  it never lands on top of another IO. (Round 11 placed it exactly
+  one row after the source's last knob, which is usually the NEXT
+  pin's first knob — the two knobs coincided, and the coincident
+  knob read as a stray companion with nothing in it.) If the edge
+  has no room, the IO appends after the last knob on the edge and
+  the block grows to fit it. The new IO carries knobs only for the
+  removed members' directions, all on that edge; it never inherits
+  a companion knob on another edge from the source bus (round 11).
 - **Merge**: dragging one pin onto another merges them into one bus —
   but only after a **2-second dwell**: the dragged pin must be held
   within 16 px of the target for the full 2 s, with a progress ring
@@ -173,7 +181,9 @@ that driven connection.
 
 ### 6.2 The extend menu (rounds 5–6)
 
-- Extension is triggered by a **single right-click on a pin's knob**.
+- Extension is triggered by a **single left click on a pin's knob**
+  (round 12; a press that actually drags still drags the IO — the
+  click that follows a moved drag is suppressed).
 - If exactly one module is reachable on exactly one side, it is drawn
   immediately, with no menu.
 - Otherwise an in-place menu lists the connected modules per side
@@ -184,7 +194,8 @@ that driven connection.
 - *History:* v1 used a knob double-click whose inner/outer half was
   decided by the click point against the block rectangle (round 5
   replaced it with a double-click menu); round 6 moved the menu to
-  right-click and added the per-module picker.
+  right-click and added the per-module picker; round 12 moved the
+  trigger to left click.
 
 ### 6.3 What an extension draws (Grill 4 as qualified by round 7)
 
@@ -274,6 +285,14 @@ drawn.
   as the starting points, so the shape does not change.
 - Dragging a turn point moves it; dragging a segment slides it (its two
   end points translate together); Delete removes a selected turn point;
+- Dragging the **first or last segment** of a wire is constrained:
+  that leg is pinned at the pin, so its free waypoint slides only
+  along the pin's departure axis, and the maximal run of waypoints
+  sharing that axis coordinate (the routing channel) slides with
+  it. A segment drag therefore never changes the wire's segment
+  count — before round 12, sliding the last corner sideways or
+  vertically made the route builder insert a compensating corner
+  (a new, sometimes backtracking, segment).
   double-clicking a turn point also removes it. The wire's right-click
   menu offers **Reset route**.
 - Turn points are stored per wire id, in canvas coordinates, with the
@@ -409,14 +428,15 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 71 cases, all passing) plus
+a real server and the cva6 KDB; 74 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
-user-found issue in rounds 1–11 is pinned by at least one case.
+user-found issue in rounds 1–12 is pinned by at least one case.
 
-Known coverage gaps (as of round 11):
+Known coverage gaps (as of round 12):
 
-1. **Bus split**: a single-member removal and the new IO's placement
-   are asserted (round 11); that several removed signals form ONE
+1. **Bus split**: a single-member removal and the new IO's
+   placement (next available slot, clear of every other knob) are
+   asserted (rounds 11–12); that several removed signals form ONE
    new bus together is still not asserted.
 2. **Spot migration**: no case loads a pre-round-10 saved session and
    verifies pin positions survive the fraction→absolute conversion.
@@ -464,6 +484,7 @@ Rounds (user-reported issues, grilled where marked):
 | 9 | Routed wires move with their parent block (both-ends rule); dwell ring clears on cancel |
 | 10 | Resize anchoring via absolute pin offsets + 14 px pin margin; IO panel for any selected block |
 | 11 | c910 set, all ruled as recommended: (a) pin-as-one-item spread (a bus's knobs stay together, named); (a) split-off IO to the next slot on the same edge, no inherited companion; (a) 5 screen-px pin-drag dead zone; (a) wire stub removed — the knob is the endpoint; (b) bus drags translate rigidly in the plane with perimeter re-projection (the posed arc-shear mechanism: one perimeter-arc delta moves a left-edge knob up around the top corner and a right-edge knob down around the bottom); (a) arrange-before-place + sibling push-down + top-level neighbour shift |
+| 12 | Directives: wire segment drags never create segments (first/last legs constrained to the pin's departure axis, channel slides as one run); pin editor gains Select all / Deselect all; extend menu moves from right click to LEFT click on the knob; split-off IO takes the next AVAILABLE slot on the same edge with a full row of clearance (block grows if the edge is full) — the round-11 next-slot rule landed it exactly on the next pin's knob |
 
 ## Appendix B — Key parameters
 
