@@ -1,0 +1,455 @@
+# Block Diagram — Feature Specification
+
+Status: implemented. The feature shipped in v1.1.5 (commit `94c9ef2`) and
+was extended by rounds 1–8 (committed through `a330aaf`); rounds 9–10 are
+implemented and verified but not yet committed. This document consolidates
+the original brief, the 13 design grills, and the rulings of rounds 1–10
+into one specification. Where a later ruling supersedes an earlier one,
+the current rule is stated in the body and the change is recorded in
+Appendix A.
+
+Scope: the Diagram tab of the WHAT web client — a block diagram of module
+instances from the loaded KDB, drawn and edited interactively. The feature
+is client-only; it reads the KDB through `kdbManager` and adds no server
+or interpreter surface. (The one related interpreter change, the
+hierarchy-link repair, is specified by its own regression checker,
+`check_hierarchy.py`.)
+
+## 1. Overview
+
+The Diagram tab shows a nested canvas of module blocks. Each block is one
+module *instance*; its ports appear as IO pins on the block's perimeter.
+Pins can be single signals or buses (bundles of signals). The user grows
+the diagram by *extending* a pin: the module(s) connected through that pin
+on the inside (children of the block's module) or the outside (parent,
+siblings) are drawn, and the wires for the connections the user chose to
+show are drawn with them.
+
+The diagram is a working sketch, not a generated schematic: the user
+arranges, resizes, renames, hides, restyles, and re-routes freely, and the
+whole state persists with the application session (§13).
+
+## 2. Concepts and data model
+
+All diagram state is plain JSON (`DiagramState`, in
+`web-client/src/modules/diagram/diagramTypes.ts`):
+
+- **Block** (`DiagramBlock`): one drawn module instance — `moduleId`,
+  canvas position `x/y`, optional user size override `w/h`, optional
+  `customName`, a name-label offset (`labelDx/labelDy`), its `pins`, its
+  `hiddenPins`, and `parentId` (the block it is nested inside, or `null`
+  on the canvas).
+- **Pin** (`DiagramPin`): one IO item on a block. A pin has one or more
+  **members** (`DiagramPinMember`: global signal id, name, direction,
+  msb/lsb). One member = a single signal; several = a bus. The pin's
+  label is its `autoName` (the signal name, or the members' common
+  prefix for a bus) unless the user renamed it (`customName` wins and is
+  never overwritten).
+- **Spot** (`PinSpot`): where a pin's knob sits — an edge
+  (`left/right/top/bottom`) plus `pos`, an **absolute pixel offset**
+  along the edge's pin segment measured from the segment's start corner
+  (top for vertical edges, left for horizontal). A pin carries one spot
+  per direction class present among its members (§5.2). *History:*
+  before round 10, `pos` was a 0..1 fraction of the segment; see §13 for
+  the migration.
+- **Wire** (`DiagramWire`): a drawn connection segment between two pin
+  endpoints (block + pin + signal id at each end). Wires are derived
+  from the blocks, the connection cache, and the shown-set (§7); they
+  are not stored, except for their per-wire decorations (names, styles,
+  routes, hidden ids).
+- **Shown-set** (`DiagramState.shownConns`): the set of connection
+  pairs (`"minGid:maxGid"`) the user has chosen to draw. Wires exist
+  only for pairs in this set (§7.1).
+- **Decorations**: `wireNames` (custom wire labels by wire id),
+  `blockStyles` / `wireStyles` (user line styles, §10), `wireRoutes`
+  (user turn points by wire id, §8.4), `hiddenWires` (wire ids the user
+  hid, §9.4).
+
+Derived geometry (in `diagramModel.ts`): a block's rectangle is the
+maximum of its user size override, its pin content (per-edge pin counts
+× `PIN_ROW_H` = 19 px rows below a 42 px header), and the extent of its
+nested children plus padding. Default block width is 236 px.
+
+## 3. Seeding and stickiness
+
+(Grill 6, ruled (b).)
+
+- The diagram is seeded with a single block for the currently selected
+  module when the Diagram tab is first opened, or when the diagram is
+  empty.
+- Afterwards the diagram is **sticky**: changing the hierarchy selection
+  does not change the diagram; it only highlights the selected module if
+  that module is already drawn (amber border).
+- Reseeding is an explicit action ("Diagram from selected module" /
+  the ▦+ toolbar action on an empty or replaced diagram).
+
+## 4. Ports and connection classification
+
+A block's IO items are the ports of its module instance (from
+`kdbManager.getSignalDefs`). Whether a port's connections are *inner*,
+*outer*, or *local* is derived from signal connections
+(`kdbManager.getSignalConnections`), never from the KDB's module tree.
+
+For a port `g` (direction `dg`) of module `M` and a connected signal `h`
+owned by module `O`:
+
+- `O == M`, `O == def(M)`, or `h` is a constant → **local** (the
+  connection is logic inside `M` itself).
+- `h` is not a port of `O` → **outer** (a net owned by an enclosing
+  module). Outer extension follows one transparent hop through such a
+  parent-side net to the sibling ports it reaches.
+- `h` is a port of `O`:
+  - `h` drives `g` → **inner** iff `dg == OUTPUT`;
+  - `h` loads `g` → **inner** iff `dg == INPUT`;
+  - INOUT: drivers classify outer, loads classify inner.
+  - Otherwise the connection is **outer**.
+
+## 5. Buses
+
+### 5.1 Formation (Grill 1, user's mechanism)
+
+- A bus **seeds** from same-prefix signals whose declarations are on
+  **adjacent source lines**.
+- Another same-prefix signal **joins** the bus if it connects, inner or
+  outer, to the **same module** as the bus's members.
+- Adjacency plus connectivity define the bus — prefix shape alone does
+  not. Signals that meet neither rule stay single pins.
+
+### 5.2 Mixed directions and knobs (Grill 2; round-1 Issue 4)
+
+- A bus may mix input, output, and inout members; grouping is
+  direction-agnostic.
+- The bus is one object (one name, one membership, one editor) but
+  carries **one knob spot per direction class present**.
+- Dragging any part of a bus — label or any knob — moves **all** of its
+  spots together as a rigid set, preserving their relative arrangement.
+  Knobs are drag handles in their own right.
+- Default arrangement (round-1 amendment 2): IO items spread half and
+  half over the left and right edges in declaration order; a bus
+  contributes one item per direction knob, so its knobs may land in
+  different halves. There is **no direction-to-side rule**; the spread
+  is a default only, never forced — the user can drag any IO to any
+  edge.
+
+### 5.3 Editing (Grill 5; round-1 Issue 1; round-2 item 5)
+
+- The pin editor lists a bus's members with checkboxes; **Shift-click
+  selects a range** (the range takes the clicked checkbox's new state).
+- **Split**: signals removed from a bus form **one new bus together**
+  (not one pin each, not singles), placed beside the original.
+- **Merge**: dragging one pin onto another merges them into one bus —
+  but only after a **2-second dwell**: the dragged pin must be held
+  within 16 px of the target for the full 2 s, with a progress ring
+  shown around the target knob. Releasing early, or releasing anywhere
+  else, just repositions the pin. A cancelled dwell leaves no trace —
+  the ring disappears on release (round 9).
+- Merge and split are per-block edits; they persist with the diagram.
+
+## 6. Extension
+
+### 6.1 Availability (Grill 3, ruled (a))
+
+Inner extension exists exactly when the port connects to at least one
+child instance inside (as driver, load, or either for inout). A port
+whose connections are all local logic cannot extend inward, for any
+direction. A port driven inside this module cannot extend inward along
+that driven connection.
+
+### 6.2 The extend menu (rounds 5–6)
+
+- Extension is triggered by a **single right-click on a pin's knob**.
+- If exactly one module is reachable on exactly one side, it is drawn
+  immediately, with no menu.
+- Otherwise an in-place menu lists the connected modules per side
+  ("Inside" / "Outside"). Clicking a module draws **only that module**.
+  A side with more than one module also offers **"Draw all (N)"**, which
+  preserves the original fan-out behaviour (Grill 4) explicitly.
+- If no module connects on either side, a message says so.
+- *History:* v1 used a knob double-click whose inner/outer half was
+  decided by the click point against the block rectangle (round 5
+  replaced it with a double-click menu); round 6 moved the menu to
+  right-click and added the per-module picker.
+
+### 6.3 What an extension draws (Grill 4 as qualified by round 7)
+
+- The picked module is drawn as a block (nested per §7), with all of
+  its IO pins.
+- Only the clicked pin's connections to the drawn module enter the
+  shown-set (§7.1) — drawing a block never draws all of its wires.
+- Extending later through another pin adds that pin's connections too,
+  even when both blocks are already drawn.
+- "Draw all" adds the clicked pin's connections to **every** module it
+  draws.
+- A bus member that reaches none of the drawn modules stays unextended.
+
+## 7. Nesting and layout
+
+(Round-1 Issue 2, ruled (a) — revises Grill 7's flat canvas.)
+
+- A block drawn by inner extension is **nested inside** the extending
+  block; a block drawn by outer extension **wraps** the extending block
+  (the new parent encloses it, and net-follow targets become siblings
+  inside the new parent).
+- A container's rectangle encloses its drawn descendants and auto-grows
+  to fit them; its floor is its own pin content. Children are placed
+  with a 118 px inset on the left (room for the parent's left IO names)
+  and, when the block has any IO on its right edge, a symmetric 118 px
+  reserve on the right (round-7 Thread B).
+- Dragging a container carries its contents. A nested block's drag is
+  clamped inside its parent.
+- Deleting a container **promotes its children out one level** (they
+  are not deleted with it).
+- Block dragging in general follows Grill 9: blocks drag freely with
+  their wires following, bounded by the hierarchy relation — a block
+  stays within its container (or on the canvas, for top-level blocks).
+
+## 8. Wires
+
+### 8.1 Which wires are drawn (round-7 Thread A, ruled (a))
+
+- A wire is drawn only for a connection pair in the shown-set (§6.3).
+- A wire is drawn only if it connects a pin at **both** ends. Segments
+  that would terminate inside a container (a child IO whose signal
+  stays inside the parent without reaching a parent pin) are never
+  drawn — there are no termination dots. (*History:* round 2 segmented
+  such wires at the parent pin and dotted the unterminated ones; round
+  7 removed the dots and the non-pin-to-pin segments entirely.)
+- Sibling↔sibling connections inside one parent, and top-level
+  connections, are drawn directly.
+
+### 8.2 Boundary segmentation (round 2, ruled (a))
+
+A shown connection that crosses container boundaries is drawn as
+segments that climb from each end toward the lowest common container:
+each crossed container must carry the signal on a pin, and the wire
+stops at that pin; the outward leg is the container's own segment. If a
+crossed container does not carry the signal on a pin, nothing is drawn
+for that leg (per §8.1). If the carrying pin is hidden, the leg is not
+drawn.
+
+### 8.3 Routing and crossing hops (rounds 2–3)
+
+- Wires are **orthogonal polylines** (segments at ±90°), leaving each
+  knob along its edge normal with a 16 px stub.
+- At every proper vertical×horizontal crossing, the **vertical** wire
+  hops over the horizontal one with a semicircular arc (radius 5 px).
+  Endpoints touching do not count as crossings. The same path builder
+  serves the canvas and the SVG export; drawio edges use
+  `jumpStyle=arc`.
+- Wire name labels are **not drawn by default**; a label shows only for
+  a user-set custom name, or while the wire is selected.
+
+### 8.4 Manual routing (round 5, ruled (b); rounds 8–9)
+
+- Double-clicking a wire segment adds a **turn point** there.
+  Double-clicking an unrouted wire materializes its auto-route corners
+  as the starting points, so the shape does not change.
+- Dragging a turn point moves it; dragging a segment slides it (its two
+  end points translate together); Delete removes a selected turn point;
+  double-clicking a turn point also removes it. The wire's right-click
+  menu offers **Reset route**.
+- Turn points are stored per wire id, in canvas coordinates, with the
+  session. The first and last legs always re-attach to the pins
+  orthogonally, so blocks can still move and resize under a routed
+  wire. Stale routes (wire id no longer exists) are dropped.
+- A segment drag commits nothing until the pointer has moved **5 screen
+  px** from the press point, so a jitter click-drag cannot silently
+  freeze an auto-route into a manual one (round 8); after the
+  threshold, the full delta from the drag start applies.
+- When a block drag moves a subtree, the stored turn points of every
+  wire whose **both** ends are inside the dragged subtree translate by
+  the same delta; wires with only one end inside keep their points
+  fixed to the canvas (round 9).
+
+## 9. Block operations
+
+### 9.1 Move, resize, rename (Grills 9–11; round-1 Issue 3; round 10)
+
+- A block drags by its body; its name label carries its own offset
+  (Grill 11): dragging the label repositions it around the block, and
+  moving the block carries the label's offset along.
+- Block title = instance leaf name; subtitle = definition (module)
+  name (Grill 10). Titles and pin labels are user-editable; renames are
+  sticky (§13).
+- **Resize**: drag any edge or corner of the selected block. Clicking
+  empty canvas clears the selection and hides the resize handles
+  (round 2).
+- **Resize anchoring (round 10)**: pin positions are absolute offsets
+  (§2), so resizing never changes a pin's position relative to the
+  edge opposite the one being dragged. When the west or north edge
+  moves, the parallel-edge pins' offsets shift by the same delta so
+  their absolute positions are invariant.
+- **Resize floors**: a block cannot shrink below its pin content, its
+  children's extent (containers), or — for the edge being dragged —
+  the nearest parallel-edge pin's position plus a **14 px margin**.
+
+### 9.2 Delete (Grill 8, ruled (b))
+
+A selected block can be removed (toolbar button or Delete key). Blocks
+it drew stay; its wires vanish. Deleting a container promotes its
+children (§7).
+
+### 9.3 IO arrangement (round 3, ruled (b))
+
+When a block is drawn, its IOs are arranged to minimize crossings: a
+barycenter seed (edge by the direction of the pin's wire targets, order
+by target position) followed by a local-search polish (neighbour swaps
+and edge moves kept only when the true cost on the actual orthogonal
+routes drops; cost = wire crossings + wires passing through blocks,
+weighted ×5; at most 8 passes / 1200 evaluations). Only the new block's
+IOs move; a bus's direction knobs stay adjacent as one unit; fan-out
+blocks are arranged sequentially. The same routine backs a per-block
+**Arrange IOs** toolbar button. Manually routed wires keep their shape
+(apart from endpoint re-attachment).
+
+### 9.4 Hide and show (round-1 Issue 5, ruled (b); round 10)
+
+- Any IO can be hidden (pin editor's Hide button, or Delete with the
+  pin selected); any wire can be hidden (select it, Delete). Hidden
+  IOs take their wires with them.
+- Selecting a block shows its **IO panel**: every drawn IO with a Hide
+  button, then the block's hidden IOs with Unhide, then its hidden
+  wires with Unhide. The panel body is click-through (its buttons and
+  scroll strip stay live) so it never blocks the canvas or the block's
+  own knobs.
+- Hidden state persists with the diagram in the session.
+- Wire names are editable in place (double-click the wire's label, or
+  the wire menu's Rename) and sticky.
+
+## 10. Styles (round 4, ruled (c))
+
+- Right-clicking a block or a wire opens an in-place style menu: line
+  pattern (solid / dashed / dotted) and a preset colour row (7 colours
+  plus Auto/default).
+- For wires the menu has a scope toggle: **this segment** or **whole
+  net** (every segment connected to the clicked one). Default scope is
+  whole net.
+- There are **no automatic dash rules**: net wires render solid by
+  default, and the hierarchy highlight is a solid amber border.
+  Selection is blue and takes precedence over user styles; an explicit
+  user colour takes precedence over the amber highlight.
+- Styles persist per object with the diagram in the session, and the
+  exports honour them (§12).
+
+## 11. Revert
+
+(Round 6, user add-on.)
+
+- A **Revert** toolbar button (and Ctrl/Cmd+Z) undoes the last
+  committed diagram action — including expansions, moves, drags (one
+  entry per gesture), edits, and merges.
+- The undo stack is capped at 50 entries and is **in-memory only**: it
+  survives switching away from and back to the Diagram tab (round 7),
+  but not a page reload or a session restore; reseeding or restoring a
+  session clears it.
+
+## 12. Export (Grill 13, ruled (a))
+
+One Export menu offers both formats, always for the **whole diagram**
+(not just the viewport):
+
+- **drawio XML**: editable shapes and connectors, with names and
+  positions as arranged, manual-route waypoints as `mxPoint`s,
+  `jumpStyle=arc` on edges, and user styles as stroke/dash properties.
+- **SVG**: a static snapshot, using the same path builder as the canvas
+  (crossing hops included) and honouring user styles and custom names.
+
+## 13. Persistence and migration
+
+(Grill 12, ruled (b) + user amendment.)
+
+- Diagram state — blocks, positions, sizes, bus edits, names, hidden
+  items, shown-set, routes, styles — is saved **with the session** (the
+  app's session save/restore), **not in or with the KDB**.
+- Renames are sticky: a user-renamed block or IO name is never
+  overwritten by auto labels.
+- The view (pan/zoom) is kept while the app runs and survives tab
+  switches; it is not part of the saved session.
+- **Migrations** (`normalizeDiagramState`, applied whenever a state is
+  loaded):
+  - pre-round-1 pins (single edge/pos) are converted to per-direction
+    spots, and the round-1+ fields default;
+  - a state with no `shownConns` (pre-round-7) derives its wire set,
+    and the first extension snapshots the derived pairs into an
+    explicit shown-set;
+  - a state with `spotVersion` absent/1 (pre-round-10) has its
+    fractional pin offsets converted to absolute pixels. The
+    conversion is exact: a block's rectangle sizes depend only on its
+    per-edge pin counts, never on pin positions, so the pre-migration
+    rectangles give the true segment lengths.
+
+## 14. Regression coverage
+
+The regression suite is `check_diagram.py` (browser end-to-end against
+a real server and the cva6 KDB; 65 cases, all passing) plus
+`check_hierarchy.py` (2 cases) for the hierarchy repair. Every
+user-found issue in rounds 1–10 is pinned by at least one case.
+
+Known coverage gaps (as of round 10):
+
+1. **Bus split**: applying a member removal and verifying the removed
+   signals form one new bus is not asserted (the editor's range
+   selection is).
+2. **Spot migration**: no case loads a pre-round-10 saved session and
+   verifies pin positions survive the fraction→absolute conversion.
+3. **Reload restore**: session save/restore is covered through the
+   app's in-page path; a full browser reload restoring the diagram is
+   not asserted.
+4. **Revert** is covered for expansion and block move only, not for
+   delete, hide, merge, style, or route edits.
+5. **Exports** are checked for generation and headline content, not
+   for waypoint/style fidelity inside the file.
+6. **Scale**: all cases run on cva6; there is no large-design case.
+
+## Appendix A — Ruling history
+
+Original grills (2026-12-01, all ruled before the build):
+
+| # | Topic | Ruling |
+|---|-------|--------|
+| 1 | Bus formation | (user) seeds from same-prefix signals on adjacent source lines; joins on same-module inner/outer connection |
+| 2 | Bus directions | mixed directions allowed; one knob per direction class; buses and singles draggable |
+| 3 | Inner extension | (a) only when the port connects to a child instance inside; never for local-logic-only connections |
+| 4 | Extension fan-out | (a) draw all connected modules at once — *qualified by round 6 (picker) and round 7 (shown-set)* |
+| 5 | Bus editing | (a) removed signals form one new bus; merging allowed by drag-overlap — *merge mechanism replaced by the 2 s dwell, round 1* |
+| 6 | Diagram lifetime | (b) sticky; seeded once; selection only highlights; explicit reseed |
+| 7 | Canvas | (a) flat — *superseded by round-1 Issue 2 (true nesting)* |
+| 8 | Block delete | (b) per-block delete; drawn blocks stay; wires vanish |
+| 9 | Block dragging | (a) draggable, wires follow, bounded by the hierarchy relation |
+| 10 | Block names | (c) title = instance leaf name, subtitle = definition name |
+| 11 | Name dragging | (b) the name is a movable label; the body drag carries its offset |
+| 12 | Persistence | (b) + amendment: saved with the session, not the KDB; renames sticky |
+| 13 | Export | (a) both drawio XML and SVG from one menu; whole diagram |
+
+Rounds (user-reported issues, grilled where marked):
+
+| Round | Items and rulings |
+|-------|--------------------|
+| 1 | IO drag (grill: (c) 2 s dwell merge; knobs become drag handles); nesting (grill: (a) true nesting); resize (grill: (a) free resize); mixed-bus knobs (grill: (a) per-direction spots, rigid-set drag; amendment 2: no direction-to-side rule, half/half default spread); hide IOs/wires + wire rename (grill: (b) restorable via the selected block's hidden list) |
+| 2 | Directives: click-empty-canvas deselects; wire labels off by default; orthogonal wires; shift-range member selection. Grill: (a) wires segment at the parent pin — *dots removed by round 7* |
+| 3 | Directive: crossing hops on vertical wires. Grill: (b) IO arrangement = barycenter + local-search polish |
+| 4 | Grill: (c) right-click style menu — pattern + colour + net scope; automatic dash rules removed |
+| 5 | Static-mode FST fix (root-caused defect, no grill). Extend menu on knob double-click (assistant's suggestion, accepted). Grill: (b) manual routing = explicit turn points |
+| 6 | Extend picker (grill: (a) per-module menu; Draw all keeps fan-out); directive: menu moves to single right-click; user add-on: Revert button |
+| 7 | Grill Thread A: (a) wires are an explicit shown-set; dot-terminated wires never drawn. Grill Thread B: (a) symmetric 118 px right reserve. Issue: view + revert history survive tab switches |
+| 8 | Route-freeze fix (user-approved): 5 px commit threshold on segment drags |
+| 9 | Routed wires move with their parent block (both-ends rule); dwell ring clears on cancel |
+| 10 | Resize anchoring via absolute pin offsets + 14 px pin margin; IO panel for any selected block |
+
+## Appendix B — Key parameters
+
+| Parameter | Value | Where |
+|-----------|-------|-------|
+| Default block width | 236 px | `diagramModel.ts` |
+| Header height | 42 px | `diagramModel.ts` |
+| Pin row height | 19 px | `diagramModel.ts` |
+| Child inset (left / right reserve) | 118 px | `diagramModel.ts` |
+| Container padding | 16 px | `diagramModel.ts` |
+| Merge dwell | 2 s within 16 px | `BlockDiagramWindow.tsx` |
+| Crossing hop radius | 5 px | `diagramModel.ts` |
+| Wire stub length | 16 px | `diagramModel.ts` |
+| Route-drag commit threshold | 5 screen px | `BlockDiagramWindow.tsx` |
+| Resize pin margin | 14 px | `diagramModel.ts` (`PIN_EDGE_MARGIN`) |
+| Arrangement cost | crossings + 5 × through-block; ≤8 passes, ≤1200 evals | `diagramModel.ts` |
+| Undo stack cap | 50 | `BlockDiagramWindow.tsx` |
+| Style colours | 7 presets + Auto | `diagramTypes.ts` |
