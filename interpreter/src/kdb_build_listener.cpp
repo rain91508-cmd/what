@@ -348,15 +348,25 @@ void KdbBuildListener::enterModule_inst(const UHDM::module_inst* object, vpiHand
         }
     }
 
-    std::string parentFullName;
-    size_t lastDot = fullName.rfind('.');
-    if (lastDot != std::string::npos) {
-        parentFullName = fullName.substr(0, lastDot);
+    // Resolve the enclosing module: it is the longest registered
+    // prefix of this instance's full name. Segments between the
+    // instance and its parent module may be generate scopes (e.g.
+    // "work@cva6.i_frontend.ras_gen.i_ras"), which are not modules,
+    // so strip one segment at a time until a registered module path
+    // remains; that module is the parent. (Stripping only the last
+    // segment left every generate-scope instance parentless.)
+    std::string parentFullName = fullName;
+    while (true) {
+        size_t lastDot = parentFullName.rfind('.');
+        if (lastDot == std::string::npos) break;
+        parentFullName = parentFullName.substr(0, lastDot);
+        if (!builder_.hasModule(parentFullName)) continue;
         const ModuleInfo* parentModule = builder_.findModuleByName(parentFullName);
         if (parentModule) {
             // Use getModuleId to get ID from pointer
             moduleInfo.parentModuleId = builder_.getModuleId(parentModule);
         }
+        break;
     }
 
     VERBOSE_LOG("DEBUG:   parentModuleId=" << moduleInfo.parentModuleId << "\n");
