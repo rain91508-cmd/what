@@ -251,6 +251,18 @@ that driven connection.
   7 removed the dots and the non-pin-to-pin segments entirely.)
 - Sibling↔sibling connections inside one parent, and top-level
   connections, are drawn directly.
+- **Bus wires (round 13):** resolved wires that share both
+  endpoint pins and both endpoint directions — the member
+  signals of one bus-to-bus connection — merge into ONE bus
+  wire: it draws (thicker), selects, styles and routes as a
+  single object, and its label names the bus and the member
+  count (e.g. `biu_pad_ ×49`). Connections from one bus to
+  *different* IOs stay separate wires (one per endpoint
+  pin/direction pair). Single-signal wires keep their
+  signal-pair ids, so their stored routes, styles and names are
+  unaffected; a bus wire's id is derived from its endpoint pins
+  and directions, and its route/style/name are stored under
+  that id.
 
 ### 8.2 Boundary segmentation (round 2, ruled (a))
 
@@ -423,16 +435,24 @@ One Export menu offers both formats, always for the **whole diagram**
     fractional pin offsets converted to absolute pixels. The
     conversion is exact: a block's rectangle sizes depend only on its
     per-edge pin counts, never on pin positions, so the pre-migration
-    rectangles give the true segment lengths.
+    rectangles give the true segment lengths;
+  - coincident knobs heal (round 13): states saved while the
+    round-11 split placement was live can carry two knobs at
+    (nearly) the same spot on one edge — the split-off IO sat
+    exactly on the next pin's knob, one buried under the other.
+    Each edge is walked in position order and any spot within
+    half a row of its predecessor moves a full row past it.
 
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 74 cases, all passing) plus
+a real server and the cva6 KDB; 76 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
-user-found issue in rounds 1–12 is pinned by at least one case.
+user-found issue in rounds 1–13 is pinned by at least one case.
+The round-13 bus-wire grouping is additionally verified on the
+C910 KDB (49 member wires collapse to one bus wire).
 
-Known coverage gaps (as of round 12):
+Known coverage gaps (as of round 13):
 
 1. **Bus split**: a single-member removal and the new IO's
    placement (next available slot, clear of every other knob) are
@@ -485,6 +505,7 @@ Rounds (user-reported issues, grilled where marked):
 | 10 | Resize anchoring via absolute pin offsets + 14 px pin margin; IO panel for any selected block |
 | 11 | c910 set, all ruled as recommended: (a) pin-as-one-item spread (a bus's knobs stay together, named); (a) split-off IO to the next slot on the same edge, no inherited companion; (a) 5 screen-px pin-drag dead zone; (a) wire stub removed — the knob is the endpoint; (b) bus drags translate rigidly in the plane with perimeter re-projection (the posed arc-shear mechanism: one perimeter-arc delta moves a left-edge knob up around the top corner and a right-edge knob down around the bottom); (a) arrange-before-place + sibling push-down + top-level neighbour shift |
 | 12 | Directives: wire segment drags never create segments (first/last legs constrained to the pin's departure axis, channel slides as one run); pin editor gains Select all / Deselect all; extend menu moves from right click to LEFT click on the knob; split-off IO takes the next AVAILABLE slot on the same edge with a full row of clearance (block grows if the edge is full) — the round-11 next-slot rule landed it exactly on the next pin's knob |
+| 13 | Directives: a bus-to-bus connection draws as ONE bus wire (member wires merge per endpoint pin/direction pair; different IOs stay separate); coincident knobs in saved diagrams heal on load |
 
 ## Appendix B — Key parameters
 

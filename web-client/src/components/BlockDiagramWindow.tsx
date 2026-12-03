@@ -1198,7 +1198,9 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const wireLabel = (w: (typeof wires)[number]): string => {
     const custom = state.wireNames[w.id];
     if (custom) return custom;
-    return w.netName ?? '';
+    const base = w.netName ?? '';
+    return w.memberCount && w.memberCount > 1
+      ? `${base} \u00d7${w.memberCount}` : base;
   };
 
   const wireListName = (w: (typeof wires)[number]): string => {
@@ -1471,7 +1473,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                   d={hoppedByWireId.get(w.id) ?? wirePath(ep.a, ep.aEdge, ep.b, ep.bEdge)}
                   fill="none"
                   stroke={isSel ? '#58a6ff' : (wireStyles[w.id]?.color ?? (w.netName ? '#7d8590' : '#9aa4b0'))}
-                  strokeWidth={isSel ? 2.4 : 1.4}
+                  strokeWidth={w.memberCount && w.memberCount > 1
+                    ? (isSel ? 3.4 : 2.8) : (isSel ? 2.4 : 1.4)}
                   strokeDasharray={patternDashArray(wireStyles[w.id]?.pattern)}
                   pointerEvents="none"
                 />

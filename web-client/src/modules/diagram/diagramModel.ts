@@ -19,7 +19,8 @@ import { kdbManager, type SignalConnection } from '../knowledge/kdbManager';
 import { PortDirection, type SignalDef } from '../../types/kdb';
 import {
   DiagramBlock, DiagramPin, DiagramPinMember, DiagramEdge, DiagramState,
-  PinSpot, pinDirections, pinSpot, pinLabelSpot, type DiagramLinePattern,
+  PinSpot, pinDirections, pinSpot, pinLabelSpot, pinDisplayName,
+  type DiagramLinePattern,
 } from './diagramTypes';
 
 export const BLOCK_W = 236;
@@ -691,6 +692,46 @@ export function normalizeDiagramState(s: DiagramState): DiagramState {
     }
     changed = true;
   }
+  // Round 13: heal coincident knobs. Diagrams saved while the
+  // round-11 split placement was live can carry two knobs at
+  // (nearly) the same spot on one edge — the split-off IO landed
+  // exactly on the next pin's knob, so one knob sits buried under
+  // the other and reads as a companion node with no signal of its
+  // own. Walk each edge in position order; any spot within half a
+  // row of its predecessor moves a full row past it.
+  for (let bi = 0; bi < blocks.length; bi++) {
+    const b = blocks[bi];
+    const byEdge = new Map<DiagramEdge,
+      Array<{ p: DiagramPin; d: PortDirection; pos: number; edge: DiagramEdge }>>();
+    for (const p of b.pins) {
+      for (const d of pinDirections(p)) {
+        const sp = p.spots[d];
+        if (!sp) continue;
+        const arr = byEdge.get(sp.edge) ?? [];
+        arr.push({ p, d, pos: sp.pos, edge: sp.edge });
+        byEdge.set(sp.edge, arr);
+      }
+    }
+    const newPins = new Map<string, DiagramPin>();
+    for (const arr of byEdge.values()) {
+      arr.sort((x, y) => x.pos - y.pos);
+      let cursor = -Infinity;
+      for (const e of arr) {
+        if (e.pos < cursor + PIN_ROW_H / 2) {
+          const np = newPins.get(e.p.id)
+            ?? { ...e.p, spots: { ...e.p.spots } };
+          np.spots[e.d] = { edge: e.edge, pos: cursor + PIN_ROW_H };
+          newPins.set(e.p.id, np);
+          e.pos = cursor + PIN_ROW_H;
+        }
+        cursor = Math.max(cursor, e.pos);
+      }
+    }
+    if (newPins.size > 0) {
+      blocks[bi] = { ...b, pins: b.pins.map(p => newPins.get(p.id) ?? p) };
+      changed = true;
+    }
+  }
   const hiddenWires = Array.isArray(s.hiddenWires) ? s.hiddenWires : [];
   const wireNames = s.wireNames && typeof s.wireNames === 'object' ? s.wireNames : {};
   const blockStyles = s.blockStyles && typeof s.blockStyles === 'object' ? s.blockStyles : {};
@@ -717,6 +758,10 @@ export interface DiagramWire {
   toBlock: number;
   toPin: string | null;
   toDir: PortDirection;
+  /** Round 13: when > 1, this wire is a bus wire — the merged
+   *  member signals of one bus-to-bus connection (see
+   *  computeWires). Absent on ordinary single-signal wires. */
+  memberCount?: number;
   /** Set when the far end is a net inside the target block (anchor dot). */
   netName: string | null;
   /** The anchor dot lies INSIDE the target block: a connection leaving a
@@ -1078,7 +1123,42 @@ export function computeWires(
       }
     }
   }
-  return wires;
+  // Round 13 (user): a bus-to-bus connection is ONE wire. Wires
+  // that share both endpoint pins AND both endpoint directions —
+  // the member signals of one bus-to-bus connection — merge into
+  // a single bus wire, so the bundle draws, selects, styles and
+  // routes as one object. Connections to different IOs stay
+  // separate wires. Single wires keep their gid-pair ids, so
+  // existing routes/styles/names are untouched; a bus wire's id
+  // is derived from its endpoint pins and directions.
+  const groups = new Map<string, DiagramWire[]>();
+  for (const w of wires) {
+    const gk = [w.fromBlock, w.fromPin, w.fromDir,
+                w.toBlock, w.toPin ?? '', w.toDir].join('|');
+    const arr = groups.get(gk) ?? [];
+    arr.push(w);
+    groups.set(gk, arr);
+  }
+  const out: DiagramWire[] = [];
+  for (const arr of groups.values()) {
+    if (arr.length === 1) { out.push(arr[0]); continue; }
+    const w0 = arr[0];
+    const fp = byModule.get(w0.fromBlock)?.pins.find(p => p.id === w0.fromPin);
+    const tp = w0.toPin
+      ? byModule.get(w0.toBlock)?.pins.find(p => p.id === w0.toPin)
+      : undefined;
+    const busName = (fp && fp.members.length > 1) ? pinDisplayName(fp)
+      : (tp && tp.members.length > 1) ? pinDisplayName(tp)
+      : w0.netName;
+    out.push({
+      ...w0,
+      id: ['bus', w0.fromBlock, w0.fromPin, w0.fromDir,
+           w0.toBlock, w0.toPin ?? '', w0.toDir].join(':'),
+      netName: busName,
+      memberCount: arr.length,
+    });
+  }
+  return out;
 }
 
 // ---------- routed geometry: endpoints, crossings, hops ----------
