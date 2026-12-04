@@ -88,6 +88,7 @@ type Drag =
   | {
       kind: 'routePoint'; wireId: string; index: number;
       startPts: { x: number; y: number }[]; sx: number; sy: number;
+      committed: boolean;
     }
   | {
       kind: 'routeSeg'; wireId: string; leg: number; horizontal: boolean;
@@ -883,11 +884,45 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         drag.dwellSince = performance.now();
       }
     } else if (drag.kind === 'routePoint') {
-      const next = drag.startPts.map(p => ({ ...p }));
-      next[drag.index] = {
-        x: drag.startPts[drag.index].x + (pt.x - drag.sx),
-        y: drag.startPts[drag.index].y + (pt.y - drag.sy),
+      // Round 18, ruled (a): a knob drag moves the wire's
+      // segments, not just the knob. The dragged knob takes the
+      // full delta; the motion then propagates outward knob by
+      // knob — each neighbour takes only the component of the
+      // incoming motion perpendicular to the segment joining
+      // them (that segment slides), while the along-axis
+      // component extends or shrinks the segment. Every segment
+      // between stored knobs stays axis-aligned, so no joiner
+      // corner is ever created mid-route. A segment that is
+      // diagonal in the stored points (a legacy route) or
+      // zero-length transfers nothing. An end knob's pin leg
+      // keeps its single derived re-attachment corner, which
+      // follows the knob. Like the segment drag, nothing commits
+      // until the pointer has moved 5 screen px.
+      if (!drag.committed) {
+        if (Math.hypot(pt.x - drag.sx, pt.y - drag.sy) * view.k < 5) return;
+        drag.committed = true;
+      }
+      const start = drag.startPts;
+      const n = start.length;
+      const disp = start.map(() => ({ x: 0, y: 0 }));
+      disp[drag.index] = { x: pt.x - drag.sx, y: pt.y - drag.sy };
+      const transfer = (
+        a: { x: number; y: number },
+        b: { x: number; y: number },
+        m: { x: number; y: number },
+      ) => {
+        const sx = b.x - a.x, sy = b.y - a.y;
+        if (sy === 0 && sx !== 0) return { x: 0, y: m.y };
+        if (sx === 0 && sy !== 0) return { x: m.x, y: 0 };
+        return { x: 0, y: 0 };
       };
+      for (let j = drag.index; j + 1 < n; j++) {
+        disp[j + 1] = transfer(start[j], start[j + 1], disp[j]);
+      }
+      for (let j = drag.index; j - 1 >= 0; j--) {
+        disp[j - 1] = transfer(start[j], start[j - 1], disp[j]);
+      }
+      const next = start.map((p, i) => ({ x: p.x + disp[i].x, y: p.y + disp[i].y }));
       setWireRoute(drag.wireId, next);
     } else if (drag.kind === 'routeSeg') {
       // A press that barely moves is a selection click, not a
@@ -1818,6 +1853,32 @@ export const BlockDiagramWindow: React.FC<Props> = ({
             );
           })}
 
+          {/* route-knob hit targets for every routed wire
+              (Round 18): a control knob that overlaps an IO node
+              is picked before the IO node, so these sit in the
+              top layer above the pin knobs; grabbing one selects
+              its wire and starts the knob drag. */}
+          {wires.map(w => (wireRoutes[w.id] ?? []).map((p, i) => (
+            <rect
+              key={`rph-${w.id}-${i}`}
+              x={p.x - 4.5} y={p.y - 4.5} width={9} height={9}
+              fill="transparent"
+              style={{ cursor: 'move' }}
+              onPointerDown={e => {
+                e.stopPropagation();
+                setSelWire(w.id);
+                setSelPin(null);
+                setRouteSel({ wireId: w.id, index: i });
+                const pt = toCanvas(e.clientX, e.clientY);
+                dragRef.current = {
+                  kind: 'routePoint', wireId: w.id, index: i,
+                  startPts: (wireRoutes[w.id] ?? []).map(q => ({ ...q })),
+                  sx: pt.x, sy: pt.y, committed: false,
+                };
+              }}
+            />
+          )))}
+
           {/* route-point handles of the selected wire (Round-5):
               topmost, so no other wire's hit path can steal a drag */}
           {selWire && (wireRoutes[selWire] ?? []).map((p, i) => (
@@ -1837,7 +1898,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                 dragRef.current = {
                   kind: 'routePoint', wireId: selWire, index: i,
                   startPts: (wireRoutes[selWire] ?? []).map(q => ({ ...q })),
-                  sx: pt.x, sy: pt.y,
+                  sx: pt.x, sy: pt.y, committed: false,
                 };
               }}
               onDoubleClick={e => {

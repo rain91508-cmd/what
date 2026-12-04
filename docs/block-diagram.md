@@ -358,6 +358,24 @@ drawn.
   even for parallel end axes, odd for perpendicular) likewise
   returns the wire to auto-routing (round 17, ruled (a)); a
   parity-preserving deletion keeps the route.
+- Dragging a **turn knob** moves the wire's segments, not just
+  the knob (round 18, ruled (a)): the dragged knob takes the
+  full pointer delta, and the motion propagates outward knob
+  by knob — each neighbour takes only the component of the
+  incoming motion perpendicular to the segment joining them
+  (that segment slides), while the along-axis component
+  extends or shrinks the segment. Every segment between stored
+  knobs stays axis-aligned, so no joiner corner is ever
+  created mid-route; a segment that is diagonal in the stored
+  points (a legacy route) or zero-length transfers nothing.
+  The segment drag's 5-screen-px commit threshold applies, so
+  a plain click on a knob only selects it. An end knob moves
+  freely in both axes; its pin leg keeps the single derived
+  re-attachment corner, which follows the knob.
+- **Pick priority:** a control knob that overlaps an IO node
+  is picked before the IO node (round 18) — every routed
+  wire's knobs carry hit targets in the canvas's top layer,
+  and grabbing one selects its wire and starts the knob drag.
 - A wire's **label** sits at the arc-length midpoint of its
   drawn path (round 14), on canvas and in the SVG export, so
   the text follows when segments or turn points are dragged.
@@ -513,9 +531,9 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 85 cases, all passing) plus
+a real server and the cva6 KDB; 88 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
-user-found issue in rounds 1–17 is pinned by at least one case.
+user-found issue in rounds 1–18 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
 C910 KDB (49 member wires collapse to one bus wire), and the
 suite carries a C910 tab-switch case (round 17).
@@ -578,6 +596,7 @@ Rounds (user-reported issues, grilled where marked):
 | 15 | Segment drags gated to knob-bounded segments, ruled (a) over promote-on-grab and every-turn-a-knob (pin-adjacent and joiner-corner segments no longer move; the round-12 first/last-leg channel slide is superseded); bus label centred on its knob span (label edge only); re-extending through an IO un-hides the wires it redraws (a hidden wire could not be drawn again); block right-click menu gains Delete block |
 | 16 | Multiple diagram tabs, ruled (b) over one-tab-per-seed: every "Add Diagram Tab" click opens a new tab seeded from the current selection, duplicates allowed; per-tab state, view, and Revert history; tab title = seed leaf name; sessions save a diagrams list (pre-round-16 single-diagram sessions migrate) |
 | 17 | Knob-slide route adaptation (user's mechanism, cascade question ruled (a)): moves create and merge no knobs — the knob nearest a moved end slides along its channel; knobs never merge, count invariant; a stranded route (move) or a parity-breaking knob deletion returns the wire to auto-routing; the round-14 follow is superseded. Plus: connection cache shared across tabs keyed by KDB (wires no longer blank on tab switch); normalize/healing gated to outside states (a knob drag no longer pushes neighbouring knobs) |
+| 18 | Knob drags move the wire's segments, ruled (a) over channel-constrained end knobs and free end knobs: the dragged knob takes the full delta and the motion propagates outward, each neighbour taking only the perpendicular component for its joining segment (slides) while the along-axis component extends/shrinks it; end knobs move freely, their pin legs keeping the one derived re-attachment corner. Plus: pick priority — a control knob overlapping an IO node is picked before the IO node (hit targets for every routed wire's knobs in the top layer) |
 
 ## Appendix B — Key parameters
 
