@@ -345,23 +345,38 @@ function App() {
   // Initialize with empty tabs - no default source or waveform tabs
   const [tabs, setTabs] = useState<Tab[]>([])
 
-  // Block diagram state (owned here so it rides the session save/restore)
-  const [diagramState, setDiagramState] = useState<DiagramState>(EMPTY_DIAGRAM)
-  const diagramStateRef = useRef(diagramState)
-  useEffect(() => { diagramStateRef.current = diagramState }, [diagramState])
-  const handleDiagramReseed = useCallback(async () => {
+  // Block diagram states, one per diagram tab (round 16: multiple
+  // diagram tabs, each seeded independently; a new tab on every
+  // "Add Diagram Tab" click). Owned here so they ride the session
+  // save/restore.
+  const [diagramStates, setDiagramStates] = useState<Record<string, DiagramState>>({})
+  const diagramStatesRef = useRef(diagramStates)
+  useEffect(() => { diagramStatesRef.current = diagramStates }, [diagramStates])
+  const setDiagramStateFor = useCallback((tabId: string, s: DiagramState) => {
+    setDiagramStates(prev => ({ ...prev, [tabId]: s }))
+  }, [])
+  const diagramLeafName = (moduleId: number): string | null => {
+    const name = kdbManager.getModuleById(moduleId)?.name
+    return name ? (name.split('.').pop() ?? name) : null
+  }
+  const seedDiagramTab = useCallback(async (tabId: string) => {
     if (selectedModuleIndex == null) {
       addMessage('Select a module in the hierarchy first')
+      setDiagramStates(prev => (prev[tabId] ? prev : { ...prev, [tabId]: EMPTY_DIAGRAM }))
       return
     }
     try {
-      syncPinSeq(diagramStateRef.current.nextPinSeq || 1)
+      syncPinSeq(diagramStatesRef.current[tabId]?.nextPinSeq || 1)
       const block = await buildDiagramBlock(selectedModuleIndex, 80, 60, new Map())
-      setDiagramState({ blocks: [block], seedModuleId: selectedModuleIndex, nextPinSeq: pinSeqValue(), hiddenWires: [], wireNames: {}, blockStyles: {}, wireStyles: {}, wireRoutes: {}, shownConns: [], spotVersion: 2 })
+      setDiagramStateFor(tabId, { blocks: [block], seedModuleId: selectedModuleIndex, nextPinSeq: pinSeqValue(), hiddenWires: [], wireNames: {}, blockStyles: {}, wireStyles: {}, wireRoutes: {}, shownConns: [], spotVersion: 2 })
+      const leaf = diagramLeafName(selectedModuleIndex)
+      if (leaf) {
+        setTabs(prev => prev.map(t => (t.id === tabId ? { ...t, label: leaf } : t)))
+      }
     } catch (err) {
       addMessage(`Failed to build diagram: ${err}`)
     }
-  }, [selectedModuleIndex])
+  }, [selectedModuleIndex, setDiagramStateFor])
   const [activeTab, setActiveTab] = useState<string>('')
   // Ref that always mirrors activeTab. Used by addNavigationEntry (called from
   // setTimeout) to avoid stale-closure bugs.
@@ -4101,17 +4116,6 @@ function App() {
   // Tab management functions
   // For waveform tabs, optional customRange can be provided by user
   const handleAddTab = (type: 'source' | 'waveform' | 'tableview' | 'diagram', customRange?: { start: number; end: number }) => {
-    if (type === 'diagram') {
-      // One diagram per session; seed it from the selection on first open.
-      if (diagramStateRef.current.blocks.length === 0) {
-        void handleDiagramReseed()
-      }
-      const existing = tabs.find(t => t.type === 'diagram')
-      if (existing) {
-        setActiveTab(existing.id)
-        return
-      }
-    }
     // Get the counter for this tab type and increment it
     const counter = tabCounters.current[type]++
     const newId = `${type}-${counter}`
@@ -4238,6 +4242,11 @@ function App() {
     }
     setTabs(prev => [...prev, newTab])
     setActiveTab(newId)
+    if (type === 'diagram') {
+      // Round 16 (ruling b): every click opens a fresh diagram
+      // tab, seeded from the current selection.
+      void seedDiagramTab(newId)
+    }
     addMessage(`Added new ${type} tab` + (customRange ? ` (custom range: ${customRange.start}-${customRange.end})` : ''))
   }
 
@@ -4743,6 +4752,12 @@ function App() {
   }
 
   const handleCloseTab = (tabId: string) => {
+    setDiagramStates(prev => {
+      if (!(tabId in prev)) return prev
+      const next = { ...prev }
+      delete next[tabId]
+      return next
+    })
     setTabs(prev => {
       const newTabs = prev.filter(t => t.id !== tabId)
       // If closing active tab, switch to another tab
@@ -4867,7 +4882,11 @@ function App() {
         activeWaveformTabId: activeTab,
         tableviewTabs: tableviewTabsData,
         activeTableviewTabId: activeTab,
-        diagram: diagramStateRef.current,
+        diagrams: tabs.filter(t => t.type === 'diagram').map(t => ({
+          id: t.id,
+          label: t.label,
+          state: diagramStatesRef.current[t.id] ?? EMPTY_DIAGRAM,
+        })),
         bookmarks: bookmarksData,
         hierarchy: {
           expandedModules: Array.from(expandedModules),
@@ -5084,20 +5103,31 @@ function App() {
         restoredTabs.push(newTab)
       }
 
-      // Step 6c: Restore the block diagram (saved with the session)
-      if (session.diagram && session.diagram.blocks && session.diagram.blocks.length > 0) {
-        setDiagramState(session.diagram)
-        syncPinSeq(session.diagram.nextPinSeq || 1)
-        restoredTabs.push({ id: 'diagram-1', label: 'Diagram', type: 'diagram' })
+      // Step 6c: Restore the block diagrams (saved with the
+      // session). Round 16 sessions carry a diagrams list; older
+      // sessions carry a single diagram, migrated to one tab.
+      const diagEntries: { id: string; label: string; state: DiagramState }[] =
+        Array.isArray(session.diagrams) && session.diagrams.length > 0
+          ? session.diagrams
+          : (session.diagram && session.diagram.blocks && session.diagram.blocks.length > 0
+              ? [{ id: 'diagram-1', label: 'Diagram', state: session.diagram }]
+              : [])
+      const restoredDiagramStates: Record<string, DiagramState> = {}
+      for (const entry of diagEntries) {
+        if (!entry.state || !entry.state.blocks || entry.state.blocks.length === 0) continue
+        restoredDiagramStates[entry.id] = entry.state
+        syncPinSeq(entry.state.nextPinSeq || 1)
+        restoredTabs.push({ id: entry.id, label: entry.label || 'Diagram', type: 'diagram' })
       }
+      setDiagramStates(restoredDiagramStates)
 
       // Update tab counters based on restored tab IDs
       // Extract the maximum counter value from each tab type
-      const maxCounters = { source: 0, waveform: 0, tableview: 0 }
+      const maxCounters = { source: 0, waveform: 0, tableview: 0, diagram: 0 }
       for (const tab of restoredTabs) {
-        const match = tab.id.match(/^(source|waveform|tableview)-(\d+)$/)
+        const match = tab.id.match(/^(source|waveform|tableview|diagram)-(\d+)$/)
         if (match) {
-          const type = match[1] as 'source' | 'waveform' | 'tableview'
+          const type = match[1] as 'source' | 'waveform' | 'tableview' | 'diagram'
           const num = parseInt(match[2], 10)
           if (num > maxCounters[type]) {
             maxCounters[type] = num
@@ -5108,6 +5138,7 @@ function App() {
       tabCounters.current.source = maxCounters.source + 1
       tabCounters.current.waveform = maxCounters.waveform + 1
       tabCounters.current.tableview = maxCounters.tableview + 1
+      tabCounters.current.diagram = maxCounters.diagram + 1
       console.log('[App] Restored tab counters:', tabCounters.current)
 
       setTabs(restoredTabs)
@@ -5625,10 +5656,11 @@ function App() {
             ) : activeTabData?.type === 'diagram' ? (
               <BlockDiagramWindow
                 key={activeTabData.id}
-                state={diagramState}
-                onChange={setDiagramState}
+                storeKey={activeTabData.id}
+                state={diagramStates[activeTabData.id] ?? EMPTY_DIAGRAM}
+                onChange={(s) => setDiagramStateFor(activeTabData.id, s)}
                 selectedModuleId={selectedModuleIndex}
-                onReseed={handleDiagramReseed}
+                onReseed={() => void seedDiagramTab(activeTabData.id)}
                 onMessage={addMessage}
               />
             ) : activeTabData ? (

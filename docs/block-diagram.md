@@ -82,6 +82,16 @@ nested children plus padding. Default block width is 236 px.
   that module is already drawn (amber border).
 - Reseeding is an explicit action ("Diagram from selected module" /
   the ▦+ toolbar action on an empty or replaced diagram).
+- **Multiple diagram tabs** (round 16, ruled (b)): every "Add
+  Diagram Tab" click opens a **new** diagram tab seeded from the
+  current selection — duplicates of the same seed are allowed.
+  (Before round 16 there was exactly one diagram; the button
+  merely focused it, so diagramming a second module meant
+  reseeding and losing the first layout.) Each tab is an
+  independent diagram with its own blocks, view (pan/zoom), and
+  Revert history; a tab's title is its seed module's leaf name;
+  closing a tab discards its diagram. The per-tab "Diagram from
+  selected module" action reseeds only that tab.
 
 ## 4. Ports and connection classification
 
@@ -138,7 +148,13 @@ owned by module `O`:
   is the **pin**: all of a bus's direction knobs stay consecutive on
   the same edge, and the pin's name labels that group — a companion
   knob never sits alone and nameless on another edge (round 11,
-  superseding the per-knob spread). There is **no direction-to-side
+  superseding the per-knob spread). The label is centred on the
+  span of the pin's knobs **on the label's own edge** (round 15,
+  ruled (a)): a bus with knobs for two or three directions carries
+  its name midway between the outermost of them, not beside the
+  first one; a pin whose knobs straddle two edges (possible in
+  saved or merged states) keeps its label centred over the knobs
+  on the label edge alone. There is **no direction-to-side
   rule**; the spread is a default only, never forced — the user can
   drag any IO to any edge.
 
@@ -290,23 +306,27 @@ drawn.
 - Wire name labels are **not drawn by default**; a label shows only for
   a user-set custom name, or while the wire is selected.
 
-### 8.4 Manual routing (round 5, ruled (b); rounds 8–9, 12, 14)
+### 8.4 Manual routing (round 5, ruled (b); rounds 8–9, 12, 14–15)
 
 - Double-clicking a wire segment adds a **turn point** there.
   Double-clicking an unrouted wire materializes its auto-route corners
   as the starting points, so the shape does not change.
-- Dragging a turn point moves it; dragging a segment slides it (its two
-  end points translate together); Delete removes a selected turn point;
-- Dragging the **first or last segment** of a wire is constrained:
-  that leg is pinned at the pin, so its free waypoint slides only
-  along the pin's departure axis, and the maximal run of waypoints
-  sharing that axis coordinate (the routing channel) slides with
-  it. A segment drag therefore never changes the wire's segment
-  count — before round 12, sliding the last corner sideways or
-  vertically made the route builder insert a compensating corner
-  (a new, sometimes backtracking, segment).
-  double-clicking a turn point also removes it. The wire's right-click
-  menu offers **Reset route**.
+- Dragging a turn point moves it; Delete removes a selected turn
+  point; double-clicking a turn point also removes it. The wire's
+  right-click menu offers **Reset route**.
+- Dragging a segment slides it **only when both ends of the grabbed
+  rendered segment are stored turn points** (round 15, ruled (a)):
+  the two bounding points translate together. A segment that
+  touches a pin, or that is bounded by a corner the route builder
+  inserted to join two stored points (a turn with no knob on it),
+  does not move at all — the drag merely selects the wire. Before
+  round 15, such a drag slid the nearest knob along the pin's axis
+  and left the visible turn knob-less, which read as the segment
+  refusing to move while its knobs wandered. This supersedes the
+  round-12 rule for first/last segments (free waypoint sliding
+  along the pin's departure axis with the routing channel in tow);
+  the round-12 guarantee that a segment drag never changes the
+  wire's segment count stands.
 - Turn points are stored per wire id, in canvas coordinates, with the
   session. The first and last legs always re-attach to the pins
   orthogonally, so blocks can still move and resize under a routed
@@ -387,12 +407,21 @@ blocks are arranged sequentially. The same routine backs a per-block
   scroll strip stay live) so it never blocks the canvas or the block's
   own knobs.
 - Hidden state persists with the diagram in the session.
+- Re-extending through an IO **un-hides** any hidden wire the
+  extension (re)draws (round 15): hiding a wire and then extending
+  its IO again brings the wire back, instead of the extension
+  reporting the connection as already drawn while the wire stayed
+  invisible. The panel's Unhide remains the other restore path.
 - Wire names are editable in place (double-click the wire's label, or
   the wire menu's Rename) and sticky.
 
 ## 10. Styles (round 4, ruled (c))
 
-- Right-clicking a block or a wire opens an in-place style menu: line
+- Right-clicking a block or a wire opens an in-place style menu:
+  a block's menu also carries **Delete block** (the toolbar button
+  and the Delete key remain the other two paths; the block's wires
+  go with it and its children promote one level, §9). The menu's
+  style controls: line
   pattern (solid / dashed / dotted) and a preset colour row (7 colours
   plus Auto/default).
 - For wires the menu has a scope toggle: **this segment** or **whole
@@ -439,6 +468,11 @@ One Export menu offers both formats, always for the **whole diagram**
   overwritten by auto labels.
 - The view (pan/zoom) is kept while the app runs and survives tab
   switches; it is not part of the saved session.
+- With multiple diagram tabs (round 16), the session carries a
+  **diagrams list** — one entry per tab: tab id, tab label, and
+  the tab's diagram state. A session saved before round 16
+  carries a single `diagram`; on restore it migrates to a
+  one-tab list.
 - **Migrations** (`normalizeDiagramState`, applied whenever a state is
   loaded):
   - pre-round-1 pins (single edge/pos) are converted to per-direction
@@ -461,9 +495,9 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 78 cases, all passing) plus
+a real server and the cva6 KDB; 82 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
-user-found issue in rounds 1–14 is pinned by at least one case.
+user-found issue in rounds 1–16 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
 C910 KDB (49 member wires collapse to one bus wire).
 
@@ -522,6 +556,8 @@ Rounds (user-reported issues, grilled where marked):
 | 12 | Directives: wire segment drags never create segments (first/last legs constrained to the pin's departure axis, channel slides as one run); pin editor gains Select all / Deselect all; extend menu moves from right click to LEFT click on the knob; split-off IO takes the next AVAILABLE slot on the same edge with a full row of clearance (block grows if the edge is full) — the round-11 next-slot rule landed it exactly on the next pin's knob |
 | 13 | Directives: a bus-to-bus connection draws as ONE bus wire (member wires merge per endpoint pin/direction pair; different IOs stay separate); coincident knobs in saved diagrams heal on load |
 | 14 | Wire label moves to the drawn path's arc-length midpoint (canvas + SVG export); block drags: a routed wire with only one end in the dragged subtree follows at that end (channel run + sweep absorption), ruled (a) over whole-route-follows and drop-route |
+| 15 | Segment drags gated to knob-bounded segments, ruled (a) over promote-on-grab and every-turn-a-knob (pin-adjacent and joiner-corner segments no longer move; the round-12 first/last-leg channel slide is superseded); bus label centred on its knob span (label edge only); re-extending through an IO un-hides the wires it redraws (a hidden wire could not be drawn again); block right-click menu gains Delete block |
+| 16 | Multiple diagram tabs, ruled (b) over one-tab-per-seed: every "Add Diagram Tab" click opens a new tab seeded from the current selection, duplicates allowed; per-tab state, view, and Revert history; tab title = seed leaf name; sessions save a diagrams list (pre-round-16 single-diagram sessions migrate) |
 
 ## Appendix B — Key parameters
 

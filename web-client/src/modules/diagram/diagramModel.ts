@@ -786,21 +786,28 @@ export function patternDashArray(pattern?: DiagramLinePattern): string | undefin
  *  segLeg[i] is the sequence leg (sequence = [a, ...waypoints, b]) the
  *  rendered segment i belongs to; route editing maps a dragged segment
  *  back to the stored points it slides. With no waypoints this is the
- *  auto orthogonal route and segLeg is empty. */
+ *  auto orthogonal route and segLeg is empty.
+ *  seqIdx[j] is the sequence index of rendered point j: 0 for pin a,
+ *  1..waypoints.length for the stored waypoints themselves,
+ *  waypoints.length + 1 for pin b, and -1 for a joiner corner the
+ *  builder inserted between diagonal sequence points (a turn with no
+ *  user knob — round 15). */
 export function routedPointsTagged(
   a: Pt, aEdge: string, b: Pt, bEdge: string, waypoints: Pt[] | undefined,
-): { pts: Pt[]; segLeg: number[] } {
+): { pts: Pt[]; segLeg: number[]; seqIdx: number[] } {
   if (!waypoints || waypoints.length === 0) {
-    return { pts: orthogonalPoints(a, aEdge, b, bEdge), segLeg: [] };
+    return { pts: orthogonalPoints(a, aEdge, b, bEdge), segLeg: [], seqIdx: [] };
   }
   const seq = [a, ...waypoints, b];
   const pts: Pt[] = [a];
   const segLeg: number[] = [];
-  const pushPt = (p: Pt, leg: number) => {
+  const seqIdx: number[] = [0];
+  const pushPt = (p: Pt, leg: number, sIdx: number) => {
     const last = pts[pts.length - 1];
     if (last.x === p.x && last.y === p.y) return;
     pts.push(p);
     segLeg.push(leg);
+    seqIdx.push(sIdx);
   };
   for (let i = 0; i + 1 < seq.length; i++) {
     const p = seq[i], q = seq[i + 1];
@@ -810,11 +817,11 @@ export function routedPointsTagged(
       if (first && (aEdge === 'top' || aEdge === 'bottom')) corner = { x: p.x, y: q.y };
       else if (lastLeg && (bEdge === 'left' || bEdge === 'right')) corner = { x: p.x, y: q.y };
       else corner = { x: q.x, y: p.y };
-      pushPt(corner, i);
+      pushPt(corner, i, -1);
     }
-    pushPt(q, i);
+    pushPt(q, i, i + 1);
   }
-  return { pts, segLeg };
+  return { pts, segLeg, seqIdx };
 }
 
 export function routedPoints(

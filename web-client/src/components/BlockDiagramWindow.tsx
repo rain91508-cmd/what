@@ -51,6 +51,7 @@ const MERGE_RADIUS = 16;
 const DWELL_MS = 2000;
 
 interface Props {
+  storeKey: string;
   state: DiagramState;
   onChange: (s: DiagramState) => void;
   selectedModuleId: number | null;
@@ -86,7 +87,7 @@ type Drag =
   | {
       kind: 'routeSeg'; wireId: string; leg: number; horizontal: boolean;
       startPts: { x: number; y: number }[]; sx: number; sy: number;
-      committed: boolean; aEdge: string; bEdge: string;
+      committed: boolean;
     }
   | {
       kind: 'resize'; moduleId: number; handle: string;
@@ -108,14 +109,26 @@ type Drag =
 // lives in App). The undo stack still clears when the diagram is
 // replaced from outside (reseed / session restore) via the
 // lastSelfRef effect inside the component.
-const viewStore: { view: { k: number; tx: number; ty: number } } = {
-  view: { k: 1, tx: 30, ty: 20 },
+// Round 16: the stores are keyed by diagram tab id, so multiple
+// diagram tabs keep independent views and revert histories.
+const viewStores = new Map<string, { view: { k: number; tx: number; ty: number } }>();
+const undoStores = new Map<string, { stack: DiagramState[] }>();
+const viewStoreFor = (key: string) => {
+  let s = viewStores.get(key);
+  if (!s) { s = { view: { k: 1, tx: 30, ty: 20 } }; viewStores.set(key, s); }
+  return s;
 };
-const undoStore: { stack: DiagramState[] } = { stack: [] };
+const undoStoreFor = (key: string) => {
+  let s = undoStores.get(key);
+  if (!s) { s = { stack: [] }; undoStores.set(key, s); }
+  return s;
+};
 
 export const BlockDiagramWindow: React.FC<Props> = ({
-  state, onChange, selectedModuleId, onReseed, onMessage,
+  storeKey, state, onChange, selectedModuleId, onReseed, onMessage,
 }) => {
+  const viewStore = viewStoreFor(storeKey);
+  const undoStore = undoStoreFor(storeKey);
   const [view, setView] = useState(() => viewStore.view);
   useEffect(() => { viewStore.view = view; }, [view]);
   const [selBlock, setSelBlock] = useState<number | null>(null);
@@ -549,17 +562,38 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     const nextShown = new Set(
       stateRef.current.shownConns ?? legacyShown ?? []);
     let pairsAdded = 0;
+    const targetKeys = new Set<string>();
     for (const [t, pairs] of pairMap) {
       if (!effective.has(t) || !drawnIds.has(t)) continue;
       for (const [a, b2] of pairs) {
         const key = connPairKey(a, b2);
+        targetKeys.add(key);
         if (!nextShown.has(key)) {
           nextShown.add(key);
           pairsAdded++;
         }
       }
     }
-    if (changed === 0 && pairsAdded === 0) {
+    // Round 15: a hidden wire whose connection this extension
+    // (re)draws comes back — deleting a wire and later extending
+    // through its IO again must redraw it. (Before, the pair was
+    // already in the shown-set, so the extension reported
+    // "already drawn" and the hidden flag kept the wire away
+    // for good; the panel Unhide was the only way back.)
+    const curHidden = stateRef.current.hiddenWires;
+    let nextHidden = curHidden;
+    if (curHidden.length > 0 && targetKeys.size > 0) {
+      const curWires = computeWires(stateRef.current.blocks, cache,
+        stateRef.current.shownConns ? new Set(stateRef.current.shownConns) : null);
+      const unhideIds = new Set(curWires
+        .filter(w => curHidden.includes(w.id)
+          && targetKeys.has(connPairKey(w.fromGid, w.toGid)))
+        .map(w => w.id));
+      if (unhideIds.size > 0) {
+        nextHidden = curHidden.filter(id => !unhideIds.has(id));
+      }
+    }
+    if (changed === 0 && pairsAdded === 0 && nextHidden === curHidden) {
       onMessage(`All modules connected to ${pinDisplayName(pin)} are already drawn`);
       return;
     }
@@ -620,7 +654,11 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       for (const f of fresh) roots.add(rootOf(f));
       for (const r of roots) blocks = shiftNeighboursAside(blocks, r);
     }
-    commitState({ blocks, shownConns: [...nextShown] });
+    commitState({
+      blocks, shownConns: [...nextShown],
+      ...(nextHidden !== stateRef.current.hiddenWires
+        ? { hiddenWires: nextHidden } : {}),
+    });
   }, [commitState, onMessage]);
 
   // ---------- pointer interactions ----------
@@ -808,44 +846,15 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       if (drag.startPts.length === 0) return;
       const dx = pt.x - drag.sx, dy = pt.y - drag.sy;
       const next = drag.startPts.map(p => ({ ...p }));
-      if (drag.leg === 0 || drag.leg >= drag.startPts.length) {
-        // First/last leg: one end is the pin itself, so the free
-        // waypoint may only slide ALONG the pin's departure axis.
-        // Moving it perpendicular to the edge normal breaks the
-        // leg's orthogonality, and the route builder then inserts
-        // a compensating corner — a new segment the user never
-        // drew (round 12 issue 1). The maximal run of waypoints
-        // from this end that shares the departure-axis coordinate
-        // (the routing channel) slides together, so the channel
-        // stays aligned; a waypoint whose next leg is already
-        // diagonal slides alone (its corner count cannot change).
-        const first = drag.leg === 0;
-        const e = first ? drag.aEdge : drag.bEdge;
-        const horiz = e === 'left' || e === 'right';
-        const delta = horiz ? dx : dy;
-        if (delta !== 0) {
-          const coord = (p: Pt) => (horiz ? p.x : p.y);
-          const i0 = first ? 0 : drag.startPts.length - 1;
-          const target = coord(drag.startPts[i0]);
-          let i = i0;
-          for (;;) {
-            next[i] = horiz
-              ? { ...next[i], x: drag.startPts[i].x + delta }
-              : { ...next[i], y: drag.startPts[i].y + delta };
-            const ni = first ? i + 1 : i - 1;
-            if (ni < 0 || ni >= drag.startPts.length) break;
-            if (coord(drag.startPts[ni]) !== target) break;
-            i = ni;
-          }
-        }
-      } else {
-        for (const j of [drag.leg, drag.leg + 1]) {
-          if (j < 1 || j > next.length) continue;
-          if (drag.horizontal) {
-            next[j - 1] = { ...next[j - 1], y: drag.startPts[j - 1].y + dy };
-          } else {
-            next[j - 1] = { ...next[j - 1], x: drag.startPts[j - 1].x + dx };
-          }
+      // Gated at drag start (round 15): the grabbed segment's ends
+      // are both stored waypoints, so this is always the interior
+      // leg between stored points leg-1 and leg — translate both.
+      for (const j of [drag.leg, drag.leg + 1]) {
+        if (j < 1 || j > next.length) continue;
+        if (drag.horizontal) {
+          next[j - 1] = { ...next[j - 1], y: drag.startPts[j - 1].y + dy };
+        } else {
+          next[j - 1] = { ...next[j - 1], x: drag.startPts[j - 1].x + dx };
         }
       }
       setWireRoute(drag.wireId, next);
@@ -1000,17 +1009,25 @@ export const BlockDiagramWindow: React.FC<Props> = ({
 
   // ---------- delete / hide / restore (Grill 8, Issue-5) ----------
 
+  const deleteBlockById = useCallback((moduleId: number) => {
+    const parent = blocksById.get(moduleId)?.parentId ?? null;
+    // Deleting a container promotes its children one level out.
+    // Its wires vanish with it: wires only draw between drawn
+    // blocks.
+    commit(stateRef.current.blocks
+      .filter(b => b.moduleId !== moduleId)
+      .map(b => (b.parentId === moduleId ? { ...b, parentId: parent } : b)));
+    if (selBlock === moduleId) {
+      setSelBlock(null);
+      setSelPin(null);
+      setSelWire(null);
+    }
+  }, [selBlock, blocksById, commit]);
+
   const deleteSelectedBlock = useCallback(() => {
     if (selBlock == null) return;
-    const parent = blocksById.get(selBlock)?.parentId ?? null;
-    // Deleting a container promotes its children one level out.
-    commit(stateRef.current.blocks
-      .filter(b => b.moduleId !== selBlock)
-      .map(b => (b.parentId === selBlock ? { ...b, parentId: parent } : b)));
-    setSelBlock(null);
-    setSelPin(null);
-    setSelWire(null);
-  }, [selBlock, blocksById, commit]);
+    deleteBlockById(selBlock);
+  }, [selBlock, deleteBlockById]);
 
   const hidePin = useCallback((moduleId: number, pinId: string) => {
     updateBlock(moduleId, b => {
@@ -1575,9 +1592,20 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                     setSelWire(w.id);
                     setSelPin(null);
                     setRouteSel(null);
+                    // Round 15, ruling (a): a segment may slide
+                    // only when BOTH its ends are user turn knobs.
+                    // A segment ending at a pin or at a joiner
+                    // corner (a turn with no knob) does not move
+                    // at all — dragging it used to migrate the
+                    // nearest knob instead and leave the corner
+                    // turn knob-less.
+                    const si0 = g.tagged.seqIdx[hit.index];
+                    const si1 = g.tagged.seqIdx[hit.index + 1];
+                    const knobBounded = si0 >= 1 && si0 <= g.base.length
+                      && si1 >= 1 && si1 <= g.base.length;
+                    if (!knobBounded) return;
                     dragRef.current = {
                       kind: 'routeSeg', wireId: w.id,
-                      aEdge: g.ep.aEdge, bEdge: g.ep.bEdge,
                       leg: g.tagged.segLeg[hit.index],
                       horizontal: g.tagged.pts[hit.index].y === g.tagged.pts[hit.index + 1].y,
                       startPts: g.base.map(p => ({ ...p })), sx: pt.x, sy: pt.y,
@@ -1664,7 +1692,24 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                 {/* pins */}
                 {b.pins.map(pin => {
                   const labelSpot = pinLabelSpot(pin);
-                  const labelAnchor = spotAnchor(rect, labelSpot);
+                  // Round 15, ruling (a): the label sits at the
+                  // middle of the pin's knob span, not on the
+                  // first direction's knob — a mixed in/out bus
+                  // reads as one IO centred between its knobs.
+                  // Only the knobs on the label's own edge take
+                  // part: a pin whose knobs straddle two edges
+                  // (possible in saved/merged states) keeps its
+                  // label on the label edge's knob(s).
+                  const labelDirs = pinDirections(pin)
+                    .filter(d => pin.spots[d]?.edge === labelSpot.edge);
+                  const firstAnchor = spotAnchor(rect,
+                    pin.spots[labelDirs[0]] ?? labelSpot);
+                  const lastAnchor = spotAnchor(rect,
+                    pin.spots[labelDirs[labelDirs.length - 1]] ?? labelSpot);
+                  const labelAnchor = {
+                    x: (firstAnchor.x + lastAnchor.x) / 2,
+                    y: (firstAnchor.y + lastAnchor.y) / 2,
+                  };
                   const dirs = pinDirections(pin);
                   const isBus = pin.members.length > 1;
                   const m0 = pin.members[0];
@@ -2058,6 +2103,20 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                   cursor: 'pointer', marginBottom: 6,
                 }}
               >Reset route</button>
+            )}
+            {styleMenu.kind === 'block' && (
+              <button
+                type="button" className="style-delete-block-btn"
+                onClick={() => {
+                  deleteBlockById(styleMenu.id as number);
+                  setStyleMenu(null);
+                }}
+                style={{
+                  width: '100%', fontSize: 11, padding: '3px 0', borderRadius: 4,
+                  border: '1px solid #444', background: '#1b1e24', color: '#e6e9ee',
+                  cursor: 'pointer', marginBottom: 6,
+                }}
+              >Delete block</button>
             )}
             <button
               type="button" className="style-reset-btn"

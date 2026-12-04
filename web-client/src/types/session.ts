@@ -125,6 +125,14 @@ export interface Session {
   activeTableviewTabId?: string;
   // Block diagram state (Grill 12: saved with the session, not the KDB)
   diagram?: import('../modules/diagram/diagramTypes').DiagramState;
+  // Round 16: one entry per diagram tab. Sessions saved before
+  // round 16 carry only `diagram`, migrated to a single tab on
+  // restore.
+  diagrams?: Array<{
+    id: string;
+    label: string;
+    state: import('../modules/diagram/diagramTypes').DiagramState;
+  }>;
 
   // Bookmarks
   bookmarks: Array<{
