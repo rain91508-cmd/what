@@ -170,7 +170,11 @@ const ownDiagramStates = new WeakSet<DiagramState>();
 // a pure single-axis one). Marked components are dropped from
 // the whole drag and the field is recomputed. Pin legs are
 // not stored segments and allow everything (their derived
-// corner follows, round 18 (a)).
+// corner follows, round 18 (a)). Round 20: the pin legs DO
+// vote — the IO node cannot move, so a pin leg is a segment
+// with a fixed far end and allows only the components its
+// existing parts can absorb by extending or shrinking (see
+// routeBadComponents).
 type RouteDisp = { x: number; y: number };
 const routeTransfer = (a: RouteDisp, b: RouteDisp, m: RouteDisp): RouteDisp => {
   const sx = b.x - a.x, sy = b.y - a.y;
@@ -188,7 +192,10 @@ const routeField = (pts: RouteDisp[], seeds: Map<number, RouteDisp>): RouteDisp[
   for (let j = hi; j + 1 < pts.length; j++) disp[j + 1] = routeTransfer(pts[j], pts[j + 1], disp[j]);
   return disp;
 };
-const routeBadComponents = (pts: RouteDisp[], disp: RouteDisp[]): { x: boolean; y: boolean } => {
+const routeBadComponents = (
+  pts: RouteDisp[], disp: RouteDisp[],
+  pins?: { a: RouteDisp; b: RouteDisp } | null,
+): { x: boolean; y: boolean } => {
   const bad = { x: false, y: false };
   for (let i = 0; i + 1 < pts.length; i++) {
     const a = pts[i], b = pts[i + 1];
@@ -204,15 +211,42 @@ const routeBadComponents = (pts: RouteDisp[], disp: RouteDisp[]): { x: boolean; 
       }
     }
   }
+  if (pins && pts.length > 0) {
+    // Round 20: a pin leg's far end (the IO node) cannot move,
+    // so the leg allows only what its existing parts absorb.
+    // A straight leg declines the perpendicular component —
+    // taking it would bend the leg, a turn without a knob. A
+    // true L leg allows both components: each extends or
+    // shrinks one part while the other part rides the derived
+    // corner. A zero-length leg (knob on the pin) allows only
+    // a pure single-axis exit, like a stored zero-length
+    // segment.
+    const legBad = (pin: RouteDisp, end: RouteDisp, dEnd: RouteDisp) => {
+      if (dEnd.x === 0 && dEnd.y === 0) return;
+      if (end.x === pin.x && end.y === pin.y) {
+        if (dEnd.x !== 0 && dEnd.y !== 0) {
+          if (Math.abs(dEnd.x) <= Math.abs(dEnd.y)) bad.x = true;
+          else bad.y = true;
+        }
+      } else if (end.y === pin.y) {
+        if (dEnd.y !== 0) bad.y = true;
+      } else if (end.x === pin.x) {
+        if (dEnd.x !== 0) bad.x = true;
+      }
+    };
+    legBad(pins.a, pts[0], disp[0]);
+    legBad(pins.b, pts[pts.length - 1], disp[pts.length - 1]);
+  }
   return bad;
 };
 const routeRestrictedField = (
   pts: RouteDisp[], seedIdx: number[], d0: RouteDisp,
+  pins?: { a: RouteDisp; b: RouteDisp } | null,
 ): { d: RouteDisp; disp: RouteDisp[] } => {
   let d = { ...d0 };
   let disp = routeField(pts, new Map(seedIdx.map(i => [i, d])));
   for (let it = 0; it < 3; it++) {
-    const bad = routeBadComponents(pts, disp);
+    const bad = routeBadComponents(pts, disp, pins);
     let changed = false;
     if (bad.x && d.x !== 0) { d = { ...d, x: 0 }; changed = true; }
     if (bad.y && d.y !== 0) { d = { ...d, y: 0 }; changed = true; }
@@ -973,8 +1007,11 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       // allow-check — a component every segment allows;
       // dropped components restrict the drag's direction.
       const start = drag.startPts;
+      const wObj = wires.find(w => w.id === drag.wireId);
+      const ep = wObj ? wireEndpoints(wObj) : null;
       const { d, disp } = routeRestrictedField(
-        start, [drag.index], { x: pt.x - drag.sx, y: pt.y - drag.sy });
+        start, [drag.index], { x: pt.x - drag.sx, y: pt.y - drag.sy },
+        ep ? { a: ep.a, b: ep.b } : null);
       if (d.x === 0 && d.y === 0) return;
       const next = start.map((p, i) => ({ x: p.x + disp[i].x, y: p.y + disp[i].y }));
       setWireRoute(drag.wireId, next);
@@ -997,8 +1034,11 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       // segment, and if the check drops its only component the
       // segment does not move at all.
       const seedDisp = drag.horizontal ? { x: 0, y: dy } : { x: dx, y: 0 };
+      const wObj = wires.find(w => w.id === drag.wireId);
+      const ep = wObj ? wireEndpoints(wObj) : null;
       const { d, disp } = routeRestrictedField(
-        drag.startPts, [drag.leg - 1, drag.leg], seedDisp);
+        drag.startPts, [drag.leg - 1, drag.leg], seedDisp,
+        ep ? { a: ep.a, b: ep.b } : null);
       if (d.x === 0 && d.y === 0) return;
       const next = drag.startPts.map((p, i) => ({ x: p.x + disp[i].x, y: p.y + disp[i].y }));
       setWireRoute(drag.wireId, next);
