@@ -155,6 +155,73 @@ const sharedConnCacheRef = {
 // from outside (session restore, reseed) are normalized.
 const ownDiagramStates = new WeakSet<DiagramState>();
 
+// Round 19, ruled (a): the AND allow-check for route drags.
+// A drag's motion is decomposed into x and y components; a
+// component applies only if every segment in the chain allows
+// it. routeTransfer propagates a displacement outward: across
+// a segment perpendicular to a component the component
+// transfers unchanged (the segment slides); along the axis it
+// is absorbed (extend/shrink); a diagonal or zero-length
+// segment transfers nothing. routeBadComponents then marks
+// the components that would deform a stored segment — a
+// diagonal segment whose endpoints' displacements differ in
+// that component, or a zero-length segment whose exit would
+// be diagonal (its minor component is marked, so the exit is
+// a pure single-axis one). Marked components are dropped from
+// the whole drag and the field is recomputed. Pin legs are
+// not stored segments and allow everything (their derived
+// corner follows, round 18 (a)).
+type RouteDisp = { x: number; y: number };
+const routeTransfer = (a: RouteDisp, b: RouteDisp, m: RouteDisp): RouteDisp => {
+  const sx = b.x - a.x, sy = b.y - a.y;
+  if (sy === 0 && sx !== 0) return { x: 0, y: m.y };
+  if (sx === 0 && sy !== 0) return { x: m.x, y: 0 };
+  return { x: 0, y: 0 };
+};
+const routeField = (pts: RouteDisp[], seeds: Map<number, RouteDisp>): RouteDisp[] => {
+  const disp = pts.map(() => ({ x: 0, y: 0 }));
+  if (seeds.size === 0) return disp;
+  const idx = [...seeds.keys()];
+  const lo = Math.min(...idx), hi = Math.max(...idx);
+  for (const [i, d] of seeds) disp[i] = { ...d };
+  for (let j = lo; j >= 1; j--) disp[j - 1] = routeTransfer(pts[j], pts[j - 1], disp[j]);
+  for (let j = hi; j + 1 < pts.length; j++) disp[j + 1] = routeTransfer(pts[j], pts[j + 1], disp[j]);
+  return disp;
+};
+const routeBadComponents = (pts: RouteDisp[], disp: RouteDisp[]): { x: boolean; y: boolean } => {
+  const bad = { x: false, y: false };
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const a = pts[i], b = pts[i + 1];
+    const da = disp[i], db = disp[i + 1];
+    if (a.x !== b.x && a.y !== b.y) {
+      if (da.x !== db.x) bad.x = true;
+      if (da.y !== db.y) bad.y = true;
+    } else if (a.x === b.x && a.y === b.y) {
+      const rx = db.x - da.x, ry = db.y - da.y;
+      if (rx !== 0 && ry !== 0) {
+        if (Math.abs(rx) <= Math.abs(ry)) bad.x = true;
+        else bad.y = true;
+      }
+    }
+  }
+  return bad;
+};
+const routeRestrictedField = (
+  pts: RouteDisp[], seedIdx: number[], d0: RouteDisp,
+): { d: RouteDisp; disp: RouteDisp[] } => {
+  let d = { ...d0 };
+  let disp = routeField(pts, new Map(seedIdx.map(i => [i, d])));
+  for (let it = 0; it < 3; it++) {
+    const bad = routeBadComponents(pts, disp);
+    let changed = false;
+    if (bad.x && d.x !== 0) { d = { ...d, x: 0 }; changed = true; }
+    if (bad.y && d.y !== 0) { d = { ...d, y: 0 }; changed = true; }
+    if (!changed) break;
+    disp = routeField(pts, new Map(seedIdx.map(i => [i, d])));
+  }
+  return { d, disp };
+};
+
 export const BlockDiagramWindow: React.FC<Props> = ({
   storeKey, state, onChange, selectedModuleId, onReseed, onMessage,
 }) => {
@@ -902,26 +969,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         if (Math.hypot(pt.x - drag.sx, pt.y - drag.sy) * view.k < 5) return;
         drag.committed = true;
       }
+      // Round 19, ruled (a): the field passes the AND
+      // allow-check — a component every segment allows;
+      // dropped components restrict the drag's direction.
       const start = drag.startPts;
-      const n = start.length;
-      const disp = start.map(() => ({ x: 0, y: 0 }));
-      disp[drag.index] = { x: pt.x - drag.sx, y: pt.y - drag.sy };
-      const transfer = (
-        a: { x: number; y: number },
-        b: { x: number; y: number },
-        m: { x: number; y: number },
-      ) => {
-        const sx = b.x - a.x, sy = b.y - a.y;
-        if (sy === 0 && sx !== 0) return { x: 0, y: m.y };
-        if (sx === 0 && sy !== 0) return { x: m.x, y: 0 };
-        return { x: 0, y: 0 };
-      };
-      for (let j = drag.index; j + 1 < n; j++) {
-        disp[j + 1] = transfer(start[j], start[j + 1], disp[j]);
-      }
-      for (let j = drag.index; j - 1 >= 0; j--) {
-        disp[j - 1] = transfer(start[j], start[j - 1], disp[j]);
-      }
+      const { d, disp } = routeRestrictedField(
+        start, [drag.index], { x: pt.x - drag.sx, y: pt.y - drag.sy });
+      if (d.x === 0 && d.y === 0) return;
       const next = start.map((p, i) => ({ x: p.x + disp[i].x, y: p.y + disp[i].y }));
       setWireRoute(drag.wireId, next);
     } else if (drag.kind === 'routeSeg') {
@@ -935,18 +989,18 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       }
       if (drag.startPts.length === 0) return;
       const dx = pt.x - drag.sx, dy = pt.y - drag.sy;
-      const next = drag.startPts.map(p => ({ ...p }));
-      // Gated at drag start (round 15): the grabbed segment's ends
-      // are both stored waypoints, so this is always the interior
-      // leg between stored points leg-1 and leg — translate both.
-      for (const j of [drag.leg, drag.leg + 1]) {
-        if (j < 1 || j > next.length) continue;
-        if (drag.horizontal) {
-          next[j - 1] = { ...next[j - 1], y: drag.startPts[j - 1].y + dy };
-        } else {
-          next[j - 1] = { ...next[j - 1], x: drag.startPts[j - 1].x + dx };
-        }
-      }
+      // Gated at drag start (round 15): the grabbed segment's
+      // ends are both stored waypoints (base points leg-1 and
+      // leg). Round 19, ruled (a): the slide is a joint motion
+      // of those two knobs and passes the same AND allow-check
+      // — it propagates outward instead of deforming the next
+      // segment, and if the check drops its only component the
+      // segment does not move at all.
+      const seedDisp = drag.horizontal ? { x: 0, y: dy } : { x: dx, y: 0 };
+      const { d, disp } = routeRestrictedField(
+        drag.startPts, [drag.leg - 1, drag.leg], seedDisp);
+      if (d.x === 0 && d.y === 0) return;
+      const next = drag.startPts.map((p, i) => ({ x: p.x + disp[i].x, y: p.y + disp[i].y }));
       setWireRoute(drag.wireId, next);
     } else if (drag.kind === 'resize') {
       const block = blocksById.get(drag.moduleId);
