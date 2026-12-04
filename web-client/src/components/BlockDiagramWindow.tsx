@@ -26,6 +26,7 @@ import {
   edgeSegLen,
   buildBlock, extensionTargets, computeWires,
   getConnections, busLabel, nextPinId, pinSeqValue, normalizeDiagramState,
+  slideRoutePoints, routeSequenceAligned,
   subtreeIds, isAncestor, blockDepth, placeInside, resolveChildOverlaps,
   shiftNeighboursAside, CHILD_INSET_X, CHILD_INSET_Y,
   orthogonalPath, orthogonalPoints, pathsWithCrossingHops, wireEndpointsFor,
@@ -59,16 +60,19 @@ interface Props {
   onMessage: (msg: string) => void;
 }
 
+type AdaptSnap = Map<string, {
+  w: DiagramWire;
+  pts: { x: number; y: number }[];
+  aPt: { x: number; y: number };
+  bPt: { x: number; y: number };
+}>;
+
 type Drag =
   | { kind: 'pan'; sx: number; sy: number; tx: number; ty: number }
   | {
       kind: 'block'; moduleId: number; dx: number; dy: number; moved: boolean;
       startPos: Map<number, { x: number; y: number }>;
-      startRoutes: Map<string, { x: number; y: number }[]>;
-      startFollow: Map<string, {
-        pts: { x: number; y: number }[];
-        fromIn: boolean; toIn: boolean; aEdge: string; bEdge: string;
-      }>;
+      startAdapt: AdaptSnap;
       parentRect: Rect | null; selfRect: Rect;
     }
   | { kind: 'label'; moduleId: number; dx: number; dy: number }
@@ -77,6 +81,7 @@ type Drag =
       sx: number; sy: number; startPt: { x: number; y: number };
       startRect: Rect;
       startAnchors: Map<PortDirection, { x: number; y: number }>;
+      startAdapt: AdaptSnap;
       committed: boolean; moved: boolean;
       dwellTarget: string | null; dwellSince: number;
     }
@@ -95,6 +100,7 @@ type Drag =
       origRect: Rect; childBox: { minX: number; minY: number; maxX: number; maxY: number } | null;
       parentRect: Rect | null;
       origSpots: Map<string, PinSpot>;
+      startAdapt: AdaptSnap;
       pinAbs: {
         minTBX: number | null; maxTBX: number | null;
         minLRY: number | null; maxLRY: number | null;
@@ -123,6 +129,30 @@ const undoStoreFor = (key: string) => {
   if (!s) { s = { stack: [] }; undoStores.set(key, s); }
   return s;
 };
+
+// Round 17 (issue 2): the connection cache is shared by every
+// diagram tab and keyed by the loaded KDB. It used to be a
+// per-instance ref, so every tab switch remounted the diagram with
+// an empty cache and the wires only reappeared once it re-warmed —
+// seconds on c910, which read as the old tab's wires disappearing.
+let sharedConnCache: { kdbId: string | null; map: ConnCache } | null = null;
+const sharedConnCacheRef = {
+  get current(): ConnCache {
+    const id = kdbManager.getCurrentKdbId();
+    if (!sharedConnCache || sharedConnCache.kdbId !== id) {
+      sharedConnCache = { kdbId: id, map: new Map() };
+    }
+    return sharedConnCache.map;
+  },
+};
+
+// Round 17 (issue 3): states this component produced itself (every
+// commit, and reverts). The normalize pass — including the
+// coincident-knob healing — must never run on them: during a knob
+// drag it re-fired after every step and pushed the neighbouring
+// knob a full row ahead of the dragged one. Only states arriving
+// from outside (session restore, reseed) are normalized.
+const ownDiagramStates = new WeakSet<DiagramState>();
 
 export const BlockDiagramWindow: React.FC<Props> = ({
   storeKey, state, onChange, selectedModuleId, onReseed, onMessage,
@@ -156,7 +186,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const suppressPinClickRef = useRef(0);
   const stateRef = useRef(state);
   stateRef.current = state;
-  const connCacheRef = useRef<ConnCache>(new Map());
+  const connCacheRef = sharedConnCacheRef;
   const viewRef = useRef(view);
   viewRef.current = view;
 
@@ -165,6 +195,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const normalizedRef = useRef<DiagramState | null>(null);
   useEffect(() => {
     if (normalizedRef.current === state) return;
+    if (ownDiagramStates.has(state)) {
+      normalizedRef.current = state;
+      return;
+    }
     const n = normalizeDiagramState(state);
     normalizedRef.current = n;
     if (n !== state) onChange(n);
@@ -298,6 +332,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     pendingUndoRef.current = null;
     dragSnapRef.current = null;
     lastSelfRef.current = prev;
+    ownDiagramStates.add(prev);
     if (selBlock != null && !prev.blocks.some(b => b.moduleId === selBlock)) {
       setSelBlock(null);
     }
@@ -333,6 +368,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       spotVersion: partial.spotVersion ?? cur.spotVersion,
     };
     lastSelfRef.current = nextState;
+    ownDiagramStates.add(nextState);
     onChange(nextState);
   }, [onChange]);
 
@@ -410,7 +446,24 @@ export const BlockDiagramWindow: React.FC<Props> = ({
 
   const deleteRoutePoint = (wireId: string, index: number) => {
     const cur = stateRef.current.wireRoutes?.[wireId] ?? [];
-    setWireRoute(wireId, cur.filter((_, i) => i !== index));
+    const next = cur.filter((_, i) => i !== index);
+    // Round 17 (ruling a): a deletion that breaks the route's
+    // parity — the turn count a path between the wire's two end
+    // edges needs (even for parallel end axes, odd for
+    // perpendicular) — returns the wire to auto-routing instead of
+    // stranding it with too few knobs. A parity-preserving
+    // deletion keeps the route.
+    let keep = next.length > 0;
+    if (keep) {
+      const w = wires.find(x => x.id === wireId);
+      const ep = w ? wireEndpoints(w) : null;
+      if (ep) {
+        const horiz = (e: string) => e === 'left' || e === 'right';
+        const needEven = horiz(ep.aEdge) === horiz(ep.bEdge);
+        if ((next.length % 2 === 0) !== needEven) keep = false;
+      }
+    }
+    setWireRoute(wireId, keep ? next : []);
     setRouteSel(null);
   };
 
@@ -703,10 +756,14 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     for (const d of pinDirections(pin)) {
       startAnchors.set(d, spotAnchor(rect, pinSpot(pin, d)));
     }
+    const startAdapt = snapshotAdapt(w =>
+      (w.fromBlock === block.moduleId && w.fromPin === pin.id)
+      || (w.toBlock === block.moduleId && w.toPin === pin.id));
     dragRef.current = {
       kind: 'pin', moduleId: block.moduleId, pinId: pin.id, grabbedDir: dir,
       sx: e.clientX, sy: e.clientY, startPt: toCanvas(e.clientX, e.clientY),
-      startRect: rect, startAnchors, committed: false, moved: false,
+      startRect: rect, startAnchors, startAdapt,
+      committed: false, moved: false,
       dwellTarget: null, dwellSince: 0,
     };
     (e.target as Element).setPointerCapture(e.pointerId);
@@ -758,14 +815,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           const s = pos.get(b.moduleId);
           return s ? { ...b, x: s.x + ddx, y: s.y + ddy } : b;
         });
-        if (drag.startRoutes.size || drag.startFollow.size) {
-          const wireRoutes = { ...(stateRef.current.wireRoutes ?? {}) };
-          for (const [id, pts] of drag.startRoutes) {
-            wireRoutes[id] = pts.map(q => ({ x: q.x + ddx, y: q.y + ddy }));
-          }
-          for (const [id, f] of drag.startFollow) {
-            wireRoutes[id] = followWirePoints(f, ddx, ddy);
-          }
+        const wireRoutes = adaptRoutes(drag.startAdapt, movedBlocks);
+        if (wireRoutes) {
           commitState({ blocks: movedBlocks, wireRoutes });
         } else {
           commit(movedBlocks);
@@ -805,9 +856,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         newSpots[d] = nearestPinSpot(drag.startRect, a0.x + dx, a0.y + dy);
       }
       const newPin = { ...pin, spots: newSpots };
-      updateBlock(block.moduleId, b => ({
-        ...b, pins: b.pins.map(p => (p.id === drag.pinId ? newPin : p)),
-      }));
+      const newBlocks = stateRef.current.blocks.map(bb =>
+        bb.moduleId === block.moduleId
+          ? { ...bb, pins: bb.pins.map(p => (p.id === drag.pinId ? newPin : p)) }
+          : bb);
+      const pinRoutes = adaptRoutes(drag.startAdapt, newBlocks);
+      if (pinRoutes) commitState({ blocks: newBlocks, wireRoutes: pinRoutes });
+      else commit(newBlocks);
       // Dwell tracking: a merge arms only after the dragged pin has
       // been held over the same target pin for DWELL_MS (Issue-1).
       const grabbedAnchor = spotAnchor(rect, newSpots[drag.grabbedDir] ?? pinLabelSpot(newPin));
@@ -917,7 +972,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       // edge — their absolute position — does not change.
       const shiftX = nx - drag.origX;
       const shiftY = ny - drag.origY;
-      updateBlock(drag.moduleId, b => {
+      const buildResized = (b: DiagramBlock): DiagramBlock => {
         let pins = b.pins;
         if (shiftX || shiftY) {
           pins = b.pins.map(pin => {
@@ -938,7 +993,12 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           });
         }
         return { ...b, x: nx, y: ny, w: nw, h: nh, pins };
-      });
+      };
+      const newBlocks = stateRef.current.blocks.map(b =>
+        b.moduleId === drag.moduleId ? buildResized(b) : b);
+      const rsRoutes = adaptRoutes(drag.startAdapt, newBlocks);
+      if (rsRoutes) commitState({ blocks: newBlocks, wireRoutes: rsRoutes });
+      else commit(newBlocks);
     }
   };
 
@@ -1223,50 +1283,53 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   // end's routing channel translates by the drag delta,
   // absorbing any fixed point the run sweeps past; the interior
   // and the far end stay put, so no stub forms at the moved pin.
-  const followRun = (
-    pts: { x: number; y: number }[], fromStart: boolean,
-    edge: string, ddx: number, ddy: number,
-  ): { x: number; y: number }[] => {
-    const vertical = edge === 'left' || edge === 'right';
-    const n = pts.length;
-    const order = Array.from({ length: n },
-      (_, i) => (fromStart ? i : n - 1 - i));
-    const chan = (p: { x: number; y: number }) => (vertical ? p.x : p.y);
-    const axis = (p: { x: number; y: number }) => (vertical ? p.y : p.x);
-    const c0 = chan(pts[order[0]]);
-    let runLen = 1;
-    while (runLen < n && chan(pts[order[runLen]]) === c0) runLen++;
-    const dAxis = vertical ? ddy : ddx;
-    if (dAxis !== 0) {
-      let endAxis = axis(pts[order[runLen - 1]]);
-      while (runLen < n) {
-        const aN = axis(pts[order[runLen]]);
-        const swept = dAxis > 0
-          ? (aN > endAxis && aN <= endAxis + dAxis)
-          : (aN < endAxis && aN >= endAxis + dAxis);
-        if (!swept) break;
-        endAxis = aN;
-        runLen++;
-      }
-    }
-    return pts.map((p, i) => {
-      const rank = fromStart ? i : n - 1 - i;
-      return rank < runLen ? { x: p.x + ddx, y: p.y + ddy } : { ...p };
-    });
-  };
-  const followWirePoints = (
-    f: { pts: { x: number; y: number }[]; fromIn: boolean;
-         toIn: boolean; aEdge: string; bEdge: string },
-    ddx: number, ddy: number,
-  ): { x: number; y: number }[] => {
-    let pts = f.pts;
-    if (f.fromIn) pts = followRun(pts, true, f.aEdge, ddx, ddy);
-    if (f.toIn) pts = followRun(pts, false, f.bEdge, ddx, ddy);
-    return pts;
-  };
-
   const wireEndpoints = (w: (typeof wires)[number]) =>
     wireEndpointsFor(w, blocksById, rects);
+
+  // Round 17: route adaptation snapshots + application, shared by
+  // the block, pin and resize drags. A snapshot records each
+  // affected wire's stored points and end anchors at drag start;
+  // each move recomputes the anchors from the in-flight blocks and
+  // slides the knobs (slideRoutePoints). A route that was aligned
+  // at drag start and is not aligned after the slide was stranded
+  // by the move (too few turns for the new geometry) and returns
+  // to auto-routing (ruling a).
+  const snapshotAdapt = (pred: (w: DiagramWire) => boolean): AdaptSnap => {
+    const m: AdaptSnap = new Map();
+    for (const w of wires) {
+      const pts = state.wireRoutes?.[w.id];
+      if (!pts || !pts.length || !pred(w)) continue;
+      const ep = wireEndpoints(w);
+      if (ep) {
+        m.set(w.id, {
+          w, pts: pts.map(q => ({ ...q })), aPt: ep.a, bPt: ep.b,
+        });
+      }
+    }
+    return m;
+  };
+  const adaptRoutes = (
+    snap: AdaptSnap, blocksNow: DiagramBlock[],
+  ): Record<string, { x: number; y: number }[]> | null => {
+    if (!snap.size) return null;
+    const rectsNow = computeRects(blocksNow);
+    const byIdNow = new Map(blocksNow.map(b => [b.moduleId, b]));
+    const routes = { ...(stateRef.current.wireRoutes ?? {}) };
+    let any = false;
+    for (const [id, s] of snap) {
+      const ep = wireEndpointsFor(s.w, byIdNow, rectsNow);
+      if (!ep) continue;
+      const next = slideRoutePoints(s.pts, s.aPt, s.bPt, ep.a, ep.b);
+      if (routeSequenceAligned(s.aPt, s.pts, s.bPt)
+        && !routeSequenceAligned(ep.a, next, ep.b)) {
+        delete routes[id];
+      } else {
+        routes[id] = next;
+      }
+      any = true;
+    }
+    return any ? routes : null;
+  };
 
   const wireLabel = (w: (typeof wires)[number]): string => {
     const custom = state.wireNames[w.id];
@@ -1509,38 +1572,29 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                       if (sub.has(bb.moduleId)) startPos.set(bb.moduleId, { x: bb.x, y: bb.y });
                     }
                     const parentRect = b.parentId != null ? rects.get(b.parentId) ?? null : null;
-                    // Stored routes whose wire runs entirely inside
-                    // the dragged subtree travel with it (round 9);
-                    // a wire with only one end inside follows at
-                    // that end (round 14, ruling a).
-                    const startRoutes = new Map<string, { x: number; y: number }[]>();
-                    const startFollow = new Map<string, {
-                      pts: { x: number; y: number }[];
-                      fromIn: boolean; toIn: boolean;
-                      aEdge: string; bEdge: string;
-                    }>();
-                    for (const w of wires) {
-                      const pts = state.wireRoutes?.[w.id];
-                      if (!pts || !pts.length) continue;
-                      const fIn = sub.has(w.fromBlock);
-                      const tIn = sub.has(w.toBlock);
-                      if (fIn && tIn) {
-                        startRoutes.set(w.id, pts.map(q => ({ ...q })));
-                      } else if (fIn || tIn) {
-                        const ep = wireEndpoints(w);
-                        if (ep) {
-                          startFollow.set(w.id, {
-                            pts: pts.map(q => ({ ...q })),
-                            fromIn: fIn, toIn: tIn,
-                            aEdge: ep.aEdge, bEdge: ep.bEdge,
-                          });
-                        }
+                    // Stored routes adapt by the knob slide
+                    // (round 17, ruling a — replaces the round-9
+                    // translation bookkeeping and the round-14
+                    // follow): snapshot every routed wire touching
+                    // the dragged subtree or an ancestor of the
+                    // dragged block (a growing container can move
+                    // its own pins).
+                    const anc = new Set<number>();
+                    {
+                      let p = b.parentId;
+                      while (p != null && !anc.has(p)) {
+                        anc.add(p);
+                        p = blocksById.get(p)?.parentId ?? null;
                       }
                     }
+                    const inScope = (mid: number) =>
+                      sub.has(mid) || anc.has(mid);
+                    const startAdapt = snapshotAdapt(w =>
+                      inScope(w.fromBlock) || inScope(w.toBlock));
                     dragRef.current = {
                       kind: 'block', moduleId: b.moduleId,
                       dx: pt.x - b.x, dy: pt.y - b.y, moved: false,
-                      startPos, startRoutes, startFollow,
+                      startPos, startAdapt,
                       parentRect, selfRect: rect,
                     };
                     (e.target as Element).setPointerCapture(e.pointerId);
@@ -1863,6 +1917,9 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                           sx: pt.x, sy: pt.y, origX: block.x, origY: block.y,
                           origRect: rect, childBox, parentRect,
                           origSpots, pinAbs,
+                          startAdapt: snapshotAdapt(w =>
+                            w.fromBlock === selBlock
+                            || w.toBlock === selBlock),
                         };
                         (e.target as Element).setPointerCapture(e.pointerId);
                       }}

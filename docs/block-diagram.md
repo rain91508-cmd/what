@@ -335,20 +335,29 @@ drawn.
   px** from the press point, so a jitter click-drag cannot silently
   freeze an auto-route into a manual one (round 8); after the
   threshold, the full delta from the drag start applies.
-- When a block drag moves a subtree, the stored turn points of every
-  wire whose **both** ends are inside the dragged subtree translate by
-  the same delta (round 9).
-- When only **one** end of a routed wire is inside the dragged
-  subtree, the turn points at the moved end follow it (round 14,
-  ruled (a)): the maximal run of stored points sharing that end's
-  routing channel translates by the drag delta, absorbing any
-  fixed point the run sweeps past; the interior and the far end
-  stay put. The leg into the moved pin therefore keeps its shape
-  — no stub forms at the pin; one junction corner may appear
-  where the followed run rejoins the fixed remainder. (Before
-  round 14, such wires kept all their points fixed to the
-  canvas, and the re-attachment leg jogged immediately at the
-  moved pin.)
+- When a move displaces **both** ends of a routed wire by the
+  same delta (a block drag whose subtree contains both ends), the
+  stored turn points translate rigidly with them (round 9).
+- When a move displaces **one** end — a block drag, an IO (pin)
+  drag, or a resize that moves a pin — the route adapts by the
+  **knob slide** (round 17, ruled (a); replaces the round-14
+  follow): the knob nearest the moved end takes the pin's new
+  coordinate on its incoming leg's cross axis and keeps its
+  channel coordinate; every other knob stays where it was. No
+  knob is ever created or merged by a move, the knob count is
+  invariant, and every leg stays axis-aligned, so the drawn path
+  turns only at knobs — no junction corner, no stub. (The
+  round-14 follow translated a whole channel run and left one
+  knob-less junction corner where the run rejoined.) If both
+  ends are displaced by *different* deltas and the slide leaves
+  a previously aligned route misaligned — the route has too few
+  turns for the new geometry — the wire returns to auto-routing
+  rather than stranding.
+- Deleting a turn point that would break the route's **parity**
+  (the turn count a path between the wire's two end edges needs:
+  even for parallel end axes, odd for perpendicular) likewise
+  returns the wire to auto-routing (round 17, ruled (a)); a
+  parity-preserving deletion keeps the route.
 - A wire's **label** sits at the arc-length midpoint of its
   drawn path (round 14), on canvas and in the SVG export, so
   the text follows when segments or turn points are dragged.
@@ -468,13 +477,22 @@ One Export menu offers both formats, always for the **whole diagram**
   overwritten by auto labels.
 - The view (pan/zoom) is kept while the app runs and survives tab
   switches; it is not part of the saved session.
+- The connection data wires are computed from is cached per KDB
+  and **shared by all diagram tabs** (round 17), so a tab's wires
+  render immediately when it is switched to; the cache is dropped
+  when the KDB changes. (Before round 17 each tab instance warmed
+  its own cache on mount, and on a large KDB the switched-to tab
+  sat blank for seconds.)
 - With multiple diagram tabs (round 16), the session carries a
   **diagrams list** — one entry per tab: tab id, tab label, and
   the tab's diagram state. A session saved before round 16
   carries a single `diagram`; on restore it migrates to a
   one-tab list.
-- **Migrations** (`normalizeDiagramState`, applied whenever a state is
-  loaded):
+- **Migrations** (`normalizeDiagramState`, applied to states
+  arriving from outside — session restore, reseed — and never to
+  the diagram's own edits (round 17): the coincident-knob healing
+  below used to re-run after every drag step and pushed the
+  neighbouring knob a full row ahead of the one being dragged):
   - pre-round-1 pins (single edge/pos) are converted to per-direction
     spots, and the round-1+ fields default;
   - a state with no `shownConns` (pre-round-7) derives its wire set,
@@ -495,11 +513,12 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 82 cases, all passing) plus
+a real server and the cva6 KDB; 85 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
-user-found issue in rounds 1–16 is pinned by at least one case.
+user-found issue in rounds 1–17 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
-C910 KDB (49 member wires collapse to one bus wire).
+C910 KDB (49 member wires collapse to one bus wire), and the
+suite carries a C910 tab-switch case (round 17).
 
 Known coverage gaps (as of round 14):
 
@@ -558,6 +577,7 @@ Rounds (user-reported issues, grilled where marked):
 | 14 | Wire label moves to the drawn path's arc-length midpoint (canvas + SVG export); block drags: a routed wire with only one end in the dragged subtree follows at that end (channel run + sweep absorption), ruled (a) over whole-route-follows and drop-route |
 | 15 | Segment drags gated to knob-bounded segments, ruled (a) over promote-on-grab and every-turn-a-knob (pin-adjacent and joiner-corner segments no longer move; the round-12 first/last-leg channel slide is superseded); bus label centred on its knob span (label edge only); re-extending through an IO un-hides the wires it redraws (a hidden wire could not be drawn again); block right-click menu gains Delete block |
 | 16 | Multiple diagram tabs, ruled (b) over one-tab-per-seed: every "Add Diagram Tab" click opens a new tab seeded from the current selection, duplicates allowed; per-tab state, view, and Revert history; tab title = seed leaf name; sessions save a diagrams list (pre-round-16 single-diagram sessions migrate) |
+| 17 | Knob-slide route adaptation (user's mechanism, cascade question ruled (a)): moves create and merge no knobs — the knob nearest a moved end slides along its channel; knobs never merge, count invariant; a stranded route (move) or a parity-breaking knob deletion returns the wire to auto-routing; the round-14 follow is superseded. Plus: connection cache shared across tabs keyed by KDB (wires no longer blank on tab switch); normalize/healing gated to outside states (a knob drag no longer pushes neighbouring knobs) |
 
 ## Appendix B — Key parameters
 

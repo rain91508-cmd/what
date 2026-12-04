@@ -649,6 +649,74 @@ export function shiftNeighboursAside(
 
 /** Migrate a state saved by an older build (pins carried a single
  *  edge/pos; blocks had no parentId/hiddenPins) to the current shape. */
+/** Round 17 (ruling a): adapt a stored route to moved end anchors
+ *  by sliding knobs — never adding, never merging. The knob nearest
+ *  a moved end takes the anchor's new coordinate on its incoming
+ *  leg's cross axis and keeps its channel coordinate; all other
+ *  knobs stay. Both ends displaced equally translate the whole
+ *  route (round 9). A leg that is diagonal in the stored sequence
+ *  (a free-dragged knob) keeps its knob — the route is no worse
+ *  than it was. */
+export function slideRoutePoints(
+  pts: Pt[], aOld: Pt, bOld: Pt, aNew: Pt, bNew: Pt,
+): Pt[] {
+  const dax = aNew.x - aOld.x, day = aNew.y - aOld.y;
+  const dbx = bNew.x - bOld.x, dby = bNew.y - bOld.y;
+  if (!dax && !day && !dbx && !dby) return pts.map(p => ({ ...p }));
+  if (dax === dbx && day === dby) {
+    return pts.map(p => ({ x: p.x + dax, y: p.y + day }));
+  }
+  let out = pts.map(p => ({ ...p }));
+  let aCur = aOld;
+  let bCur = bOld;
+  if (dax || day) {
+    out = slideFromEnd0(out, aCur, aNew, bCur, false);
+    aCur = aNew;
+  }
+  if (dbx || dby) {
+    out = slideFromEnd0(out, bCur, bNew, aCur, true);
+  }
+  return out;
+}
+
+function slideFromEnd0(
+  pts: Pt[], endOld: Pt, endNew: Pt, far: Pt, fromB: boolean,
+): Pt[] {
+  const seq = fromB ? [...pts].reverse() : pts;
+  const O: Pt[] = [endOld, ...seq, far];
+  const N: Pt[] = [endNew];
+  for (let i = 1; i <= seq.length; i++) {
+    const o = O[i];
+    const oPrev = O[i - 1];
+    const prev = N[i - 1];
+    let cand: Pt;
+    if (o.x === oPrev.x && o.y === oPrev.y) {
+      cand = { ...prev };
+    } else if (o.y === oPrev.y) {
+      cand = { x: o.x, y: prev.y };
+    } else if (o.x === oPrev.x) {
+      cand = { x: prev.x, y: o.y };
+    } else {
+      cand = { ...o };
+    }
+    N.push(cand);
+  }
+  const mid = N.slice(1);
+  return fromB ? mid.reverse() : mid;
+}
+
+/** True when every leg of the sequence anchor-knobs-anchor is
+ *  axis-aligned — i.e. the rendered path turns only at knobs. */
+export function routeSequenceAligned(a: Pt, pts: Pt[], b: Pt): boolean {
+  const seq = [a, ...pts, b];
+  for (let i = 1; i < seq.length; i++) {
+    if (seq[i].x !== seq[i - 1].x && seq[i].y !== seq[i - 1].y) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function normalizeDiagramState(s: DiagramState): DiagramState {
   let changed = false;
   const fixPin = (p: DiagramPin): DiagramPin => {
