@@ -5425,7 +5425,6 @@ function App() {
         maxWaveformTimeLod0={currentWaveEndTime}
         onConnect={() => setShowConnectionDialog(true)}
         onOpenKdb={() => setShowKdbSelectionDialog(true)}
-        onOpenCachedKdb={() => setShowCachedKdbDialog(true)}
         onOpenWaveform={() => setShowWaveSelectionDialog(true)}
         connected={connected}
         onRefreshCheck={handleManualRefreshCheck}

@@ -23,6 +23,39 @@ const TIME_UNIT_ENUM_TO_STR: Record<number, TimeUnit> = {
   5: 's',
 };
 
+
+// Toolbar icons: one stroke-style SVG set (24x24 grid, currentColor),
+// replacing the emoji glyphs (redesign approved 2026-12-05).
+const tbIconProps = {
+  width: 17, height: 17, viewBox: '0 0 24 24', fill: 'none',
+  stroke: 'currentColor', strokeWidth: 1.8,
+  strokeLinecap: 'round', strokeLinejoin: 'round',
+} as const;
+const TbBadge = () => (<>
+  <circle cx="17.6" cy="17.6" r="5.6" fill="#ededed" stroke="currentColor" strokeWidth="1.6" />
+  <path d="M17.6 14.8v5.6M14.8 17.6h5.6" />
+</>);
+const TbPlug = () => (<svg {...tbIconProps}><path d="M9 2v6" /><path d="M15 2v6" /><path d="M6 8h12v3a6 6 0 0 1-12 0V8Z" /><path d="M12 17v5" /></svg>);
+const TbDb = () => (<svg {...tbIconProps}><ellipse cx="12" cy="5" rx="8" ry="3" /><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5" /><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3" /></svg>);
+const TbWave = () => (<svg {...tbIconProps}><polyline points="2 12 6 12 9 4 13 20 16 12 22 12" /></svg>);
+const TbZoomIn = () => (<svg {...tbIconProps}><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.5" y2="16.5" /><path d="M11 8v6M8 11h6" /></svg>);
+const TbZoomOut = () => (<svg {...tbIconProps}><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.5" y2="16.5" /><path d="M8 11h6" /></svg>);
+const TbFit = () => (<svg {...tbIconProps}><path d="M8 3H5a2 2 0 0 0-2 2v3" /><path d="M16 3h3a2 2 0 0 1 2 2v3" /><path d="M16 21h3a2 2 0 0 0 2-2v-3" /><path d="M8 21H5a2 2 0 0 1-2-2v-3" /></svg>);
+const TbSearchBack = () => (<svg {...tbIconProps}><circle cx="11" cy="11" r="6.5" /><line x1="20.5" y1="20.5" x2="15.8" y2="15.8" /><path d="M13.2 8.6 9.8 11l3.4 2.4Z" fill="currentColor" stroke="none" /></svg>);
+const TbSearchFwd = () => (<svg {...tbIconProps}><circle cx="11" cy="11" r="6.5" /><line x1="20.5" y1="20.5" x2="15.8" y2="15.8" /><path d="M9.8 8.6 13.2 11l-3.4 2.4Z" fill="currentColor" stroke="none" /></svg>);
+const TbSearch = () => (<svg {...tbIconProps}><circle cx="11" cy="11" r="7" /><line x1="21" y1="21" x2="16.5" y2="16.5" /></svg>);
+const TbX = () => (<svg {...tbIconProps}><path d="M18 6 6 18M6 6l12 12" /></svg>);
+const TbAddPage = () => (<svg {...tbIconProps}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h5" /><path d="M14 2v6h6" /><path d="M14 2l6 6v4" /><path d="M8.5 13h4" /><TbBadge /></svg>);
+const TbAddWave = () => (<svg {...tbIconProps}><polyline points="1.5 11 5 11 7.5 4 11 17 13 11 17 11" /><TbBadge /></svg>);
+const TbAddTable = () => (<svg {...tbIconProps}><rect x="3" y="4" width="15" height="14" rx="1" /><path d="M3 9.3h15M3 14.6h12" /><path d="M8.5 4v14M14 4v5.3" /><TbBadge /></svg>);
+const TbAddDiagram = () => (<svg {...tbIconProps}><rect x="3" y="3" width="8" height="6" /><rect x="3" y="15" width="8" height="6" /><path d="M11 6h5.5v12H11" /><TbBadge /></svg>);
+const TbBookmark = () => (<svg {...tbIconProps}><path d="M19 21l-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2Z" /></svg>);
+const TbRefresh = () => (<svg {...tbIconProps}><polyline points="22.5 4 22.5 9.5 17 9.5" /><path d="M20.3 14.5a8.5 8.5 0 1 1-2-8.2l4.2 3.2" /></svg>);
+const TbClock = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>);
+const TbClockOff = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /><path d="M4.5 4.5l15 15" /></svg>);
+const TbBack = () => (<svg {...tbIconProps}><path d="M19 12H5" /><polyline points="12 19 5 12 12 5" /></svg>);
+const TbFwd = () => (<svg {...tbIconProps}><path d="M5 12h14" /><polyline points="12 5 19 12 12 19" /></svg>);
+
 interface ToolBarProps {
   onZoomIn: () => void;
   onZoomOut: () => void;
@@ -42,7 +75,6 @@ interface ToolBarProps {
   maxWaveformTimeLod0?: number;
   onConnect?: () => void;
   onOpenKdb?: () => void;
-  onOpenCachedKdb?: () => void;
   onOpenWaveform?: () => void;
   connected?: boolean;
   onRefreshCheck?: () => void;
@@ -106,7 +138,6 @@ export function ToolBar({
   maxWaveformTimeLod0 = 1000000,
   onConnect,
   onOpenKdb,
-  onOpenCachedKdb,
   onOpenWaveform,
   connected = false,
   onRefreshCheck,
@@ -582,39 +613,32 @@ export function ToolBar({
         onClick={onConnect}
         style={{ color: connected ? '#4caf50' : '#666' }}
       >
-        {connected ? '🟢' : '🔌'}
+        <TbPlug />
       </button>
       <button
         className="tool-bar-button"
         title={t('toolbar.openKdb')}
         onClick={onOpenKdb}
       >
-        📂
-      </button>
-      <button
-        className="tool-bar-button"
-        title={t('toolbar.openCachedKdb')}
-        onClick={onOpenCachedKdb}
-      >
-        💾
+        <TbDb />
       </button>
       <button
         className="tool-bar-button"
         title={t('toolbar.openWaveform')}
         onClick={onOpenWaveform}
       >
-        📊
+        <TbWave />
       </button>
 
       <div className="tool-bar-separator"></div>
       <button className="tool-bar-button" title={t('toolbar.zoomIn')} onClick={onZoomIn}>
-        🔍+
+        <TbZoomIn />
       </button>
       <button className="tool-bar-button" title={t('toolbar.zoomOut')} onClick={onZoomOut}>
-        🔍-
+        <TbZoomOut />
       </button>
       <button className="tool-bar-button" title={t('toolbar.zoomFull')} onClick={onZoomFull}>
-        ⬛
+        <TbFit />
       </button>
 
       <div className="tool-bar-separator"></div>
@@ -1039,7 +1063,7 @@ export function ToolBar({
               onClick={() => onWaveformSearchBackward?.()}
               style={{ fontSize: '12px', display: 'flex', alignItems: 'center', gap: '1px' }}
             >
-              <span>🔍</span><span>◀</span>
+              <TbSearchBack />
             </button>
 
             <button
@@ -1048,7 +1072,7 @@ export function ToolBar({
               onClick={() => onWaveformSearchForward?.()}
               style={{ fontSize: '12px', display: 'flex', alignItems: 'center', gap: '1px' }}
             >
-              <span>▶</span><span>🔍</span>
+              <TbSearchFwd />
             </button>
           </>
         ) : (
@@ -1152,7 +1176,7 @@ export function ToolBar({
                 color: isSearching ? '#d32f2f' : undefined,
               }}
             >
-              {isSearching ? '✕' : '🔍'}
+              {isSearching ? <TbX /> : <TbSearch />}
             </button>
           </>
         )}
@@ -1160,19 +1184,19 @@ export function ToolBar({
 
       <div className="tool-bar-separator"></div>
       <button className="tool-bar-button" title={t('toolbar.addSourceTab')} onClick={onAddSourceTab}>
-        📄+
+        <TbAddPage />
       </button>
       <button className="tool-bar-button" title={t('toolbar.addWaveformTab')} onClick={onAddWaveformTab}>
-        <span style={{ fontSize: '12px', fontFamily: 'monospace' }}>⌇+</span>
+        <TbAddWave />
       </button>
       <button className="tool-bar-button" title={t('toolbar.addTableViewTab')} onClick={onAddTableViewTab}>
-        <span style={{ fontSize: '12px', fontFamily: 'monospace' }}>📊+</span>
+        <TbAddTable />
       </button>
       <button className="tool-bar-button" title={t('toolbar.addDiagramTab')} onClick={onAddDiagramTab}>
-        <span style={{ fontSize: '12px', fontFamily: 'monospace' }}>▦+</span>
+        <TbAddDiagram />
       </button>
       <button className="tool-bar-button" title={t('toolbar.addBookmark')} onClick={onAddBookmark}>
-        🔖
+        <TbBookmark />
       </button>
 
       <div className="tool-bar-separator"></div>
@@ -1181,7 +1205,7 @@ export function ToolBar({
         title={t('toolbar.refreshCheck')}
         onClick={onRefreshCheck}
       >
-        🔄
+        <TbRefresh />
       </button>
       <button
         className="tool-bar-button"
@@ -1192,7 +1216,7 @@ export function ToolBar({
           fontWeight: autoCheckEnabled ? 'bold' : 'normal'
         }}
       >
-        {autoCheckEnabled ? '⏱️' : '⏸️'}
+        {autoCheckEnabled ? <TbClock /> : <TbClockOff />}
       </button>
 
       <div className="tool-bar-separator"></div>
@@ -1203,7 +1227,7 @@ export function ToolBar({
         disabled={!canNavigatePrevious}
         style={{ opacity: canNavigatePrevious ? 1 : 0.3 }}
       >
-        ◀
+        <TbBack />
       </button>
       <button
         className="tool-bar-button"
@@ -1212,7 +1236,7 @@ export function ToolBar({
         disabled={!canNavigateNext}
         style={{ opacity: canNavigateNext ? 1 : 0.3 }}
       >
-        ▶
+        <TbFwd />
       </button>
     </div>
   );
