@@ -357,6 +357,17 @@ drawn.
   a previously aligned route misaligned — the route has too few
   turns for the new geometry — the wire returns to auto-routing
   rather than stranding.
+- Internal wires follow the block (round 21, ruling a): a routed
+  wire whose two endpoint blocks both lie inside a dragged
+  block's subtree translates by the drag's exact delta — it is
+  never recomputed from its IO anchors, so it moves with the
+  block by construction even where a pin anchor's motion would
+  differ from the block's. Wires crossing the subtree boundary
+  keep the knob slide above. Block motion caused by an extension
+  itself (overlap resolution, neighbour shifts, re-placement)
+  adapts routes the same way: every routed wire's endpoints are
+  snapshotted before the extension and adapted to the blocks'
+  final positions.
 - Deleting a turn point that would break the route's **parity**
   (the turn count a path between the wire's two end edges needs:
   even for parallel end axes, odd for perpendicular) likewise
@@ -564,9 +575,9 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 93 cases, all passing) plus
+a real server and the cva6 KDB; 94 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
-user-found issue in rounds 1–20 is pinned by at least one case.
+user-found issue in rounds 1–21 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
 C910 KDB (49 member wires collapse to one bus wire), and the
 suite carries a C910 tab-switch case (round 17).
@@ -632,6 +643,7 @@ Rounds (user-reported issues, grilled where marked):
 | 18 | Knob drags move the wire's segments, ruled (a) over channel-constrained end knobs and free end knobs: the dragged knob takes the full delta and the motion propagates outward, each neighbour taking only the perpendicular component for its joining segment (slides) while the along-axis component extends/shrinks it; end knobs move freely, their pin legs keeping the one derived re-attachment corner. Plus: pick priority — a control knob overlapping an IO node is picked before the IO node (hit targets for every routed wire's knobs in the top layer) |
 | 19 | The AND allow-check, ruled (a) over propagation-stop and block-the-drag: a knob or segment drag's motion is decomposed per axis and a component applies only if every segment in the chain allows it (along-axis = extend/shrink; perpendicular = the segment can move along, checked recursively to the pin legs, which allow everything). A component that would deform a diagonal stored segment is dropped from the whole drag; a zero-length segment allows only a pure single-axis exit. Segment drags pass the same check and now propagate instead of leaving the next segment diagonal — the source of the diagonal segments the check guards against |
 | 20 | The pin legs vote in the AND check (directive): round 19's exemption is revoked — the IO node cannot move, so a pin leg allows only the components its existing parts absorb by extending/shrinking. A straight leg declines the perpendicular component (previously an end knob dragged perpendicular to a straight leg bent it, creating its derived corner — a turn without a knob); an L leg allows both; a zero-length leg allows a single-axis exit only. The r18 end-knob case and the phase-1 route-drag-point case now assert the declined components |
+| 21 | Internal wires follow the block (ruled a): a routed wire whose two endpoint blocks lie inside a dragged block's subtree translates by the drag's exact delta, never recomputed from its IO anchors; wires crossing the subtree boundary keep the knob slide. Block motion caused by an extension itself (overlap resolution, neighbour shifts, re-placement) adapts routes from an endpoint snapshot taken before the extension |
 
 ## Appendix B — Key parameters
 

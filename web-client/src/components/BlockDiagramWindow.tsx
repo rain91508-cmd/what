@@ -73,6 +73,7 @@ type Drag =
       kind: 'block'; moduleId: number; dx: number; dy: number; moved: boolean;
       startPos: Map<number, { x: number; y: number }>;
       startAdapt: AdaptSnap;
+      startInternal: Map<string, { x: number; y: number }[]>;
       parentRect: Rect | null; selfRect: Rect;
     }
   | { kind: 'label'; moduleId: number; dx: number; dy: number }
@@ -580,6 +581,28 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     onlyModule?: number,
   ) => {
     const cache = connCacheRef.current;
+    // Round 21 (ruling a): blocks this extension moves (overlap
+    // resolution, neighbour shifts, re-placement) carry their
+    // routed wires with them — snapshot the endpoints now, adapt
+    // before the final commit.
+    const extendSnap: AdaptSnap = new Map();
+    {
+      const bs = stateRef.current.blocks;
+      const rs = computeRects(bs);
+      const byId = new Map(bs.map(b => [b.moduleId, b]));
+      const shown0 = stateRef.current.shownConns
+        ? new Set(stateRef.current.shownConns) : null;
+      for (const w of computeWires(bs, cache, shown0)) {
+        const pts = stateRef.current.wireRoutes?.[w.id];
+        if (!pts || !pts.length) continue;
+        const ep = wireEndpointsFor(w, byId, rs);
+        if (ep) {
+          extendSnap.set(w.id, {
+            w, pts: pts.map(q => ({ ...q })), aPt: ep.a, bPt: ep.b,
+          });
+        }
+      }
+    }
     // Legacy snapshot (Thread A): a diagram without a shown-set
     // derives all its wires; its first extension freezes that derived
     // set so later extensions curate from the same starting point.
@@ -809,8 +832,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       for (const f of fresh) roots.add(rootOf(f));
       for (const r of roots) blocks = shiftNeighboursAside(blocks, r);
     }
+    const extendRoutes = adaptRoutes(extendSnap, blocks);
     commitState({
       blocks, shownConns: [...nextShown],
+      ...(extendRoutes ? { wireRoutes: extendRoutes } : {}),
       ...(nextHidden !== stateRef.current.hiddenWires
         ? { hiddenWires: nextHidden } : {}),
     });
@@ -917,7 +942,16 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           const s = pos.get(b.moduleId);
           return s ? { ...b, x: s.x + ddx, y: s.y + ddy } : b;
         });
-        const wireRoutes = adaptRoutes(drag.startAdapt, movedBlocks);
+        let wireRoutes = adaptRoutes(drag.startAdapt, movedBlocks);
+        if (drag.startInternal.size) {
+          // Round 21 (ruling a): internal wires follow the block —
+          // exact translation by the drag delta, no anchor math.
+          wireRoutes = wireRoutes
+            ?? { ...(stateRef.current.wireRoutes ?? {}) };
+          for (const [id, pts] of drag.startInternal) {
+            wireRoutes[id] = pts.map(p => ({ x: p.x + ddx, y: p.y + ddy }));
+          }
+        }
         if (wireRoutes) {
           commitState({ blocks: movedBlocks, wireRoutes });
         } else {
@@ -1718,12 +1752,25 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                     }
                     const inScope = (mid: number) =>
                       sub.has(mid) || anc.has(mid);
+                    // Round 21 (ruling a): wires with BOTH ends
+                    // inside the dragged subtree are internal —
+                    // they translate by the drag delta exactly and
+                    // never go through the IO-anchor slide.
+                    const startInternal = new Map<string, { x: number; y: number }[]>();
+                    for (const w of wires) {
+                      if (!sub.has(w.fromBlock) || !sub.has(w.toBlock)) continue;
+                      const pts = state.wireRoutes?.[w.id];
+                      if (pts && pts.length) {
+                        startInternal.set(w.id, pts.map(q => ({ ...q })));
+                      }
+                    }
                     const startAdapt = snapshotAdapt(w =>
-                      inScope(w.fromBlock) || inScope(w.toBlock));
+                      (inScope(w.fromBlock) || inScope(w.toBlock))
+                      && !startInternal.has(w.id));
                     dragRef.current = {
                       kind: 'block', moduleId: b.moduleId,
                       dx: pt.x - b.x, dy: pt.y - b.y, moved: false,
-                      startPos, startAdapt,
+                      startPos, startAdapt, startInternal,
                       parentRect, selfRect: rect,
                     };
                     (e.target as Element).setPointerCapture(e.pointerId);
