@@ -28,6 +28,8 @@ show are drawn with them.
 The diagram is a working sketch, not a generated schematic: the user
 arranges, resizes, renames, hides, restyles, and re-routes freely, and the
 whole state persists with the application session (§13).
+The canvas is not text-selectable: dragging never selects block
+titles or pin labels (round 22).
 
 ## 2. Concepts and data model
 
@@ -140,6 +142,14 @@ owned by module `O`:
   along the perimeter arc — arc translation shears a pair whose
   knobs sit on different edges (one knob rounds a corner while the
   other slides the wrong way along its edge).
+- A companion knob never disappears under the grabbed knob
+  (round 22): the spots are projected independently, and at a
+  segment end the projection clamp can pile two of a pin's spots
+  onto the same point. The grabbed knob always follows the
+  pointer exactly; a companion whose projection would land
+  within one row of an already-placed knob of the same pin
+  instead keeps its drag-start arc offset from the grabbed
+  knob, nudged by full rows until it is clear.
 - Pin drags (label or knob) have a **5 screen-px dead zone**: below
   it nothing moves and the merge dwell cannot arm, so a plain click
   merely selects the pin (round 11).
@@ -575,9 +585,9 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 94 cases, all passing) plus
+a real server and the cva6 KDB; 96 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
-user-found issue in rounds 1–21 is pinned by at least one case.
+user-found issue in rounds 1–22 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
 C910 KDB (49 member wires collapse to one bus wire), and the
 suite carries a C910 tab-switch case (round 17).
@@ -644,6 +654,7 @@ Rounds (user-reported issues, grilled where marked):
 | 19 | The AND allow-check, ruled (a) over propagation-stop and block-the-drag: a knob or segment drag's motion is decomposed per axis and a component applies only if every segment in the chain allows it (along-axis = extend/shrink; perpendicular = the segment can move along, checked recursively to the pin legs, which allow everything). A component that would deform a diagonal stored segment is dropped from the whole drag; a zero-length segment allows only a pure single-axis exit. Segment drags pass the same check and now propagate instead of leaving the next segment diagonal — the source of the diagonal segments the check guards against |
 | 20 | The pin legs vote in the AND check (directive): round 19's exemption is revoked — the IO node cannot move, so a pin leg allows only the components its existing parts absorb by extending/shrinking. A straight leg declines the perpendicular component (previously an end knob dragged perpendicular to a straight leg bent it, creating its derived corner — a turn without a knob); an L leg allows both; a zero-length leg allows a single-axis exit only. The r18 end-knob case and the phase-1 route-drag-point case now assert the declined components |
 | 21 | Internal wires follow the block (ruled a): a routed wire whose two endpoint blocks lie inside a dragged block's subtree translates by the drag's exact delta, never recomputed from its IO anchors; wires crossing the subtree boundary keep the knob slide. Block motion caused by an extension itself (overlap resolution, neighbour shifts, re-placement) adapts routes from an endpoint snapshot taken before the extension |
+| 22 | Companion knobs never vanish: when a pin drag's segment-end clamp would pile a companion onto the grabbed knob's spot, the companion keeps its drag-start arc offset from the grabbed knob (nudged by full rows until clear) instead of stacking; the grabbed knob's own projection is unchanged. Plus: the diagram canvas is not text-selectable, so drags no longer select titles/labels |
 
 ## Appendix B — Key parameters
 

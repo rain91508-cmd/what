@@ -23,7 +23,7 @@ import {
 } from '../modules/diagram/diagramTypes';
 import {
   HEADER_H, computeRects, contentSize, pinPoint, spotAnchor, nearestPinSpot,
-  edgeSegLen,
+  edgeSegLen, spotToArc, arcToSpot,
   buildBlock, extensionTargets, computeWires,
   getConnections, busLabel, nextPinId, pinSeqValue, normalizeDiagramState,
   slideRoutePoints, routeSequenceAligned,
@@ -82,6 +82,7 @@ type Drag =
       sx: number; sy: number; startPt: { x: number; y: number };
       startRect: Rect;
       startAnchors: Map<PortDirection, { x: number; y: number }>;
+      startSpots: Map<PortDirection, PinSpot>;
       startAdapt: AdaptSnap;
       committed: boolean; moved: boolean;
       dwellTarget: string | null; dwellSince: number;
@@ -880,8 +881,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     const rect = rects.get(block.moduleId);
     if (!rect) return;
     const startAnchors = new Map<PortDirection, { x: number; y: number }>();
+    const startSpots = new Map<PortDirection, PinSpot>();
     for (const d of pinDirections(pin)) {
       startAnchors.set(d, spotAnchor(rect, pinSpot(pin, d)));
+      startSpots.set(d, pinSpot(pin, d));
     }
     const startAdapt = snapshotAdapt(w =>
       (w.fromBlock === block.moduleId && w.fromPin === pin.id)
@@ -889,7 +892,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     dragRef.current = {
       kind: 'pin', moduleId: block.moduleId, pinId: pin.id, grabbedDir: dir,
       sx: e.clientX, sy: e.clientY, startPt: toCanvas(e.clientX, e.clientY),
-      startRect: rect, startAnchors, startAdapt,
+      startRect: rect, startAnchors, startSpots, startAdapt,
       committed: false, moved: false,
       dwellTarget: null, dwellSince: 0,
     };
@@ -988,8 +991,42 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       const dx = pt.x - drag.startPt.x;
       const dy = pt.y - drag.startPt.y;
       const newSpots: DiagramPin['spots'] = {};
-      for (const [d, a0] of drag.startAnchors) {
-        newSpots[d] = nearestPinSpot(drag.startRect, a0.x + dx, a0.y + dy);
+      // Round 22, issue 1: the grabbed knob follows the pointer
+      // exactly (round 11). A companion whose own projection
+      // lands on an already-placed knob of the same pin — the
+      // segment-end clamp piles both at one spot and the
+      // companion vanishes under the grabbed knob — instead
+      // keeps its drag-start arc offset from the grabbed knob,
+      // nudged by full rows until it is clear.
+      const placed: PinSpot[] = [];
+      const hitsPlaced = (s: PinSpot) => placed.some(p =>
+        p.edge === s.edge && Math.abs(p.pos - s.pos) < PIN_ROW_H - 1);
+      const order = [drag.grabbedDir,
+        ...pinDirections(pin).filter(d => d !== drag.grabbedDir)];
+      for (const d of order) {
+        const a0 = drag.startAnchors.get(d);
+        if (!a0) continue;
+        let s = nearestPinSpot(drag.startRect, a0.x + dx, a0.y + dy);
+        if (d !== drag.grabbedDir && hitsPlaced(s)) {
+          const g0 = drag.startSpots.get(drag.grabbedDir);
+          const d0 = drag.startSpots.get(d);
+          const gNew = newSpots[drag.grabbedDir];
+          if (g0 && d0 && gNew) {
+            const off = spotToArc(drag.startRect, d0)
+              - spotToArc(drag.startRect, g0);
+            let cand = arcToSpot(drag.startRect,
+              spotToArc(drag.startRect, gNew) + off);
+            let guard = 0;
+            while (hitsPlaced(cand) && guard++ < 40) {
+              cand = arcToSpot(drag.startRect,
+                spotToArc(drag.startRect, cand)
+                + (off < 0 ? -PIN_ROW_H : PIN_ROW_H));
+            }
+            s = cand;
+          }
+        }
+        newSpots[d] = s;
+        placed.push(s);
       }
       const newPin = { ...pin, spots: newSpots };
       const newBlocks = stateRef.current.blocks.map(bb =>
@@ -1576,7 +1613,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
 
   return (
     <div
-      style={{ position: 'relative', width: '100%', height: '100%', background: '#14161a', overflow: 'hidden' }}
+      style={{ position: 'relative', width: '100%', height: '100%', background: '#14161a', overflow: 'hidden', userSelect: 'none', WebkitUserSelect: 'none' }}
       tabIndex={0}
       onPointerDownCapture={e => {
         // Snapshot BEFORE any child handler runs: the drag starters
