@@ -205,13 +205,11 @@ const routeBadComponents = (
     if (a.x !== b.x && a.y !== b.y) {
       if (da.x !== db.x) bad.x = true;
       if (da.y !== db.y) bad.y = true;
-    } else if (a.x === b.x && a.y === b.y) {
-      const rx = db.x - da.x, ry = db.y - da.y;
-      if (rx !== 0 && ry !== 0) {
-        if (Math.abs(rx) <= Math.abs(ry)) bad.x = true;
-        else bad.y = true;
-      }
     }
+    // Round 25 (user's rule): a zero-length segment has no
+    // direction, so it does not restrict direction — it never
+    // votes. (Round 19 dropped the minor component of a
+    // diagonal exit from a stack; that vote is removed.)
   }
   if (pins && pts.length > 0) {
     // Round 20: a pin leg's far end (the IO node) cannot move,
@@ -225,12 +223,11 @@ const routeBadComponents = (
     // segment.
     const legBad = (pin: RouteDisp, end: RouteDisp, dEnd: RouteDisp) => {
       if (dEnd.x === 0 && dEnd.y === 0) return;
-      if (end.x === pin.x && end.y === pin.y) {
-        if (dEnd.x !== 0 && dEnd.y !== 0) {
-          if (Math.abs(dEnd.x) <= Math.abs(dEnd.y)) bad.x = true;
-          else bad.y = true;
-        }
-      } else if (end.y === pin.y) {
+      // Round 25: a zero-length leg (knob on the pin) has no
+      // direction and does not restrict direction — no vote;
+      // the leg re-attaches through its derived corner.
+      if (end.x === pin.x && end.y === pin.y) return;
+      if (end.y === pin.y) {
         if (dEnd.y !== 0) bad.y = true;
       } else if (end.x === pin.x) {
         if (dEnd.x !== 0) bad.x = true;
@@ -285,6 +282,27 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const [, setDwellTick] = useState(0);
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<Drag>(null);
+  // Round 25, ruled (a): successive presses on a stack of
+  // coincident knobs cycle which knob is grabbed (a press
+  // physically lands on the top rect). Keyed by wire + the
+  // stack's point; a stack that moves or dissolves starts over.
+  const stackCycleRef = useRef(new Map<string, number>());
+  const stackIndex = (
+    wireId: string, pts: Array<{ x: number; y: number }>, pressed: number,
+  ): number => {
+    const p = pts[pressed];
+    if (!p) return pressed;
+    const group = pts
+      .map((q, j) => (q.x === p.x && q.y === p.y ? j : -1))
+      .filter(j => j >= 0);
+    if (group.length < 2) return pressed;
+    const key = `${wireId}@${p.x},${p.y}`;
+    const last = stackCycleRef.current.get(key);
+    const at = last == null ? -1 : group.indexOf(last);
+    const idx = at < 0 ? pressed : group[(at + 1) % group.length];
+    stackCycleRef.current.set(key, idx);
+    return idx;
+  };
   const dwellTimerRef = useRef<number | null>(null);
   const dwellArcRef = useRef<SVGCircleElement | null>(null);
   const suppressPinClickRef = useRef(0);
@@ -1156,8 +1174,30 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       const start = drag.startPts;
       const wObj = wires.find(w => w.id === drag.wireId);
       const ep = wObj ? wireEndpoints(wObj) : null;
+      // Round 25: magnetic snap — within 10 screen px of
+      // another stored point of the same wire, the drag delta
+      // snaps exactly onto it, so two knobs can be stacked
+      // precisely by hand. The AND check below still decides:
+      // a snap the wire cannot take simply does not happen.
+      // A point the knob starts coincident with is not a
+      // target, so leaving a stack stays free.
+      let d0 = { x: pt.x - drag.sx, y: pt.y - drag.sy };
+      {
+        const me = start[drag.index];
+        const cand = { x: me.x + d0.x, y: me.y + d0.y };
+        let best = 10 / view.k;
+        start.forEach((q, j) => {
+          if (j === drag.index) return;
+          if (q.x === me.x && q.y === me.y) return;
+          const dd = Math.hypot(q.x - cand.x, q.y - cand.y);
+          if (dd <= best) {
+            best = dd;
+            d0 = { x: q.x - me.x, y: q.y - me.y };
+          }
+        });
+      }
       const { d, disp } = routeRestrictedField(
-        start, [drag.index], { x: pt.x - drag.sx, y: pt.y - drag.sy },
+        start, [drag.index], d0,
         ep ? { a: ep.a, b: ep.b } : null);
       if (d.x === 0 && d.y === 0) return;
       const next = start.map((p, i) => ({ x: p.x + disp[i].x, y: p.y + disp[i].y }));
@@ -2278,13 +2318,15 @@ export const BlockDiagramWindow: React.FC<Props> = ({
               style={{ cursor: 'move' }}
               onPointerDown={e => {
                 e.stopPropagation();
+                const startPts = (wireRoutes[w.id] ?? []).map(q => ({ ...q }));
+                const idx = stackIndex(w.id, startPts, i);
                 setSelWire(w.id);
                 setSelPin(null);
-                setRouteSel({ wireId: w.id, index: i });
+                setRouteSel({ wireId: w.id, index: idx });
                 const pt = toCanvas(e.clientX, e.clientY);
                 dragRef.current = {
-                  kind: 'routePoint', wireId: w.id, index: i,
-                  startPts: (wireRoutes[w.id] ?? []).map(q => ({ ...q })),
+                  kind: 'routePoint', wireId: w.id, index: idx,
+                  startPts,
                   sx: pt.x, sy: pt.y, committed: false,
                 };
               }}
@@ -2305,11 +2347,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
               style={{ cursor: 'move' }}
               onPointerDown={e => {
                 e.stopPropagation();
-                setRouteSel({ wireId: selWire, index: i });
+                const startPts = (wireRoutes[selWire] ?? []).map(q => ({ ...q }));
+                const idx = stackIndex(selWire, startPts, i);
+                setRouteSel({ wireId: selWire, index: idx });
                 const pt = toCanvas(e.clientX, e.clientY);
                 dragRef.current = {
-                  kind: 'routePoint', wireId: selWire, index: i,
-                  startPts: (wireRoutes[selWire] ?? []).map(q => ({ ...q })),
+                  kind: 'routePoint', wireId: selWire, index: idx,
+                  startPts,
                   sx: pt.x, sy: pt.y, committed: false,
                 };
               }}

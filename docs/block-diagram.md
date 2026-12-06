@@ -419,15 +419,18 @@ drawn.
   perpendicular component (taking it would bend the leg, a turn
   without a knob), a true **L** leg allows both components
   (each extends or shrinks one part while the other part rides
-  the derived corner), and a zero-length leg allows only a pure
-  single-axis exit. The vote applies to the end knobs'
+  the derived corner). The vote applies to the end knobs'
   propagated displacements too, not just the dragged knob's.
   A component that would deform a **diagonal** stored segment
   (its two endpoints would move differently in that component)
   is dropped from the whole drag, so the knob slides along the
-  allowed direction only; a **zero-length** segment allows
-  only a pure single-axis exit (the minor component of a
-  diagonal exit is dropped). No segment is ever deformed by a
+  allowed direction only. A **zero-length** segment — two
+  coincident knobs, or a knob sitting on its pin — has no
+  direction and does not restrict direction (round 25): it
+  never votes, so a knob stacked on another is judged only by
+  its real segments and can leave the stack in any direction
+  they allow; the segment it leaves behind may be left
+  diagonal-stored until the route is edited. No segment is ever deformed by a
   drag, and no turn is created or moved; on a route that
   already carries a diagonal segment, a knob next to it may
   move only single-axis, or not at all, until the route is
@@ -438,6 +441,19 @@ drawn.
   is picked before the IO node (round 18) — every routed
   wire's knobs carry hit targets in the canvas's top layer,
   and grabbing one selects its wire and starts the knob drag.
+- **Stacked knobs and the magnetic snap** (round 25, ruled
+  (a)): a press physically lands on the topmost knob of a
+  coincident stack, so successive presses on the same stack
+  *cycle* which knob is grabbed — every knob of the stack is
+  reachable with the plain mouse (cycle to one, slide it
+  along its own segment's axis; cycle to the other, slide it
+  along its axis). While a knob is dragged, coming within
+  10 screen px of another stored knob of the same wire snaps
+  the drag delta exactly onto it, so a stack can be formed
+  precisely by hand; the AND check still decides (a snap the
+  wire cannot take does not happen), and a knob the drag
+  starts coincident with is not a snap target, so leaving a
+  stack stays free.
 - A wire's **label** sits at the arc-length midpoint of its
   drawn path (round 14), on canvas and in the SVG export, so
   the text follows when segments or turn points are dragged.
@@ -612,7 +628,7 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 104 cases, all passing) plus
+a real server and the cva6 KDB; 107 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
 user-found issue in rounds 1–22 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
@@ -680,6 +696,7 @@ Rounds (user-reported issues, grilled where marked):
 | 18 | Knob drags move the wire's segments, ruled (a) over channel-constrained end knobs and free end knobs: the dragged knob takes the full delta and the motion propagates outward, each neighbour taking only the perpendicular component for its joining segment (slides) while the along-axis component extends/shrinks it; end knobs move freely, their pin legs keeping the one derived re-attachment corner. Plus: pick priority — a control knob overlapping an IO node is picked before the IO node (hit targets for every routed wire's knobs in the top layer) |
 | 19 | The AND allow-check, ruled (a) over propagation-stop and block-the-drag: a knob or segment drag's motion is decomposed per axis and a component applies only if every segment in the chain allows it (along-axis = extend/shrink; perpendicular = the segment can move along, checked recursively to the pin legs, which allow everything). A component that would deform a diagonal stored segment is dropped from the whole drag; a zero-length segment allows only a pure single-axis exit. Segment drags pass the same check and now propagate instead of leaving the next segment diagonal — the source of the diagonal segments the check guards against |
 | 20 | The pin legs vote in the AND check (directive): round 19's exemption is revoked — the IO node cannot move, so a pin leg allows only the components its existing parts absorb by extending/shrinking. A straight leg declines the perpendicular component (previously an end knob dragged perpendicular to a straight leg bent it, creating its derived corner — a turn without a knob); an L leg allows both; a zero-length leg allows a single-axis exit only. The r18 end-knob case and the phase-1 route-drag-point case now assert the declined components |
+| 25 | Zero-length segments never vote + stack cycling, ruled (a), plus a magnetic snap: two coincident knobs (or a knob on its pin) form a zero-length segment, which has no direction and so does not restrict direction — rounds 19/20's minor-component drop for diagonal exits from a stack and the zero-length leg's single-axis exit are removed; a stacked knob is judged only by its real segments (it may leave a diagonal-stored segment behind). Because a press lands on the topmost knob of a stack, successive presses cycle the grabbed knob, so both axes of an L corner become reachable once an added knob is stacked on the corner knob. The snap: within 10 screen px of another knob of the same wire, a knob drag's delta snaps exactly onto it (the AND check still decides; a knob the drag starts on is not a target) |
 | 21 | Internal wires follow the block (ruled a): a routed wire whose two endpoint blocks lie inside a dragged block's subtree translates by the drag's exact delta, never recomputed from its IO anchors; wires crossing the subtree boundary keep the knob slide. Block motion caused by an extension itself (overlap resolution, neighbour shifts, re-placement) adapts routes from an endpoint snapshot taken before the extension |
 | 22 | Companion knobs never vanish: when a pin drag's segment-end clamp would pile a companion onto the grabbed knob's spot, the companion keeps its drag-start arc offset from the grabbed knob (nudged by full rows until clear) instead of stacking; the grabbed knob's own projection is unchanged. Plus: the diagram canvas is not text-selectable, so drags no longer select titles/labels |
 | 23 | Thread A (a): a bus's companion spacing is fixed at all times — pin drags translate the knobs as a rigid chain on the perimeter arc (the grabbed knob follows the pointer; companions keep their arc distances across edges and clamps), resizes re-seat companions at their previous gaps with the seam absorbing the change, and the signal selection panel edits each gap. Thread B (a): the selected block gains a sub-block panel listing its direct sub-blocks with hide/show; a hidden sub-block's subtree and wires disappear, the parent keeps its size, and exports skip hidden blocks |
