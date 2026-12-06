@@ -878,6 +878,63 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     });
   }, [commitState, onMessage]);
 
+  // Round 24 (ruled (a)): draw an undrawn sub-block from the
+  // sub-block panel — the block only, no wires (shownConns is
+  // untouched). Placement mirrors doExtend's inside path.
+  const drawSubBlock = useCallback(async (parentId: number, childId: number) => {
+    const cache = connCacheRef.current;
+    const st = stateRef.current;
+    const parent = st.blocks.find(b => b.moduleId === parentId);
+    if (!parent) return;
+    if (st.blocks.some(b => b.moduleId === childId)) return;
+    // Round 21: blocks the placement moves carry their routes.
+    const snap: AdaptSnap = new Map();
+    {
+      const bs = st.blocks;
+      const rs = computeRects(bs);
+      const byId = new Map(bs.map(b => [b.moduleId, b]));
+      const shown0 = st.shownConns ? new Set(st.shownConns) : null;
+      for (const w of computeWires(bs, cache, shown0)) {
+        const pts = st.wireRoutes?.[w.id];
+        if (!pts || !pts.length) continue;
+        const ep = wireEndpointsFor(w, byId, rs);
+        if (ep) snap.set(w.id, {
+          w, pts: pts.map(q => ({ ...q })), aPt: ep.a, bPt: ep.b,
+        });
+      }
+    }
+    let blocks = [...st.blocks];
+    const nb = await buildBlock(childId, 0, 0, cache);
+    const cs = contentSize(nb);
+    const pos = placeInside(blocks, parent, cs.w, cs.h);
+    nb.x = pos.x;
+    nb.y = pos.y;
+    nb.parentId = parentId;
+    blocks.push(nb);
+    const cs2 = contentSize(nb);
+    const pos2 = placeInside(blocks, parent, cs2.w, cs2.h, childId);
+    blocks = blocks.map(b => (b.moduleId === childId
+      ? { ...b, x: pos2.x, y: pos2.y } : b));
+    blocks = resolveChildOverlaps(blocks, parentId);
+    const rootOf = (id: number): number => {
+      let cur: number | null = id;
+      const seen = new Set<number>();
+      while (cur != null && !seen.has(cur)) {
+        seen.add(cur);
+        const b = blocks.find(x => x.moduleId === cur);
+        if (!b || b.parentId == null) return cur;
+        cur = b.parentId;
+      }
+      return id;
+    };
+    blocks = shiftNeighboursAside(blocks, rootOf(parentId));
+    const routes = adaptRoutes(snap, blocks);
+    commitState({
+      blocks,
+      ...(routes ? { wireRoutes: routes } : {}),
+    });
+  }, [commitState]);
+
   // ---------- pointer interactions ----------
 
   const arrangeSelected = useCallback(() => {
@@ -1647,13 +1704,40 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const editingBlockObj = editingBlock != null ? blocksById.get(editingBlock) ?? null : null;
   const editingRect = editingBlock != null ? rects.get(editingBlock) : undefined;
   const selBlockObj = selBlock != null ? blocksById.get(selBlock) ?? null : null;
-  // Round 23, Thread B: the selected block's direct sub-blocks.
-  const selChildren = useMemo(
-    () => (selBlock == null ? []
-      : state.blocks.filter(b => (b.parentId ?? null) === selBlock)),
-    [state.blocks, selBlock]);
+  // Round 24: the sub-block panel lists ALL sub-blocks of the
+  // selected module — the hierarchy's child instances, drawn or
+  // not — merged with the drawn children (a drawn child is never
+  // missing from its parent's list), in hierarchy order.
   const childTitle = (b: DiagramBlock): string =>
     b.customName ?? kdbManager.getModuleById(b.moduleId)?.name ?? `module ${b.moduleId}`;
+  const selSubBlocks = useMemo(() => {
+    if (selBlock == null) {
+      return [] as Array<{ moduleId: number; title: string; drawn: DiagramBlock | null }>;
+    }
+    const drawnById = new Map(
+      state.blocks.filter(b => (b.parentId ?? null) === selBlock)
+        .map(b => [b.moduleId, b] as const));
+    const out: Array<{ moduleId: number; title: string; drawn: DiagramBlock | null }> = [];
+    const seen = new Set<number>();
+    const kidIds = kdbManager.getModuleById(selBlock)?.childModuleIds ?? [];
+    for (const id of kidIds) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const d = drawnById.get(id) ?? null;
+      out.push({
+        moduleId: id,
+        title: d ? childTitle(d)
+          : (kdbManager.getModuleById(id)?.name ?? `module ${id}`),
+        drawn: d,
+      });
+    }
+    for (const [id, d] of drawnById) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({ moduleId: id, title: childTitle(d), drawn: d });
+    }
+    return out;
+  }, [state.blocks, selBlock]);
   const selHiddenWires = selBlock != null
     ? wires.filter(w => hiddenWireSet.has(w.id)
         && (w.fromBlock === selBlock || w.toBlock === selBlock))
@@ -1788,9 +1872,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       </div>
 
       {/* Sub-block panel of the selected block (Round 23,
-          Thread B): direct children with hide/show, mirroring
-          the IO panel below. */}
-      {selBlockObj && selChildren.length > 0 && (
+          Thread B; Round 24: ALL sub-blocks, drawn or not). */}
+      {selBlockObj && selSubBlocks.length > 0 && (
         <div style={{
           position: 'absolute', top: 44, left: 280, zIndex: 5, width: 264, maxHeight: '60%',
           overflowY: 'auto', background: '#23262d', border: '1px solid #444', borderRadius: 6,
@@ -1802,22 +1885,40 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           }} />
           <strong>Sub-blocks of {selBlockObj.customName
             ?? kdbManager.getModuleById(selBlockObj.moduleId)?.name ?? 'block'}</strong>
-          {selChildren.filter(c => !hiddenBlockSet.has(c.moduleId)).map(c => (
-            <div key={c.moduleId} className="subblock-item" data-name={childTitle(c)}
-              style={{ display: 'flex', justifyContent: 'space-between', marginTop: 5, gap: 6 }}>
-              <span>Block · {childTitle(c)}</span>
-              <button style={{ pointerEvents: 'auto' }}
-                onClick={() => hideBlock(c.moduleId)}>Hide</button>
-            </div>
-          ))}
-          {selChildren.filter(c => hiddenBlockSet.has(c.moduleId)).map(c => (
-            <div key={c.moduleId} className="subblock-hidden-item" data-name={childTitle(c)}
-              style={{ display: 'flex', justifyContent: 'space-between', marginTop: 5, gap: 6 }}>
-              <span>Block · {childTitle(c)}</span>
-              <button style={{ pointerEvents: 'auto' }}
-                onClick={() => unhideBlock(c.moduleId)}>Unhide</button>
-            </div>
-          ))}
+          {selSubBlocks.map(sb => {
+            const rowStyle = {
+              display: 'flex', justifyContent: 'space-between',
+              marginTop: 5, gap: 6,
+            } as const;
+            if (!sb.drawn) {
+              return (
+                <div key={sb.moduleId} className="subblock-undrawn-item"
+                  data-name={sb.title} style={rowStyle}>
+                  <span>Block · {sb.title}</span>
+                  <button style={{ pointerEvents: 'auto' }}
+                    onClick={() => { void drawSubBlock(selBlockObj.moduleId, sb.moduleId); }}>Draw</button>
+                </div>
+              );
+            }
+            if (hiddenBlockSet.has(sb.moduleId)) {
+              return (
+                <div key={sb.moduleId} className="subblock-hidden-item"
+                  data-name={sb.title} style={rowStyle}>
+                  <span>Block · {sb.title}</span>
+                  <button style={{ pointerEvents: 'auto' }}
+                    onClick={() => unhideBlock(sb.moduleId)}>Unhide</button>
+                </div>
+              );
+            }
+            return (
+              <div key={sb.moduleId} className="subblock-item"
+                data-name={sb.title} style={rowStyle}>
+                <span>Block · {sb.title}</span>
+                <button style={{ pointerEvents: 'auto' }}
+                  onClick={() => hideBlock(sb.moduleId)}>Hide</button>
+              </div>
+            );
+          })}
         </div>
       )}
 

@@ -498,7 +498,16 @@ blocks are arranged sequentially. The same routine backs a per-block
 - Selecting a block also shows its **sub-block panel** (round 23,
   Thread B, ruled (a)): the block's direct sub-blocks, each with
   Hide, and its hidden sub-blocks with Unhide — mirroring the IO
-  panel. Hiding a sub-block hides its whole subtree and every
+  panel. Round 24 (ruled (a)): the panel lists **all** of the
+  module's sub-blocks — the hierarchy's child instances, drawn or
+  not, merged with the drawn children in hierarchy order — and
+  appears whenever the module has any sub-blocks at all. An
+  undrawn sub-block's row carries **Draw**, which places the
+  block inside the parent by the extension placement machinery
+  (free-space placement, overlap resolution, neighbour shifts,
+  route adaptation) but adds **no wires**: the shown-set is
+  untouched, and the block is wired up afterwards by extending
+  its IOs as usual. Hiding a sub-block hides its whole subtree and every
   wire touching it; the parent keeps its size (rectangles are
   computed from the full block set, hidden children included, so
   hiding never rearranges the layout) and unhiding restores
@@ -603,7 +612,7 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 102 cases, all passing) plus
+a real server and the cva6 KDB; 104 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
 user-found issue in rounds 1–22 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
@@ -674,6 +683,7 @@ Rounds (user-reported issues, grilled where marked):
 | 21 | Internal wires follow the block (ruled a): a routed wire whose two endpoint blocks lie inside a dragged block's subtree translates by the drag's exact delta, never recomputed from its IO anchors; wires crossing the subtree boundary keep the knob slide. Block motion caused by an extension itself (overlap resolution, neighbour shifts, re-placement) adapts routes from an endpoint snapshot taken before the extension |
 | 22 | Companion knobs never vanish: when a pin drag's segment-end clamp would pile a companion onto the grabbed knob's spot, the companion keeps its drag-start arc offset from the grabbed knob (nudged by full rows until clear) instead of stacking; the grabbed knob's own projection is unchanged. Plus: the diagram canvas is not text-selectable, so drags no longer select titles/labels |
 | 23 | Thread A (a): a bus's companion spacing is fixed at all times — pin drags translate the knobs as a rigid chain on the perimeter arc (the grabbed knob follows the pointer; companions keep their arc distances across edges and clamps), resizes re-seat companions at their previous gaps with the seam absorbing the change, and the signal selection panel edits each gap. Thread B (a): the selected block gains a sub-block panel listing its direct sub-blocks with hide/show; a hidden sub-block's subtree and wires disappear, the parent keeps its size, and exports skip hidden blocks |
+| 24 | The sub-block panel lists all of the selected module's sub-blocks regardless of whether they are drawn (hierarchy child instances merged with the drawn children, hierarchy order); undrawn rows carry Draw — (a) the block only, no wires (the shown-set is untouched) |
 
 ## Appendix B — Key parameters
 
