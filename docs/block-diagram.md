@@ -386,11 +386,19 @@ drawn.
   adapts routes the same way: every routed wire's endpoints are
   snapshotted before the extension and adapted to the blocks'
   final positions.
-- Deleting a turn point that would break the route's **parity**
-  (the turn count a path between the wire's two end edges needs:
-  even for parallel end axes, odd for perpendicular) likewise
-  returns the wire to auto-routing (round 17, ruled (a)); a
-  parity-preserving deletion keeps the route.
+- Deleting a turn point removes exactly the clicked knob,
+  and only when the knob is **redundant** (round 26, ruled
+  (a)): it coincides with a neighbour (a zero-length segment),
+  or its two segments run on the same axis line — the pin legs
+  count as the end knobs' other segment. Removing a redundant
+  knob never changes the drawn path. A genuine corner knob
+  refuses the delete, so a knob delete can never wipe the
+  route (round 17's parity cascade — one deletion returning
+  the whole wire to auto-routing — is superseded for
+  deletions; parity still governs the stranded-route check on
+  block moves). Clearing a route is Reset route's job; a
+  corner becomes deletable by dragging it onto its neighbour
+  or onto the straight line first.
 - Dragging a **turn knob** moves the wire's segments, not just
   the knob (round 18, ruled (a)): the dragged knob takes the
   full pointer delta, and the motion propagates outward knob
@@ -628,7 +636,7 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 107 cases, all passing) plus
+a real server and the cva6 KDB; 109 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
 user-found issue in rounds 1–22 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
@@ -696,6 +704,7 @@ Rounds (user-reported issues, grilled where marked):
 | 18 | Knob drags move the wire's segments, ruled (a) over channel-constrained end knobs and free end knobs: the dragged knob takes the full delta and the motion propagates outward, each neighbour taking only the perpendicular component for its joining segment (slides) while the along-axis component extends/shrinks it; end knobs move freely, their pin legs keeping the one derived re-attachment corner. Plus: pick priority — a control knob overlapping an IO node is picked before the IO node (hit targets for every routed wire's knobs in the top layer) |
 | 19 | The AND allow-check, ruled (a) over propagation-stop and block-the-drag: a knob or segment drag's motion is decomposed per axis and a component applies only if every segment in the chain allows it (along-axis = extend/shrink; perpendicular = the segment can move along, checked recursively to the pin legs, which allow everything). A component that would deform a diagonal stored segment is dropped from the whole drag; a zero-length segment allows only a pure single-axis exit. Segment drags pass the same check and now propagate instead of leaving the next segment diagonal — the source of the diagonal segments the check guards against |
 | 20 | The pin legs vote in the AND check (directive): round 19's exemption is revoked — the IO node cannot move, so a pin leg allows only the components its existing parts absorb by extending/shrinking. A straight leg declines the perpendicular component (previously an end knob dragged perpendicular to a straight leg bent it, creating its derived corner — a turn without a knob); an L leg allows both; a zero-length leg allows a single-axis exit only. The r18 end-knob case and the phase-1 route-drag-point case now assert the declined components |
+| 26 | Knob deletion minimized, ruled (a) over delete-and-join-diagonally and delete-a-pair: a delete removes exactly the clicked knob and only when it is redundant (coincident with a neighbour, or its two segments on the same axis line, pin legs counting for end knobs); a genuine corner refuses. The round-17 parity cascade (one deletion wiping the whole route) is removed for deletions |
 | 25 | Zero-length segments never vote + stack cycling, ruled (a), plus a magnetic snap: two coincident knobs (or a knob on its pin) form a zero-length segment, which has no direction and so does not restrict direction — rounds 19/20's minor-component drop for diagonal exits from a stack and the zero-length leg's single-axis exit are removed; a stacked knob is judged only by its real segments (it may leave a diagonal-stored segment behind). Because a press lands on the topmost knob of a stack, successive presses cycle the grabbed knob, so both axes of an L corner become reachable once an added knob is stacked on the corner knob. The snap: within 10 screen px of another knob of the same wire, a knob drag's delta snaps exactly onto it (the AND check still decides; a knob the drag starts on is not a target) |
 | 21 | Internal wires follow the block (ruled a): a routed wire whose two endpoint blocks lie inside a dragged block's subtree translates by the drag's exact delta, never recomputed from its IO anchors; wires crossing the subtree boundary keep the knob slide. Block motion caused by an extension itself (overlap resolution, neighbour shifts, re-placement) adapts routes from an endpoint snapshot taken before the extension |
 | 22 | Companion knobs never vanish: when a pin drag's segment-end clamp would pile a companion onto the grabbed knob's spot, the companion keeps its drag-start arc offset from the grabbed knob (nudged by full rows until clear) instead of stacking; the grabbed knob's own projection is unchanged. Plus: the diagram canvas is not text-selectable, so drags no longer select titles/labels |

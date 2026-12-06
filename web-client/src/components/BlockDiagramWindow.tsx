@@ -604,24 +604,31 @@ export const BlockDiagramWindow: React.FC<Props> = ({
 
   const deleteRoutePoint = (wireId: string, index: number) => {
     const cur = stateRef.current.wireRoutes?.[wireId] ?? [];
-    const next = cur.filter((_, i) => i !== index);
-    // Round 17 (ruling a): a deletion that breaks the route's
-    // parity — the turn count a path between the wire's two end
-    // edges needs (even for parallel end axes, odd for
-    // perpendicular) — returns the wire to auto-routing instead of
-    // stranding it with too few knobs. A parity-preserving
-    // deletion keeps the route.
-    let keep = next.length > 0;
-    if (keep) {
-      const w = wires.find(x => x.id === wireId);
-      const ep = w ? wireEndpoints(w) : null;
-      if (ep) {
-        const horiz = (e: string) => e === 'left' || e === 'right';
-        const needEven = horiz(ep.aEdge) === horiz(ep.bEdge);
-        if ((next.length % 2 === 0) !== needEven) keep = false;
-      }
-    }
-    setWireRoute(wireId, keep ? next : []);
+    const target = cur[index];
+    if (!target) return;
+    const w = wires.find(x => x.id === wireId);
+    const ep = w ? wireEndpoints(w) : null;
+    if (!ep) return;
+    const prev = index === 0 ? ep.a : cur[index - 1];
+    const next = index === cur.length - 1 ? ep.b : cur[index + 1];
+    // Round 26, ruled (a): a knob is deletable only when it is
+    // redundant — coincident with a neighbour (a zero-length
+    // segment), or its two segments run on the same axis line
+    // (the pin legs count as the end knobs' other segment).
+    // Removing a redundant knob never changes the drawn path,
+    // and a delete never removes more than the clicked knob.
+    // A genuine corner knob refuses: the route is never wiped
+    // by a knob delete (the round-17 parity cascade is gone);
+    // clearing a route is Reset route's job, and a corner can
+    // be made deletable by dragging it onto its neighbour or
+    // onto the straight line first.
+    const coincident = (p: { x: number; y: number }, q: { x: number; y: number }) =>
+      p.x === q.x && p.y === q.y;
+    const straight =
+      (prev.y === target.y && target.y === next.y) ||
+      (prev.x === target.x && target.x === next.x);
+    if (!coincident(prev, target) && !coincident(target, next) && !straight) return;
+    setWireRoute(wireId, cur.filter((_, i) => i !== index));
     setRouteSel(null);
   };
 
