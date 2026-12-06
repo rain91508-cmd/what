@@ -326,7 +326,11 @@ drawn.
 
 ### 8.4 Manual routing (round 5, ruled (b); rounds 8–9, 12, 14–15)
 
-- Double-clicking a wire segment adds a **turn point** there.
+- Double-clicking a wire segment adds **two turn points**, at
+  the clicked segment's thirds (round 27, directive) — the piece
+  between them is knob-bounded, so it can be slid in place (see
+  the segment-slide rule below). (Before round 27 one point was
+  added at the click projection, which bounded nothing.)
   Double-clicking an unrouted wire materializes its auto-route corners
   as the starting points, so the shape does not change.
 - Dragging a turn point moves it; Delete removes a selected turn
@@ -636,7 +640,7 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 109 cases, all passing) plus
+a real server and the cva6 KDB; 110 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
 user-found issue in rounds 1–22 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
@@ -704,6 +708,7 @@ Rounds (user-reported issues, grilled where marked):
 | 18 | Knob drags move the wire's segments, ruled (a) over channel-constrained end knobs and free end knobs: the dragged knob takes the full delta and the motion propagates outward, each neighbour taking only the perpendicular component for its joining segment (slides) while the along-axis component extends/shrinks it; end knobs move freely, their pin legs keeping the one derived re-attachment corner. Plus: pick priority — a control knob overlapping an IO node is picked before the IO node (hit targets for every routed wire's knobs in the top layer) |
 | 19 | The AND allow-check, ruled (a) over propagation-stop and block-the-drag: a knob or segment drag's motion is decomposed per axis and a component applies only if every segment in the chain allows it (along-axis = extend/shrink; perpendicular = the segment can move along, checked recursively to the pin legs, which allow everything). A component that would deform a diagonal stored segment is dropped from the whole drag; a zero-length segment allows only a pure single-axis exit. Segment drags pass the same check and now propagate instead of leaving the next segment diagonal — the source of the diagonal segments the check guards against |
 | 20 | The pin legs vote in the AND check (directive): round 19's exemption is revoked — the IO node cannot move, so a pin leg allows only the components its existing parts absorb by extending/shrinking. A straight leg declines the perpendicular component (previously an end knob dragged perpendicular to a straight leg bent it, creating its derived corner — a turn without a knob); an L leg allows both; a zero-length leg allows a single-axis exit only. The r18 end-knob case and the phase-1 route-drag-point case now assert the declined components |
+| 27 | Double-click adds two knobs (directive): at the clicked segment's thirds, so the piece between them is knob-bounded and slidable in place; the one-knob add bounded nothing. The pg7/pg8/pg9 cases built on 3-knob routes delete one added knob (collinear, round 26) after the double-click to restore their geometry |
 | 26 | Knob deletion minimized, ruled (a) over delete-and-join-diagonally and delete-a-pair: a delete removes exactly the clicked knob and only when it is redundant (coincident with a neighbour, or its two segments on the same axis line, pin legs counting for end knobs); a genuine corner refuses. The round-17 parity cascade (one deletion wiping the whole route) is removed for deletions |
 | 25 | Zero-length segments never vote + stack cycling, ruled (a), plus a magnetic snap: two coincident knobs (or a knob on its pin) form a zero-length segment, which has no direction and so does not restrict direction — rounds 19/20's minor-component drop for diagonal exits from a stack and the zero-length leg's single-axis exit are removed; a stacked knob is judged only by its real segments (it may leave a diagonal-stored segment behind). Because a press lands on the topmost knob of a stack, successive presses cycle the grabbed knob, so both axes of an L corner become reachable once an added knob is stacked on the corner knob. The snap: within 10 screen px of another knob of the same wire, a knob drag's delta snaps exactly onto it (the AND check still decides; a knob the drag starts on is not a target) |
 | 21 | Internal wires follow the block (ruled a): a routed wire whose two endpoint blocks lie inside a dragged block's subtree translates by the drag's exact delta, never recomputed from its IO anchors; wires crossing the subtree boundary keep the knob slide. Block motion caused by an extension itself (overlap resolution, neighbour shifts, re-placement) adapts routes from an endpoint snapshot taken before the extension |

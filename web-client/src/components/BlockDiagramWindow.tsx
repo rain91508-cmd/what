@@ -597,8 +597,20 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     const pt = toCanvas(clientX, clientY);
     const hit = nearestSeg(g.tagged.pts, pt);
     if (hit.index < 0) return;
+    // Round 27 (directive): a double-click adds TWO knobs, at
+    // the clicked segment's thirds — the piece between them is
+    // knob-bounded, so it can be slid in place later (round 15:
+    // only knob-bounded segments slide). One knob at the click
+    // point bounded nothing.
+    const a = g.tagged.pts[hit.index];
+    const b = g.tagged.pts[hit.index + 1];
+    if (!a || !b) return;
+    const third = (t: number) => ({
+      x: a.x + (b.x - a.x) * t,
+      y: a.y + (b.y - a.y) * t,
+    });
     const next = [...g.base];
-    next.splice(g.tagged.segLeg[hit.index] ?? 0, 0, hit.proj);
+    next.splice(g.tagged.segLeg[hit.index] ?? 0, 0, third(1 / 3), third(2 / 3));
     setWireRoute(w.id, next);
   };
 
