@@ -499,6 +499,43 @@ export function pinPoint(
   return spotAnchor(rect, pinSpot(pin, dir));
 }
 
+/** Total length of the perimeter arc (spotToArc's modulus). */
+export function arcTotal(rect: Rect): number {
+  const { total } = arcSegments(rect);
+  return total;
+}
+
+/** A multi-knob pin's knobs as a linear chain on the perimeter
+ *  arc: the cyclic order of the direction knobs, cut at the
+ *  largest gap (the seam — the empty stretch of perimeter, not a
+ *  knob spacing). gaps[i] is the arc distance from dirs[i] to
+ *  dirs[i + 1]; the seam (from dirs[last] back to dirs[0]) is not
+ *  in gaps — it absorbs perimeter-length changes. Returns null
+ *  for pins with fewer than two knobs. */
+export function pinLinearChain(
+  rect: Rect, pin: DiagramPin,
+): { dirs: PortDirection[]; gaps: number[] } | null {
+  const dirs0 = pinDirections(pin);
+  if (dirs0.length < 2) return null;
+  const total = arcTotal(rect);
+  const arc0 = spotToArc(rect, pinSpot(pin, dirs0[0]));
+  const off = new Map<PortDirection, number>();
+  for (const d of dirs0) {
+    off.set(d, ((spotToArc(rect, pinSpot(pin, d)) - arc0) % total + total) % total);
+  }
+  const cyc = [...dirs0].sort((a, b) => (off.get(a) ?? 0) - (off.get(b) ?? 0));
+  const cgaps = cyc.map((d, i) => {
+    const nxt = cyc[(i + 1) % cyc.length];
+    return ((off.get(nxt) ?? 0) - (off.get(d) ?? 0) + total) % total;
+  });
+  let seam = 0;
+  for (let i = 1; i < cgaps.length; i++) if (cgaps[i] > cgaps[seam]) seam = i;
+  const start = (seam + 1) % cyc.length;
+  const dirs = cyc.map((_, i) => cyc[(start + i) % cyc.length]);
+  const gaps = dirs.slice(0, -1).map((_, i) => cgaps[(start + i) % cyc.length]);
+  return { dirs, gaps };
+}
+
 /** Nearest perimeter position for a point (for pin dragging). */
 export function nearestPinSpot(
   rect: Rect, px: number, py: number,
@@ -801,15 +838,21 @@ export function normalizeDiagramState(s: DiagramState): DiagramState {
     }
   }
   const hiddenWires = Array.isArray(s.hiddenWires) ? s.hiddenWires : [];
+  const hiddenBlocks = Array.isArray(s.hiddenBlocks)
+    ? (s.hiddenBlocks.every(id => blocks.some(b => b.moduleId === id))
+      ? s.hiddenBlocks
+      : s.hiddenBlocks.filter(id => blocks.some(b => b.moduleId === id)))
+    : [];
   const wireNames = s.wireNames && typeof s.wireNames === 'object' ? s.wireNames : {};
   const blockStyles = s.blockStyles && typeof s.blockStyles === 'object' ? s.blockStyles : {};
   const wireStyles = s.wireStyles && typeof s.wireStyles === 'object' ? s.wireStyles : {};
   const wireRoutes = s.wireRoutes && typeof s.wireRoutes === 'object' ? s.wireRoutes : {};
-  if (hiddenWires !== s.hiddenWires || wireNames !== s.wireNames
+  if (hiddenWires !== s.hiddenWires || hiddenBlocks !== s.hiddenBlocks
+    || wireNames !== s.wireNames
     || blockStyles !== s.blockStyles || wireStyles !== s.wireStyles
     || wireRoutes !== s.wireRoutes) changed = true;
   return changed
-    ? { ...s, blocks, hiddenWires, wireNames, blockStyles, wireStyles, wireRoutes, spotVersion: 2 }
+    ? { ...s, blocks, hiddenWires, hiddenBlocks, wireNames, blockStyles, wireStyles, wireRoutes, spotVersion: 2 }
     : s;
 }
 // ---------- wires ----------

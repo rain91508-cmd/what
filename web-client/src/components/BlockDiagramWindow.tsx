@@ -23,7 +23,7 @@ import {
 } from '../modules/diagram/diagramTypes';
 import {
   HEADER_H, computeRects, contentSize, pinPoint, spotAnchor, nearestPinSpot,
-  edgeSegLen, spotToArc, arcToSpot,
+  edgeSegLen, spotToArc, arcToSpot, arcTotal, pinLinearChain,
   buildBlock, extensionTargets, computeWires,
   getConnections, busLabel, nextPinId, pinSeqValue, normalizeDiagramState,
   slideRoutePoints, routeSequenceAligned,
@@ -311,10 +311,32 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const blocksById = useMemo(
     () => new Map(state.blocks.map(b => [b.moduleId, b])), [state.blocks]);
   const rects = useMemo(() => computeRects(state.blocks), [state.blocks]);
+  // Round 23, Thread B: hidden sub-blocks. Rects above are computed
+  // from the FULL block set, so hiding a child never shrinks its
+  // parent (ruled (a)); rendering and wires use effective
+  // visibility (a block is hidden when it or any ancestor is).
+  const hiddenBlockSet = useMemo(
+    () => new Set(state.hiddenBlocks ?? []), [state.hiddenBlocks]);
+  const parentById = useMemo(
+    () => new Map(state.blocks.map(b => [b.moduleId, b.parentId ?? null])),
+    [state.blocks]);
+  const isBlockHidden = useCallback((moduleId: number): boolean => {
+    let cur: number | null | undefined = moduleId;
+    const guard = new Set<number>();
+    while (cur != null && !guard.has(cur)) {
+      if (hiddenBlockSet.has(cur)) return true;
+      guard.add(cur);
+      cur = parentById.get(cur);
+    }
+    return false;
+  }, [hiddenBlockSet, parentById]);
   const sortedBlocks = useMemo(
     () => [...state.blocks].sort((a, b) =>
       blockDepth(state.blocks, a.moduleId) - blockDepth(state.blocks, b.moduleId)),
     [state.blocks]);
+  const renderBlocks = useMemo(
+    () => sortedBlocks.filter(b => !isBlockHidden(b.moduleId)),
+    [sortedBlocks, isBlockHidden]);
 
   // Keep the connection cache warm for every drawn member (and the nets
   // they touch, one level) so wires can be derived synchronously.
@@ -352,7 +374,9 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     [state.blocks, connVersion, state.shownConns]); // eslint-disable-line react-hooks/exhaustive-deps
   const hiddenWireSet = useMemo(() => new Set(state.hiddenWires), [state.hiddenWires]);
   const visibleWires = useMemo(
-    () => wires.filter(w => !hiddenWireSet.has(w.id)), [wires, hiddenWireSet]);
+    () => wires.filter(w => !hiddenWireSet.has(w.id)
+      && !isBlockHidden(w.fromBlock) && !isBlockHidden(w.toBlock)),
+    [wires, hiddenWireSet, isBlockHidden]);
   const blockStyles = state.blockStyles ?? {};
   const wireStyles = state.wireStyles ?? {};
   const wireRoutes = state.wireRoutes ?? {};
@@ -387,6 +411,17 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       commitState({ wireRoutes: next });
     }
   }, [wires]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Round 23, Thread B: prune hidden-block ids whose block is
+  // gone (deleted), like the stale-route pruning above.
+  useEffect(() => {
+    const hb = stateRef.current.hiddenBlocks ?? [];
+    if (!hb.length) return;
+    const live = new Set(stateRef.current.blocks.map(b => b.moduleId));
+    if (hb.every(id => live.has(id))) return;
+    suppressUndoRef.current = true;
+    commitState({ hiddenBlocks: hb.filter(id => live.has(id)) });
+  }, [state.blocks]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const toCanvas = useCallback((clientX: number, clientY: number) => {
     const rect = svgRef.current!.getBoundingClientRect();
@@ -463,6 +498,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       seedModuleId: partial.seedModuleId !== undefined ? partial.seedModuleId : cur.seedModuleId,
       nextPinSeq: Math.max(cur.nextPinSeq, pinSeqValue()),
       hiddenWires: partial.hiddenWires ?? cur.hiddenWires,
+      hiddenBlocks: partial.hiddenBlocks ?? cur.hiddenBlocks,
       wireNames: partial.wireNames ?? cur.wireNames,
       blockStyles: partial.blockStyles ?? cur.blockStyles ?? {},
       wireStyles: partial.wireStyles ?? cur.wireStyles ?? {},
@@ -980,53 +1016,36 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         drag.committed = true;
       }
       drag.moved = true;
-      // Round-11 issue 5: the pin's spots translate rigidly IN THE
-      // PLANE by the pointer's displacement from the drag start, each
-      // re-projected onto the perimeter against the drag-start rect
-      // (Issue-4 amendment: a bus's knobs drag together). The old
-      // perimeter-arc translation sheared a bus whose knobs sit on
-      // different edges — one arc delta sent the left knob up around
-      // the top corner and the right knob down around the bottom
-      // (repro_r11_drag.js).
+      // Round 23, Thread A (ruled (a)): the pin's knobs are a
+      // rigid chain on the perimeter arc. The grabbed knob follows
+      // the pointer exactly (round 11: its own projection is the
+      // same nearestPinSpot of its translated anchor); every
+      // companion keeps its arc distance from the grabbed knob, so
+      // the spacing is invariant across edges and segment-end
+      // clamps. This supersedes the round-11 per-knob plane
+      // projection and the round-22 collision fallback: under the
+      // chain there is nothing to collide with — gaps never
+      // change during a drag.
       const dx = pt.x - drag.startPt.x;
       const dy = pt.y - drag.startPt.y;
       const newSpots: DiagramPin['spots'] = {};
-      // Round 22, issue 1: the grabbed knob follows the pointer
-      // exactly (round 11). A companion whose own projection
-      // lands on an already-placed knob of the same pin — the
-      // segment-end clamp piles both at one spot and the
-      // companion vanishes under the grabbed knob — instead
-      // keeps its drag-start arc offset from the grabbed knob,
-      // nudged by full rows until it is clear.
-      const placed: PinSpot[] = [];
-      const hitsPlaced = (s: PinSpot) => placed.some(p =>
-        p.edge === s.edge && Math.abs(p.pos - s.pos) < PIN_ROW_H - 1);
-      const order = [drag.grabbedDir,
-        ...pinDirections(pin).filter(d => d !== drag.grabbedDir)];
-      for (const d of order) {
-        const a0 = drag.startAnchors.get(d);
-        if (!a0) continue;
-        let s = nearestPinSpot(drag.startRect, a0.x + dx, a0.y + dy);
-        if (d !== drag.grabbedDir && hitsPlaced(s)) {
-          const g0 = drag.startSpots.get(drag.grabbedDir);
-          const d0 = drag.startSpots.get(d);
-          const gNew = newSpots[drag.grabbedDir];
-          if (g0 && d0 && gNew) {
-            const off = spotToArc(drag.startRect, d0)
-              - spotToArc(drag.startRect, g0);
-            let cand = arcToSpot(drag.startRect,
-              spotToArc(drag.startRect, gNew) + off);
-            let guard = 0;
-            while (hitsPlaced(cand) && guard++ < 40) {
-              cand = arcToSpot(drag.startRect,
-                spotToArc(drag.startRect, cand)
-                + (off < 0 ? -PIN_ROW_H : PIN_ROW_H));
-            }
-            s = cand;
+      {
+        const g0 = drag.startSpots.get(drag.grabbedDir);
+        const a0g = drag.startAnchors.get(drag.grabbedDir);
+        if (g0 && a0g) {
+          const total = arcTotal(drag.startRect);
+          const gSpot = nearestPinSpot(drag.startRect, a0g.x + dx, a0g.y + dy);
+          let delta = spotToArc(drag.startRect, gSpot)
+            - spotToArc(drag.startRect, g0);
+          delta = ((delta % total) + total) % total;
+          if (delta > total / 2) delta -= total;
+          for (const d of pinDirections(pin)) {
+            const s0 = drag.startSpots.get(d);
+            if (!s0) continue;
+            newSpots[d] = arcToSpot(drag.startRect,
+              spotToArc(drag.startRect, s0) + delta);
           }
         }
-        newSpots[d] = s;
-        placed.push(s);
       }
       const newPin = { ...pin, spots: newSpots };
       const newBlocks = stateRef.current.blocks.map(bb =>
@@ -1192,6 +1211,35 @@ export const BlockDiagramWindow: React.FC<Props> = ({
             return { ...pin, spots };
           });
         }
+        // Round 23, Thread A: companion spacing is invariant
+        // under resizes too — re-seat each multi-knob pin's
+        // companions on the new rect at their drag-start arc
+        // gaps. The chain's first knob keeps the spot the
+        // anchoring above gave it; the seam (the largest gap)
+        // absorbs the perimeter change.
+        {
+          const newRect = { x: nx, y: ny, w: nw, h: nh };
+          pins = pins.map(pin => {
+            const dirs = pinDirections(pin);
+            if (dirs.length < 2) return pin;
+            const startSpots: DiagramPin['spots'] = {};
+            for (const d of dirs) {
+              const s0 = drag.origSpots.get(`${pin.id}:${d}`);
+              if (s0) startSpots[d] = s0;
+            }
+            if (Object.keys(startSpots).length !== dirs.length) return pin;
+            const chain = pinLinearChain(drag.origRect,
+              { ...pin, spots: startSpots });
+            if (!chain) return pin;
+            const spots = { ...pin.spots };
+            let acc = spotToArc(newRect, pinSpot(pin, chain.dirs[0]));
+            for (let i = 1; i < chain.dirs.length; i++) {
+              acc += chain.gaps[i - 1];
+              spots[chain.dirs[i]] = arcToSpot(newRect, acc);
+            }
+            return { ...pin, spots };
+          });
+        }
         return { ...b, x: nx, y: ny, w: nw, h: nh, pins };
       };
       const newBlocks = stateRef.current.blocks.map(b =>
@@ -1288,6 +1336,50 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     if (selBlock == null) return;
     deleteBlockById(selBlock);
   }, [selBlock, deleteBlockById]);
+
+  // Round 23, Thread B: hide/show a sub-block (whole subtree +
+  // its wires; the parent keeps its size).
+  const hideBlock = useCallback((moduleId: number) => {
+    const hb = stateRef.current.hiddenBlocks ?? [];
+    if (hb.includes(moduleId)) return;
+    commitState({ hiddenBlocks: [...hb, moduleId] });
+  }, [commitState]);
+  const unhideBlock = useCallback((moduleId: number) => {
+    const hb = stateRef.current.hiddenBlocks ?? [];
+    if (!hb.includes(moduleId)) return;
+    commitState({ hiddenBlocks: hb.filter(id => id !== moduleId) });
+  }, [commitState]);
+
+  // Round 23, Thread A: set one knob gap of a pin (PinEditor
+  // spacing field). Knobs before the gap stay; the knobs after it
+  // shift along the arc, keeping their own gaps; the seam absorbs
+  // the change, clamped so every gap and the seam stay >= 4 px.
+  const setPinGap = useCallback((moduleId: number, pinId: string,
+      gapIdx: number, gap: number) => {
+    const st = stateRef.current;
+    const block = st.blocks.find(b => b.moduleId === moduleId);
+    if (!block) return;
+    const pin = block.pins.find(p => p.id === pinId);
+    if (!pin) return;
+    const rect = computeRects(st.blocks).get(moduleId);
+    if (!rect) return;
+    const chain = pinLinearChain(rect, pin);
+    if (!chain || gapIdx < 0 || gapIdx >= chain.gaps.length) return;
+    const total = arcTotal(rect);
+    const others = chain.gaps.reduce((a, g, i) => a + (i === gapIdx ? 0 : g), 0);
+    const g2 = Math.max(4, Math.min(gap, total - 4 - others));
+    if (Math.abs(g2 - chain.gaps[gapIdx]) < 0.01) return;
+    const spots = { ...pin.spots };
+    let acc = spotToArc(rect, pinSpot(pin, chain.dirs[0]));
+    for (let i = 1; i < chain.dirs.length; i++) {
+      acc += (i - 1 === gapIdx) ? g2 : chain.gaps[i - 1];
+      spots[chain.dirs[i]] = arcToSpot(rect, acc);
+    }
+    const newPin = { ...pin, spots };
+    commitState({ blocks: st.blocks.map(b => (b.moduleId === moduleId
+      ? { ...b, pins: b.pins.map(p => (p.id === pinId ? newPin : p)) }
+      : b)) });
+  }, [commitState]);
 
   const hidePin = useCallback((moduleId: number, pinId: string) => {
     updateBlock(moduleId, b => {
@@ -1555,6 +1647,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const editingBlockObj = editingBlock != null ? blocksById.get(editingBlock) ?? null : null;
   const editingRect = editingBlock != null ? rects.get(editingBlock) : undefined;
   const selBlockObj = selBlock != null ? blocksById.get(selBlock) ?? null : null;
+  // Round 23, Thread B: the selected block's direct sub-blocks.
+  const selChildren = useMemo(
+    () => (selBlock == null ? []
+      : state.blocks.filter(b => (b.parentId ?? null) === selBlock)),
+    [state.blocks, selBlock]);
+  const childTitle = (b: DiagramBlock): string =>
+    b.customName ?? kdbManager.getModuleById(b.moduleId)?.name ?? `module ${b.moduleId}`;
   const selHiddenWires = selBlock != null
     ? wires.filter(w => hiddenWireSet.has(w.id)
         && (w.fromBlock === selBlock || w.toBlock === selBlock))
@@ -1673,10 +1772,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
               position: 'absolute', top: '100%', left: 0, background: '#23262d', border: '1px solid #444',
               borderRadius: 4, padding: 4, display: 'flex', flexDirection: 'column', gap: 2, minWidth: 150,
             }}>
-              <button onClick={() => { exportDiagramDrawio(state, visibleWires); setExportOpen(false); }}>
+              <button onClick={() => { exportDiagramDrawio({ ...state, blocks: state.blocks.filter(b => !isBlockHidden(b.moduleId)) }, visibleWires); setExportOpen(false); }}>
                 drawio XML
               </button>
-              <button onClick={() => { exportDiagramSvg(state, visibleWires); setExportOpen(false); }}>
+              <button onClick={() => { exportDiagramSvg({ ...state, blocks: state.blocks.filter(b => !isBlockHidden(b.moduleId)) }, visibleWires); setExportOpen(false); }}>
                 SVG
               </button>
             </div>
@@ -1687,6 +1786,40 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           to extend inside or outside · Double-click a wire to add a turn point
         </span>
       </div>
+
+      {/* Sub-block panel of the selected block (Round 23,
+          Thread B): direct children with hide/show, mirroring
+          the IO panel below. */}
+      {selBlockObj && selChildren.length > 0 && (
+        <div style={{
+          position: 'absolute', top: 44, left: 280, zIndex: 5, width: 264, maxHeight: '60%',
+          overflowY: 'auto', background: '#23262d', border: '1px solid #444', borderRadius: 6,
+          padding: 8, color: '#e6e9ee', fontSize: 12, pointerEvents: 'none',
+        }}>
+          <div style={{
+            position: 'absolute', top: 0, right: 0, width: 14, height: '100%',
+            pointerEvents: 'auto',
+          }} />
+          <strong>Sub-blocks of {selBlockObj.customName
+            ?? kdbManager.getModuleById(selBlockObj.moduleId)?.name ?? 'block'}</strong>
+          {selChildren.filter(c => !hiddenBlockSet.has(c.moduleId)).map(c => (
+            <div key={c.moduleId} className="subblock-item" data-name={childTitle(c)}
+              style={{ display: 'flex', justifyContent: 'space-between', marginTop: 5, gap: 6 }}>
+              <span>Block · {childTitle(c)}</span>
+              <button style={{ pointerEvents: 'auto' }}
+                onClick={() => hideBlock(c.moduleId)}>Hide</button>
+            </div>
+          ))}
+          {selChildren.filter(c => hiddenBlockSet.has(c.moduleId)).map(c => (
+            <div key={c.moduleId} className="subblock-hidden-item" data-name={childTitle(c)}
+              style={{ display: 'flex', justifyContent: 'space-between', marginTop: 5, gap: 6 }}>
+              <span>Block · {childTitle(c)}</span>
+              <button style={{ pointerEvents: 'auto' }}
+                onClick={() => unhideBlock(c.moduleId)}>Unhide</button>
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* IO panel of the selected block (Issue-5, round-10):
           every IO with a draw/hide toggle, plus hidden wires. */}
@@ -1742,7 +1875,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       >
         <g transform={`translate(${view.tx},${view.ty}) scale(${view.k})`}>
           {/* block rectangles, parents first so children draw on top */}
-          {sortedBlocks.map(b => {
+          {renderBlocks.map(b => {
             const rect = rects.get(b.moduleId);
             if (!rect) return null;
             const isSel = selBlock === b.moduleId;
@@ -1924,7 +2057,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           })}
 
           {/* titles + pins, parents first */}
-          {sortedBlocks.map(b => {
+          {renderBlocks.map(b => {
             const rect = rects.get(b.moduleId);
             if (!rect) return null;
             const module = kdbManager.getModuleById(b.moduleId);
@@ -2434,6 +2567,14 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           onClose={() => setSelPin(null)}
           onApply={(keep, name) => applyPinEdit(selPin.moduleId, selPin.pinId, keep, name)}
           onHide={() => hidePin(selPin.moduleId, selPin.pinId)}
+          gaps={(() => {
+            const r = rects.get(selPin.moduleId);
+            const chain = r ? pinLinearChain(r, selPinObj) : null;
+            return chain
+              ? chain.gaps.map((g, i) => ({ from: chain.dirs[i], to: chain.dirs[i + 1], gap: g }))
+              : undefined;
+          })()}
+          onGapChange={(idx, v) => setPinGap(selPin.moduleId, selPin.pinId, idx, v)}
         />
       )}
     </div>
@@ -2445,7 +2586,9 @@ const PinEditor: React.FC<{
   onClose: () => void;
   onApply: (keepGids: Set<number>, name: string) => void;
   onHide: () => void;
-}> = ({ pin, onClose, onApply, onHide }) => {
+  gaps?: { from: PortDirection; to: PortDirection; gap: number }[];
+  onGapChange?: (idx: number, gap: number) => void;
+}> = ({ pin, onClose, onApply, onHide, gaps, onGapChange }) => {
   const [name, setName] = useState(pin.customName ?? pin.autoName);
   const [keep, setKeep] = useState<Set<number>>(new Set(pin.members.map(m => m.gid)));
   const lastIdxRef = React.useRef<number | null>(null);
@@ -2508,6 +2651,28 @@ const PinEditor: React.FC<{
             </label>
           ))}
         </>
+      )}
+      {gaps && gaps.length > 0 && (
+        <div style={{ marginTop: 6 }}>
+          <span style={{ color: '#8a8f98' }}>Knob spacing (px)</span>
+          {gaps.map((g, i) => (
+            <div key={i} className="pin-gap-row"
+              style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 3 }}>
+              <span>{DIR_NAMES[g.from]} ↔ {DIR_NAMES[g.to]}</span>
+              <input type="number" className="pin-gap-input" min={4} step={1}
+                key={`${i}-${Math.round(g.gap)}`}
+                defaultValue={Math.round(g.gap)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+                }}
+                onBlur={e => {
+                  const v = parseFloat(e.target.value);
+                  if (Number.isFinite(v)) onGapChange?.(i, v);
+                }}
+                style={{ width: 56 }} />
+            </div>
+          ))}
+        </div>
       )}
       {pin.members.length === 1 && (
         <div style={{ marginTop: 6, color: '#8a8f98' }}>

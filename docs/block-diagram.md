@@ -134,22 +134,30 @@ owned by module `O`:
 - The bus is one object (one name, one membership, one editor) but
   carries **one knob spot per direction class present**.
 - Dragging any part of a bus — label or any knob — moves **all** of its
-  spots together as a rigid set, preserving their relative arrangement.
-  Knobs are drag handles in their own right. The set translates
-  **rigidly in the plane**: each spot's drag-start anchor moves by the
-  pointer's (dx, dy) and is re-projected onto the perimeter against
-  the drag-start rectangle (round 11). It is *not* a translation
-  along the perimeter arc — arc translation shears a pair whose
-  knobs sit on different edges (one knob rounds a corner while the
-  other slides the wrong way along its edge).
-- A companion knob never disappears under the grabbed knob
-  (round 22): the spots are projected independently, and at a
-  segment end the projection clamp can pile two of a pin's spots
-  onto the same point. The grabbed knob always follows the
-  pointer exactly; a companion whose projection would land
-  within one row of an already-placed knob of the same pin
-  instead keeps its drag-start arc offset from the grabbed
-  knob, nudged by full rows until it is clear.
+  spots together as a rigid set. Knobs are drag handles in their own
+  right. The set is a **rigid chain on the perimeter arc** (round 23,
+  ruled (a)): the grabbed knob follows the pointer exactly (its own
+  projection is the round-11 one — the nearest perimeter spot to its
+  translated drag-start anchor), and every companion keeps its arc
+  distance from the grabbed knob. The spacing between a bus's knobs
+  is therefore invariant at all times — across edges, around
+  corners, and at segment-end clamps. This supersedes both the
+  round-11 plane translation (independent per-knob projection let
+  the spacing drift, and at a clamp could pile a companion under
+  the grabbed knob — the round-22 fallback patched only that pile)
+  and the fallback itself: under the chain, gaps never change
+  during a drag, so there is nothing to collide with.
+- The knob-to-knob arc distances (**gaps**) are derived from the
+  spots: order the knobs along the arc and cut at the largest
+  gap — the **seam**, the empty stretch of perimeter, which is not
+  a knob spacing. The signal selection panel shows one spacing
+  field per gap (round 23); editing a gap re-seats the knobs
+  after it along the arc, keeping their own gaps, and the seam
+  absorbs the change (every gap and the seam stay at least 4 px).
+  Resizing a block likewise re-seats each multi-knob pin's
+  companions on the new rectangle at their pre-resize gaps, the
+  seam absorbing the perimeter change — spacing survives resizes
+  too.
 - Pin drags (label or knob) have a **5 screen-px dead zone**: below
   it nothing moves and the merge dwell cannot arm, so a plain click
   merely selects the pin (round 11).
@@ -487,6 +495,16 @@ blocks are arranged sequentially. The same routine backs a per-block
   wires with Unhide. The panel body is click-through (its buttons and
   scroll strip stay live) so it never blocks the canvas or the block's
   own knobs.
+- Selecting a block also shows its **sub-block panel** (round 23,
+  Thread B, ruled (a)): the block's direct sub-blocks, each with
+  Hide, and its hidden sub-blocks with Unhide — mirroring the IO
+  panel. Hiding a sub-block hides its whole subtree and every
+  wire touching it; the parent keeps its size (rectangles are
+  computed from the full block set, hidden children included, so
+  hiding never rearranges the layout) and unhiding restores
+  exactly what was there. Exports skip hidden blocks. The hidden
+  set (`hiddenBlocks`, module ids) persists with the diagram in
+  the session.
 - Hidden state persists with the diagram in the session.
 - Re-extending through an IO **un-hides** any hidden wire the
   extension (re)draws (round 15): hiding a wire and then extending
@@ -585,7 +603,7 @@ One Export menu offers both formats, always for the **whole diagram**
 ## 14. Regression coverage
 
 The regression suite is `check_diagram.py` (browser end-to-end against
-a real server and the cva6 KDB; 96 cases, all passing) plus
+a real server and the cva6 KDB; 102 cases, all passing) plus
 `check_hierarchy.py` (2 cases) for the hierarchy repair. Every
 user-found issue in rounds 1–22 is pinned by at least one case.
 The round-13 bus-wire grouping is additionally verified on the
@@ -655,6 +673,7 @@ Rounds (user-reported issues, grilled where marked):
 | 20 | The pin legs vote in the AND check (directive): round 19's exemption is revoked — the IO node cannot move, so a pin leg allows only the components its existing parts absorb by extending/shrinking. A straight leg declines the perpendicular component (previously an end knob dragged perpendicular to a straight leg bent it, creating its derived corner — a turn without a knob); an L leg allows both; a zero-length leg allows a single-axis exit only. The r18 end-knob case and the phase-1 route-drag-point case now assert the declined components |
 | 21 | Internal wires follow the block (ruled a): a routed wire whose two endpoint blocks lie inside a dragged block's subtree translates by the drag's exact delta, never recomputed from its IO anchors; wires crossing the subtree boundary keep the knob slide. Block motion caused by an extension itself (overlap resolution, neighbour shifts, re-placement) adapts routes from an endpoint snapshot taken before the extension |
 | 22 | Companion knobs never vanish: when a pin drag's segment-end clamp would pile a companion onto the grabbed knob's spot, the companion keeps its drag-start arc offset from the grabbed knob (nudged by full rows until clear) instead of stacking; the grabbed knob's own projection is unchanged. Plus: the diagram canvas is not text-selectable, so drags no longer select titles/labels |
+| 23 | Thread A (a): a bus's companion spacing is fixed at all times — pin drags translate the knobs as a rigid chain on the perimeter arc (the grabbed knob follows the pointer; companions keep their arc distances across edges and clamps), resizes re-seat companions at their previous gaps with the seam absorbing the change, and the signal selection panel edits each gap. Thread B (a): the selected block gains a sub-block panel listing its direct sub-blocks with hide/show; a hidden sub-block's subtree and wires disappear, the parent keeps its size, and exports skip hidden blocks |
 
 ## Appendix B — Key parameters
 

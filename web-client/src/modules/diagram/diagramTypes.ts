@@ -99,6 +99,11 @@ export interface DiagramState {
   /** Ids of wires the user hid (Issue-5 ruling), restorable from the
    *  selected block's hidden list. */
   hiddenWires: string[];
+  /** Module ids of sub-blocks the user hid from the parent block's
+   *  sub-block panel (Round 23, Thread B, ruled (a): the whole
+   *  subtree and its wires hide with it; the parent keeps its
+   *  size). Absent = nothing hidden (pre-round-23 saves). */
+  hiddenBlocks?: number[];
   /** Connection pairs ("minGid:maxGid") the user has chosen to
    *  draw, added by extension actions only (Round-7 Thread-A ruling
    *  (a): a block's wires are NOT all drawn when it is drawn — only
@@ -124,7 +129,7 @@ export interface DiagramState {
 }
 
 export const EMPTY_DIAGRAM: DiagramState = {
-  blocks: [], seedModuleId: null, nextPinSeq: 1, hiddenWires: [], wireNames: {},
+  blocks: [], seedModuleId: null, nextPinSeq: 1, hiddenWires: [], hiddenBlocks: [], wireNames: {},
   blockStyles: {}, wireStyles: {}, wireRoutes: {}, spotVersion: 2,
 };
 
