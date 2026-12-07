@@ -13,6 +13,7 @@ import { apiService } from '../../services/api';
 import { indexedDBManager } from '../../core/storage/indexedDB';
 import { get_source_file_content, get_signals_buffer, get_drivers_by_range, get_module_skeletons, get_module_signal_defs, store_loads_opfs, store_loads_index_opfs, get_loads_index_buffer, get_drivers_buffer, get_loads_buffer, get_loads_by_range } from '../../core/storage/kdbStorage';
 import { kdbDownloadManager, type KDBDownloadProgress } from '../../services/kdbDownloadManager';
+import { guardKdbLoad } from '../sim/projectGuard';
 import { wasmManager } from '../../wasm';
 import type {
   Module,
@@ -142,6 +143,8 @@ class KdbManager {
       return false;
     }
 
+    if (!guardKdbLoad({})) return false;
+
     this.downloading = true;
 
     try {
@@ -188,6 +191,7 @@ class KdbManager {
       return false;
     }
     if (!kdbId) return false;
+    if (!guardKdbLoad({ kdbId })) return false;
 
     // Verify the KDB was actually cached locally (OPFS holds the real data)
     // before claiming it "loaded". This succeeds for legacy caches too, which
@@ -251,6 +255,8 @@ class KdbManager {
       return false;
     }
 
+    if (!guardKdbLoad({})) return false;
+
     this.downloading = true;
 
     try {
@@ -288,12 +294,14 @@ class KdbManager {
    */
   async loadKdbFromLocalFile(
     file: File,
-    onProgress?: (downloaded: number, total: number, phase?: string, message?: string) => void
+    onProgress?: (downloaded: number, total: number, phase?: string, message?: string) => void,
+    opts?: { projectOriginated?: boolean }
   ): Promise<boolean> {
     if (this.downloading) {
       console.warn('[KdbManager] Download already in progress');
       return false;
     }
+    if (!guardKdbLoad({ projectOriginated: opts?.projectOriginated })) return false;
 
     this.downloading = true;
 
@@ -452,6 +460,26 @@ class KdbManager {
       startLine: module.definition.startLine,
       endLine: module.definition.endLine,
     };
+  }
+
+  /**
+   * Find the module whose definition range contains (fileId, line).
+   * Prefers an instance record (its signal instances carry the port
+   * drivers and hierarchy-correct ids); falls back to the definition
+   * record for modules with no instance in range. Gives file-mode
+   * source tabs (opened by fileId only) a lookup context for word
+   * clicks and driver traces.
+   */
+  findModuleIdAtLocation(fileId: number, line: number): number | null {
+    let defFallback: number | null = null;
+    for (let i = 0; i < this.modules.length; i++) {
+      const range = this.getDisplayRange(i + 1);
+      if (!range || range.fileId !== fileId) continue;
+      if (line < range.startLine || line > range.endLine) continue;
+      if (this.modules[i].isInstance) return i + 1;
+      if (defFallback === null) defFallback = i + 1;
+    }
+    return defFallback;
   }
 
   /**

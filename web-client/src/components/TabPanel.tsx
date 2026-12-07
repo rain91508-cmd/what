@@ -271,6 +271,9 @@ export interface Tab {
   startFromLine1?: boolean;     // For source tabs - open from line 1 instead of module start line
   signalDeclarationLine?: number; // For source tabs - jump to signal declaration line
   jumpSeq?: number;             // For source tabs - bumped on every explicit jump, so a repeat jump to the SAME line still re-reveals it
+  projectFile?: { project: string; path: string };  // For source tabs - live local-project file (path = project-relative src name)
+  projectLine?: number;         // For project source tabs - reveal target line (1-based)
+  projectJumpSeq?: number;      // For project source tabs - bumped on every explicit jump to re-reveal
   moduleStartLine?: number;     // For source tabs - module definition start line (display range)
   moduleEndLine?: number;       // For source tabs - module definition end line (display range)
   // Source navigation history

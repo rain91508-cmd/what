@@ -11,9 +11,11 @@ interface CachedKdbInfo {
 interface CachedKdbDialogProps {
   onSelect: (kdbId: string) => void;
   onCancel: () => void;
+  /** Project mode: restrict the list to this single KDB id (the project's own). */
+  onlyKdbId?: string | null;
 }
 
-export function CachedKdbDialog({ onSelect, onCancel }: CachedKdbDialogProps) {
+export function CachedKdbDialog({ onSelect, onCancel, onlyKdbId }: CachedKdbDialogProps) {
   const { t } = useT();
   const [kdbs, setKdbs] = useState<CachedKdbInfo[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
@@ -33,7 +35,8 @@ export function CachedKdbDialog({ onSelect, onCancel }: CachedKdbDialogProps) {
       setSelectedId('');
 
       await indexedDBManager.initialize();
-      const list = await indexedDBManager.listKnowledgeBases();
+      const all = await indexedDBManager.listKnowledgeBases();
+      const list = onlyKdbId ? all.filter(k => k.id === onlyKdbId) : all;
       setKdbs(list);
       if (list.length > 0) {
         setSelectedId(list[0].id);

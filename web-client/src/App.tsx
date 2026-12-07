@@ -58,6 +58,11 @@ import { KdbSelectionDialog } from './components/KdbSelectionDialog'
 import { CachedKdbDialog } from './components/CachedKdbDialog'
 import { WaveSelectionDialog } from './components/WaveSelectionDialog'
 import { setWaveServedLocally, registerLocalBlobWave, importWaveFromUrl } from './modules/wSignal/localWaveStore'
+import * as projectService from './modules/sim/projectService'
+import * as projectStore from './modules/sim/projectStore'
+import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
+import { NewProjectDialog, OpenProjectDialog, ProjectSettingsDialog, DumpBlockDialog, RestoreConflictDialog } from './components/ProjectDialogs'
+import { getLineDiff } from './modules/sim/diffService'
 import { FileChangeDialog } from './components/FileChangeDialog'
 import { MockDataDialog } from './components/MockDataDialog'
 import { OpenKdbUrlDialog } from './components/OpenKdbUrlDialog'
@@ -68,6 +73,7 @@ import { SessionLoadingOverlay } from './components/SessionLoadingOverlay'
 
 // Lazy load Monaco editor to reduce initial bundle size
 const MonacoSourceCodeWindow = lazy(() => import('./components/MonacoSourceCodeWindow'))
+const ProjectSourceWindow = lazy(() => import('./components/ProjectSourceWindow').then(m => ({ default: m.ProjectSourceWindow })))
 
 // Contexts
 import { WaveformProviderProvider, useWaveformProvider } from './contexts/WaveformProviderContext'
@@ -195,6 +201,7 @@ function reportWaveDownloadProgress(
 function App() {
   const { t } = useT()
   const [initialized, setInitialized] = useState(false)
+  const proj = projectService.getCurrent()
   const [connected, setConnected] = useState(false)
   const [showConnectionDialog, setShowConnectionDialog] = useState(false)
   const [showKdbSelectionDialog, setShowKdbSelectionDialog] = useState(false)
@@ -214,6 +221,53 @@ function App() {
     reportWaveDownloadProgress(setMessages, name, downloaded, total, st)
   }
   const localWaveInputRef = useRef<HTMLInputElement>(null)
+  // ---- Local project mode (phase2-spec §3.9) ----
+  const [, setProjectVersion] = useState(0)
+  const [showNewProjectDialog, setShowNewProjectDialog] = useState(false)
+  const [showOpenProjectDialog, setShowOpenProjectDialog] = useState(false)
+  const [showProjectSettings, setShowProjectSettings] = useState(false)
+  const [showDumpBlockDialog, setShowDumpBlockDialog] = useState(false)
+  const [showRestoreConflict, setShowRestoreConflict] = useState(false)
+  const [projectStale, setProjectStale] = useState(false)
+  const projectImportInputRef = useRef<HTMLInputElement>(null)
+  const pendingRestoreNameRef = useRef<string | null>(null)
+  const projectWaveBypassRef = useRef(false)
+  const projectHandlersRef = useRef<{ registerKdb: (kdb: Uint8Array) => Promise<void>; registerWave: (fst: Uint8Array, fstName: string) => Promise<void> } | null>(null)
+  const sessionSimLogsRef = useRef<{ compile: projectService.LogLine[]; simulate: projectService.LogLine[] } | null>(null)
+  useEffect(() => projectService.subscribe(() => {
+    setProjectVersion(v => v + 1)
+    void projectService.isStale().then(setProjectStale)
+  }), [])
+  useEffect(() => projectService.onEvent(e => {
+    if (e.type === 'kdbReady') void projectHandlersRef.current?.registerKdb(e.kdb)
+    if (e.type === 'waveReady') void projectHandlersRef.current?.registerWave(e.fst, e.fstName)
+  }), [])
+  // Project-mode drag & drop (§3.9): data files are refused; source
+  // files dropped anywhere are added to the project.
+  useEffect(() => {
+    const onDragOver = (e: DragEvent) => {
+      if (isProjectModeGuard() && e.dataTransfer?.types.includes('Files')) e.preventDefault()
+    }
+    const onDrop = (e: DragEvent) => {
+      if (!isProjectModeGuard() || !e.dataTransfer) return
+      e.preventDefault()
+      const proj = projectService.getCurrent()
+      if (!proj) return
+      for (const f of Array.from(e.dataTransfer.files)) {
+        if (/\.(kdb|fst|vcd)$/i.test(f.name)) {
+          addMessage(`Project mode: dropping ${f.name} is refused — external KDBs and waveforms cannot be opened while a project is open`)
+        } else if (/\.(v|sv|vh|svh)$/i.test(f.name)) {
+          void f.text().then(text => projectService.addFile(f.name, text))
+        }
+      }
+    }
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('drop', onDrop)
+    return () => {
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('drop', onDrop)
+    }
+  }, [])
   const [messages, setMessages] = useState<string[]>([])
   const [kdbLoaded, setKdbLoaded] = useState(false)
   const [, setWaveforms] = useState<WaveformInfo[]>([])
@@ -845,8 +899,45 @@ function App() {
     addToHistory?: boolean;      // Whether to add to navigation history
   }
   
+  // Re-calibrated jump from a compile-time (snapshot) location in a
+  // project file to the live file (phase2-spec §3.5). Returns true when
+  // the live jump landed; false when it must fall back to the snapshot.
+  const tryLiveJump = useCallback(async (fileId: number, snapshotLine: number): Promise<boolean> => {
+    const projNow = projectService.getCurrent()
+    if (!projNow?.kdbFileMap) return false
+    const projFile = projNow.kdbFileMap.get(fileId)
+    if (!projFile) return false
+    const live = projNow.files.find(f => f.name === projFile)
+    if (!live) return false
+    const snapshot = await kdbManager.getSourceFileContent(fileId)
+    if (snapshot === null) return false
+    const diff = getLineDiff(projFile, snapshot, live.content)
+    const liveLine = diff.mapSnapshotLine(snapshotLine)
+    if (liveLine === null) return false
+    openProjectFileTab(projFile, liveLine)
+    return true
+  }, [])
+
   // Unified function to set source display
   const setSourceDisplay = useCallback(async (options: SetSourceDisplayOptions) => {
+    // Live jump (§3.5): in project mode, a jump whose target file is a
+    // project file lands in the live tab at the diff-recalibrated line.
+    // When the target line was edited or deleted, the jump falls through
+    // to the snapshot tab below and a note is shown — never a guessed line.
+    if (isProjectModeGuard()) {
+      let fid = options.fileId
+      if (options.displayModuleId) {
+        fid = kdbManager.getDisplayRange(options.displayModuleId)?.fileId ?? fid
+      }
+      if (fid) {
+        const landed = await tryLiveJump(fid, options.startFromLine ?? 1)
+        if (landed) return
+        const projNow = projectService.getCurrent()
+        if (projNow?.kdbFileMap?.has(fid)) {
+          addMessage(t('project.jumpEdited'))
+        }
+      }
+    }
     const { 
       displayModuleId, 
       selectedModuleId, 
@@ -883,9 +974,11 @@ function App() {
     // Find or create source tab. Prefer the currently active source tab so a
     // hierarchy double-click lands in the tab the user is looking at, and only
     // fall back to the first source tab when no source tab is active.
+    // Project (live) tabs are never reused for a snapshot jump: they show
+    // the live file, not KDB content (§3.5).
     const existingSourceTab =
-      tabs.find(t => t.type === 'source' && t.id === activeTab) ||
-      tabs.find(t => t.type === 'source');
+      tabs.find(t => t.type === 'source' && !t.projectFile && t.id === activeTab) ||
+      tabs.find(t => t.type === 'source' && !t.projectFile);
     
     if (existingSourceTab) {
       // Update existing tab
@@ -1925,6 +2018,11 @@ function App() {
   // flow): download it into OPFS as a locally served wave, then
   // open it by name.
   const handleLoadWaveFromUrl = async (url: string) => {
+    if (!guardWaveLoad({ projectOriginated: false })) {
+      addMessage('Project mode: external waveforms cannot be opened while a project is open')
+      setShowWaveUrlDialog(false)
+      return
+    }
     setShowWaveUrlDialog(false)
     try {
       const stem = await importWaveFromUrl(url, (d, t) =>
@@ -1939,9 +2037,14 @@ function App() {
   // Open a waveform from a local file picked from disk: the file
   // is registered as a Blob-sourced local wave (no copy is made)
   // and then opened by name like any other waveform.
-  const handleOpenLocalWaveFile = async (file: File) => {
+  const handleOpenLocalWaveFile = async (file: File, projectOriginated = false) => {
+    if (!guardWaveLoad({ projectOriginated })) {
+      addMessage('Project mode: external waveforms cannot be opened while a project is open')
+      return
+    }
     try {
       const stem = await registerLocalBlobWave(file)
+      projectWaveBypassRef.current = projectOriginated
       await handleWaveSelect(stem)
     } catch (err) {
       console.error('[App] Failed to open local waveform file:', err)
@@ -1951,6 +2054,13 @@ function App() {
   }
 
   const handleWaveSelect = async (waveName: string, customRange?: { start: number; end: number }, serveLocally?: boolean) => {
+    const originated = projectWaveBypassRef.current
+    projectWaveBypassRef.current = false
+    if (!guardWaveLoad({ projectOriginated: originated })) {
+      addMessage('Project mode: external waveforms cannot be opened while a project is open')
+      setShowWaveSelectionDialog(false)
+      return
+    }
     setShowWaveSelectionDialog(false)
     if (serveLocally !== undefined) {
       try {
@@ -2197,6 +2307,310 @@ function App() {
     }
   }, [kdbLoaded, currentKdbName, handleCloseKdb, setMessages]);
 
+  // ---- Local project flows (phase2-spec §3.9/§3.10) ----
+  const projectCursorRef = useRef(new Map<string, { line: number; scrollTop: number }>())
+
+  const buildProjectKdbFileMap = useCallback(async () => {
+    const infos = await kdbManager.getAllSourceFileInfo()
+    const map = new Map<number, string>()
+    for (const info of infos) {
+      if (info.path.startsWith('/src/')) map.set(info.id, info.path.slice('/src/'.length))
+    }
+    projectService.setKdbFileMap(map)
+  }, [])
+
+  const registerProjectKdb = useCallback(async (kdbBytes: Uint8Array) => {
+    const proj = projectService.getCurrent()
+    if (!proj) return
+    const fileName = projectKdbIdOf() ?? `local-${proj.name}.kdb`
+    const file = new File([kdbBytes as unknown as BlobPart], fileName, { type: 'application/octet-stream' })
+    if (kdbLoaded || currentKdbName) {
+      // Light close: replace the KDB data without touching open tabs —
+      // live project tabs must survive a recompile (§6.2 debug loop).
+      await kdbManager.clear()
+      setKdbLoaded(false)
+      setCurrentKdbName(null)
+      setCurrentKdbChecksum(null)
+      setSelectedModuleIndex(null)
+    }
+    const success = await kdbManager.loadKdbFromLocalFile(file, undefined, { projectOriginated: true })
+    if (!success) {
+      addMessage('Project KDB failed to load')
+      return
+    }
+    setKdbLoaded(true)
+    const kdbId = kdbManager.getCurrentKdbId() ?? fileName
+    const designName = await kdbManager.getDesignName()
+    setCurrentKdbName(designName && designName !== kdbId ? designName : kdbId)
+    setCurrentKdbChecksum(null)
+    localStorage.setItem('currentKdbId', kdbId)
+    await buildProjectKdbFileMap()
+  }, [kdbLoaded, currentKdbName, buildProjectKdbFileMap, setMessages])
+
+  const registerProjectWave = useCallback(async (fst: Uint8Array, fstName: string) => {
+    const file = new File([fst as unknown as BlobPart], fstName, { type: 'application/octet-stream' })
+    await handleOpenLocalWaveFile(file, true)
+  }, [])
+
+  projectHandlersRef.current = { registerKdb: registerProjectKdb, registerWave: registerProjectWave }
+
+  const captureProjectState = useCallback((): unknown => {
+    const proj = projectService.getCurrent()
+    if (!proj) return null
+    const sourceTabs = tabs.filter(tab => tab.type === 'source').map(tab => {
+      if (tab.projectFile) {
+        const cur = projectCursorRef.current.get(tab.id)
+        return { kind: 'project' as const, id: tab.id, path: tab.projectFile.path, line: cur?.line ?? tab.projectLine ?? 1, scrollTop: cur?.scrollTop ?? 0 }
+      }
+      const hist = tab.navigationHistory
+      const line = (hist && tab.navigationPointer ? hist[tab.navigationPointer - 1]?.line : undefined) ?? tab.signalDeclarationLine ?? 1
+      return { kind: 'snapshot' as const, id: tab.id, fileId: tab.fileId ?? null, moduleIndex: tab.moduleIndex ?? null, displayModuleIndex: tab.displayModuleIndex ?? null, line }
+    })
+    return {
+      version: 1,
+      sourceTabs,
+      activeTabId: activeTab,
+      nextWaveformSignalId: nextWaveformSignalIdRef.current,
+      waveformTabs: tabs.filter(tab => tab.type === 'waveform').map(tab => ({
+        id: tab.id, label: tab.label, groups: tab.groups || {}, selectedGroup: tab.selectedGroup,
+        viewport: tab.viewport, cursorPosition: tab.cursorPosition, waveformRange: tab.waveformRange,
+        signalDisplayFormats: tab.signalDisplayFormats, signalHierarchySelections: tab.signalHierarchySelections,
+        signalPrefix: tab.signalPrefix ?? currentWaveSignalPrefix,
+        serverPrefix: tab.serverPrefix ?? currentWaveSignalServerPrefix,
+        spaceBeforeBracket: tab.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket,
+        wavemarks: tab.wavemarks || [],
+      })),
+      tableviewTabs: tabs.filter(tab => tab.type === 'tableview').map(tab => ({
+        id: tab.id, label: tab.label,
+        signals: (tab.tableSignals || []).map(sig => ({ globalId: sig.globalId, drawSigId: sig.drawSigId, name: sig.name, row: sig.row, width: sig.width, radix: sig.displayFormat || 'hex', enumLiterals: sig.enumLiterals, isSigned: sig.isSigned })),
+        startTime: tab.tableStartTime || 0, endTime: tab.tableEndTime || 0, currentPage: tab.tableCurrentPage || 0,
+        columnFilters: tab.tableColumnFilters || [], columnMetadataFilters: tab.tableColumnMetadataFilters || {}, columnRadix: tab.tableColumnRadix || {},
+        signalPrefix: tab.signalPrefix ?? currentWaveSignalPrefix,
+        serverPrefix: tab.serverPrefix ?? currentWaveSignalServerPrefix,
+        spaceBeforeBracket: tab.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket,
+      })),
+      diagrams: tabs.filter(tab2 => tab2.type === 'diagram').map(tab2 => ({ id: tab2.id, label: tab2.label, state: diagramStatesRef.current[tab2.id] ?? EMPTY_DIAGRAM })),
+      bookmarks: bookmarkManager.getBookmarks().map(b => ({ name: b.name, moduleIndex: b.moduleIndex, fileId: b.fileId, lineNumber: b.lineNumber, lineContent: b.lineContent })),
+      hierarchy: {
+        expandedModules: Array.from(expandedModules),
+        selectedModule: selectedModuleIndex,
+        pagination: Object.fromEntries(Array.from(hierarchyPagination.entries()).map(([id, st]) => [String(id), st])),
+      },
+    }
+  }, [tabs, activeTab, expandedModules, selectedModuleIndex, hierarchyPagination, currentWaveSignalPrefix, currentWaveSignalServerPrefix, currentWaveSignalSpaceBeforeBracket])
+
+  useEffect(() => {
+    projectService.setStateCapture(() => captureProjectState())
+  }, [captureProjectState])
+
+  // Debounced auto-save of the project workspace (§3.10).
+  useEffect(() => {
+    if (!isProjectModeGuard()) return
+    const h = setTimeout(() => { void projectService.persistState() }, 2000)
+    return () => clearTimeout(h)
+  })
+
+  const restoreProjectWorkspace = useCallback(async (name: string) => {
+    const state = await projectStore.readProjectState(name) as any
+    if (!state || state.version !== 1) return
+    const proj = projectService.getCurrent()
+    if (!proj) return
+    try {
+      const restoredTabs: Tab[] = []
+      for (const st of state.sourceTabs ?? []) {
+        if (st.kind === 'project') {
+          if (!proj.files.some(f => f.name === st.path)) continue
+          restoredTabs.push({
+            id: st.id, label: st.path, type: 'source',
+            projectFile: { project: name, path: st.path },
+            projectLine: st.line ?? 1, projectJumpSeq: 1,
+          })
+          projectCursorRef.current.set(st.id, { line: st.line ?? 1, scrollTop: st.scrollTop ?? 0 })
+        } else if (st.kind === 'snapshot' && st.displayModuleIndex) {
+          const module = kdbManager.getModuleById(st.displayModuleIndex)
+          if (module) {
+            restoredTabs.push({
+              id: st.id, label: 'Source', type: 'source',
+              moduleIndex: st.moduleIndex, displayModuleIndex: st.displayModuleIndex,
+              fileId: st.fileId, signalDeclarationLine: st.line,
+              moduleStartLine: module.definition?.startLine, moduleEndLine: module.definition?.endLine,
+            })
+          }
+        } else if (st.kind === 'snapshot' && st.fileId) {
+          restoredTabs.push({
+            id: st.id, label: 'Source', type: 'source',
+            fileId: st.fileId, signalDeclarationLine: st.line, startFromLine1: false,
+          })
+        }
+      }
+      if (state.nextWaveformSignalId) nextWaveformSignalIdRef.current = state.nextWaveformSignalId
+      for (const waveTab of state.waveformTabs ?? []) {
+        const restoredGroups: Record<string, SignalGroup> = {}
+        for (const [groupId, group] of Object.entries<any>(waveTab.groups ?? {})) {
+          const restoredSignals: Array<Signal & { unique_id: number }> = []
+          for (const sig of group.signals ?? []) {
+            const signal = await kdbManager.buildSignal(sig.globalId)
+            if (signal) restoredSignals.push({ ...signal, unique_id: sig.unique_id })
+          }
+          restoredGroups[groupId] = { id: groupId, name: group.name, parentId: group.parentId, signals: restoredSignals, expanded: group.expanded, children: group.children || [] }
+        }
+        restoredTabs.push({
+          id: waveTab.id, label: waveTab.label, type: 'waveform', groups: restoredGroups,
+          selectedGroup: waveTab.selectedGroup, columnWidths: DEFAULT_COLUMN_WIDTHS, waveformTimeUnit: 2,
+          viewport: waveTab.viewport, cursorPosition: waveTab.cursorPosition, waveformRange: waveTab.waveformRange,
+          signalDisplayFormats: waveTab.signalDisplayFormats, signalHierarchySelections: waveTab.signalHierarchySelections,
+          signalPrefix: waveTab.signalPrefix, serverPrefix: waveTab.serverPrefix, spaceBeforeBracket: waveTab.spaceBeforeBracket,
+          wavemarks: (waveTab.wavemarks || []).map((w: any) => ({ id: w.id, name: w.name, time: w.time, createdAt: w.createdAt, expandedGroups: w.expandedGroups, color: '#ff6600' as import('./types/wavemark').WavemarkColor })),
+        })
+      }
+      for (const tableTab of state.tableviewTabs ?? []) {
+        restoredTabs.push({
+          id: tableTab.id, label: tableTab.label, type: 'tableview',
+          tableStartTime: tableTab.startTime, tableEndTime: tableTab.endTime,
+          tableSignals: (tableTab.signals ?? []).map((sig: any) => ({ globalId: sig.globalId, name: sig.name, row: sig.row, width: sig.width, drawSigId: sig.drawSigId, displayFormat: sig.radix, enumLiterals: sig.enumLiterals, isSigned: sig.isSigned })),
+          tableCurrentPage: tableTab.currentPage, tableColumnFilters: tableTab.columnFilters,
+          tableColumnMetadataFilters: tableTab.columnMetadataFilters, tableColumnRadix: tableTab.columnRadix,
+          signalPrefix: tableTab.signalPrefix, serverPrefix: tableTab.serverPrefix, spaceBeforeBracket: tableTab.spaceBeforeBracket,
+        })
+      }
+      const restoredDiagramStates: Record<string, DiagramState> = {}
+      for (const entry of state.diagrams ?? []) {
+        if (!entry.state || !entry.state.blocks || entry.state.blocks.length === 0) continue
+        restoredDiagramStates[entry.id] = entry.state
+        syncPinSeq(entry.state.nextPinSeq || 1)
+        restoredTabs.push({ id: entry.id, label: entry.label || 'Diagram', type: 'diagram' })
+      }
+      if (Object.keys(restoredDiagramStates).length > 0) setDiagramStates(restoredDiagramStates)
+      const maxCounters = { source: 0, waveform: 0, tableview: 0, diagram: 0 }
+      for (const tab of restoredTabs) {
+        const match = tab.id.match(/^(source|waveform|tableview|diagram)-(\d+)$/)
+        if (match) {
+          const kind = match[1] as 'source' | 'waveform' | 'tableview' | 'diagram'
+          const num = parseInt(match[2], 10)
+          if (num > maxCounters[kind]) maxCounters[kind] = num
+        }
+      }
+      tabCounters.current.source = maxCounters.source + 1
+      tabCounters.current.waveform = maxCounters.waveform + 1
+      tabCounters.current.tableview = maxCounters.tableview + 1
+      tabCounters.current.diagram = maxCounters.diagram + 1
+      setTabs(restoredTabs)
+      if (state.activeTabId && restoredTabs.find(tb => tb.id === state.activeTabId)) {
+        setActiveTab(state.activeTabId)
+      } else if (restoredTabs.length > 0) {
+        setActiveTab(restoredTabs[0].id)
+      }
+      bookmarkManager.clearAll()
+      for (const b of state.bookmarks ?? []) {
+        bookmarkManager.addBookmark({ moduleIndex: b.moduleIndex, fileId: b.fileId, lineNumber: b.lineNumber, lineContent: b.lineContent, name: b.name })
+      }
+      if (state.hierarchy) {
+        setExpandedModules(new Set(state.hierarchy.expandedModules ?? []))
+        setSelectedModuleIndex(state.hierarchy.selectedModule ?? null)
+        if (state.hierarchy.pagination) {
+          const paginationMap = new Map<number, { startPosition: number; pageSize: number }>()
+          for (const [id, st] of Object.entries<any>(state.hierarchy.pagination)) {
+            paginationMap.set(Number(id), { startPosition: st.startPosition, pageSize: st.pageSize })
+          }
+          setHierarchyPagination(paginationMap)
+        }
+      }
+    } catch (err) {
+      console.error('[App] Failed to restore project workspace:', err)
+      addMessage('Project workspace restore failed for one or more items')
+    }
+  }, [])
+
+  const handleProjectExport = useCallback(async () => {
+    const cur = projectService.getCurrent()
+    if (!cur) return
+    try {
+      const zip = await projectStore.exportProjectZip(cur.name)
+      const url = URL.createObjectURL(new Blob([zip as unknown as BlobPart], { type: 'application/zip' }))
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${cur.name}.zip`
+      a.click()
+      setTimeout(() => URL.revokeObjectURL(url), 5000)
+    } catch (err) {
+      console.error('[App] Project export failed:', err)
+      addMessage('Project export failed')
+    }
+  }, [setMessages])
+
+  const exitProjectFlow = useCallback(async () => {
+    const cur = projectService.getCurrent()
+    if (cur && (cur.compileLog.length > 0 || cur.simulateLog.length > 0)) {
+      sessionSimLogsRef.current = { compile: [...cur.compileLog], simulate: [...cur.simulateLog] }
+    }
+    await projectService.exitProject()
+    setProjectGuardMode(false)
+    addMessage('Left project mode')
+  }, [setMessages])
+
+  const enterProjectFlow = useCallback(async (name: string) => {
+    try {
+      const cur = projectService.getCurrent()
+      if (cur && cur.name !== name) await exitProjectFlow()
+      setShowKdbSelectionDialog(false)
+      setShowCachedKdbDialog(false)
+      setShowKdbUrlDialog(false)
+      setShowWaveSelectionDialog(false)
+      setShowWaveUrlDialog(false)
+      setShowSessionDialog(false)
+      if (kdbLoaded || currentKdbName) {
+        await handleCloseKdb()
+        addMessage('Project mode: the external KDB was closed')
+      }
+      if (currentWaveName) {
+        await handleCloseWave()
+        addMessage('Project mode: the external waveform was closed')
+      }
+      setProjectGuardMode(true, name)
+      await projectService.enterProject(name)
+      const kdbBytes = await projectStore.readArtifact(name, 'design.kdb')
+      if (kdbBytes) await registerProjectKdb(kdbBytes)
+      const fst = await projectStore.readArtifact(name, 'dump.fst')
+      if (fst) await registerProjectWave(fst, 'dump.fst')
+      await restoreProjectWorkspace(name)
+    } catch (err) {
+      console.error('[App] Failed to enter project:', err)
+      setProjectGuardMode(false)
+      addMessage(`Could not open project: ${name}`)
+    }
+  }, [kdbLoaded, currentKdbName, currentWaveName, handleCloseKdb, registerProjectKdb, registerProjectWave, restoreProjectWorkspace, exitProjectFlow, setMessages])
+
+  const handleProjectCompile = useCallback(() => {
+    void projectService.compile()
+  }, [])
+
+  const handleProjectSimulate = useCallback(() => {
+    const proj = projectService.getCurrent()
+    if (!proj) return
+    if (!projectService.hasDumpfile()) {
+      setShowDumpBlockDialog(true)
+      return
+    }
+    void projectService.simulate()
+  }, [])
+
+  const appendDumpBlockAndSimulate = useCallback(() => {
+    const proj = projectService.getCurrent()
+    if (!proj) return
+    setShowDumpBlockDialog(false)
+    const top = proj.manifest.top
+    const esc = top.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const target =
+      proj.files.find(f => new RegExp(`\\bmodule\\s+${esc}\\b`).test(f.content)) ??
+      proj.files.find(f => f.name.replace(/\.(v|sv)$/i, '') === top) ??
+      proj.files[0]
+    if (target) {
+      const block = `\n// Added by WHAT local simulation\ninitial begin\n  $dumpfile("dump.fst");\n  $dumpvars(0, ${top || 'top'});\nend\n`
+      projectService.updateFileContent(target.name, target.content + block)
+    }
+    void projectService.simulate()
+  }, [])
+
   // Handle close Waveform - clear wave data and close waveform tabs
   const handleCloseWave = async () => {
     addMessage('Closing Waveform...')
@@ -2276,6 +2690,33 @@ function App() {
     const fullName = kdbManager.calculateModuleFullName(moduleIndex)
     addMessage(`Open source for: ${fullName}`)
   }
+
+  // Open (or focus) the live editor tab for a project file (§3.5).
+  const openProjectFileTab = useCallback((name: string, line?: number) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    const existing = tabs.find(tb => tb.type === 'source' && tb.projectFile?.path === name)
+    if (existing) {
+      setActiveTab(existing.id)
+      if (line !== undefined) {
+        setTabs(prev => prev.map(tb => tb.id === existing.id
+          ? { ...tb, projectLine: line, projectJumpSeq: (tb.projectJumpSeq ?? 0) + 1 }
+          : tb))
+      }
+      return
+    }
+    const sourceCounter = tabCounters.current.source++
+    const newTab: Tab = {
+      id: `source-${sourceCounter}`,
+      label: name,
+      type: 'source',
+      projectFile: { project: projNow.name, path: name },
+      projectLine: line ?? 1,
+      projectJumpSeq: 1,
+    }
+    setTabs(prev => [...prev, newTab])
+    setActiveTab(newTab.id)
+  }, [tabs])
 
   const handleFileDoubleClick = async (fileId: number) => {
     console.log('[App] handleFileDoubleClick called, fileId:', fileId);
@@ -3077,8 +3518,13 @@ function App() {
   // (active source tab's displayed module scope).
   const handleAddToTrace = async (which: 'from' | 'to', word: string, lineNumber: number) => {
     const activeTabData = tabs.find(t => t.id === activeTab && t.type === 'source');
-    if (!activeTabData || !activeTabData.moduleIndex) return;
-    const lookupModuleIndex = activeTabData.displayModuleIndex || activeTabData.moduleIndex;
+    if (!activeTabData) return;
+    let lookupModuleIndex = activeTabData.displayModuleIndex || activeTabData.moduleIndex;
+    if (!lookupModuleIndex && activeTabData.fileId) {
+      // File-mode tab (fileId only): resolve the module at the line.
+      lookupModuleIndex = kdbManager.findModuleIdAtLocation(activeTabData.fileId, lineNumber) ?? undefined;
+    }
+    if (!lookupModuleIndex) return;
     if (activeTabData.moduleStartLine && activeTabData.moduleEndLine) {
       if (lineNumber < activeTabData.moduleStartLine || lineNumber > activeTabData.moduleEndLine) return;
     }
@@ -3098,11 +3544,18 @@ function App() {
 
     // Get current active source tab
     const activeTabData = tabs.find(t => t.id === activeTab && t.type === 'source');
-    if (!activeTabData || !activeTabData.moduleIndex) return;
+    if (!activeTabData) return;
 
     // Use displayModuleIndex for lookups (the currently displayed module)
-    // If not set, fall back to moduleIndex
-    const lookupModuleIndex = activeTabData.displayModuleIndex || activeTabData.moduleIndex;
+    // If not set, fall back to moduleIndex. File-mode tabs (opened by
+    // fileId only, e.g. a compile-error click) carry neither: resolve
+    // the module containing the clicked line, or every word click from
+    // such a tab would be silently dead.
+    let lookupModuleIndex = activeTabData.displayModuleIndex || activeTabData.moduleIndex;
+    if (!lookupModuleIndex && activeTabData.fileId) {
+      lookupModuleIndex = kdbManager.findModuleIdAtLocation(activeTabData.fileId, lineNumber) ?? undefined;
+    }
+    if (!lookupModuleIndex) return;
     const module = kdbManager.getModuleById(lookupModuleIndex);
     if (!module) return;
 
@@ -4912,6 +5365,12 @@ function App() {
   }
 
   const handleRestoreSession = async (name: string) => {
+    if (isProjectModeGuard()) {
+      pendingRestoreNameRef.current = name
+      setShowSessionDialog(false)
+      setShowRestoreConflict(true)
+      return
+    }
     setIsSessionLoading(true)
     setSessionLoadingMessage('Restoring session...')
 
@@ -5352,6 +5811,13 @@ function App() {
         onOpenWaveList={() => setShowWaveSelectionDialog(true)}
         onCloseKdb={handleCloseKdb}
         onCloseWave={handleCloseWave}
+        projectMode={!!proj}
+        projectName={proj?.name}
+        onNewProject={() => setShowNewProjectDialog(true)}
+        onOpenProject={() => setShowOpenProjectDialog(true)}
+        onImportProject={() => projectImportInputRef.current?.click()}
+        onExportProject={handleProjectExport}
+        onCloseProject={() => void exitProjectFlow()}
         hasKdbLoaded={kdbLoaded}
         hasWaveLoaded={!!currentWaveName}
         infoText={menuBarInfoText}
@@ -5503,6 +5969,38 @@ function App() {
                 onExpandedModulesChange={setExpandedModules}
                 paginationMap={hierarchyPagination}
                 onPaginationChange={setHierarchyPagination}
+                project={proj ? {
+                  name: proj.name,
+                  readOnly: proj.readOnly,
+                  files: proj.files.map(f => ({ name: f.name, dirty: f.content !== f.savedContent })),
+                  stale: projectStale,
+                  building: proj.building,
+                  simulating: proj.simulating,
+                  onOpenFile: (name: string) => openProjectFileTab(name),
+                  onCompile: handleProjectCompile,
+                  onSimulate: handleProjectSimulate,
+                  onStop: () => projectService.stopCurrent(),
+                  onSettings: () => setShowProjectSettings(true),
+                  onCloseProject: () => void exitProjectFlow(),
+                  onAddFiles: (list: FileList) => {
+                    void (async () => {
+                      for (const f of Array.from(list)) {
+                        try {
+                          await projectService.addFile(f.name, await f.text())
+                        } catch { /* duplicate name etc. — skip */ }
+                      }
+                    })()
+                  },
+                  onNewFile: (name: string) => { void projectService.addFile(name).then(() => openProjectFileTab(name)).catch(err => addMessage(String(err?.message ?? err))) },
+                  onRemoveFile: (name: string) => { void projectService.removeFile(name) },
+                  onRenameFile: (oldName: string, newName: string) => { void projectService.renameFile(oldName, newName).catch(err => addMessage(String(err?.message ?? err))) },
+                  onMoveFile: (name: string, delta: -1 | 1) => { void projectService.moveFile(name, delta) },
+                } : null}
+                projectBar={{
+                  onNewProject: () => setShowNewProjectDialog(true),
+                  onOpenProject: () => setShowOpenProjectDialog(true),
+                  onImportProject: () => projectImportInputRef.current?.click(),
+                }}
               />
             </div>
 
@@ -5552,6 +6050,28 @@ function App() {
               searchResults={searchResults}
               onSearchResultClick={handleSearchResultClick}
               onSearchResultDelete={handleSearchResultDelete}
+              simLogs={proj || sessionSimLogsRef.current ? {
+                compile: proj?.compileLog ?? sessionSimLogsRef.current?.compile ?? [],
+                simulate: proj?.simulateLog ?? sessionSimLogsRef.current?.simulate ?? [],
+              } : null}
+              simRaise={proj?.lastOutcome ?? null}
+              onSimLineClick={(kind, text) => {
+                const m = text.match(/^\/src\/([^\s:]+):(\d+):/)
+                if (!m) return
+                const name = m[1]
+                const line = parseInt(m[2], 10)
+                const projNow = projectService.getCurrent()
+                const rev = projNow?.kdbFileMap
+                  ? Array.from(projNow.kdbFileMap.entries()).find(([, n]) => n === name)
+                  : undefined
+                if (rev) {
+                  void tryLiveJump(rev[0], line).then(landed => {
+                    if (!landed) void setSourceDisplay({ fileId: rev[0], startFromLine: line })
+                  })
+                } else {
+                  openProjectFileTab(name, line)
+                }
+              }}
             />
           </div>
         </div>
@@ -5578,7 +6098,61 @@ function App() {
             onTabRename={handleRenameTab}
             onTabsReorder={setTabs}
           >
-            {activeTabData?.type === 'source' ? (
+            {activeTabData?.type === 'source' && activeTabData.projectFile && proj ? (
+              <Suspense fallback={<div style={{ padding: '20px', color: '#888' }}>Loading editor...</div>}>
+                {(() => {
+                  const path = activeTabData.projectFile!.path
+                  const fileState = proj.files.find(f => f.name === path)
+                  const snapshotFid = proj.kdbFileMap
+                    ? (Array.from(proj.kdbFileMap.entries()).find(([, n]) => n === path)?.[0] ?? null)
+                    : null
+                  return (
+                    <ProjectSourceWindow
+                      key={activeTabData.id}
+                      tabId={activeTabData.id}
+                      fileName={path}
+                      modelScope={proj.name}
+                      content={fileState?.content ?? ''}
+                      savedContent={fileState?.savedContent ?? ''}
+                      readOnly={proj.readOnly}
+                      jumpLine={activeTabData.projectLine}
+                      jumpSeq={activeTabData.projectJumpSeq}
+                      snapshotFileId={snapshotFid}
+                      snapshotVersion={proj.lastOutcome?.nonce ?? 0}
+                      onChange={(c) => projectService.updateFileContent(path, c)}
+                      onSave={() => { void projectService.saveFile(path) }}
+                      onCursor={(line, scrollTop) => projectCursorRef.current.set(activeTabData.id, { line, scrollTop })}
+                    />
+                  )
+                })()}
+              </Suspense>
+            ) : activeTabData?.type === 'source' ? (
+              <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
+                {proj && activeTabData.fileId && proj.kdbFileMap?.has(activeTabData.fileId) && (
+                  <div
+                    className="snapshot-live-bar"
+                    style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '3px 10px', borderBottom: '1px solid #e0e0e0', fontSize: '12px', background: '#fff8e1' }}
+                  >
+                    <span style={{ color: '#666' }}>{t('project.jumpEdited')}</span>
+                    <button
+                      className="snapshot-open-live"
+                      style={{ padding: '1px 8px', fontSize: '11px', cursor: 'pointer' }}
+                      onClick={() => {
+                        const fid = activeTabData.fileId!
+                        const line = activeTabData.signalDeclarationLine ?? 1
+                        void tryLiveJump(fid, line).then(ok => {
+                          if (!ok) {
+                            const name = proj.kdbFileMap!.get(fid)
+                            if (name) openProjectFileTab(name)
+                          }
+                        })
+                      }}
+                    >
+                      {t('project.openLiveFile')}
+                    </button>
+                  </div>
+                )}
+                <div style={{ flex: 1, minHeight: 0 }}>
               <Suspense fallback={<div style={{ padding: '20px', color: '#888' }}>Loading editor...</div>}>
                 <MonacoSourceCodeWindow
                   key={activeTabData.id}
@@ -5605,6 +6179,8 @@ function App() {
                   spaceBeforeBracket={activeTabData.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket}
                 />
               </Suspense>
+                </div>
+              </div>
             ) : activeTabData?.type === 'tableview' ? (
               <TableViewWindow
                 key={activeTabData.id}
@@ -5760,6 +6336,7 @@ function App() {
         <CachedKdbDialog
           onSelect={handleOpenCachedKdb}
           onCancel={() => setShowCachedKdbDialog(false)}
+          onlyKdbId={proj ? projectKdbIdOf() : null}
         />
       )}
 
@@ -5808,6 +6385,82 @@ function App() {
           if (file) {
             handleOpenLocalWaveFile(file);
           }
+        }}
+      />
+
+      {/* Local project dialogs */}
+      {showNewProjectDialog && (
+        <NewProjectDialog
+          onConfirm={(name) => {
+            setShowNewProjectDialog(false)
+            void (async () => {
+              try {
+                await projectStore.createProject(name, 'WHAT local simulation')
+                await enterProjectFlow(name)
+              } catch (err) {
+                addMessage(`Could not create project: ${err instanceof Error ? err.message : err}`)
+              }
+            })()
+          }}
+          onCancel={() => setShowNewProjectDialog(false)}
+        />
+      )}
+      {showOpenProjectDialog && (
+        <OpenProjectDialog
+          onOpen={(name) => { setShowOpenProjectDialog(false); void enterProjectFlow(name) }}
+          onDelete={(name) => { void projectStore.deleteProject(name) }}
+          onCancel={() => setShowOpenProjectDialog(false)}
+        />
+      )}
+      {showProjectSettings && proj && (
+        <ProjectSettingsDialog
+          top={proj.manifest.top}
+          generation={proj.manifest.generation}
+          defines={proj.manifest.defines}
+          includeDirs={proj.manifest.includeDirs}
+          moduleNames={Array.from(new Set(proj.files.flatMap(f => Array.from(f.content.matchAll(/^\s*module\s+([A-Za-z_]\w*)/gm)).map(m => m[1]))))}
+          onSave={(patch) => { setShowProjectSettings(false); void projectService.updateSettings(patch) }}
+          onCancel={() => setShowProjectSettings(false)}
+        />
+      )}
+      {showDumpBlockDialog && (
+        <DumpBlockDialog
+          top={proj?.manifest.top ?? ''}
+          onAppend={appendDumpBlockAndSimulate}
+          onAnyway={() => { setShowDumpBlockDialog(false); void projectService.simulate() }}
+          onCancel={() => setShowDumpBlockDialog(false)}
+        />
+      )}
+      {showRestoreConflict && (
+        <RestoreConflictDialog
+          onExitAndRestore={() => {
+            setShowRestoreConflict(false)
+            const n = pendingRestoreNameRef.current
+            pendingRestoreNameRef.current = null
+            void (async () => { await exitProjectFlow(); if (n) await handleRestoreSession(n) })()
+          }}
+          onCancel={() => setShowRestoreConflict(false)}
+        />
+      )}
+      <input
+        ref={projectImportInputRef}
+        type="file"
+        accept=".zip"
+        style={{ display: 'none' }}
+        onChange={(e) => {
+          const file = e.target.files && e.target.files[0]
+          e.target.value = ''
+          if (!file) return
+          void (async () => {
+            try {
+              const bytes = new Uint8Array(await file.arrayBuffer())
+              const result = await projectStore.importProjectZip(bytes, file.name.replace(/\.zip$/i, ''), 'WHAT local simulation')
+              await enterProjectFlow(result.name)
+              if (!result.hasManifest) setShowProjectSettings(true)
+            } catch (err) {
+              addMessage(`Project import failed: ${err instanceof Error ? err.message : err}`)
+            }
+          })()
         }}
       />
 

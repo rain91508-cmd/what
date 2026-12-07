@@ -33,6 +33,10 @@ interface MessageWindowProps {
   searchResults?: SearchResultGroup[];
   onSearchResultClick?: (result: SearchResultItem) => void;
   onSearchResultDelete?: (searchId: string) => void;
+  // Local simulation output tabs (phase2-spec §3.7)
+  simLogs?: { compile: SimLogLine[]; simulate: SimLogLine[] } | null;
+  simRaise?: { kind: 'compile' | 'simulate'; ok: boolean; nonce: number } | null;
+  onSimLineClick?: (kind: 'compile' | 'simulate', text: string, index: number) => void;
 }
 
 // Component to display file name from module index or fileId
@@ -114,7 +118,51 @@ function DriverFileNameCell({ fileId, width }: { fileId?: number; width: number 
   );
 }
 
-type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | 'loads' | 'trace';
+type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | 'loads' | 'trace' | 'compile' | 'simulate';
+
+export interface SimLogLine {
+  stream: 'stdout' | 'stderr';
+  text: string;
+}
+
+function SimLogPane({
+  lines,
+  kind,
+  selectedLine,
+  onLineClick,
+}: {
+  lines: SimLogLine[];
+  kind: 'compile' | 'simulate';
+  selectedLine: number;
+  onLineClick?: (kind: 'compile' | 'simulate', text: string, index: number) => void;
+}) {
+  const selRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    selRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [selectedLine]);
+  return (
+    <div className={`sim-log-pane sim-log-${kind}`} style={{ flex: 1, overflow: 'auto', fontFamily: 'monospace', fontSize: '11px', padding: '4px 0' }}>
+      {lines.map((l, i) => (
+        <div
+          key={i}
+          ref={i === selectedLine ? selRef : undefined}
+          className="sim-log-line"
+          onClick={() => onLineClick?.(kind, l.text, i)}
+          style={{
+            padding: '1px 8px',
+            whiteSpace: 'pre-wrap',
+            wordBreak: 'break-all',
+            cursor: onLineClick ? 'pointer' : 'default',
+            color: l.stream === 'stderr' ? '#c62828' : '#222',
+            background: i === selectedLine ? '#fff3e0' : 'transparent',
+          }}
+        >
+          {l.text}
+        </div>
+      ))}
+    </div>
+  );
+}
 
 // Default column widths for bookmarks
 const DEFAULT_BOOKMARK_COL_WIDTHS = {
@@ -140,10 +188,22 @@ const DEFAULT_WAVEMARK_COL_WIDTHS = {
   action: 40,
 };
 
-export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavemarks = [], onWavemarkClick, onWavemarkDelete, onWavemarkRename, onWavemarkColorChange, onWavemarkGroupsChange, availableGroups = [], searchResults = [], onSearchResultClick, onSearchResultDelete }: MessageWindowProps) {
+export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavemarks = [], onWavemarkClick, onWavemarkDelete, onWavemarkRename, onWavemarkColorChange, onWavemarkGroupsChange, availableGroups = [], searchResults = [], onSearchResultClick, onSearchResultDelete, simLogs, simRaise, onSimLineClick }: MessageWindowProps) {
   const { t } = useT();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [activeTab, setActiveTab] = useState<TabType>('messages');
+  const [simSelected, setSimSelected] = useState<{ compile: number; simulate: number }>({ compile: -1, simulate: -1 });
+  const lastSimRaiseNonce = useRef(0);
+  useEffect(() => {
+    if (!simRaise || simRaise.nonce === lastSimRaiseNonce.current) return;
+    lastSimRaiseNonce.current = simRaise.nonce;
+    if (!simRaise.ok) {
+      setActiveTab(simRaise.kind);
+      const lines = simRaise.kind === 'compile' ? simLogs?.compile : simLogs?.simulate;
+      const firstErr = (lines ?? []).findIndex(l => l.stream === 'stderr');
+      setSimSelected(prev => ({ ...prev, [simRaise.kind]: firstErr }));
+    }
+  }, [simRaise, simLogs]);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [driverGroups, setDriverGroups] = useState<DriverGroup[]>([]);
   const [loadGroups, setLoadGroups] = useState<LoadGroup[]>([]);
@@ -654,6 +714,53 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
         >
           {t('messageTabs.trace')} ({traceGroups.length})
         </div>
+        {simLogs && (
+          <div
+            onClick={() => setActiveTab('compile')}
+            className="sim-tab-compile"
+            style={{
+              padding: '2px 10px',
+              cursor: 'pointer',
+              fontSize: '11px',
+              fontWeight: 600,
+              borderRight: '1px solid #a0b0c0',
+              backgroundColor: activeTab === 'compile' ? '#fff' : 'transparent',
+              color: activeTab === 'compile' ? '#1976d2' : '#333',
+              height: '100%',
+              display: 'flex',
+              alignItems: 'center',
+            }}
+          >
+            {t('project.compile')}
+            {(() => {
+              const errs = simLogs.compile.filter(l => /error/i.test(l.text)).length;
+              const warns = simLogs.compile.filter(l => /warning/i.test(l.text)).length;
+              return errs + warns > 0 ? (
+                <span style={{ color: errs > 0 ? '#c62828' : '#fb8c00' }}> ({errs > 0 ? `E${errs}` : ''}{errs > 0 && warns > 0 ? '/' : ''}{warns > 0 ? `W${warns}` : ''})</span>
+              ) : null;
+            })()}
+          </div>
+        )}
+        {simLogs && (
+          <div
+            onClick={() => setActiveTab('simulate')}
+            className="sim-tab-simulate"
+            style={{
+              padding: '2px 10px',
+              cursor: 'pointer',
+              fontSize: '11px',
+              fontWeight: 600,
+              borderRight: '1px solid #a0b0c0',
+              backgroundColor: activeTab === 'simulate' ? '#fff' : 'transparent',
+              color: activeTab === 'simulate' ? '#1976d2' : '#333',
+              height: '100%',
+              display: 'flex',
+              alignItems: 'center',
+            }}
+          >
+            {t('project.simulate')}
+          </div>
+        )}
       </div>
 
       {/* Content */}
@@ -1345,6 +1452,10 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
               </>
             )}
           </div>
+        ) : activeTab === 'compile' ? (
+          <SimLogPane lines={simLogs?.compile ?? []} kind="compile" selectedLine={simSelected.compile} onLineClick={onSimLineClick} />
+        ) : activeTab === 'simulate' ? (
+          <SimLogPane lines={simLogs?.simulate ?? []} kind="simulate" selectedLine={simSelected.simulate} onLineClick={onSimLineClick} />
         ) : (
           // Trace Tab
           <div style={{ overflow: 'auto', display: 'flex', flexDirection: 'column' }}>

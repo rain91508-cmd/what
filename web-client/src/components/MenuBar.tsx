@@ -44,6 +44,14 @@ interface MenuBarProps {
   canAddSignal?: boolean;
   canRemoveSignal?: boolean;
   onLanguageChange?: (lang: Language) => void;
+  // Local project mode (phase2-spec §3.9)
+  projectMode?: boolean;
+  projectName?: string;
+  onNewProject?: () => void;
+  onOpenProject?: () => void;
+  onImportProject?: () => void;
+  onExportProject?: () => void;
+  onCloseProject?: () => void;
 }
 
 interface MenuItem {
@@ -65,7 +73,8 @@ export function MenuBar({
   onZoomIn, onZoomOut, onZoomFull, canZoom,
   onHistoryBack, onHistoryForward, canGoBack, canGoForward, onAddBookmark, onFindDriver, onFindDefinition, hasSelectedWord,
   onAddSignal, onRemoveSignal, canAddSignal, canRemoveSignal,
-  onLanguageChange
+  onLanguageChange,
+  projectMode, projectName, onNewProject, onOpenProject, onImportProject, onExportProject, onCloseProject
 }: MenuBarProps) {
   const { t, language, languages, setLanguage } = useT();
   const [openMenu, setOpenMenu] = useState<string | null>(null);
@@ -101,19 +110,25 @@ export function MenuBar({
       items: [
         { label: connected ? t('menuItems.disconnect') : t('menuItems.connect'), onClick: connected ? onDisconnect : onConnect },
         { separator: true, label: '' },
-        { label: t('menuItems.openKdb'), onClick: onOpenKdbList, disabled: !connected },
+        { label: t('menuItems.openKdb'), onClick: onOpenKdbList, disabled: !connected || !!projectMode },
         { label: t('menuItems.openCachedKdb'), onClick: onOpenCachedKdb, disabled: !onOpenCachedKdb },
-        { label: t('menuItems.openKdbUrl'), onClick: onOpenKdbUrl, disabled: !onOpenKdbUrl },
-        { label: t('menuItems.openLocalKdb'), onClick: onOpenLocalKdb, disabled: !onOpenLocalKdb },
-        { label: t('menuItems.openWaveform'), onClick: onOpenWaveList, disabled: !connected },
-        { label: t('menuItems.openLocalWaveform'), onClick: onOpenLocalWaveform, disabled: !onOpenLocalWaveform },
-        { label: t('menuItems.openWaveUrl'), onClick: onOpenWaveUrl, disabled: !onOpenWaveUrl },
+        { label: t('menuItems.openKdbUrl'), onClick: onOpenKdbUrl, disabled: !onOpenKdbUrl || !!projectMode },
+        { label: t('menuItems.openLocalKdb'), onClick: onOpenLocalKdb, disabled: !onOpenLocalKdb || !!projectMode },
+        { label: t('menuItems.openWaveform'), onClick: onOpenWaveList, disabled: !connected || !!projectMode },
+        { label: t('menuItems.openLocalWaveform'), onClick: onOpenLocalWaveform, disabled: !onOpenLocalWaveform || !!projectMode },
+        { label: t('menuItems.openWaveUrl'), onClick: onOpenWaveUrl, disabled: !onOpenWaveUrl || !!projectMode },
         { separator: true, label: '' },
         { label: t('menuItems.closeKdb'), onClick: onCloseKdb, disabled: !hasKdbLoaded },
         { label: t('menuItems.closeWaveform'), onClick: onCloseWave, disabled: !hasWaveLoaded },
         { separator: true, label: '' },
-        { label: t('menuItems.saveSession'), onClick: onSaveSession },
-        { label: t('menuItems.restoreSession'), onClick: onRestoreSession },
+        { label: t('menuItems.saveSession'), onClick: onSaveSession, disabled: !!projectMode },
+        { label: t('menuItems.restoreSession'), onClick: onRestoreSession, disabled: !!projectMode },
+        { separator: true, label: '' },
+        { label: t('menuItems.newProject'), onClick: onNewProject },
+        { label: t('menuItems.openProject'), onClick: onOpenProject },
+        { label: t('menuItems.importProject'), onClick: onImportProject },
+        { label: t('menuItems.exportProject'), onClick: onExportProject, disabled: !projectMode },
+        { label: projectMode ? `${t('menuItems.closeProject')} (${projectName ?? ''})` : t('menuItems.closeProject'), onClick: onCloseProject, disabled: !projectMode },
       ],
     },
     {
@@ -333,6 +348,24 @@ export function MenuBar({
         </div>
       ))}
       <div style={{ flex: 1 }}></div>
+      {projectMode && (
+        <div
+          className="menu-bar-project-chip"
+          style={{
+            padding: '1px 10px',
+            fontSize: '12px',
+            color: '#1b5e20',
+            background: '#e8f5e9',
+            border: '1px solid #a5d6a7',
+            borderRadius: '10px',
+            whiteSpace: 'nowrap',
+            marginRight: '8px',
+          }}
+          title={t('project.modeChipTitle')}
+        >
+          {t('project.modeChip')} — {projectName}
+        </div>
+      )}
       {infoText && (
         <div
           className="menu-bar-info"

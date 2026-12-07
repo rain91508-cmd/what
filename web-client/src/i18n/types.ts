@@ -35,6 +35,11 @@ export interface Translations {
     closeWaveform: string;
     saveSession: string;
     restoreSession: string;
+    newProject: string;
+    openProject: string;
+    importProject: string;
+    exportProject: string;
+    closeProject: string;
     // View
     zoomIn: string;
     zoomOut: string;
@@ -349,6 +354,52 @@ export interface Translations {
     signals: string;
     timeRange: string;
   };
+  project: {
+    modeChip: string;
+    modeChipTitle: string;
+    tabProjectFiles: string;
+    tabKdbFiles: string;
+    compile: string;
+    simulate: string;
+    stop: string;
+    settings: string;
+    newFile: string;
+    addFiles: string;
+    remove: string;
+    rename: string;
+    moveUp: string;
+    moveDown: string;
+    staleHint: string;
+    newProjectTitle: string;
+    openProjectTitle: string;
+    projectName: string;
+    create: string;
+    delete: string;
+    deleteConfirm: string;
+    topModule: string;
+    generation: string;
+    defines: string;
+    includeDirs: string;
+    definesHint: string;
+    save: string;
+    cancel: string;
+    close: string;
+    noKdbYet: string;
+    changedSinceCompile: string;
+    deletedLines: string;
+    openLiveFile: string;
+    jumpEdited: string;
+    dumpTitle: string;
+    dumpBody: string;
+    appendAndSimulate: string;
+    simulateAnyway: string;
+    removeFileConfirm: string;
+    invalidName: string;
+    emptyProject: string;
+    readOnlyProject: string;
+    enterFailed: string;
+    exitNote: string;
+  };
 }
 
 export interface I18nContextType {
@@ -356,4 +407,5 @@ export interface I18nContextType {
   setLanguage: (lang: Language) => void;
   t: (key: string) => string | Record<string, string>;
   languages: LanguageConfig[];
+
 }

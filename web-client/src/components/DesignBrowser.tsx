@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { kdbManager, type TreeNode } from '../modules/knowledge/kdbManager';
 import type { SourceFileInfo } from '../types/kdb';
 import { useT } from '../i18n';
+import { ProjectFilesPanel, type ProjectPanelProps } from './ProjectFilesPanel';
 
 interface DesignBrowserProps {
   onModuleSelect: (moduleIndex: number) => void;
@@ -15,6 +16,14 @@ interface DesignBrowserProps {
   // Controlled pagination state
   paginationMap?: Map<number, PaginationState>;
   onPaginationChange?: (paginationMap: Map<number, PaginationState>) => void;
+  // Local project mode (phase2-spec §3.2): when set, the Files tab shows
+  // the project view; projectBar renders the slim entry bar otherwise.
+  project?: ProjectPanelProps | null;
+  projectBar?: {
+    onNewProject: () => void;
+    onOpenProject: () => void;
+    onImportProject: () => void;
+  } | null;
 }
 
 interface TreeNodeState extends TreeNode {
@@ -41,10 +50,19 @@ export function DesignBrowser({
   expandedModules: controlledExpanded,
   onExpandedModulesChange,
   paginationMap: controlledPagination,
-  onPaginationChange
+  onPaginationChange,
+  project,
+  projectBar
 }: DesignBrowserProps) {
   const { t } = useT();
   const [activeTab, setActiveTab] = useState<TabType>('hierarchy');
+  const [filesSubTab, setFilesSubTab] = useState<'project' | 'kdb'>('project');
+  useEffect(() => {
+    if (project) {
+      setActiveTab('files');
+      setFilesSubTab('project');
+    }
+  }, [project?.name]);
   // Use controlled expanded modules if provided, otherwise use internal state
   const isControlled = controlledExpanded !== undefined;
   const [internalExpandedNodes, setInternalExpandedNodes] = useState<Set<number>>(new Set());
@@ -642,9 +660,11 @@ export function DesignBrowser({
     if (rootNodes.length === 0) {
       return (
         <div style={{ padding: '20px', textAlign: 'center', color: '#999', flex: 1, fontSize: '11px' }}>
-          {kdbManager.isLoaded() 
+          {kdbManager.isLoaded()
             ? t('panel.hierarchy.noResults')
-            : t('status.disconnected')}
+            : project
+              ? t('project.noKdbYet')
+              : t('status.disconnected')}
         </div>
       );
     }
@@ -656,7 +676,7 @@ export function DesignBrowser({
     );
   };
 
-  const renderFilesTab = () => {
+  const renderKdbFiles = () => {
     if (filesLoading) {
       return (
         <div style={{ padding: '20px', textAlign: 'center', color: '#999', flex: 1 }}>
@@ -729,6 +749,55 @@ export function DesignBrowser({
             </div>
           )}
         </div>
+      </div>
+    );
+  };
+
+  const renderFilesTab = () => {
+    if (project) {
+      return (
+        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+          <div style={{ display: 'flex', gap: '2px', padding: '4px 8px 0', borderBottom: '1px solid #e0e0e0' }}>
+            {(['project', 'kdb'] as const).map(st => (
+              <button
+                key={st}
+                className={st === 'project' ? 'files-subtab-project' : 'files-subtab-kdb'}
+                onClick={() => setFilesSubTab(st)}
+                style={{
+                  padding: '2px 10px', fontSize: '11px', cursor: 'pointer',
+                  border: '1px solid #c0c0c0', borderBottom: 'none',
+                  borderRadius: '4px 4px 0 0',
+                  background: filesSubTab === st ? '#fff' : '#ececec',
+                  fontWeight: filesSubTab === st ? 'bold' : 'normal',
+                }}
+              >
+                {st === 'project' ? t('project.tabProjectFiles') : t('project.tabKdbFiles')}
+              </button>
+            ))}
+          </div>
+          {filesSubTab === 'project' ? <ProjectFilesPanel {...project} /> : renderKdbFiles()}
+        </div>
+      );
+    }
+    return (
+      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
+        {projectBar && (
+          <div
+            className="project-entry-bar"
+            style={{ display: 'flex', gap: '4px', padding: '6px 8px', borderBottom: '1px solid #e0e0e0' }}
+          >
+            <button style={{ padding: '3px 8px', fontSize: '12px', cursor: 'pointer' }} onClick={projectBar.onNewProject}>
+              {t('menuItems.newProject')}
+            </button>
+            <button style={{ padding: '3px 8px', fontSize: '12px', cursor: 'pointer' }} onClick={projectBar.onOpenProject}>
+              {t('menuItems.openProject')}
+            </button>
+            <button style={{ padding: '3px 8px', fontSize: '12px', cursor: 'pointer' }} onClick={projectBar.onImportProject}>
+              {t('menuItems.importProject')}
+            </button>
+          </div>
+        )}
+        {renderKdbFiles()}
       </div>
     );
   };
