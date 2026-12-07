@@ -28,6 +28,87 @@ function tryParseInt(s: string): number | null {
 }
 import type { RenderSegment } from '../core/waveformProviderInterface';
 
+// ==================== 本地波形 fetch 垫片 ====================
+//
+// The WASM provider fetches /api/wave/<name>/* from inside this
+// worker. Those requests normally rely on the page's service
+// worker to serve locally held waves — an environment-dependent
+// path that has proven unreliable (a registered, activated,
+// controlling worker that never serves). Forward every wave-data
+// request to the page instead: the page answers from its in-page
+// wave core when the wave is local, and performs the real request
+// itself (relaying the response) otherwise. The whole-file
+// endpoint stays on the direct path.
+const realFetch = self.fetch.bind(self);
+let localFetchSeq = 0;
+const localFetchPending = new Map<
+  number,
+  { resolve: (r: Response) => void; reject: (e: unknown) => void }
+>();
+
+function forwardFetchToPage(
+  url: string,
+  method: string,
+  headers: Record<string, string>,
+  body: ArrayBuffer | null
+): Promise<Response> {
+  const fetchId = ++localFetchSeq;
+  const result = new Promise<Response>((resolve, reject) => {
+    localFetchPending.set(fetchId, { resolve, reject });
+    setTimeout(() => {
+      if (localFetchPending.delete(fetchId)) {
+        reject(new Error('local wave fetch timed out'));
+      }
+    }, 30000);
+  });
+  (self as any).postMessage(
+    { type: 'LOCAL_WAVE_FETCH', fetchId, url, method, headers, body },
+    body ? [body] : []
+  );
+  return result;
+}
+
+(self as any).fetch = async (input: any, init?: any): Promise<Response> => {
+  try {
+    const url: string = typeof input === 'string' ? input : (input?.url ?? '');
+    const pathname = new URL(url).pathname;
+    const m = pathname.match(/^\/api\/wave\/([^/]+)\/(.+)$/);
+    if (!m || decodeURIComponent(m[1]) === 'list' || m[2] === 'file') {
+      return realFetch(input, init);
+    }
+    const method: string =
+      init?.method ?? (typeof input === 'object' ? input?.method : undefined) ?? 'GET';
+    const headers: Record<string, string> = {};
+    const collect = (h: any) => {
+      if (!h) return;
+      if (typeof Headers !== 'undefined' && h instanceof Headers) {
+        h.forEach((v: string, k: string) => { headers[k] = v; });
+      } else if (Array.isArray(h)) {
+        for (const [k, v] of h) headers[k] = v;
+      } else {
+        Object.assign(headers, h);
+      }
+    };
+    if (typeof input === 'object') collect(input?.headers);
+    collect(init?.headers);
+    let body: ArrayBuffer | null = null;
+    let rawBody: any = init?.body;
+    if (rawBody === undefined && typeof input === 'object' && input?.method && input.method !== 'GET') {
+      rawBody = await input.clone().arrayBuffer().catch(() => null);
+    }
+    if (typeof rawBody === 'string') {
+      body = new TextEncoder().encode(rawBody).buffer as ArrayBuffer;
+    } else if (rawBody instanceof ArrayBuffer) {
+      body = rawBody;
+    } else if (rawBody instanceof Uint8Array) {
+      body = rawBody.buffer.slice(rawBody.byteOffset, rawBody.byteOffset + rawBody.byteLength) as ArrayBuffer;
+    }
+    return await forwardFetchToPage(url, method, headers, body);
+  } catch {
+    return realFetch(input, init);
+  }
+};
+
 // Worker 启动日志
 // Debug: console.log('[WaveformWorker] Worker started');
 
@@ -97,6 +178,16 @@ async function initializeWasm(): Promise<void> {
  */
 self.onmessage = async (event) => {
   const { type, payload, id } = event.data;
+
+  if (type === 'LOCAL_WAVE_FETCH_RESULT') {
+    const { fetchId, status, headers, body } = event.data;
+    const pending = localFetchPending.get(fetchId);
+    if (pending) {
+      localFetchPending.delete(fetchId);
+      pending.resolve(new Response(body ?? null, { status, headers }));
+    }
+    return;
+  }
 
   try {
     switch (type) {

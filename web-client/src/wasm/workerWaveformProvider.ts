@@ -24,6 +24,7 @@ import {
   GetSignalValuesAtTransitionsParams,
   RawSignalValuesResult,
 } from '../core/waveformProviderInterface';
+import { serveWorkerWaveFetch } from '../modules/wSignal/localWaveCore';
 
 interface PendingMessage {
   resolve: (value: any) => void;
@@ -442,6 +443,14 @@ export class WorkerWaveformProvider implements WaveformProviderInterface {
       return;
     }
 
+    // The worker forwards its /api/wave/* fetches to the page
+    // (see waveformWorker.ts): answer from the in-page wave core
+    // or relay the real request, and post the response back.
+    if ((event.data as any)?.type === 'LOCAL_WAVE_FETCH') {
+      void this.handleLocalWaveFetch(event.data);
+      return;
+    }
+
     const { type, id, data, error, success } = event.data;
 
     if (id < this.minMessageId) {
@@ -460,6 +469,40 @@ export class WorkerWaveformProvider implements WaveformProviderInterface {
       pending.reject(new WaveformProviderError(error || 'Unknown error'));
     } else {
       pending.resolve(data);
+    }
+  }
+
+  private async handleLocalWaveFetch(data: any): Promise<void> {
+    const { fetchId, url, method, headers, body } = data;
+    try {
+      const result = await serveWorkerWaveFetch({
+        url,
+        method: method ?? 'GET',
+        headers: headers ?? {},
+        body: body ?? null,
+      });
+      this.worker?.postMessage(
+        {
+          type: 'LOCAL_WAVE_FETCH_RESULT',
+          fetchId,
+          status: result.status,
+          headers: result.headers,
+          body: result.body,
+        },
+        [result.body]
+      );
+    } catch {
+      const empty = new ArrayBuffer(0);
+      this.worker?.postMessage(
+        {
+          type: 'LOCAL_WAVE_FETCH_RESULT',
+          fetchId,
+          status: 502,
+          headers: [['content-type', 'text/plain']],
+          body: empty,
+        },
+        [empty]
+      );
     }
   }
 

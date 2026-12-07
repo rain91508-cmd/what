@@ -159,7 +159,10 @@ export async function serveLocalWaveFallback(
 ): Promise<Response | null> {
   try {
     const source = await resolveSource(name);
-    if (!source) return null;
+    if (!source) {
+      console.info(`[LocalWave] fallback: no local source for "${name}" (${pathWithQuery})`);
+      return null;
+    }
     const glue = await Promise.race([
       ensureCore(),
       new Promise<never>((_, reject) =>
@@ -179,7 +182,10 @@ export async function serveLocalWaveFallback(
     let resp = await glue.handle_request(...args);
     let rounds = 0;
     while (resp.need) {
-      if (++rounds > MAX_ROUNDS) return null;
+      if (++rounds > MAX_ROUNDS) {
+        console.warn(`[LocalWave] fallback: page-miss loop exhausted for "${name}" (${pathWithQuery})`);
+        return null;
+      }
       const start = resp.need.offset;
       const end = Math.min(source.size, start + WINDOW);
       const bytes = new Uint8Array(await source.slice(start, end).arrayBuffer());
@@ -204,4 +210,57 @@ export async function serveLocalWaveFallback(
     console.warn('[LocalWave] in-page fallback failed:', error);
     return null;
   }
+}
+
+/**
+ * Answer a wave-data fetch forwarded from the waveform worker.
+ * The WASM provider in the worker fetches /api/wave/<name>/*
+ * itself; those requests normally depend on the page's service
+ * worker to serve locally held waves — the path that proved
+ * unreliable. The worker now forwards them here: serve from the
+ * in-page core when the wave is local, and perform the real
+ * request from the page (and relay the response) otherwise.
+ */
+export async function serveWorkerWaveFetch(req: {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body: ArrayBuffer | null;
+}): Promise<{ status: number; headers: [string, string][]; body: ArrayBuffer }> {
+  try {
+    const u = new URL(req.url);
+    const m = u.pathname.match(/^\/api\/wave\/([^/]+)\/(.+)$/);
+    if (m) {
+      const name = decodeURIComponent(m[1]);
+      if (name !== 'list' && m[2] !== 'file') {
+        const range = req.headers['range'] ?? req.headers['Range'];
+        const local = await serveLocalWaveFallback(
+          name,
+          req.method,
+          u.pathname + u.search,
+          range,
+          req.body ? new Uint8Array(req.body) : undefined
+        );
+        if (local) {
+          return {
+            status: local.status,
+            headers: [...local.headers.entries()] as [string, string][],
+            body: await local.arrayBuffer(),
+          };
+        }
+      }
+    }
+  } catch (error) {
+    console.warn('[LocalWave] worker fetch via page failed:', error);
+  }
+  const resp = await fetch(req.url, {
+    method: req.method,
+    headers: req.headers,
+    body: req.body ?? undefined,
+  });
+  return {
+    status: resp.status,
+    headers: [...resp.headers.entries()] as [string, string][],
+    body: await resp.arrayBuffer(),
+  };
 }

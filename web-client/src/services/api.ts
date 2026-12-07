@@ -271,7 +271,11 @@ class ApiService {
     if (!match) return null;
     const name = decodeURIComponent(match[1]);
     if (name === 'list' || match[2].split('?')[0] === 'file') return null;
-    return serveLocalWaveFallback(name, method, endpoint, range, body);
+    const local = await serveLocalWaveFallback(name, method, endpoint, range, body);
+    if (local && !local.ok) {
+      console.info(`[LocalWave] fallback core answered ${local.status} for ${endpoint}`);
+    }
+    return local;
   }
 
   // Generic API request
@@ -357,6 +361,33 @@ class ApiService {
           message: `Server returned non-JSON response for ${response.status}`,
         };
         return { status: 'error', data: null, error: apiError };
+      }
+      // A locally serving layer that cannot actually serve may
+      // answer 200 with the server's error envelope instead of
+      // failing the request; treat that as a failure for wave-data
+      // endpoints and give the in-page fallback its chance.
+      if (data?.status === 'error') {
+        const local = await this.tryLocalWave(
+          endpoint,
+          options?.method ?? 'GET',
+          undefined,
+          bodyBytes
+        );
+        if (local && local.ok) {
+          try {
+            const localData: any = await local.json();
+            const localResponseData =
+              localData.data !== undefined ? localData.data : localData;
+            return { status: 'success', data: localResponseData, error: null };
+          } catch {
+            /* fall through to the original error envelope */
+          }
+        }
+        const error: ApiError = {
+          code: data.error?.code ?? 'SERVER_ERROR',
+          message: data.error?.message ?? 'Server error',
+        };
+        return { status: 'error', data: null, error };
       }
       // Support both { data: ... } wrapper and direct response
       const responseData = data.data !== undefined ? data.data : data;
