@@ -18,6 +18,7 @@ import type {
   ServerKdbFileInfo,
   ServerWaveFileInfo,
 } from '../types';
+import { serveLocalWaveFallback } from '../modules/wSignal/localWaveCore';
 
 // Static-server mode: a plain file host that cannot run the API.
 // The client fetches <base>/kdb_fst/what-index.json (written by
@@ -249,6 +250,30 @@ class ApiService {
     }
   }
 
+  /**
+   * If `endpoint` is a wave-data endpoint (/api/wave/<name>/... —
+   * never the list, never the file download), try answering it
+   * from the in-page local wave core. Returns null when the wave
+   * is not served locally or the core cannot answer, so the caller
+   * keeps its original network result. Engages only after the
+   * network request has failed: the service worker path stays
+   * primary, this rescues environments where the worker is not
+   * serving (blocked, broken install) and the remote server —
+   * which has no such wave — would otherwise 404 every lookup.
+   */
+  private async tryLocalWave(
+    endpoint: string,
+    method: string,
+    range: string | undefined,
+    body?: Uint8Array
+  ): Promise<Response | null> {
+    const match = endpoint.match(/^\/api\/wave\/([^/]+)\/(.+)$/);
+    if (!match) return null;
+    const name = decodeURIComponent(match[1]);
+    if (name === 'list' || match[2].split('?')[0] === 'file') return null;
+    return serveLocalWaveFallback(name, method, endpoint, range, body);
+  }
+
   // Generic API request
   private async request<T>(
     endpoint: string,
@@ -264,8 +289,15 @@ class ApiService {
       return { status: 'error', data: null, error };
     }
     
+    let bodyBytes: Uint8Array | undefined;
+    if (options?.body instanceof ArrayBuffer) {
+      bodyBytes = new Uint8Array(options.body);
+    } else if (typeof options?.body === 'string') {
+      bodyBytes = new TextEncoder().encode(options.body);
+    }
+
     try {
-      const response = await this.fetchWithTimeout(
+      let response = await this.fetchWithTimeout(
         `${this.baseUrl}${endpoint}`,
         timeoutMs ?? this.requestTimeout,
         {
@@ -275,6 +307,12 @@ class ApiService {
           },
         }
       );
+
+      if (!response.ok) {
+        response =
+          (await this.tryLocalWave(endpoint, options?.method ?? 'GET', undefined, bodyBytes)) ??
+          response;
+      }
 
       if (!response.ok) {
         // Try to get detailed error message from response body
@@ -324,6 +362,21 @@ class ApiService {
       const responseData = data.data !== undefined ? data.data : data;
       return { status: 'success', data: responseData, error: null };
     } catch (error) {
+      const local = await this.tryLocalWave(
+        endpoint,
+        options?.method ?? 'GET',
+        undefined,
+        bodyBytes
+      );
+      if (local && local.ok) {
+        try {
+          const data: any = await local.json();
+          const responseData = data.data !== undefined ? data.data : data;
+          return { status: 'success', data: responseData, error: null };
+        } catch {
+          /* fall through to the network error below */
+        }
+      }
       const apiError: ApiError = {
         code: (error instanceof DOMException && error.name === 'AbortError')
           ? 'TIMEOUT' : 'NETWORK_ERROR',
@@ -344,11 +397,23 @@ class ApiService {
         headers['Range'] = `bytes=${range.start}-${range.end}`;
       }
 
-      const response = await this.fetchWithTimeout(
+      let response = await this.fetchWithTimeout(
         `${this.baseUrl}${endpoint}`,
         this.requestTimeout,
         { headers }
       );
+
+      if (!response.ok && response.status !== 206) {
+        const local = await this.tryLocalWave(
+          endpoint,
+          'GET',
+          range ? `bytes=${range.start}-${range.end}` : undefined
+        );
+        if (!local) {
+          return null;
+        }
+        response = local;
+      }
 
       if (!response.ok && response.status !== 206) {
         return null;
@@ -367,6 +432,23 @@ class ApiService {
 
       return { data, totalSize, contentRange };
     } catch (error) {
+      const local = await this.tryLocalWave(
+        endpoint,
+        'GET',
+        range ? `bytes=${range.start}-${range.end}` : undefined
+      );
+      if (local && (local.ok || local.status === 206)) {
+        const data = await local.arrayBuffer();
+        const contentRange = local.headers.get('Content-Range') || undefined;
+        let totalSize: number | undefined;
+        if (contentRange) {
+          const match = contentRange.match(/\/(\d+)$/);
+          if (match) {
+            totalSize = parseInt(match[1], 10);
+          }
+        }
+        return { data, totalSize, contentRange };
+      }
       console.error('Binary request failed:', error);
       return null;
     }

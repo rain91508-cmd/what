@@ -20,6 +20,7 @@
  * re-posts it (session-scoped: closing the page ends the source).
  */
 import { apiService } from '../../services/api';
+import { notePickedWaveFile, forgetLocalWave } from './localWaveCore';
 
 const LOCAL_WAVE_DIR = 'localwaves';
 
@@ -181,6 +182,7 @@ export async function importWaveFromUrl(url: string, onProgress?: WaveDownloadPr
   const dir = await localWaveDir();
   await writeFile(dir, `${stem}.fst`, data);
   await writeFile(dir, `${stem}.local`, '1');
+  forgetLocalWave(stem);
   try {
     navigator.serviceWorker?.controller?.postMessage({
       type: 'what-forget-wave',
@@ -196,6 +198,7 @@ export async function importWaveFromUrl(url: string, onProgress?: WaveDownloadPr
 export async function registerLocalBlobWave(file: File): Promise<string> {
   const stem = file.name.replace(/\.fst$/i, '');
   pickedFiles.set(stem, file);
+  notePickedWaveFile(stem, file);
   installBlobBridge();
   const dir = await localWaveDir();
   await writeFile(dir, `${stem}.blob`, '1');

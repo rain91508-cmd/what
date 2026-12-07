@@ -58,6 +58,7 @@ import { KdbSelectionDialog } from './components/KdbSelectionDialog'
 import { CachedKdbDialog } from './components/CachedKdbDialog'
 import { WaveSelectionDialog } from './components/WaveSelectionDialog'
 import { setWaveServedLocally, registerLocalBlobWave, importWaveFromUrl } from './modules/wSignal/localWaveStore'
+import { setWaveFallbackListener } from './modules/wSignal/localWaveCore'
 import * as projectService from './modules/sim/projectService'
 import * as projectStore from './modules/sim/projectStore'
 import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
@@ -804,6 +805,16 @@ function App() {
       return newMessages
     })
   }, [])
+
+  // Surface in-page wave fallback engagements in Messages (once per
+  // wave): the fallback means the service worker is not serving
+  // local wave data in this browser, which is otherwise silent.
+  useEffect(() => {
+    setWaveFallbackListener((wave) => {
+      addMessage(`Waveform "${wave}": service worker is not serving local data \u2014 using the in-page wave engine (fallback)`)
+    })
+    return () => setWaveFallbackListener(null)
+  }, [addMessage])
 
   // ============================================
   // Health Check Management
