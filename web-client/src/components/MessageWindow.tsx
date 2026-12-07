@@ -1,4 +1,4 @@
-import { useRef, useEffect, useState, type ReactNode } from 'react';
+import { useRef, useEffect, useState, type ReactNode, type CSSProperties } from 'react';
 import { bookmarkManager, type Bookmark } from '../types/bookmark';
 import { driverManager } from '../modules/knowledge/driverManager';
 import { loadManager } from '../modules/knowledge/loadManager';
@@ -209,6 +209,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     lastSimRaiseNonce.current = simRaise.nonce;
     if (!simRaise.ok) {
       setActiveTab(simRaise.kind);
+      setTabOrder(prev => [simRaise.kind, ...prev.filter(id => id !== simRaise.kind)]);
       const lines = simRaise.kind === 'compile' ? simLogs?.compile : simLogs?.simulate;
       const firstErr = (lines ?? []).findIndex(l => l.stream === 'stderr');
       setSimSelected(prev => ({ ...prev, [simRaise.kind]: firstErr }));
@@ -264,6 +265,45 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
 
   // Trace tab state
   const [traceGroups, setTraceGroups] = useState<TraceGroup[]>([]);
+  // Tab strip state (batch 2 #5): display order (persisted), how many
+  // tabs fit the strip width, and the tab being dragged.
+  const ALL_MSG_TABS: TabType[] = ['messages', 'bookmarks', 'wavemarks', 'search', 'drivers', 'loads', 'trace', 'compile', 'simulate'];
+  const [tabOrder, setTabOrder] = useState<TabType[]>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem('what-msg-tab-order') || '[]') as string[];
+      const valid = saved.filter((x): x is TabType => (ALL_MSG_TABS as string[]).includes(x));
+      return [...valid, ...ALL_MSG_TABS.filter(id => !valid.includes(id))];
+    } catch { return [...ALL_MSG_TABS]; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem('what-msg-tab-order', JSON.stringify(tabOrder)); } catch { /* storage unavailable */ }
+  }, [tabOrder]);
+  const orderedIds = tabOrder.filter(id => (id === 'compile' || id === 'simulate') ? !!simLogs : true);
+  const stripRef = useRef<HTMLDivElement>(null);
+  const measureRefs = useRef<Partial<Record<TabType, HTMLDivElement | null>>>({});
+  const dragTabRef = useRef<TabType | null>(null);
+  const [visibleCount, setVisibleCount] = useState(ALL_MSG_TABS.length);
+  useEffect(() => {
+    const compute = () => {
+      const strip = stripRef.current;
+      if (!strip) return;
+      const avail = strip.clientWidth - 44; // the ☰ button + margins
+      let used = 0;
+      let n = 0;
+      for (const id of orderedIds) {
+        const w = (measureRefs.current[id]?.offsetWidth ?? 90) + 2;
+        if (n > 0 && used + w > avail) break;
+        used += w;
+        n++;
+      }
+      setVisibleCount(Math.max(1, n));
+    };
+    compute();
+    const ro = new ResizeObserver(compute);
+    if (stripRef.current) ro.observe(stripRef.current);
+    return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [orderedIds.join(','), messages.length, bookmarks.length, wavemarks.length, searchResults.length, driverGroups.length, loadGroups.length, traceGroups.length, simLogs?.compile.length, simLogs?.simulate.length]);
   const [traceFrom, setTraceFrom] = useState('');
   const [traceTo, setTraceTo] = useState('');
   const [traceStages, setTraceStages] = useState(1);
@@ -615,22 +655,71 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
       { id: 'simulate' as TabType, label: t('project.simulate') as string, className: 'sim-tab-simulate' },
     ] : []),
   ];
-  const frontDef = tabDefs.find(d => d.id === activeTab) ?? tabDefs[0];
+  const tabBtnStyle = (active: boolean): CSSProperties => ({
+    padding: '2px 10px', fontSize: '11px', cursor: 'pointer', whiteSpace: 'nowrap',
+    display: 'flex', alignItems: 'center', userSelect: 'none',
+    borderRight: '1px solid #a0b0c0',
+    backgroundColor: active ? '#fff' : 'transparent',
+    color: active ? '#1976d2' : '#333',
+    fontWeight: active ? 600 : 400,
+  });
+  const defById = new Map(tabDefs.map(d => [d.id, d]));
+  const orderedDefs = orderedIds.map(id => defById.get(id)).filter((d): d is (typeof tabDefs)[number] => !!d);
+  const visibleDefs = orderedDefs.slice(0, visibleCount);
+  const overflowDefs = orderedDefs.slice(visibleCount);
+  const bringToFront = (id: TabType) => setTabOrder(prev => [id, ...prev.filter(x => x !== id)]);
 
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
-      {/* Tab selector (fix 9): a menu chooses which view is front —
-          the strip itself shows only the front view, mirroring the
-          main tab bar's list button. */}
-      <div style={{
-        position: 'relative',
-        display: 'flex',
-        borderBottom: '1px solid #a0b0c0',
-        background: 'linear-gradient(to bottom, #e0e8f0, #c0d0e0)',
-        height: '22px',
-        alignItems: 'center',
-      }}>
-        <div ref={tabMenuRef} style={{ position: 'relative', height: '100%', display: 'flex', alignItems: 'center' }}>
+      {/* Tab strip (batch 2 #5): real tabs fill the strip; tabs that
+          do not fit move to the ☰ dropdown, and picking one there
+          brings it to the first position. Tabs drag to reorder. */}
+      <div
+        ref={stripRef}
+        className="message-tab-strip"
+        style={{
+          position: 'relative',
+          display: 'flex',
+          borderBottom: '1px solid #a0b0c0',
+          background: 'linear-gradient(to bottom, #e0e8f0, #c0d0e0)',
+          height: '24px',
+          alignItems: 'stretch',
+        }}
+      >
+        {visibleDefs.map(d => (
+          <div
+            key={d.id}
+            className={`message-tab-btn ${d.className ?? ''}`}
+            data-tab={d.id}
+            title={d.title}
+            draggable
+            onDragStart={(e) => {
+              dragTabRef.current = d.id;
+              e.dataTransfer.effectAllowed = 'move';
+              try { e.dataTransfer.setData('text/plain', d.id); } catch { /* noop */ }
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              const from = dragTabRef.current;
+              if (from && from !== d.id) {
+                const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect();
+                const after = (e.clientX - rect.left) > rect.width / 2;
+                setTabOrder(prev => {
+                  const arr = prev.filter(x => x !== from);
+                  const idx = arr.indexOf(d.id);
+                  arr.splice(after ? idx + 1 : idx, 0, from);
+                  return arr;
+                });
+              }
+            }}
+            onDragEnd={() => { dragTabRef.current = null; }}
+            onClick={() => setActiveTab(d.id)}
+            style={tabBtnStyle(activeTab === d.id)}
+          >
+            {d.label}
+          </div>
+        ))}
+        <div ref={tabMenuRef} style={{ position: 'relative', marginLeft: 'auto', display: 'flex', alignItems: 'center' }}>
           <button
             className="message-tab-menu-btn"
             onClick={() => setTabMenuOpen(o => !o)}
@@ -638,7 +727,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
               padding: '2px 8px', margin: '0 4px', border: '1px solid #a0b0c0',
               borderRadius: '2px', background: '#f0f0f0', cursor: 'pointer', fontSize: '11px',
             }}
-            title="Select view"
+            title="More views"
           >
             ☰
           </button>
@@ -646,18 +735,18 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
             <div
               className="message-tab-menu"
               style={{
-                position: 'absolute', top: '100%', left: 0, backgroundColor: '#fff',
+                position: 'absolute', top: '100%', right: 0, backgroundColor: '#fff',
                 border: '1px solid #c0c0c0', boxShadow: '2px 2px 4px rgba(0,0,0,0.15)',
                 zIndex: 1000, minWidth: '180px',
               }}
             >
-              {tabDefs.map(d => (
+              {(overflowDefs.length > 0 ? overflowDefs : orderedDefs).map(d => (
                 <div
                   key={d.id}
                   className={`message-tab-menu-item ${d.className ?? ''}`}
                   data-tab={d.id}
                   title={d.title}
-                  onClick={() => { setActiveTab(d.id); setTabMenuOpen(false); }}
+                  onClick={() => { bringToFront(d.id); setActiveTab(d.id); setTabMenuOpen(false); }}
                   style={{
                     padding: '6px 12px', fontSize: '11px', cursor: 'pointer', whiteSpace: 'nowrap',
                     backgroundColor: activeTab === d.id ? '#e3f2fd' : 'transparent',
@@ -670,17 +759,14 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
             </div>
           )}
         </div>
-        <div
-          className={`message-tab-front ${frontDef.className ?? ''}`}
-          data-tab={activeTab}
-          title={frontDef.title}
-          style={{
-            padding: '2px 10px', fontSize: '11px', fontWeight: 600,
-            backgroundColor: '#fff', color: '#1976d2', height: '100%',
-            display: 'flex', alignItems: 'center',
-          }}
-        >
-          {frontDef.label}
+        {/* Hidden measuring row: the same buttons, used to compute
+            how many tabs fit the strip width. */}
+        <div aria-hidden style={{ position: 'absolute', left: 0, top: 0, visibility: 'hidden', display: 'flex', pointerEvents: 'none' }}>
+          {orderedDefs.map(d => (
+            <div key={d.id} ref={(el) => { measureRefs.current[d.id] = el; }} style={tabBtnStyle(false)}>
+              {d.label}
+            </div>
+          ))}
         </div>
       </div>
 

@@ -436,6 +436,11 @@ function App() {
   // setTimeout) to avoid stale-closure bugs.
   const activeTabRef = useRef(activeTab);
   useEffect(() => { activeTabRef.current = activeTab; }, [activeTab]);
+  // Mirror of the tabs state for callbacks memoized with [] deps
+  // (tryLiveJump): without it their tab searches see the initial
+  // empty array forever and live jumps duplicate tabs (batch 2 #6).
+  const tabsRef = useRef<Tab[]>([]);
+  useEffect(() => { tabsRef.current = tabs; }, [tabs]);
   // Separate counters for each tab type to ensure correct numbering
   const tabCounters = useRef({
     source: 1,
@@ -2571,6 +2576,22 @@ function App() {
     }
     await projectService.exitProject()
     setProjectGuardMode(false)
+    // Batch 2 #3: leaving a project also unloads its KDB and waveform,
+    // so the hierarchy and Files panels clear with it (in project mode
+    // only the project's own KDB/wave can be loaded).
+    waveManager.clear()
+    setCurrentWaveform(null)
+    setCurrentWaveName(null)
+    setCurrentWaveChecksum(null)
+    setCurrentWaveSignalPrefix('')
+    setCurrentWaveSignalServerPrefix('')
+    setCurrentWaveSignalSpaceBeforeBracket(false)
+    setWaveforms([])
+    await kdbManager.clear()
+    setKdbLoaded(false)
+    setCurrentKdbName(null)
+    setCurrentKdbChecksum(null)
+    setSelectedModuleIndex(null)
     // Fix 1: closing a project closes every open tab with it.
     setTabs([])
     setActiveTab('')
@@ -2774,7 +2795,7 @@ function App() {
   const openProjectFileTab = useCallback((name: string, line?: number) => {
     const projNow = projectService.getCurrent()
     if (!projNow) return
-    const existing = tabs.find(tb => tb.type === 'source' && tb.projectFile?.path === name)
+    const existing = tabsRef.current.find(tb => tb.type === 'source' && tb.projectFile?.path === name)
     if (existing) {
       setActiveTab(existing.id)
       if (line !== undefined) {
@@ -2795,7 +2816,7 @@ function App() {
     }
     setTabs(prev => [...prev, newTab])
     setActiveTab(newTab.id)
-  }, [tabs])
+  }, [])
 
   const handleFileDoubleClick = async (fileId: number) => {
     console.log('[App] handleFileDoubleClick called, fileId:', fileId);
@@ -3117,38 +3138,16 @@ function App() {
       return;
     }
 
-    // Determine display range based on the driver's parent module.
-    let displayStartLine: number | undefined;
-    let displayEndLine: number | undefined;
-    if (!driverModule.isInstance) {
-      displayStartLine = driverModule.definition?.startLine;
-      displayEndLine = driverModule.definition?.endLine;
-    } else {
-      const defModuleId = driverModule.defModuleId;
-      if (defModuleId > 0) {
-        const defModule = kdbManager.getModuleById(defModuleId);
-        displayStartLine = defModule?.definition?.startLine;
-        displayEndLine = defModule?.definition?.endLine;
-      }
-    }
-
-    // Open a new source tab focused on the driver.
-    const sourceCounter = tabCounters.current.source++;
-    const newId = `source-${sourceCounter}`;
-    const newTab: Tab = {
-      id: newId,
-      label: `Source ${sourceCounter}`,
-      type: 'source',
-      moduleIndex: driverModuleId,
-      displayModuleIndex: driverModuleId,
-      signalDeclarationLine: firstDriver.line,
-      moduleStartLine: displayStartLine,
-      moduleEndLine: displayEndLine,
-    };
-    setTabs(prev => [...prev, newTab]);
-    setActiveTab(newId);
-
-    addNavigationEntry(driverFileId, firstDriver.line, driverModuleId);
+    // Route through setSourceDisplay (batch 2 #6): a trace jump
+    // reuses the open source tab like every other jump — this handler
+    // used to unconditionally open a new tab.
+    await setSourceDisplay({
+      displayModuleId: driverModuleId,
+      selectedModuleId: driverModuleId,
+      startFromLine: firstDriver.line,
+      fileId: driverFileId,
+      addToHistory: true
+    });
     addMessage(isConstDriver
       ? `Jump to driver: constant assignment (line ${firstDriver.line})`
       : `Jump to driver: ${driverSignal.name} (line ${firstDriver.line})`);
@@ -5261,6 +5260,25 @@ function App() {
   }
 
   const handleRenameTab = (tabId: string, newLabel: string) => {
+    const tab = tabs.find(t => t.id === tabId)
+    const projPath = tab?.projectFile?.path
+    if (tab && projPath && newLabel && newLabel !== projPath) {
+      // Batch 2 #4: a project tab's title IS the file name — renaming
+      // the title renames the file in the project.
+      const proj = projectService.getCurrent()
+      if (proj?.files.some(f => f.name === newLabel)) {
+        addMessage(`Cannot rename: ${newLabel} already exists in the project`)
+        return
+      }
+      void projectService.renameFile(projPath, newLabel)
+        .then(() => {
+          setTabs(prev => prev.map(t => (t.id === tabId
+            ? { ...t, label: newLabel, projectFile: t.projectFile ? { ...t.projectFile, path: newLabel } : t.projectFile }
+            : t)))
+        })
+        .catch(err => addMessage(`Rename failed: ${String((err as Error)?.message ?? err)}`))
+      return
+    }
     setTabs(prev => prev.map(t =>
       t.id === tabId ? { ...t, label: newLabel } : t
     ))

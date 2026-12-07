@@ -58,6 +58,8 @@ const TbFolderOpen = () => (<svg {...tbIconProps}><path d="M3 7a2 2 0 0 1 2-2h4l
 const TbPlay = () => (<svg {...tbIconProps}><path d="M7 4.5v15l13-7.5Z" /></svg>);
 const TbPlayDouble = () => (<svg {...tbIconProps}><path d="M4 4.5v15l8.5-7.5Z" /><path d="M12.5 4.5v15L21 12Z" /></svg>);
 const TbStop = () => (<svg {...tbIconProps}><rect x="6" y="6" width="12" height="12" rx="1" /></svg>);
+const TbWrench = () => (<svg {...tbIconProps}><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" /></svg>);
+const TbPlayCircle = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M10 8.2v7.6L16.5 12Z" fill="currentColor" stroke="none" /></svg>);
 const TbFwd = () => (<svg {...tbIconProps}><path d="M5 12h14" /><polyline points="12 5 19 12 12 19" /></svg>);
 
 interface ToolBarProps {
@@ -656,8 +658,6 @@ export function ToolBar({
       >
         <TbWave />
       </button>
-
-      <div className="tool-bar-separator"></div>
       <button
         className="tool-bar-button toolbar-new-project-btn"
         title={t('menuItems.newProject')}
@@ -673,12 +673,22 @@ export function ToolBar({
         <TbFolderOpen />
       </button>
       <button
+        className="tool-bar-button toolbar-close-project-btn"
+        title={t('menuItems.closeProject')}
+        onClick={onProjectClose}
+        disabled={!projectMode}
+      >
+        <TbX />
+      </button>
+
+      <div className="tool-bar-separator"></div>
+      <button
         className="tool-bar-button toolbar-compile-btn"
         title={t('project.compile')}
         onClick={onProjectCompile}
         disabled={!projectMode || projectRunning || projectReadOnly}
       >
-        <TbPlay />
+        <TbWrench />
       </button>
       <span style={{ position: 'relative', display: 'inline-flex' }}>
         <button
@@ -687,7 +697,7 @@ export function ToolBar({
           onClick={onProjectSimulate}
           disabled={!projectMode || projectRunning || projectReadOnly}
         >
-          <TbPlayDouble />
+          <TbPlayCircle />
         </button>
         {projectMode && projectStale && !projectRunning && (
           <span
@@ -700,23 +710,16 @@ export function ToolBar({
           />
         )}
       </span>
-      {projectMode && projectRunning && (
+      {projectMode && (
         <button
           className="tool-bar-button toolbar-stop-btn"
           title={t('project.stop')}
           onClick={onProjectStop}
+          disabled={!projectRunning}
         >
           <TbStop />
         </button>
       )}
-      <button
-        className="tool-bar-button toolbar-close-project-btn"
-        title={t('menuItems.closeProject')}
-        onClick={onProjectClose}
-        disabled={!projectMode}
-      >
-        <TbX />
-      </button>
 
       <div className="tool-bar-separator"></div>
       <button className="tool-bar-button" title={t('toolbar.zoomIn')} onClick={onZoomIn}>

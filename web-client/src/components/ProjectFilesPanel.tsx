@@ -120,7 +120,7 @@ export function ProjectFilesPanel(props: ProjectPanelProps) {
         </div>
       )}
 
-      {editing && (
+      {editing && editing.mode === 'new' && (
         <div style={{ display: 'flex', gap: '4px', padding: '6px 8px', borderBottom: '1px solid #f0f0f0' }}>
           <input
             autoFocus
@@ -161,6 +161,27 @@ export function ProjectFilesPanel(props: ProjectPanelProps) {
           </div>
         )}
         {props.files.map((f) => (
+          editing && editing.mode === 'rename' && selected === f.name ? (
+            <div
+              key={f.name}
+              className="project-file-row project-file-row-editing"
+              data-file={f.name}
+              style={{ ...rowStyle, background: '#fff8e1' }}
+            >
+              <input
+                autoFocus
+                value={editing.value}
+                onChange={(e) => setEditing({ ...editing, value: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') commitEdit();
+                  if (e.key === 'Escape') setEditing(null);
+                }}
+                style={{ flex: 1, padding: '2px 6px', fontSize: '12px', border: '1px solid #ccc', borderRadius: '4px' }}
+              />
+              <button style={btn} onClick={commitEdit}>{t('project.save')}</button>
+              <button style={btn} onClick={() => setEditing(null)}>{t('project.cancel')}</button>
+            </div>
+          ) : (
           <div
             key={f.name}
             className="project-file-row"
@@ -179,6 +200,7 @@ export function ProjectFilesPanel(props: ProjectPanelProps) {
               <span title={t('project.changedSinceCompile') as string} style={{ color: '#fb8c00', fontSize: '10px' }}>●</span>
             )}
           </div>
+          )
         ))}
 
         {(props.artifacts.kdb || props.artifacts.fst) && (
