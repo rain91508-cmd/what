@@ -31,6 +31,8 @@ function injectCss() {
   style.id = 'what-project-editor-css';
   style.textContent = `
     .what-changed-line { background: rgba(255, 193, 7, 0.14); }
+    .what-jump-line { background: rgba(33, 150, 243, 0.22); }
+    .what-jump-bar { border-left: 3px solid #1976d2; margin-left: 2px; width: 3px; }
     .what-changed-bar { border-left: 3px solid #ffb300; margin-left: 2px; width: 3px; }
     .what-deleted-glyph { background: #ef5350; width: 6px; height: 6px; border-radius: 50%; margin-left: 5px; margin-top: 5px; }
   `;
@@ -94,6 +96,7 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
   const editorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
   const lastEmitted = useRef(props.content);
   const decorationsRef = useRef<editor.IEditorDecorationsCollection | null>(null);
+  const jumpDecorationsRef = useRef<editor.IEditorDecorationsCollection | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showChanged, setShowChanged] = useState(true);
   const [snapshotText, setSnapshotText] = useState<string | null>(null);
@@ -149,6 +152,24 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
     return () => { if (debounceRef.current) clearTimeout(debounceRef.current); };
   }, [props.content, snapshotText, showChanged]);
 
+  // Editing moves the user past the jump target: drop its highlight.
+  // (Skips the first run so a jump that arrives with the mount survives.)
+  const contentSeenRef = useRef(props.content);
+  useEffect(() => {
+    if (contentSeenRef.current === props.content) return;
+    contentSeenRef.current = props.content;
+    jumpDecorationsRef.current?.set([]);
+  }, [props.content]);
+
+  const applyJumpHighlight = () => {
+    const ed = editorRef.current;
+    if (!ed || !jumpDecorationsRef.current || !props.jumpLine) return;
+    jumpDecorationsRef.current.set([{
+      range: new monaco.Range(props.jumpLine, 1, props.jumpLine, 1),
+      options: { isWholeLine: true, className: 'what-jump-line', linesDecorationsClassName: 'what-jump-bar' },
+    }]);
+  };
+
   // External content replacement (e.g. the appended dump block): adopt it
   // when it did not originate from this editor's own typing.
   useEffect(() => {
@@ -160,13 +181,14 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
     }
   }, [props.content]);
 
-  // Reveal on explicit jumps.
+  // Reveal on explicit jumps, with the current-line highlight.
   useEffect(() => {
     const ed = editorRef.current;
     if (!ed || !props.jumpLine) return;
     ed.revealLineInCenter(props.jumpLine);
     ed.setPosition({ lineNumber: props.jumpLine, column: 1 });
     ed.focus();
+    applyJumpHighlight();
   }, [props.jumpSeq]);
 
   const handleMount = (ed: editor.IStandaloneCodeEditor, m: typeof monaco) => {
@@ -174,6 +196,7 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
     injectCss();
     registerVerilog(m);
     decorationsRef.current = ed.createDecorationsCollection([]);
+    jumpDecorationsRef.current = ed.createDecorationsCollection([]);
     ed.onDidChangeCursorPosition((e) => props.onCursor(e.position.lineNumber, ed.getScrollTop()));
     ed.onDidScrollChange(() => {
       const pos = ed.getPosition();
@@ -189,6 +212,7 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
     if (props.jumpLine) {
       ed.revealLineInCenter(props.jumpLine);
       ed.setPosition({ lineNumber: props.jumpLine, column: 1 });
+      applyJumpHighlight();
     }
     applyDecorations();
   };

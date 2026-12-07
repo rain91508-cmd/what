@@ -14,6 +14,7 @@ export interface Translations {
   // 菜单
   menu: {
     file: string;
+    project: string;
     view: string;
     navigate: string;
     waveform: string;
@@ -359,6 +360,12 @@ export interface Translations {
     modeChipTitle: string;
     tabProjectFiles: string;
     tabKdbFiles: string;
+    buildOutputs: string;
+    otherKdbFiles: string;
+    unsavedTitle: string;
+    unsavedBody: string;
+    saveAll: string;
+    discardChanges: string;
     compile: string;
     simulate: string;
     stop: string;

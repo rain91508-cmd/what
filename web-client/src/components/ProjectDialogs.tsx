@@ -286,3 +286,40 @@ export function RestoreConflictDialog({
     </div>
   );
 }
+
+export function UnsavedChangesDialog({
+  files,
+  onSaveAll,
+  onDiscard,
+  onCancel,
+}: {
+  files: string[];
+  onSaveAll: () => void;
+  onDiscard: () => void;
+  onCancel: () => void;
+}) {
+  const { t } = useT();
+  return (
+    <div className="dialog-overlay" onClick={onCancel}>
+      <div className="dialog unsaved-changes-dialog" onClick={(e) => e.stopPropagation()} style={{ maxWidth: '440px' }}>
+        <div className="dialog-header">
+          <span className="dialog-title">{t('project.unsavedTitle')}</span>
+          <button className="dialog-close" onClick={onCancel}>×</button>
+        </div>
+        <div className="dialog-body">
+          <div style={{ color: '#444', fontSize: '13px' }}>{t('project.unsavedBody')}</div>
+          <div style={{ marginTop: '6px', fontSize: '12px', color: '#666', maxHeight: '160px', overflowY: 'auto' }}>
+            {files.map((f) => (
+              <div key={f} className="unsaved-file-name">{f}</div>
+            ))}
+          </div>
+        </div>
+        <div className="dialog-footer">
+          <button type="button" onClick={onCancel}>{t('project.cancel')}</button>
+          <button type="button" className="unsaved-discard-btn" onClick={onDiscard}>{t('project.discardChanges')}</button>
+          <button type="button" className="primary unsaved-save-btn" onClick={onSaveAll}>{t('project.saveAll')}</button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -7,6 +7,7 @@ import type { Translations } from '../types';
 const translations: Translations = {
   menu: {
     file: 'Файл',
+    project: 'Проект',
     view: 'Вид',
     navigate: 'Навигация',
     waveform: 'Осциллограмма',
@@ -322,6 +323,12 @@ const translations: Translations = {
     modeChipTitle: 'Открыт локальный проект; внешние KDB и осциллограммы отключены',
     tabProjectFiles: 'Проект',
     tabKdbFiles: 'Файлы KDB',
+    buildOutputs: 'Результаты сборки',
+    otherKdbFiles: 'Другие файлы в KDB',
+    unsavedTitle: 'Несохранённые изменения',
+    unsavedBody: 'Следующие файлы содержат несохранённые изменения:',
+    saveAll: 'Сохранить все',
+    discardChanges: 'Не сохранять',
     compile: 'Компиляция',
     simulate: 'Симуляция',
     stop: 'Стоп',

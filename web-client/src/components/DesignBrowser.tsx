@@ -3,6 +3,10 @@ import { kdbManager, type TreeNode } from '../modules/knowledge/kdbManager';
 import type { SourceFileInfo } from '../types/kdb';
 import { useT } from '../i18n';
 import { ProjectFilesPanel, type ProjectPanelProps } from './ProjectFilesPanel';
+import { readArtifact } from '../modules/sim/projectStore';
+
+/** What App supplies; DesignBrowser adds the artifact/snapshot sections. */
+export type ProjectPanelBaseProps = Omit<ProjectPanelProps, 'artifacts' | 'snapshotFiles' | 'onOpenArtifact' | 'onOpenSnapshotFile'>;
 
 interface DesignBrowserProps {
   onModuleSelect: (moduleIndex: number) => void;
@@ -18,7 +22,8 @@ interface DesignBrowserProps {
   onPaginationChange?: (paginationMap: Map<number, PaginationState>) => void;
   // Local project mode (phase2-spec §3.2): when set, the Files tab shows
   // the project view; projectBar renders the slim entry bar otherwise.
-  project?: ProjectPanelProps | null;
+  project?: ProjectPanelBaseProps | null;
+  onOpenArtifact?: (kind: 'kdb' | 'fst') => void;
   projectBar?: {
     onNewProject: () => void;
     onOpenProject: () => void;
@@ -52,17 +57,35 @@ export function DesignBrowser({
   paginationMap: controlledPagination,
   onPaginationChange,
   project,
-  projectBar
+  projectBar,
+  onOpenArtifact
 }: DesignBrowserProps) {
   const { t } = useT();
   const [activeTab, setActiveTab] = useState<TabType>('hierarchy');
-  const [filesSubTab, setFilesSubTab] = useState<'project' | 'kdb'>('project');
   useEffect(() => {
     if (project) {
       setActiveTab('files');
-      setFilesSubTab('project');
     }
   }, [project?.name]);
+
+  // Build-artifact presence for the unified Files tree (fix 4): probed
+  // from OPFS whenever the project changes or a build finishes.
+  const [artifacts, setArtifacts] = useState<{ kdb: boolean; fst: boolean }>({ kdb: false, fst: false });
+  useEffect(() => {
+    let cancelled = false;
+    if (!project) {
+      setArtifacts({ kdb: false, fst: false });
+      return;
+    }
+    void (async () => {
+      const [k, f] = await Promise.all([
+        readArtifact(project.name, 'design.kdb'),
+        readArtifact(project.name, 'dump.fst'),
+      ]);
+      if (!cancelled) setArtifacts({ kdb: !!k, fst: !!f });
+    })();
+    return () => { cancelled = true; };
+  }, [project?.name, project?.buildNonce]);
   // Use controlled expanded modules if provided, otherwise use internal state
   const isControlled = controlledExpanded !== undefined;
   const [internalExpandedNodes, setInternalExpandedNodes] = useState<Set<number>>(new Set());
@@ -755,28 +778,21 @@ export function DesignBrowser({
 
   const renderFilesTab = () => {
     if (project) {
+      const projNames = new Set(project.files.map(f => f.name));
+      const snapshotFiles = files
+        .filter(f => !projNames.has(f.path.split('/').pop() || f.path))
+        .map(f => ({ id: f.id, name: f.path.split('/').pop() || f.path }));
       return (
-        <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-          <div style={{ display: 'flex', gap: '2px', padding: '4px 8px 0', borderBottom: '1px solid #e0e0e0' }}>
-            {(['project', 'kdb'] as const).map(st => (
-              <button
-                key={st}
-                className={st === 'project' ? 'files-subtab-project' : 'files-subtab-kdb'}
-                onClick={() => setFilesSubTab(st)}
-                style={{
-                  padding: '2px 10px', fontSize: '11px', cursor: 'pointer',
-                  border: '1px solid #c0c0c0', borderBottom: 'none',
-                  borderRadius: '4px 4px 0 0',
-                  background: filesSubTab === st ? '#fff' : '#ececec',
-                  fontWeight: filesSubTab === st ? 'bold' : 'normal',
-                }}
-              >
-                {st === 'project' ? t('project.tabProjectFiles') : t('project.tabKdbFiles')}
-              </button>
-            ))}
-          </div>
-          {filesSubTab === 'project' ? <ProjectFilesPanel {...project} /> : renderKdbFiles()}
-        </div>
+        <ProjectFilesPanel
+          {...project}
+          artifacts={artifacts}
+          snapshotFiles={snapshotFiles}
+          onOpenArtifact={(kind) => onOpenArtifact?.(kind)}
+          onOpenSnapshotFile={(fileId) => {
+            const f = files.find(x => x.id === fileId);
+            if (f) handleFileDoubleClick(f);
+          }}
+        />
       );
     }
     return (

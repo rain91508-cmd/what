@@ -7,6 +7,7 @@ import type { Translations } from '../types';
 const translations: Translations = {
   menu: {
     file: 'Fichier',
+    project: 'Projet',
     view: 'Affichage',
     navigate: 'Naviguer',
     waveform: 'Forme d\'onde',
@@ -322,6 +323,12 @@ const translations: Translations = {
     modeChipTitle: 'Un projet local est ouvert ; les KDB et formes d’onde externes sont désactivés',
     tabProjectFiles: 'Projet',
     tabKdbFiles: 'Fichiers KDB',
+    buildOutputs: 'Résultats de compilation',
+    otherKdbFiles: 'Autres fichiers dans la KDB',
+    unsavedTitle: 'Modifications non enregistrées',
+    unsavedBody: 'Les fichiers suivants ont des modifications non enregistrées :',
+    saveAll: 'Tout enregistrer',
+    discardChanges: 'Ne pas enregistrer',
     compile: 'Compiler',
     simulate: 'Simuler',
     stop: 'Arrêter',

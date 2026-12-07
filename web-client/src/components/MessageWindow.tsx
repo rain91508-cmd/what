@@ -1,4 +1,4 @@
-import { useRef, useEffect, useState } from 'react';
+import { useRef, useEffect, useState, type ReactNode } from 'react';
 import { bookmarkManager, type Bookmark } from '../types/bookmark';
 import { driverManager } from '../modules/knowledge/driverManager';
 import { loadManager } from '../modules/knowledge/loadManager';
@@ -192,6 +192,16 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
   const { t } = useT();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [activeTab, setActiveTab] = useState<TabType>('messages');
+  const [tabMenuOpen, setTabMenuOpen] = useState(false);
+  const tabMenuRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!tabMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (tabMenuRef.current && !tabMenuRef.current.contains(e.target as Node)) setTabMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [tabMenuOpen]);
   const [simSelected, setSimSelected] = useState<{ compile: number; simulate: number }>({ compile: -1, simulate: -1 });
   const lastSimRaiseNonce = useRef(0);
   useEffect(() => {
@@ -582,185 +592,96 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     resolveLoadInfo();
   }, [loadGroups]);
 
+  // Fix 9: the views the selector menu can bring front. Labels keep
+  // their counts/badges from the old tab strip.
+  const compileBadge = (() => {
+    if (!simLogs) return null;
+    const errs = simLogs.compile.filter(l => /error/i.test(l.text)).length;
+    const warns = simLogs.compile.filter(l => /warning/i.test(l.text)).length;
+    return errs + warns > 0 ? (
+      <span style={{ color: errs > 0 ? '#c62828' : '#fb8c00' }}> ({errs > 0 ? `E${errs}` : ''}{errs > 0 && warns > 0 ? '/' : ''}{warns > 0 ? `W${warns}` : ''})</span>
+    ) : null;
+  })();
+  const tabDefs: { id: TabType; label: ReactNode; title?: string; className?: string }[] = [
+    { id: 'messages', label: `${t('panel.message.title')} (${messages.length})` },
+    { id: 'bookmarks', label: `${t('messageTabs.bookmarks')} (${bookmarks.length})` },
+    { id: 'wavemarks', label: `${t('messageTabs.wavemarks')} (${wavemarks.length})` },
+    { id: 'search', label: `${t('messageTabs.search')} (${searchResults.length})` },
+    { id: 'drivers', label: `${t('messageTabs.drivers')} (${driverGroups.length})`, title: 'Double-click a signal (signal panel, source, or waveform) to trace its drivers' },
+    { id: 'loads', label: `${t('messageTabs.loads')} (${loadGroups.length})`, title: 'Alt+double-click a signal (signal panel, source, or waveform) to trace its loads' },
+    { id: 'trace', label: `${t('messageTabs.trace')} (${traceGroups.length})`, title: 'Trace a signal path (stops at flop boundaries, detects combinational loops)' },
+    ...(simLogs ? [
+      { id: 'compile' as TabType, label: <>{t('project.compile')}{compileBadge}</>, className: 'sim-tab-compile' },
+      { id: 'simulate' as TabType, label: t('project.simulate') as string, className: 'sim-tab-simulate' },
+    ] : []),
+  ];
+  const frontDef = tabDefs.find(d => d.id === activeTab) ?? tabDefs[0];
+
   return (
     <div style={{ height: '100%', display: 'flex', flexDirection: 'column' }}>
-      {/* Tabs */}
-      <div style={{ 
-        display: 'flex', 
+      {/* Tab selector (fix 9): a menu chooses which view is front —
+          the strip itself shows only the front view, mirroring the
+          main tab bar's list button. */}
+      <div style={{
+        position: 'relative',
+        display: 'flex',
         borderBottom: '1px solid #a0b0c0',
         background: 'linear-gradient(to bottom, #e0e8f0, #c0d0e0)',
         height: '22px',
         alignItems: 'center',
       }}>
-        <div
-          onClick={() => setActiveTab('messages')}
-          style={{
-            padding: '2px 10px',
-            cursor: 'pointer',
-            fontSize: '11px',
-            fontWeight: 600,
-            borderRight: '1px solid #a0b0c0',
-            backgroundColor: activeTab === 'messages' ? '#fff' : 'transparent',
-            color: activeTab === 'messages' ? '#1976d2' : '#333',
-            height: '100%',
-            display: 'flex',
-            alignItems: 'center',
-          }}
-        >
-          {t('panel.message.title')} ({messages.length})
-        </div>
-        <div
-          onClick={() => setActiveTab('bookmarks')}
-          style={{
-            padding: '2px 10px',
-            cursor: 'pointer',
-            fontSize: '11px',
-            fontWeight: 600,
-            borderRight: '1px solid #a0b0c0',
-            backgroundColor: activeTab === 'bookmarks' ? '#fff' : 'transparent',
-            color: activeTab === 'bookmarks' ? '#1976d2' : '#333',
-            height: '100%',
-            display: 'flex',
-            alignItems: 'center',
-          }}
-        >
-          {t('messageTabs.bookmarks')} ({bookmarks.length})
-        </div>
-        <div
-          onClick={() => setActiveTab('wavemarks')}
-          style={{
-            padding: '2px 10px',
-            cursor: 'pointer',
-            fontSize: '11px',
-            fontWeight: 600,
-            borderRight: '1px solid #a0b0c0',
-            backgroundColor: activeTab === 'wavemarks' ? '#fff' : 'transparent',
-            color: activeTab === 'wavemarks' ? '#1976d2' : '#333',
-            height: '100%',
-            display: 'flex',
-            alignItems: 'center',
-          }}
-        >
-          {t('messageTabs.wavemarks')} ({wavemarks.length})
-        </div>
-        <div
-          onClick={() => setActiveTab('search')}
-          style={{
-            padding: '2px 10px',
-            cursor: 'pointer',
-            fontSize: '11px',
-            fontWeight: 600,
-            borderRight: '1px solid #a0b0c0',
-            backgroundColor: activeTab === 'search' ? '#fff' : 'transparent',
-            color: activeTab === 'search' ? '#1976d2' : '#333',
-            height: '100%',
-            display: 'flex',
-            alignItems: 'center',
-          }}
-        >
-          {t('messageTabs.search')} ({searchResults.length})
-        </div>
-        <div
-          onClick={() => setActiveTab('drivers')}
-          title="Double-click a signal (signal panel, source, or waveform) to trace its drivers"
-          style={{
-            padding: '2px 10px',
-            cursor: 'pointer',
-            fontSize: '11px',
-            fontWeight: 600,
-            borderRight: '1px solid #a0b0c0',
-            backgroundColor: activeTab === 'drivers' ? '#fff' : 'transparent',
-            color: activeTab === 'drivers' ? '#1976d2' : '#333',
-            height: '100%',
-            display: 'flex',
-            alignItems: 'center',
-          }}
-        >
-          {t('messageTabs.drivers')} ({driverGroups.length})
-        </div>
-        <div
-          onClick={() => setActiveTab('loads')}
-          title="Alt+double-click a signal (signal panel, source, or waveform) to trace its loads"
-          style={{
-            padding: '2px 10px',
-            cursor: 'pointer',
-            fontSize: '11px',
-            fontWeight: 600,
-            borderRight: '1px solid #a0b0c0',
-            backgroundColor: activeTab === 'loads' ? '#fff' : 'transparent',
-            color: activeTab === 'loads' ? '#1976d2' : '#333',
-            height: '100%',
-            display: 'flex',
-            alignItems: 'center',
-          }}
-        >
-          {t('messageTabs.loads')} ({loadGroups.length})
-        </div>
-        <div
-          onClick={() => setActiveTab('trace')}
-          title="Trace a signal path (stops at flop boundaries, detects combinational loops)"
-          style={{
-            padding: '2px 10px',
-            cursor: 'pointer',
-            fontSize: '11px',
-            fontWeight: 600,
-            borderRight: '1px solid #a0b0c0',
-            backgroundColor: activeTab === 'trace' ? '#fff' : 'transparent',
-            color: activeTab === 'trace' ? '#1976d2' : '#333',
-            height: '100%',
-            display: 'flex',
-            alignItems: 'center',
-          }}
-        >
-          {t('messageTabs.trace')} ({traceGroups.length})
-        </div>
-        {simLogs && (
-          <div
-            onClick={() => setActiveTab('compile')}
-            className="sim-tab-compile"
+        <div ref={tabMenuRef} style={{ position: 'relative', height: '100%', display: 'flex', alignItems: 'center' }}>
+          <button
+            className="message-tab-menu-btn"
+            onClick={() => setTabMenuOpen(o => !o)}
             style={{
-              padding: '2px 10px',
-              cursor: 'pointer',
-              fontSize: '11px',
-              fontWeight: 600,
-              borderRight: '1px solid #a0b0c0',
-              backgroundColor: activeTab === 'compile' ? '#fff' : 'transparent',
-              color: activeTab === 'compile' ? '#1976d2' : '#333',
-              height: '100%',
-              display: 'flex',
-              alignItems: 'center',
+              padding: '2px 8px', margin: '0 4px', border: '1px solid #a0b0c0',
+              borderRadius: '2px', background: '#f0f0f0', cursor: 'pointer', fontSize: '11px',
             }}
+            title="Select view"
           >
-            {t('project.compile')}
-            {(() => {
-              const errs = simLogs.compile.filter(l => /error/i.test(l.text)).length;
-              const warns = simLogs.compile.filter(l => /warning/i.test(l.text)).length;
-              return errs + warns > 0 ? (
-                <span style={{ color: errs > 0 ? '#c62828' : '#fb8c00' }}> ({errs > 0 ? `E${errs}` : ''}{errs > 0 && warns > 0 ? '/' : ''}{warns > 0 ? `W${warns}` : ''})</span>
-              ) : null;
-            })()}
-          </div>
-        )}
-        {simLogs && (
-          <div
-            onClick={() => setActiveTab('simulate')}
-            className="sim-tab-simulate"
-            style={{
-              padding: '2px 10px',
-              cursor: 'pointer',
-              fontSize: '11px',
-              fontWeight: 600,
-              borderRight: '1px solid #a0b0c0',
-              backgroundColor: activeTab === 'simulate' ? '#fff' : 'transparent',
-              color: activeTab === 'simulate' ? '#1976d2' : '#333',
-              height: '100%',
-              display: 'flex',
-              alignItems: 'center',
-            }}
-          >
-            {t('project.simulate')}
-          </div>
-        )}
+            ☰
+          </button>
+          {tabMenuOpen && (
+            <div
+              className="message-tab-menu"
+              style={{
+                position: 'absolute', top: '100%', left: 0, backgroundColor: '#fff',
+                border: '1px solid #c0c0c0', boxShadow: '2px 2px 4px rgba(0,0,0,0.15)',
+                zIndex: 1000, minWidth: '180px',
+              }}
+            >
+              {tabDefs.map(d => (
+                <div
+                  key={d.id}
+                  className={`message-tab-menu-item ${d.className ?? ''}`}
+                  data-tab={d.id}
+                  title={d.title}
+                  onClick={() => { setActiveTab(d.id); setTabMenuOpen(false); }}
+                  style={{
+                    padding: '6px 12px', fontSize: '11px', cursor: 'pointer', whiteSpace: 'nowrap',
+                    backgroundColor: activeTab === d.id ? '#e3f2fd' : 'transparent',
+                    fontWeight: activeTab === d.id ? 600 : 400,
+                  }}
+                >
+                  {d.label}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        <div
+          className={`message-tab-front ${frontDef.className ?? ''}`}
+          data-tab={activeTab}
+          title={frontDef.title}
+          style={{
+            padding: '2px 10px', fontSize: '11px', fontWeight: 600,
+            backgroundColor: '#fff', color: '#1976d2', height: '100%',
+            display: 'flex', alignItems: 'center',
+          }}
+        >
+          {frontDef.label}
+        </div>
       </div>
 
       {/* Content */}

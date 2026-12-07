@@ -54,6 +54,10 @@ const TbRefresh = () => (<svg {...tbIconProps}><polyline points="22.5 4 22.5 9.5
 const TbClock = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>);
 const TbClockOff = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /><path d="M4.5 4.5l15 15" /></svg>);
 const TbBack = () => (<svg {...tbIconProps}><path d="M19 12H5" /><polyline points="12 19 5 12 12 5" /></svg>);
+const TbFolderOpen = () => (<svg {...tbIconProps}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2H5a2 2 0 0 1-2-2Z" /><path d="M3 9h18l-1.7 9.2A2 2 0 0 1 17.3 20H6.2a2 2 0 0 1-2-2.4L3 9Z" /></svg>);
+const TbPlay = () => (<svg {...tbIconProps}><path d="M7 4.5v15l13-7.5Z" /></svg>);
+const TbPlayDouble = () => (<svg {...tbIconProps}><path d="M4 4.5v15l8.5-7.5Z" /><path d="M12.5 4.5v15L21 12Z" /></svg>);
+const TbStop = () => (<svg {...tbIconProps}><rect x="6" y="6" width="12" height="12" rx="1" /></svg>);
 const TbFwd = () => (<svg {...tbIconProps}><path d="M5 12h14" /><polyline points="12 5 19 12 12 19" /></svg>);
 
 interface ToolBarProps {
@@ -119,6 +123,17 @@ interface ToolBarProps {
   onTableTimeApply?: () => void;
   currentTabType?: 'source' | 'waveform' | 'tableview' | 'diagram';
   currentWaveDisplayUnitPerLoD0?: number;
+  // Local project controls (issue batch fix 2)
+  projectMode?: boolean;
+  projectRunning?: boolean;
+  projectReadOnly?: boolean;
+  projectStale?: boolean;
+  onProjectNew?: () => void;
+  onProjectOpen?: () => void;
+  onProjectClose?: () => void;
+  onProjectCompile?: () => void;
+  onProjectSimulate?: () => void;
+  onProjectStop?: () => void;
 }
 
 export function ToolBar({
@@ -184,6 +199,16 @@ export function ToolBar({
   currentWaveDisplayUnitPerLoD0 = 1.0,
   selectedDisplayUnit,
   onDisplayUnitChange,
+  projectMode = false,
+  projectRunning = false,
+  projectReadOnly = false,
+  projectStale = false,
+  onProjectNew,
+  onProjectOpen,
+  onProjectClose,
+  onProjectCompile,
+  onProjectSimulate,
+  onProjectStop,
 }: ToolBarProps) {
   const { t } = useT();
   const [inputValue, setInputValue] = useState<string>('');
@@ -619,6 +644,7 @@ export function ToolBar({
         className="tool-bar-button"
         title={t('toolbar.openKdb')}
         onClick={onOpenKdb}
+        disabled={projectMode}
       >
         <TbDb />
       </button>
@@ -626,8 +652,70 @@ export function ToolBar({
         className="tool-bar-button"
         title={t('toolbar.openWaveform')}
         onClick={onOpenWaveform}
+        disabled={projectMode}
       >
         <TbWave />
+      </button>
+
+      <div className="tool-bar-separator"></div>
+      <button
+        className="tool-bar-button toolbar-new-project-btn"
+        title={t('menuItems.newProject')}
+        onClick={onProjectNew}
+      >
+        <TbAddPage />
+      </button>
+      <button
+        className="tool-bar-button toolbar-open-project-btn"
+        title={t('menuItems.openProject')}
+        onClick={onProjectOpen}
+      >
+        <TbFolderOpen />
+      </button>
+      <button
+        className="tool-bar-button toolbar-compile-btn"
+        title={t('project.compile')}
+        onClick={onProjectCompile}
+        disabled={!projectMode || projectRunning || projectReadOnly}
+      >
+        <TbPlay />
+      </button>
+      <span style={{ position: 'relative', display: 'inline-flex' }}>
+        <button
+          className="tool-bar-button toolbar-simulate-btn"
+          title={t('project.simulate')}
+          onClick={onProjectSimulate}
+          disabled={!projectMode || projectRunning || projectReadOnly}
+        >
+          <TbPlayDouble />
+        </button>
+        {projectMode && projectStale && !projectRunning && (
+          <span
+            className="toolbar-stale-dot"
+            style={{
+              position: 'absolute', top: '1px', right: '1px',
+              width: '7px', height: '7px', borderRadius: '50%',
+              background: '#fb8c00', border: '1px solid #fff', pointerEvents: 'none',
+            }}
+          />
+        )}
+      </span>
+      {projectMode && projectRunning && (
+        <button
+          className="tool-bar-button toolbar-stop-btn"
+          title={t('project.stop')}
+          onClick={onProjectStop}
+        >
+          <TbStop />
+        </button>
+      )}
+      <button
+        className="tool-bar-button toolbar-close-project-btn"
+        title={t('menuItems.closeProject')}
+        onClick={onProjectClose}
+        disabled={!projectMode}
+      >
+        <TbX />
       </button>
 
       <div className="tool-bar-separator"></div>

@@ -52,6 +52,12 @@ interface MenuBarProps {
   onImportProject?: () => void;
   onExportProject?: () => void;
   onCloseProject?: () => void;
+  onProjectCompile?: () => void;
+  onProjectSimulate?: () => void;
+  onProjectStop?: () => void;
+  onProjectSettings?: () => void;
+  projectRunning?: boolean;
+  projectReadOnly?: boolean;
 }
 
 interface MenuItem {
@@ -74,7 +80,8 @@ export function MenuBar({
   onHistoryBack, onHistoryForward, canGoBack, canGoForward, onAddBookmark, onFindDriver, onFindDefinition, hasSelectedWord,
   onAddSignal, onRemoveSignal, canAddSignal, canRemoveSignal,
   onLanguageChange,
-  projectMode, projectName, onNewProject, onOpenProject, onImportProject, onExportProject, onCloseProject
+  projectMode, projectName, onNewProject, onOpenProject, onImportProject, onExportProject, onCloseProject,
+  onProjectCompile, onProjectSimulate, onProjectStop, onProjectSettings, projectRunning, projectReadOnly
 }: MenuBarProps) {
   const { t, language, languages, setLanguage } = useT();
   const [openMenu, setOpenMenu] = useState<string | null>(null);
@@ -123,10 +130,20 @@ export function MenuBar({
         { separator: true, label: '' },
         { label: t('menuItems.saveSession'), onClick: onSaveSession, disabled: !!projectMode },
         { label: t('menuItems.restoreSession'), onClick: onRestoreSession, disabled: !!projectMode },
-        { separator: true, label: '' },
+      ],
+    },
+    {
+      label: t('menu.project'),
+      items: [
         { label: t('menuItems.newProject'), onClick: onNewProject },
         { label: t('menuItems.openProject'), onClick: onOpenProject },
         { label: t('menuItems.importProject'), onClick: onImportProject },
+        { separator: true, label: '' },
+        { label: t('project.compile'), onClick: onProjectCompile, disabled: !projectMode || !!projectRunning || !!projectReadOnly },
+        { label: t('project.simulate'), onClick: onProjectSimulate, disabled: !projectMode || !!projectRunning || !!projectReadOnly },
+        { label: t('project.stop'), onClick: onProjectStop, disabled: !projectMode || !projectRunning },
+        { separator: true, label: '' },
+        { label: t('project.settings'), onClick: onProjectSettings, disabled: !projectMode },
         { label: t('menuItems.exportProject'), onClick: onExportProject, disabled: !projectMode },
         { label: projectMode ? `${t('menuItems.closeProject')} (${projectName ?? ''})` : t('menuItems.closeProject'), onClick: onCloseProject, disabled: !projectMode },
       ],

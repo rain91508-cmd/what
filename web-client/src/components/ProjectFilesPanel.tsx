@@ -2,12 +2,17 @@ import { useRef, useState } from 'react';
 import { useT } from '../i18n';
 
 // ============================================
-// Project files panel (phase2-spec §3.2)
+// Project files panel (phase2-spec §3.2, unified tree per the
+// 2026-12-07 issue batch fixes 3+4)
 // ============================================
-// The project-mode body of the DesignBrowser Files tab: compile /
-// simulate controls in the header, the ordered project file list, and
-// file management actions. All state lives in projectService; this
-// component is a view over the snapshot App passes down.
+// ONE Files tree in project mode — no Project/KDB sub-tabs:
+//  - the project's live source files (with the new-file action row),
+//  - the build outputs (design.kdb, dump.fst) once a build produced
+//    them, so the compiled KDB is visible right where the sources are,
+//  - any other files the KDB carries that are not project files
+//    (compile-time snapshots, opened read-only through the KDB path).
+// Compile/Simulate live on the toolbar and in the Project menu; rows
+// dispatch by kind/extension.
 
 export interface ProjectPanelFile {
   name: string;
@@ -21,17 +26,20 @@ export interface ProjectPanelProps {
   stale: boolean;
   building: boolean;
   simulating: boolean;
+  /** build nonce: re-probe artifact existence when it changes. */
+  buildNonce: number;
   onOpenFile: (name: string) => void;
-  onCompile: () => void;
-  onSimulate: () => void;
-  onStop: () => void;
-  onSettings: () => void;
-  onCloseProject: () => void;
   onAddFiles: (files: FileList) => void;
   onNewFile: (name: string) => void;
   onRemoveFile: (name: string) => void;
   onRenameFile: (oldName: string, newName: string) => void;
   onMoveFile: (name: string, delta: -1 | 1) => void;
+  /** Build artifacts present in the project's build/ folder. */
+  artifacts: { kdb: boolean; fst: boolean };
+  onOpenArtifact: (kind: 'kdb' | 'fst') => void;
+  /** KDB files that are not project files (snapshot-only). */
+  snapshotFiles: { id: number; name: string }[];
+  onOpenSnapshotFile: (fileId: number) => void;
 }
 
 const btn: React.CSSProperties = {
@@ -43,13 +51,31 @@ const btn: React.CSSProperties = {
   cursor: 'pointer',
 };
 
+const sectionHeader: React.CSSProperties = {
+  padding: '6px 12px 2px',
+  fontSize: '11px',
+  fontWeight: 600,
+  color: '#666',
+  textTransform: 'uppercase',
+  letterSpacing: '0.4px',
+};
+
+const rowStyle: React.CSSProperties = {
+  padding: '5px 12px',
+  fontSize: '12px',
+  cursor: 'pointer',
+  display: 'flex',
+  alignItems: 'center',
+  gap: '6px',
+  userSelect: 'none',
+};
+
 export function ProjectFilesPanel(props: ProjectPanelProps) {
   const { t } = useT();
   const [selected, setSelected] = useState<string | null>(null);
   const [editing, setEditing] = useState<{ mode: 'new' | 'rename'; value: string } | null>(null);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const addInputRef = useRef<HTMLInputElement>(null);
-  const running = props.building || props.simulating;
 
   const commitEdit = () => {
     if (!editing) return;
@@ -63,64 +89,13 @@ export function ProjectFilesPanel(props: ProjectPanelProps) {
 
   return (
     <div style={{ flex: 1, display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
-      {/* Controls header (§3.2) */}
-      <div
-        style={{
-          display: 'flex', alignItems: 'center', gap: '6px',
-          padding: '6px 8px', borderBottom: '1px solid #e0e0e0', flexWrap: 'wrap',
-        }}
-      >
-        <button
-          style={btn}
-          className="project-compile-btn"
-          disabled={running || props.readOnly}
-          onClick={props.onCompile}
-        >
-          ▶ {t('project.compile')}
-        </button>
-        <span style={{ position: 'relative', display: 'inline-flex' }}>
-          <button
-            style={btn}
-            className="project-simulate-btn"
-            disabled={running || props.readOnly}
-            onClick={props.onSimulate}
-            title={props.stale ? (t('project.staleHint') as string) : undefined}
-          >
-            ▶▶ {t('project.simulate')}
-          </button>
-          {props.stale && !running && (
-            <span
-              className="project-stale-dot"
-              title={t('project.staleHint') as string}
-              style={{
-                position: 'absolute', top: '-3px', right: '-3px',
-                width: '8px', height: '8px', borderRadius: '50%',
-                background: '#fb8c00', border: '1px solid #fff',
-              }}
-            />
-          )}
-        </span>
-        {running && (
-          <button style={btn} className="project-stop-btn" onClick={props.onStop}>
-            ■ {t('project.stop')}
-          </button>
-        )}
-        <span style={{ flex: 1 }} />
-        <button style={btn} className="project-settings-btn" onClick={props.onSettings} title={t('project.settings') as string}>
-          ⚙
-        </button>
-        <button style={btn} className="project-close-btn" onClick={props.onCloseProject} title={t('menuItems.closeProject') as string}>
-          ✕
-        </button>
-      </div>
-
       {props.readOnly && (
         <div style={{ padding: '4px 8px', fontSize: '11px', color: '#888', background: '#fff8e1' }}>
           {t('project.readOnlyProject')}
         </div>
       )}
 
-      {/* File actions */}
+      {/* File actions — the panel's only action row (fix 3) */}
       {!props.readOnly && (
         <div style={{ display: 'flex', gap: '4px', padding: '6px 8px', borderBottom: '1px solid #f0f0f0', flexWrap: 'wrap' }}>
           <button style={btn} onClick={() => setEditing({ mode: 'new', value: '' })}>{t('project.newFile')}</button>
@@ -178,7 +153,7 @@ export function ProjectFilesPanel(props: ProjectPanelProps) {
         </div>
       )}
 
-      {/* File list */}
+      {/* Unified file tree */}
       <div style={{ flex: 1, overflow: 'auto' }} className="project-file-list">
         {props.files.length === 0 && (
           <div style={{ padding: '16px', color: '#999', fontSize: '12px', textAlign: 'center' }}>
@@ -193,13 +168,8 @@ export function ProjectFilesPanel(props: ProjectPanelProps) {
             onClick={() => setSelected(f.name)}
             onDoubleClick={() => props.onOpenFile(f.name)}
             style={{
-              padding: '5px 12px',
-              fontSize: '12px',
-              cursor: 'pointer',
+              ...rowStyle,
               background: selected === f.name ? '#e3f2fd' : 'transparent',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
             }}
           >
             <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -210,6 +180,58 @@ export function ProjectFilesPanel(props: ProjectPanelProps) {
             )}
           </div>
         ))}
+
+        {(props.artifacts.kdb || props.artifacts.fst) && (
+          <>
+            <div style={sectionHeader}>{t('project.buildOutputs')}</div>
+            {props.artifacts.kdb && (
+              <div
+                className="project-artifact-row"
+                data-artifact="design.kdb"
+                onDoubleClick={() => props.onOpenArtifact('kdb')}
+                style={rowStyle}
+                title="design.kdb"
+              >
+                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  🗄 design.kdb
+                </span>
+              </div>
+            )}
+            {props.artifacts.fst && (
+              <div
+                className="project-artifact-row"
+                data-artifact="dump.fst"
+                onDoubleClick={() => props.onOpenArtifact('fst')}
+                style={rowStyle}
+                title="dump.fst"
+              >
+                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  〰 dump.fst
+                </span>
+              </div>
+            )}
+          </>
+        )}
+
+        {props.snapshotFiles.length > 0 && (
+          <>
+            <div style={sectionHeader}>{t('project.otherKdbFiles')}</div>
+            {props.snapshotFiles.map((f) => (
+              <div
+                key={f.id}
+                className="project-snapshot-row"
+                data-file-id={f.id}
+                onDoubleClick={() => props.onOpenSnapshotFile(f.id)}
+                style={rowStyle}
+                title={f.name}
+              >
+                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {f.name}
+                </span>
+              </div>
+            ))}
+          </>
+        )}
       </div>
     </div>
   );

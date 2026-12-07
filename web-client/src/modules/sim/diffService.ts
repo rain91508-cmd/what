@@ -88,13 +88,24 @@ export function computeLineDiff(snapshotText: string, liveText: string): LineDif
     }
     let i = 0;
     let j = 0;
+    // One change block = a maximal run of delete/insert steps between two
+    // matched lines. Deletions paired with insertions in the same block
+    // are REPLACEMENTS: the inserted live lines already land in
+    // changedLiveLines, and only the unpaired remainder is a pure
+    // deletion worth a deletedBefore note. (Before this pairing, editing
+    // one line produced both the changed tint AND a "line deleted"
+    // marker — the marker now appears only for real deletions.)
     let pendingDeleted = 0;
+    let pendingInserted = 0;
+    const flushBlock = (nextLiveLine: number) => {
+      const pure = pendingDeleted - Math.min(pendingDeleted, pendingInserted);
+      if (pure > 0) noteDeleted(nextLiveLine, pure);
+      pendingDeleted = 0;
+      pendingInserted = 0;
+    };
     while (i < n && j < m) {
       if (aMid[i] === bMid[j]) {
-        if (pendingDeleted > 0) {
-          noteDeleted(pre + j + 1, pendingDeleted);
-          pendingDeleted = 0;
-        }
+        flushBlock(pre + j + 1);
         mapping.set(pre + i + 1, pre + j + 1);
         i++;
         j++;
@@ -103,6 +114,7 @@ export function computeLineDiff(snapshotText: string, liveText: string): LineDif
         i++;
       } else {
         changedLiveLines.add(pre + j + 1); // live line inserted (or replacement)
+        pendingInserted++;
         j++;
       }
     }
@@ -112,16 +124,16 @@ export function computeLineDiff(snapshotText: string, liveText: string): LineDif
     }
     while (j < m) {
       changedLiveLines.add(pre + j + 1);
+      pendingInserted++;
       j++;
     }
-    if (pendingDeleted > 0) noteDeleted(pre + bMid.length + 1, pendingDeleted);
-    // A replaced line pair (delete+insert at the same spot) reads as a
-    // changed live line; the deletedBefore note from noteDeleted covers
-    // pure deletions.
+    flushBlock(pre + bMid.length + 1);
   } else {
     // Middle too large (or one side empty): one changed block, no mapping.
+    // Same pairing rule: only the excess of snapshot lines over live
+    // lines counts as deleted.
     for (let j = 0; j < bMid.length; j++) changedLiveLines.add(pre + j + 1);
-    if (aMid.length > 0) noteDeleted(pre + bMid.length + 1, aMid.length);
+    if (aMid.length > bMid.length) noteDeleted(pre + bMid.length + 1, aMid.length - bMid.length);
   }
 
   return {

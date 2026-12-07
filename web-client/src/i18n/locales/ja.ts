@@ -7,6 +7,7 @@ import type { Translations } from '../types';
 const translations: Translations = {
   menu: {
     file: 'ファイル',
+    project: 'プロジェクト',
     view: '表示',
     navigate: 'ナビゲート',
     waveform: '波形',
@@ -322,6 +323,12 @@ const translations: Translations = {
     modeChipTitle: 'ローカルプロジェクトが開いています。外部の KDB と波形は無効です',
     tabProjectFiles: 'プロジェクト',
     tabKdbFiles: 'KDB ファイル',
+    buildOutputs: 'ビルド成果物',
+    otherKdbFiles: 'KDB 内のその他のファイル',
+    unsavedTitle: '未保存の変更',
+    unsavedBody: '次のファイルに未保存の変更があります:',
+    saveAll: 'すべて保存',
+    discardChanges: '保存しない',
     compile: 'コンパイル',
     simulate: 'シミュレーション',
     stop: '停止',

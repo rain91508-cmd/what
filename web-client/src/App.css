@@ -106,6 +106,16 @@ body {
   border-color: #a0a0a0;
 }
 
+.tool-bar-button:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.tool-bar-button:disabled:hover {
+  background: transparent;
+  border-color: transparent;
+}
+
 .tool-bar-separator {
   width: 1px;
   height: 20px;

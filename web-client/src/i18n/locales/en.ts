@@ -7,6 +7,7 @@ import type { Translations } from '../types';
 const translations: Translations = {
   menu: {
     file: 'File',
+    project: 'Project',
     view: 'View',
     navigate: 'Navigate',
     waveform: 'Waveform',
@@ -324,6 +325,12 @@ const translations: Translations = {
     modeChipTitle: 'A local project is open; external KDBs and waveforms are disabled',
     tabProjectFiles: 'Project',
     tabKdbFiles: 'KDB files',
+    buildOutputs: 'Build outputs',
+    otherKdbFiles: 'Other files in the KDB',
+    unsavedTitle: 'Unsaved changes',
+    unsavedBody: 'The following files have unsaved changes:',
+    saveAll: 'Save All',
+    discardChanges: 'Don’t Save',
     compile: 'Compile',
     simulate: 'Simulate',
     stop: 'Stop',

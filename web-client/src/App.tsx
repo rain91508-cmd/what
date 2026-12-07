@@ -61,7 +61,7 @@ import { setWaveServedLocally, registerLocalBlobWave, importWaveFromUrl } from '
 import * as projectService from './modules/sim/projectService'
 import * as projectStore from './modules/sim/projectStore'
 import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
-import { NewProjectDialog, OpenProjectDialog, ProjectSettingsDialog, DumpBlockDialog, RestoreConflictDialog } from './components/ProjectDialogs'
+import { NewProjectDialog, OpenProjectDialog, ProjectSettingsDialog, DumpBlockDialog, RestoreConflictDialog, UnsavedChangesDialog } from './components/ProjectDialogs'
 import { getLineDiff } from './modules/sim/diffService'
 import { FileChangeDialog } from './components/FileChangeDialog'
 import { MockDataDialog } from './components/MockDataDialog'
@@ -976,9 +976,16 @@ function App() {
     // fall back to the first source tab when no source tab is active.
     // Project (live) tabs are never reused for a snapshot jump: they show
     // the live file, not KDB content (§3.5).
+    // Tab choice (fix 7): a jump to a file that is already open focuses
+    // THAT tab; otherwise the active source tab is reused — unless it is
+    // a freshly created empty tab (no file/module yet), which a jump
+    // must not hijack; only then is a new tab created.
     const existingSourceTab =
-      tabs.find(t => t.type === 'source' && !t.projectFile && t.id === activeTab) ||
-      tabs.find(t => t.type === 'source' && !t.projectFile);
+      (effectiveFileId
+        ? tabs.find(t => t.type === 'source' && !t.projectFile && t.fileId === effectiveFileId)
+        : undefined) ||
+      tabs.find(t => t.type === 'source' && !t.projectFile && t.id === activeTab && (t.fileId != null || t.displayModuleIndex != null)) ||
+      tabs.find(t => t.type === 'source' && !t.projectFile && t.fileId != null);
     
     if (existingSourceTab) {
       // Update existing tab
@@ -2538,6 +2545,25 @@ function App() {
     }
   }, [setMessages])
 
+  // Fix 4: (re)load a build artifact from the Files tree.
+  const handleOpenArtifact = useCallback(async (kind: 'kdb' | 'fst') => {
+    const cur = projectService.getCurrent()
+    if (!cur) return
+    if (kind === 'kdb') {
+      const bytes = await projectStore.readArtifact(cur.name, 'design.kdb')
+      if (bytes) {
+        await registerProjectKdb(bytes)
+        addMessage('Reloaded design.kdb')
+      }
+    } else {
+      const bytes = await projectStore.readArtifact(cur.name, 'dump.fst')
+      if (bytes) {
+        await registerProjectWave(bytes, 'dump.fst')
+        addMessage('Reloaded dump.fst')
+      }
+    }
+  }, [registerProjectKdb, registerProjectWave, setMessages])
+
   const exitProjectFlow = useCallback(async () => {
     const cur = projectService.getCurrent()
     if (cur && (cur.compileLog.length > 0 || cur.simulateLog.length > 0)) {
@@ -2545,13 +2571,57 @@ function App() {
     }
     await projectService.exitProject()
     setProjectGuardMode(false)
+    // Fix 1: closing a project closes every open tab with it.
+    setTabs([])
+    setActiveTab('')
     addMessage('Left project mode')
   }, [setMessages])
+
+  // Fix 1: before exiting, unsaved project files get a save/discard/
+  // cancel prompt. Resolves true when the exit may proceed.
+  const pendingExitRef = useRef<((proceed: boolean) => void) | null>(null)
+  const [unsavedFiles, setUnsavedFiles] = useState<string[] | null>(null)
+  const requestExitProject = useCallback(async (): Promise<boolean> => {
+    const cur = projectService.getCurrent()
+    if (!cur) {
+      await exitProjectFlow()
+      return true
+    }
+    const dirty = cur.files.filter(f => f.content !== f.savedContent).map(f => f.name)
+    if (dirty.length === 0) {
+      await exitProjectFlow()
+      return true
+    }
+    const proceed = await new Promise<boolean>((resolve) => {
+      pendingExitRef.current = resolve
+      setUnsavedFiles(dirty)
+    })
+    if (!proceed) return false
+    await exitProjectFlow()
+    return true
+  }, [exitProjectFlow])
+
+  const handleUnsavedChoice = useCallback(async (choice: 'save' | 'discard' | 'cancel') => {
+    const resolve = pendingExitRef.current
+    pendingExitRef.current = null
+    setUnsavedFiles(null)
+    if (choice === 'cancel') {
+      resolve?.(false)
+      return
+    }
+    if (choice === 'save') {
+      try { await projectService.saveAllFiles() } catch { /* exit proceeds; files stay dirty in OPFS memory only */ }
+    }
+    resolve?.(true)
+  }, [])
 
   const enterProjectFlow = useCallback(async (name: string) => {
     try {
       const cur = projectService.getCurrent()
-      if (cur && cur.name !== name) await exitProjectFlow()
+      if (cur && cur.name !== name) {
+        const ok = await requestExitProject()
+        if (!ok) return
+      }
       setShowKdbSelectionDialog(false)
       setShowCachedKdbDialog(false)
       setShowKdbUrlDialog(false)
@@ -2578,7 +2648,7 @@ function App() {
       setProjectGuardMode(false)
       addMessage(`Could not open project: ${name}`)
     }
-  }, [kdbLoaded, currentKdbName, currentWaveName, handleCloseKdb, registerProjectKdb, registerProjectWave, restoreProjectWorkspace, exitProjectFlow, setMessages])
+  }, [kdbLoaded, currentKdbName, currentWaveName, handleCloseKdb, registerProjectKdb, registerProjectWave, restoreProjectWorkspace, exitProjectFlow, requestExitProject, setMessages])
 
   const handleProjectCompile = useCallback(() => {
     void projectService.compile()
@@ -2672,10 +2742,19 @@ function App() {
     
     // For hierarchy double-click:
     // - selectedModule = clicked module (moduleIndex)
-    // - displayModule = if clicked module is instance, use its parent; otherwise use itself
-    // - highlightLine = selected module's own startLine (instance declaration line)
-    const displayModuleId = module?.isInstance ? (module?.parentModuleId || moduleIndex) : moduleIndex;
-    const highlightLine = module?.definition?.startLine || 1;
+    // - displayModule = the clicked module's DEFINITION (fix 8: for an
+    //   instance, its own module definition — the instantiation site in
+    //   the parent file is not the DUT's source)
+    // - highlightLine = the definition's start line
+    let displayModuleId = moduleIndex;
+    let highlightLine = module?.definition?.startLine || 1;
+    if (module?.isInstance && module.defModuleId) {
+      const defModule = kdbManager.getModuleById(module.defModuleId);
+      if (defModule) {
+        displayModuleId = module.defModuleId;
+        highlightLine = defModule.definition?.startLine || 1;
+      }
+    }
 
     
     // Use unified function to set source display
@@ -2849,51 +2928,20 @@ function App() {
       return;
     }
 
-    // Check if there's an active source tab
-    const activeSourceTab = tabs.find(t => t.type === 'source' && t.id === activeTab)
-    
-    if (activeSourceTab) {
-      // Update the active source tab to jump to signal declaration
-      // Use signal's parent module as display module
-      setTabs(prev => prev.map(tab => 
-        tab.id === activeSourceTab.id 
-          ? { 
-              ...tab, 
-              moduleIndex: displayModuleIndex,
-              displayModuleIndex: displayModuleIndex,  // Set display module to signal's parent
-              signalDeclarationLine: line,
-              jumpSeq: (tab.jumpSeq ?? 0) + 1,
-              moduleStartLine: displayStartLine,
-              moduleEndLine: displayEndLine,
-            } 
-          : tab
-      ))
-      setActiveTab(activeSourceTab.id)
-      
-      // Add navigation entry with display module
-      addNavigationEntry(fileId, line, displayModuleIndex);
-      addMessage(`Jump to ${signal.name} declaration (line ${line})`)
-    } else {
-      // No active source tab, create one
-      const sourceCounter = tabCounters.current.source++
-      const newId = `source-${sourceCounter}`
-      const newTab: Tab = {
-        id: newId,
-        label: `Source ${sourceCounter}`,
-        type: 'source',
-        moduleIndex: displayModuleIndex,
-        displayModuleIndex: displayModuleIndex,  // Set display module to signal's parent
-        signalDeclarationLine: line,
-        moduleStartLine: displayStartLine,
-        moduleEndLine: displayEndLine,
-      }
-      setTabs(prev => [...prev, newTab])
-      setActiveTab(newId)
-      
-      // Add navigation entry after tab is created with display module
-      addNavigationEntry(fileId, line, displayModuleIndex);
-      addMessage(`Open source at ${signal.name} declaration (line ${line})`)
-    }
+    // Route through setSourceDisplay (fix 5): it performs the project
+    // live jump when the declaration is in a project file and otherwise
+    // focuses/updates the right snapshot tab. The old hand-rolled path
+    // wrote snapshot-tab fields onto whatever tab was active — for a
+    // live project tab that silently did nothing (no scroll, no
+    // current line shown).
+    await setSourceDisplay({
+      displayModuleId: displayModuleIndex,
+      selectedModuleId: displayModuleIndex,
+      startFromLine: line,
+      fileId,
+      addToHistory: true
+    });
+    addMessage(`Jump to ${signal.name} declaration (line ${line})`)
   }
 
   // Handle double-click on signal in waveform window
@@ -2964,25 +3012,16 @@ function App() {
       return;
     }
 
-    // Always create a new source tab (simplified approach)
-    const sourceCounter = tabCounters.current.source++;
-    const newId = `source-${sourceCounter}`;
-    const newTab: Tab = {
-      id: newId,
-      label: `Source ${sourceCounter}`,
-      type: 'source',
-      moduleIndex: displayModuleIndex,
-      displayModuleIndex: displayModuleIndex,
-      signalDeclarationLine: line,
-      moduleStartLine: displayStartLine,
-      moduleEndLine: displayEndLine,
-    };
-    setTabs(prev => [...prev, newTab]);
-    setActiveTab(newId);
-    
-    // Add navigation entry after tab is created
-    addNavigationEntry(fileId, line, displayModuleIndex);
-    addMessage(`Open source at ${signal.name} declaration (line ${line})`);
+    // Route through setSourceDisplay (fixes 5/7): the old code always
+    // created a new tab here, and never set its fileId/jumpSeq.
+    await setSourceDisplay({
+      displayModuleId: displayModuleIndex,
+      selectedModuleId: displayModuleIndex,
+      startFromLine: line,
+      fileId,
+      addToHistory: true
+    });
+    addMessage(`Open source at ${signal.name} declaration (line ${line})`)
   };
 
   // Trace drivers of a signal (mirrors double-click on a signal in the source
@@ -5817,7 +5856,13 @@ function App() {
         onOpenProject={() => setShowOpenProjectDialog(true)}
         onImportProject={() => projectImportInputRef.current?.click()}
         onExportProject={handleProjectExport}
-        onCloseProject={() => void exitProjectFlow()}
+        onCloseProject={() => void requestExitProject()}
+        onProjectCompile={handleProjectCompile}
+        onProjectSimulate={handleProjectSimulate}
+        onProjectStop={() => projectService.stopCurrent()}
+        onProjectSettings={() => setShowProjectSettings(true)}
+        projectRunning={!!proj && (proj.building || proj.simulating)}
+        projectReadOnly={!!proj?.readOnly}
         hasKdbLoaded={kdbLoaded}
         hasWaveLoaded={!!currentWaveName}
         infoText={menuBarInfoText}
@@ -5892,6 +5937,16 @@ function App() {
         onConnect={() => setShowConnectionDialog(true)}
         onOpenKdb={() => setShowKdbSelectionDialog(true)}
         onOpenWaveform={() => setShowWaveSelectionDialog(true)}
+        projectMode={!!proj}
+        projectRunning={!!proj && (proj.building || proj.simulating)}
+        projectReadOnly={!!proj?.readOnly}
+        projectStale={projectStale}
+        onProjectNew={() => setShowNewProjectDialog(true)}
+        onProjectOpen={() => setShowOpenProjectDialog(true)}
+        onProjectClose={() => void requestExitProject()}
+        onProjectCompile={handleProjectCompile}
+        onProjectSimulate={handleProjectSimulate}
+        onProjectStop={() => projectService.stopCurrent()}
         connected={connected}
         onRefreshCheck={handleManualRefreshCheck}
         onToggleAutoCheck={handleToggleAutoCheck}
@@ -5976,12 +6031,8 @@ function App() {
                   stale: projectStale,
                   building: proj.building,
                   simulating: proj.simulating,
+                  buildNonce: proj.lastOutcome?.nonce ?? 0,
                   onOpenFile: (name: string) => openProjectFileTab(name),
-                  onCompile: handleProjectCompile,
-                  onSimulate: handleProjectSimulate,
-                  onStop: () => projectService.stopCurrent(),
-                  onSettings: () => setShowProjectSettings(true),
-                  onCloseProject: () => void exitProjectFlow(),
                   onAddFiles: (list: FileList) => {
                     void (async () => {
                       for (const f of Array.from(list)) {
@@ -5996,6 +6047,7 @@ function App() {
                   onRenameFile: (oldName: string, newName: string) => { void projectService.renameFile(oldName, newName).catch(err => addMessage(String(err?.message ?? err))) },
                   onMoveFile: (name: string, delta: -1 | 1) => { void projectService.moveFile(name, delta) },
                 } : null}
+                onOpenArtifact={handleOpenArtifact}
                 projectBar={{
                   onNewProject: () => setShowNewProjectDialog(true),
                   onOpenProject: () => setShowOpenProjectDialog(true),
@@ -6423,6 +6475,14 @@ function App() {
           onCancel={() => setShowProjectSettings(false)}
         />
       )}
+      {unsavedFiles && (
+        <UnsavedChangesDialog
+          files={unsavedFiles}
+          onSaveAll={() => void handleUnsavedChoice('save')}
+          onDiscard={() => void handleUnsavedChoice('discard')}
+          onCancel={() => void handleUnsavedChoice('cancel')}
+        />
+      )}
       {showDumpBlockDialog && (
         <DumpBlockDialog
           top={proj?.manifest.top ?? ''}
@@ -6437,7 +6497,7 @@ function App() {
             setShowRestoreConflict(false)
             const n = pendingRestoreNameRef.current
             pendingRestoreNameRef.current = null
-            void (async () => { await exitProjectFlow(); if (n) await handleRestoreSession(n) })()
+            void (async () => { const ok = await requestExitProject(); if (ok && n) await handleRestoreSession(n) })()
           }}
           onCancel={() => setShowRestoreConflict(false)}
         />

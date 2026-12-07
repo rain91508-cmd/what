@@ -7,6 +7,7 @@ import type { Translations } from '../types';
 const translations: Translations = {
   menu: {
     file: '檔案',
+    project: '專案',
     view: '檢視',
     navigate: '導覽',
     waveform: '波形',
@@ -322,6 +323,12 @@ const translations: Translations = {
     modeChipTitle: '本機專案已開啟；外部 KDB 與波形已停用',
     tabProjectFiles: '專案',
     tabKdbFiles: 'KDB 檔案',
+    buildOutputs: '建置產物',
+    otherKdbFiles: 'KDB 中的其他檔案',
+    unsavedTitle: '未儲存的變更',
+    unsavedBody: '以下檔案有未儲存的變更：',
+    saveAll: '全部儲存',
+    discardChanges: '不儲存',
     compile: '編譯',
     simulate: '模擬',
     stop: '停止',
