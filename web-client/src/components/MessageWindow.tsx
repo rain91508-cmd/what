@@ -10,6 +10,7 @@ import type { LoadGroup, LoadEntry } from '../types/load';
 import type { Wavemark } from '../types/wavemark';
 import { WAVEMARK_COLORS } from '../types/wavemark';
 import type { SearchResultGroup, SearchResultItem } from '../types/search';
+import ShellPane from './ShellPane';
 import { useT } from '../i18n';
 
 interface MessageWindowProps {
@@ -118,7 +119,7 @@ function DriverFileNameCell({ fileId, width }: { fileId?: number; width: number 
   );
 }
 
-type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | 'loads' | 'trace' | 'compile' | 'simulate';
+type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | 'loads' | 'trace' | 'compile' | 'simulate' | 'shell';
 
 export interface SimLogLine {
   stream: 'stdout' | 'stderr';
@@ -267,7 +268,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
   const [traceGroups, setTraceGroups] = useState<TraceGroup[]>([]);
   // Tab strip state (batch 2 #5): display order (persisted), how many
   // tabs fit the strip width, and the tab being dragged.
-  const ALL_MSG_TABS: TabType[] = ['messages', 'bookmarks', 'wavemarks', 'search', 'drivers', 'loads', 'trace', 'compile', 'simulate'];
+  const ALL_MSG_TABS: TabType[] = ['messages', 'bookmarks', 'wavemarks', 'search', 'drivers', 'loads', 'trace', 'compile', 'simulate', 'shell'];
   const [tabOrder, setTabOrder] = useState<TabType[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('what-msg-tab-order') || '[]') as string[];
@@ -650,6 +651,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     { id: 'drivers', label: `${t('messageTabs.drivers')} (${driverGroups.length})`, title: 'Double-click a signal (signal panel, source, or waveform) to trace its drivers' },
     { id: 'loads', label: `${t('messageTabs.loads')} (${loadGroups.length})`, title: 'Alt+double-click a signal (signal panel, source, or waveform) to trace its loads' },
     { id: 'trace', label: `${t('messageTabs.trace')} (${traceGroups.length})`, title: 'Trace a signal path (stops at flop boundaries, detects combinational loops)' },
+    { id: 'shell', label: t('messageTabs.shell') },
     ...(simLogs ? [
       { id: 'compile' as TabType, label: <>{t('project.compile')}{compileBadge}</>, className: 'sim-tab-compile' },
       { id: 'simulate' as TabType, label: t('project.simulate') as string, className: 'sim-tab-simulate' },
@@ -1463,6 +1465,8 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
           <SimLogPane lines={simLogs?.compile ?? []} kind="compile" selectedLine={simSelected.compile} onLineClick={onSimLineClick} />
         ) : activeTab === 'simulate' ? (
           <SimLogPane lines={simLogs?.simulate ?? []} kind="simulate" selectedLine={simSelected.simulate} onLineClick={onSimLineClick} />
+        ) : activeTab === 'shell' ? (
+          <ShellPane />
         ) : (
           // Trace Tab
           <div style={{ overflow: 'auto', display: 'flex', flexDirection: 'column' }}>

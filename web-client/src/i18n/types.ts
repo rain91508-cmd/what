@@ -339,6 +339,7 @@ export interface Translations {
     drivers: string;
     loads: string;
     trace: string;
+    shell: string;
   };
   // Messages
   messages: {

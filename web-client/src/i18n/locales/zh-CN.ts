@@ -305,6 +305,7 @@ const translations: Translations = {
     drivers: '驱动',
     loads: '负载',
     trace: '追踪',
+    shell: '终端',
   },
   messages: {
     appInitialized: '应用程序已初始化',

@@ -303,6 +303,7 @@ const translations: Translations = {
     drivers: 'Драйверы',
     loads: 'Нагрузки',
     trace: 'Трассировка',
+    shell: 'Shell',
   },
   messages: {
     appInitialized: 'Приложение инициализировано',

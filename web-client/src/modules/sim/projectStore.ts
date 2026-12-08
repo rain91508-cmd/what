@@ -55,6 +55,15 @@ async function projectDir(name: string, create = false): Promise<FileSystemDirec
   return projects.getDirectoryHandle(name, { create });
 }
 
+export async function getProjectDirHandle(name: string): Promise<FileSystemDirectoryHandle> {
+  return projectDir(name, false);
+}
+
+export async function getShellScratchDirHandle(): Promise<FileSystemDirectoryHandle> {
+  const root = await rootDir();
+  return root.getDirectoryHandle('shell-scratch', { create: true });
+}
+
 async function subDir(
   dir: FileSystemDirectoryHandle,
   parts: string[],

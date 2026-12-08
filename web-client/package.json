@@ -16,6 +16,9 @@
   "dependencies": {
     "@monaco-editor/react": "^4.7.0",
     "@tanstack/react-table": "^8.21.3",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "@zenfs/dom": "^1.2.14",
     "comlink": "^4.4.1",
     "idb": "^8.0.0",
     "monaco-editor": "^0.55.1",
@@ -26,6 +29,7 @@
     "react-dom": "^18.2.0",
     "react-window": "^1.8.10",
     "regl": "^2.1.0",
+    "wasi-sh": "^0.11.0",
     "zstd-codec": "^0.1.5",
     "zustand": "^4.5.0"
   },

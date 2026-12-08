@@ -305,6 +305,7 @@ const translations: Translations = {
     drivers: 'Drivers',
     loads: 'Loads',
     trace: 'Trace',
+    shell: 'Shell',
   },
   messages: {
     appInitialized: 'Application initialized',

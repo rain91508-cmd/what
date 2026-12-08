@@ -223,6 +223,24 @@ export async function saveAllFiles(): Promise<void> {
   }
 }
 
+// Re-read source files from OPFS after an external writer (the shell)
+// changed them. Files with unsaved editor edits are left alone.
+export async function refreshCleanFilesFromDisk(): Promise<boolean> {
+  if (!current) return false;
+  let changed = false;
+  for (const f of current.files) {
+    if (f.content !== f.savedContent) continue;
+    const text = await store.readProjectFile(current.name, store.srcRelPath(f.name));
+    if (text !== null && text !== f.savedContent) {
+      f.content = text;
+      f.savedContent = text;
+      changed = true;
+    }
+  }
+  if (changed) notify();
+  return changed;
+}
+
 export async function addFile(name: string, content = ''): Promise<void> {
   if (!current || current.readOnly) return;
   if (current.files.some((f) => f.name === name)) throw new Error(`file exists: ${name}`);

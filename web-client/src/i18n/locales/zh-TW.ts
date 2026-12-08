@@ -303,6 +303,7 @@ const translations: Translations = {
     drivers: '驅動',
     loads: '負載',
     trace: '追蹤',
+    shell: '終端',
   },
   messages: {
     appInitialized: '應用程式已初始化',

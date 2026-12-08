@@ -303,6 +303,7 @@ const translations: Translations = {
     drivers: 'ドライバー',
     loads: 'ロード',
     trace: 'トレース',
+    shell: 'シェル',
   },
   messages: {
     appInitialized: 'アプリケーションが初期化されました',
