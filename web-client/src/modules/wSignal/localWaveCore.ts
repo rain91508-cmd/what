@@ -64,6 +64,22 @@ export function setWaveFallbackListener(fn: ((wave: string) => void) | null): vo
  * alongside the service-worker registration. */
 export function notePickedWaveFile(name: string, file: File): void {
   pickedFiles.set(name, file);
+  // The wave's bytes were replaced (e.g. a new simulation run):
+  // bump the generation and drop the core registration - the
+  // registered reader caches byte windows from the previous
+  // file, and the size key alone cannot tell two runs apart.
+  waveGenerations.set(name, (waveGenerations.get(name) ?? 0) + 1);
+  registeredSizes.delete(name);
+}
+
+const waveGenerations = new Map<string, number>();
+
+/** Monotonic per-wave registration generation (0 = never
+ * registered as a picked file). Used as the provider's cache
+ * key so a re-registered wave gets a fresh provider instead of
+ * serving tiles cached from the previous run's bytes. */
+export function getWaveGeneration(name: string): number {
+  return waveGenerations.get(name) ?? 0;
 }
 
 /** Drop the in-page registration (and picked File) for a wave whose

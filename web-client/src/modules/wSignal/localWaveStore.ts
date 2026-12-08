@@ -131,6 +131,13 @@ let blobBridgeInstalled = false;
 
 function postBlobToWorker(name: string, file: File): void {
   try {
+    // The bytes were replaced: the worker must drop its held
+    // source and core registration first, or it keeps serving
+    // byte windows cached from the previous file.
+    navigator.serviceWorker?.controller?.postMessage({
+      type: 'what-forget-wave',
+      wave: name,
+    });
     navigator.serviceWorker?.controller?.postMessage({
       type: 'what-register-blob',
       wave: name,

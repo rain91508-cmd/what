@@ -58,7 +58,7 @@ import { KdbSelectionDialog } from './components/KdbSelectionDialog'
 import { CachedKdbDialog } from './components/CachedKdbDialog'
 import { WaveSelectionDialog } from './components/WaveSelectionDialog'
 import { setWaveServedLocally, registerLocalBlobWave, importWaveFromUrl } from './modules/wSignal/localWaveStore'
-import { setWaveFallbackListener } from './modules/wSignal/localWaveCore'
+import { setWaveFallbackListener, getWaveGeneration } from './modules/wSignal/localWaveCore'
 import * as projectService from './modules/sim/projectService'
 import * as projectStore from './modules/sim/projectStore'
 import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
@@ -2151,6 +2151,15 @@ function App() {
     setTabs(prev => prev.filter(tab => tab.type !== 'waveform'))
     if (tabs.some(tab => tab.type === 'waveform')) {
       addMessage('Closed all waveform tabs for new waveform')
+    }
+
+    // A locally registered wave (picked file / fresh simulation)
+    // has no server modified_time; use its registration
+    // generation as the cache key so re-running a simulation
+    // recreates the provider instead of serving cached tiles.
+    const localGeneration = getWaveGeneration(waveName)
+    if (localGeneration > 0) {
+      waveTimeStamp = localGeneration
     }
 
     setCurrentWaveName(waveName)
@@ -6276,6 +6285,11 @@ function App() {
                       onSave={() => { void projectService.saveFile(path) }}
                       onCursor={(line, scrollTop) => projectCursorRef.current.set(activeTabData.id, { line, scrollTop })}
                       onWordClick={(w, l, d, a) => { void handleProjectWordClick(snapshotFid, path, w, l, d, a) }}
+                      currentTime={getLastActiveWaveformCursorTime()}
+                      signalRadixMap={getSignalRadixMap()}
+                      signalPrefix={currentWaveSignalPrefix}
+                      serverPrefix={currentWaveSignalServerPrefix}
+                      spaceBeforeBracket={currentWaveSignalSpaceBeforeBracket}
                     />
                   )
                 })()}
