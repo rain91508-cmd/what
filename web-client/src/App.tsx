@@ -5900,9 +5900,12 @@ function App() {
           setHierarchyWidth(newHierarchyWidth)
           setSignalWidth(newSignalWidth)
         } else {
-          // Signal would be too small, limit hierarchy expansion
-          const maxHierarchyWidth = rightSplitterX - 8 - 100 // -8 for splitter, -100 for min signal
-          setHierarchyWidth(Math.max(100, maxHierarchyWidth))
+          // Signal panel is at its minimum: let the left side
+          // grow past the old right edge instead of capping the
+          // hierarchy panel, so widening the left panels also
+          // widens the message panel below them (its tab strip
+          // refills from the overflow menu).
+          setHierarchyWidth(newHierarchyWidth)
           setSignalWidth(100)
         }
       }
