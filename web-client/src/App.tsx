@@ -3592,35 +3592,25 @@ function App() {
     addMessage(`Trace ${which === 'from' ? 'From' : 'To'}: ${sig.fullName}`);
   };
 
-  const handleWordClick = async (word: string, lineNumber: number, isDoubleClick: boolean, isAltKey?: boolean) => {
-    console.log('[App] handleWordClick:', word, 'line:', lineNumber, 'double:', isDoubleClick, 'alt:', !!isAltKey);
-
-    // Get current active source tab
-    const activeTabData = tabs.find(t => t.id === activeTab && t.type === 'source');
-    if (!activeTabData) return;
-
-    // Use displayModuleIndex for lookups (the currently displayed module)
-    // If not set, fall back to moduleIndex. File-mode tabs (opened by
-    // fileId only, e.g. a compile-error click) carry neither: resolve
-    // the module containing the clicked line, or every word click from
-    // such a tab would be silently dead.
-    let lookupModuleIndex = activeTabData.displayModuleIndex || activeTabData.moduleIndex;
-    if (!lookupModuleIndex && activeTabData.fileId) {
-      lookupModuleIndex = kdbManager.findModuleIdAtLocation(activeTabData.fileId, lineNumber) ?? undefined;
-    }
-    if (!lookupModuleIndex) return;
-    const module = kdbManager.getModuleById(lookupModuleIndex);
-    if (!module) return;
-
-    // Check if line is within module range. The Monaco editor should already
-    // have blocked clicks outside the range, but double-check here too.
-    if (activeTabData.moduleStartLine && activeTabData.moduleEndLine) {
-      if (lineNumber < activeTabData.moduleStartLine || lineNumber > activeTabData.moduleEndLine) {
-        console.log('[App] Click outside module range, ignoring');
-        return;
-      }
-    }
-
+  // Shared word-trace machinery: given a resolved module context
+  // and a word in KDB (snapshot) coordinates, trace instances,
+  // types and signals (drivers on double-click, loads on
+  // Alt+double-click). Used by snapshot source tabs
+  // (handleWordClick) and by live project tabs
+  // (handleProjectWordClick), which first map the click back into
+  // snapshot coordinates.
+  const traceWordInModule = async (ctx: {
+    word: string;
+    lineNumber: number;
+    isDoubleClick: boolean;
+    isAltKey: boolean;
+    lookupModuleIndex: number;
+    originFileId?: number;
+    originDisplayModuleIndex?: number;
+  }) => {
+    const { word, lineNumber, isDoubleClick, isAltKey, lookupModuleIndex } = ctx;
+    const originFileId = ctx.originFileId;
+    const originDisplayModuleIndex = ctx.originDisplayModuleIndex;
     // Try to find instance first (batch search) in the displayed module
     console.log('[App] Looking for instance:', word);
     const instanceId = await kdbManager.findInstanceByName(lookupModuleIndex, word);
@@ -3683,7 +3673,7 @@ function App() {
       const wordSignalId = await kdbManager.findSignalByName(lookupModuleIndex, word);
       const def = wordSignalId
         ? null
-        : await findTypeDefinition(word, activeTabData.fileId ?? undefined);
+        : await findTypeDefinition(word, originFileId ?? undefined);
       if (def) {
         addMessage(`Jump to type '${word}' definition (line ${def.line})`);
         await setSourceDisplay({
@@ -3713,10 +3703,10 @@ function App() {
           if (loadLocations && loadLocations.length > 0) {
             // clickLocation = where the user clicked (same convention as
             // the driver branch below).
-            let fileId = activeTabData.fileId;
+            let fileId = originFileId;
             let fileName = '';
-            if (!fileId && activeTabData.displayModuleIndex) {
-              const displayModule = kdbManager.getModuleById(activeTabData.displayModuleIndex);
+            if (!fileId && originDisplayModuleIndex) {
+              const displayModule = kdbManager.getModuleById(originDisplayModuleIndex);
               if (displayModule?.definition?.fileId) {
                 fileId = displayModule.definition.fileId;
               }
@@ -3769,11 +3759,11 @@ function App() {
           
           if (driverLocations && driverLocations.length > 0) {
             // Get current file info
-            let fileId = activeTabData.fileId;
+            let fileId = originFileId;
             let fileName = '';
             
-            if (!fileId && activeTabData.displayModuleIndex) {
-              const displayModule = kdbManager.getModuleById(activeTabData.displayModuleIndex);
+            if (!fileId && originDisplayModuleIndex) {
+              const displayModule = kdbManager.getModuleById(originDisplayModuleIndex);
               if (displayModule?.definition?.fileId) {
                 fileId = displayModule.definition.fileId;
               }
@@ -3840,6 +3830,84 @@ function App() {
     // (The type-name jump for double-click is now handled above, before the
     // signal branch, so a type name is never mis-resolved as a spurious signal.)
     console.log('[App] Word not found as instance or signal:', word);
+  }
+
+  const handleWordClick = async (word: string, lineNumber: number, isDoubleClick: boolean, isAltKey?: boolean) => {
+    console.log('[App] handleWordClick:', word, 'line:', lineNumber, 'double:', isDoubleClick, 'alt:', !!isAltKey);
+
+    // Get current active source tab
+    const activeTabData = tabs.find(t => t.id === activeTab && t.type === 'source');
+    if (!activeTabData) return;
+
+    // Use displayModuleIndex for lookups (the currently displayed module)
+    // If not set, fall back to moduleIndex. File-mode tabs (opened by
+    // fileId only, e.g. a compile-error click) carry neither: resolve
+    // the module containing the clicked line, or every word click from
+    // such a tab would be silently dead.
+    let lookupModuleIndex = activeTabData.displayModuleIndex || activeTabData.moduleIndex;
+    if (!lookupModuleIndex && activeTabData.fileId) {
+      lookupModuleIndex = kdbManager.findModuleIdAtLocation(activeTabData.fileId, lineNumber) ?? undefined;
+    }
+    if (!lookupModuleIndex) return;
+    const module = kdbManager.getModuleById(lookupModuleIndex);
+    if (!module) return;
+
+    // Check if line is within module range. The Monaco editor should already
+    // have blocked clicks outside the range, but double-check here too.
+    if (activeTabData.moduleStartLine && activeTabData.moduleEndLine) {
+      if (lineNumber < activeTabData.moduleStartLine || lineNumber > activeTabData.moduleEndLine) {
+        console.log('[App] Click outside module range, ignoring');
+        return;
+      }
+    }
+
+    return traceWordInModule({
+      word, lineNumber, isDoubleClick, isAltKey: !!isAltKey,
+      lookupModuleIndex,
+      originFileId: activeTabData.fileId ?? undefined,
+      originDisplayModuleIndex: activeTabData.displayModuleIndex ?? undefined,
+    });
+  }
+
+  // Word double-click in a LIVE project tab: the tab carries no
+  // KDB context of its own, so resolve the click against the
+  // compiled snapshot — map the live line back to a snapshot line
+  // (identity when the file is unedited; an inserted/changed line
+  // is not mappable and fails safe with a note), find the module
+  // containing it, then run the shared trace machinery. The
+  // resulting jump lands back in the live tab via tryLiveJump.
+  const handleProjectWordClick = async (snapshotFileId: number | null, path: string, word: string, liveLine: number, isDoubleClick: boolean, isAltKey?: boolean) => {
+    if (!isDoubleClick) return;
+    if (snapshotFileId == null) {
+      addMessage('Compile the project before tracing drivers from its sources');
+      return;
+    }
+    const proj = projectService.getCurrent();
+    const fileState = proj?.files.find(f => f.name === path);
+    if (!proj || !fileState) return;
+    const snapshotText = await kdbManager.getSourceFileContent(snapshotFileId);
+    if (snapshotText == null) return;
+    const diff = getLineDiff(`${proj.name}/${path}`, snapshotText, fileState.content);
+    let snapshotLine: number | null = null;
+    if (diff.identical) {
+      snapshotLine = liveLine;
+    } else {
+      const total = snapshotText.split('\n').length;
+      for (let sl = 1; sl <= total; sl++) {
+        if (diff.mapSnapshotLine(sl) === liveLine) { snapshotLine = sl; break; }
+      }
+    }
+    if (snapshotLine == null) {
+      addMessage('That line changed since the last compile — recompile to trace from it');
+      return;
+    }
+    const moduleId = kdbManager.findModuleIdAtLocation(snapshotFileId, snapshotLine);
+    if (!moduleId) return;
+    await traceWordInModule({
+      word, lineNumber: snapshotLine, isDoubleClick, isAltKey: !!isAltKey,
+      lookupModuleIndex: moduleId,
+      originFileId: snapshotFileId, originDisplayModuleIndex: undefined,
+    });
   }
 
   // Helper function to escape regex special characters
@@ -6207,6 +6275,7 @@ function App() {
                       onChange={(c) => projectService.updateFileContent(path, c)}
                       onSave={() => { void projectService.saveFile(path) }}
                       onCursor={(line, scrollTop) => projectCursorRef.current.set(activeTabData.id, { line, scrollTop })}
+                      onWordClick={(w, l, d, a) => { void handleProjectWordClick(snapshotFid, path, w, l, d, a) }}
                     />
                   )
                 })()}

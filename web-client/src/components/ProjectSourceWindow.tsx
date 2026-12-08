@@ -89,6 +89,10 @@ export interface ProjectSourceWindowProps {
   onChange: (content: string) => void;
   onSave: () => void;
   onCursor: (line: number, scrollTop: number) => void;
+  /** Word clicks for driver tracing, mirroring the snapshot
+   *  source window: App resolves the word against the compiled
+   *  snapshot (the live tab itself has no KDB context). */
+  onWordClick?: (word: string, line: number, isDoubleClick: boolean, isAltKey: boolean) => void;
 }
 
 export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
@@ -198,6 +202,17 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
     decorationsRef.current = ed.createDecorationsCollection([]);
     jumpDecorationsRef.current = ed.createDecorationsCollection([]);
     ed.onDidChangeCursorPosition((e) => props.onCursor(e.position.lineNumber, ed.getScrollTop()));
+    ed.onMouseDown((e) => {
+      if (!props.onWordClick) return;
+      if (e.target.type !== m.editor.MouseTargetType.CONTENT_TEXT) return;
+      const position = e.target.position;
+      if (!position) return;
+      const model = ed.getModel();
+      if (!model) return;
+      const wordInfo = model.getWordAtPosition(position);
+      if (!wordInfo) return;
+      props.onWordClick(wordInfo.word, position.lineNumber, e.event.detail === 2, e.event.altKey);
+    });
     ed.onDidScrollChange(() => {
       const pos = ed.getPosition();
       if (pos) props.onCursor(pos.lineNumber, ed.getScrollTop());
