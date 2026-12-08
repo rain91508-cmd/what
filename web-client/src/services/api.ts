@@ -284,20 +284,39 @@ class ApiService {
     options?: RequestInit,
     timeoutMs?: number
   ): Promise<ApiResponse<T>> {
-    // Check if configured
-    if (!this.baseUrl) {
-      const error: ApiError = {
-        code: 'NOT_CONFIGURED',
-        message: 'Server not configured. Please connect first.',
-      };
-      return { status: 'error', data: null, error };
-    }
-    
     let bodyBytes: Uint8Array | undefined;
     if (options?.body instanceof ArrayBuffer) {
       bodyBytes = new Uint8Array(options.body);
     } else if (typeof options?.body === 'string') {
       bodyBytes = new TextEncoder().encode(options.body);
+    }
+
+    // Check if configured. A locally served wave's data lives
+    // entirely in the browser, so wave-data endpoints try the
+    // in-page fallback even with no server configured (a fresh
+    // page load starts unconfigured; opening a local project
+    // before connecting must still load its waveform).
+    if (!this.baseUrl) {
+      const local = await this.tryLocalWave(
+        endpoint,
+        options?.method ?? 'GET',
+        undefined,
+        bodyBytes
+      );
+      if (local && local.ok) {
+        try {
+          const data: any = await local.json();
+          const responseData = data.data !== undefined ? data.data : data;
+          return { status: 'success', data: responseData, error: null };
+        } catch {
+          /* fall through to NOT_CONFIGURED */
+        }
+      }
+      const error: ApiError = {
+        code: 'NOT_CONFIGURED',
+        message: 'Server not configured. Please connect first.',
+      };
+      return { status: 'error', data: null, error };
     }
 
     try {

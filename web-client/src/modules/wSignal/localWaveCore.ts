@@ -228,7 +228,7 @@ export async function serveWorkerWaveFetch(req: {
   body: ArrayBuffer | null;
 }): Promise<{ status: number; headers: [string, string][]; body: ArrayBuffer }> {
   try {
-    const u = new URL(req.url);
+    const u = new URL(req.url, location.origin);
     const m = u.pathname.match(/^\/api\/wave\/([^/]+)\/(.+)$/);
     if (m) {
       const name = decodeURIComponent(m[1]);

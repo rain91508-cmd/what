@@ -71,7 +71,7 @@ function forwardFetchToPage(
 (self as any).fetch = async (input: any, init?: any): Promise<Response> => {
   try {
     const url: string = typeof input === 'string' ? input : (input?.url ?? '');
-    const pathname = new URL(url).pathname;
+    const pathname = new URL(url, self.location.href).pathname;
     const m = pathname.match(/^\/api\/wave\/([^/]+)\/(.+)$/);
     if (!m || decodeURIComponent(m[1]) === 'list' || m[2] === 'file') {
       return realFetch(input, init);
@@ -103,7 +103,8 @@ function forwardFetchToPage(
     } else if (rawBody instanceof Uint8Array) {
       body = rawBody.buffer.slice(rawBody.byteOffset, rawBody.byteOffset + rawBody.byteLength) as ArrayBuffer;
     }
-    return await forwardFetchToPage(url, method, headers, body);
+    return await forwardFetchToPage(
+      new URL(url, self.location.href).href, method, headers, body);
   } catch {
     return realFetch(input, init);
   }

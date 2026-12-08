@@ -2170,7 +2170,11 @@ function App() {
     // the add-signal flow re-discovers as before.
     void (async () => {
       try {
-        if (!apiService.isConnected()) return
+        // No connection gate: for a locally served wave the
+        // lookups below are answered by the in-page fallback, and
+        // the discovered name form is exactly what the waveform
+        // window needs to fetch tiles. (When truly unreachable
+        // the lookups fail and the defaults stay, as before.)
         const tops = await kdbManager.getTopLevelModules()
         for (const top of tops) {
           const sigs = await kdbManager.getModuleSignals(top.id)
@@ -5854,7 +5858,7 @@ function App() {
   return (
     <WaveformProviderProvider
       providerRef={providerRef}
-      serverUrl={serverUrl}
+      serverUrl={serverUrl || window.location.origin}
       waveformName={currentWaveName || ''}
       signalPrefix={currentWaveSignalPrefix}
       serverPrefix={currentWaveSignalServerPrefix}
@@ -6358,7 +6362,7 @@ function App() {
                 onSignalsProcessed={(processedIds) => handleSignalsProcessed(activeTabData.id, processedIds)}
                 onColumnWidthsChange={(widths) => handleColumnWidthsChange(activeTabData.id, widths)}
                 useMockData={useMockData}
-                serverUrl={serverUrl}
+                serverUrl={serverUrl || window.location.origin}
                 waveformName={currentWaveName || ''}
                 signalPrefix={activeTabData.signalPrefix ?? currentWaveSignalPrefix}
                 serverPrefix={activeTabData.serverPrefix ?? currentWaveSignalServerPrefix}
