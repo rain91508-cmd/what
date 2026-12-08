@@ -453,6 +453,38 @@ export async function simulate(): Promise<RunResult> {
   }
 }
 
+// A build produced in the shell (the iverilog/vvp builtins) landed
+// artifacts in the project folder: adopt them like a button build.
+// The KDB becomes the canonical build artifact, last-build is
+// refreshed when the sim image is also there (so Simulate does not
+// rebuild over the shell's outputs), and the framework events are
+// the same ones compile()/simulate() emit.
+export async function noteShellArtifacts(input: {
+  kdb?: Uint8Array;
+  simVvpPresent: boolean;
+  fst?: { name: string; bytes: Uint8Array };
+}): Promise<void> {
+  if (!current) return;
+  if (input.kdb) {
+    await store.writeArtifact(current.name, 'design.kdb', input.kdb);
+    if (input.simVvpPresent) {
+      const lb: LastBuild = {
+        toolVersion: TOOL_VERSION,
+        manifestHash: manifestHash(current.manifest),
+        fileHashes: Object.fromEntries(
+          current.files.map((f) => [f.name, hashText(f.content)]),
+        ),
+      };
+      await store.writeArtifact(current.name, 'last-build.json', JSON.stringify(lb, null, 2));
+    }
+    emit({ type: 'kdbReady', kdb: input.kdb });
+  }
+  if (input.fst) {
+    await store.writeArtifact(current.name, input.fst.name, input.fst.bytes);
+    emit({ type: 'waveReady', fst: input.fst.bytes, fstName: input.fst.name });
+  }
+}
+
 export function stopCurrent() {
   abort?.abort();
 }

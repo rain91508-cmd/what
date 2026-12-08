@@ -23,6 +23,7 @@ const COMMANDS = [
   'test', '[', 'true', 'false', 'sleep', 'date', 'basename', 'dirname',
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
+  'iverilog', 'vvp',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -91,15 +92,32 @@ async function rootHandle(): Promise<FileSystemDirectoryHandle> {
   return store.getShellScratchDirHandle();
 }
 
+interface ArtifactSig {
+  size: number;
+  mtime: number;
+}
+
+// Signatures of the project's *.kdb / *.fst files as last seen; the
+// first walk after a project opens only sets the baseline, so a
+// shell build is detected by the change it makes, not by artifacts
+// that were already there.
+let artifactBaseline: Map<string, ArtifactSig> | null = null;
+
 async function refreshPathCache(): Promise<void> {
   try {
     const root = await rootHandle();
     const out: string[] = [];
+    const artifacts = new Map<string, { sig: ArtifactSig; handle: FileSystemFileHandle }>();
     const walk = async (dir: FileSystemDirectoryHandle, prefix: string, depth: number) => {
       if (depth > 6 || out.length > 2000) return;
       for await (const entry of (dir as unknown as { values(): AsyncIterable<FileSystemHandle> }).values()) {
         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
         out.push(rel + (entry.kind === 'directory' ? '/' : ''));
+        if (entry.kind === 'file' && /\.(kdb|fst)$/.test(entry.name)) {
+          const fh = entry as FileSystemFileHandle;
+          const f = await fh.getFile();
+          artifacts.set(rel, { sig: { size: f.size, mtime: f.lastModified }, handle: fh });
+        }
         if (entry.kind === 'directory') {
           await walk(entry as FileSystemDirectoryHandle, rel, depth + 1);
         }
@@ -107,9 +125,57 @@ async function refreshPathCache(): Promise<void> {
     };
     await walk(root, '', 0);
     pathCache = out;
+    await noteArtifacts(artifacts);
   } catch {
     pathCache = [];
   }
+}
+
+// Artifacts a shell tool run produced or replaced are adopted by
+// the project: projectService re-registers the KDB / wave through
+// the same events the Compile/Simulate buttons use.
+async function noteArtifacts(
+  found: Map<string, { sig: ArtifactSig; handle: FileSystemFileHandle }>,
+): Promise<void> {
+  if (!projectService.getCurrent()) {
+    artifactBaseline = null;
+    return;
+  }
+  if (!artifactBaseline) {
+    artifactBaseline = new Map([...found].map(([k, v]) => [k, v.sig]));
+    return;
+  }
+  const changedKdb: string[] = [];
+  const changedFst: string[] = [];
+  for (const [rel, v] of found) {
+    const prev = artifactBaseline.get(rel);
+    if (!prev || prev.size !== v.sig.size || prev.mtime !== v.sig.mtime) {
+      (rel.endsWith('.kdb') ? changedKdb : changedFst).push(rel);
+    }
+  }
+  artifactBaseline = new Map([...found].map(([k, v]) => [k, v.sig]));
+  if (!changedKdb.length && !changedFst.length) return;
+  const read = async (rel: string) =>
+    new Uint8Array(await (await found.get(rel)!.handle.getFile()).arrayBuffer());
+  let kdb: Uint8Array | undefined;
+  if (changedKdb.length) {
+    const rel = changedKdb.includes('build/design.kdb')
+      ? 'build/design.kdb'
+      : changedKdb[changedKdb.length - 1];
+    kdb = await read(rel);
+  }
+  let fst: { name: string; bytes: Uint8Array } | undefined;
+  if (changedFst.length) {
+    const rel = changedFst.sort(
+      (a, b) => found.get(b)!.sig.mtime - found.get(a)!.sig.mtime,
+    )[0];
+    fst = { name: rel.split('/').pop()!, bytes: await read(rel) };
+  }
+  await projectService.noteShellArtifacts({
+    kdb,
+    simVvpPresent: pathCache.includes('build/sim.vvp'),
+    fst,
+  });
 }
 
 function checkProjectSwitch() {
@@ -124,6 +190,7 @@ function checkProjectSwitch() {
     projectKey = key;
     cwd = '/';
     env = {};
+    artifactBaseline = null;
     emitText(`\n--- shell root: ${key ? `project "${key}"` : 'scratch folder'} ---\n`);
     void refreshPathCache();
     notify();
