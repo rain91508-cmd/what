@@ -24,7 +24,12 @@ import { WebAccess } from '@zenfs/dom';
 
 let dirResolve: (h: FileSystemDirectoryHandle) => void = () => {};
 const dirPromise = new Promise<FileSystemDirectoryHandle>((r) => { dirResolve = r; });
-let currentStore: { flush(): Promise<void> } | null = null;
+interface ShellStore {
+  flush(): Promise<void>;
+  statSync(path: string): { size: number; mtimeMs: number; mode: number };
+  readdirSync(path: string): string[];
+}
+let currentStore: ShellStore | null = null;
 
 self.addEventListener('message', (e: MessageEvent) => {
   const d = e.data as { type?: string; handle?: FileSystemDirectoryHandle } | null;
@@ -324,6 +329,439 @@ function vvpBuiltin(ctx: HostCtx): number {
   return rc;
 }
 
+
+// ------------------------------------------------------------------
+// make: the planner half of the make builtin (see shellService for
+// the driver half, a shell function that executes the plan).
+// ------------------------------------------------------------------
+
+interface PlanLine {
+  flags: string; // 's' = silent, 'i' = ignore errors
+  text: string;
+}
+
+class MakeError extends Error {}
+
+function storeStat(path: string): { size: number; mtimeMs: number; mode: number } | null {
+  if (!currentStore) return null;
+  try {
+    return currentStore.statSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function storeList(path: string): string[] {
+  if (!currentStore) return [];
+  try {
+    return currentStore.readdirSync(path);
+  } catch {
+    return [];
+  }
+}
+
+function globToRegExp(pat: string): RegExp {
+  const esc = pat.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
+  return new RegExp(`^${esc}$`);
+}
+
+interface MakeRule {
+  target: string;
+  prereqs: string[];
+  recipe: string[];
+  pattern: boolean;
+}
+
+class MakePlan {
+  vars = new Map<string, string>();
+  overrides = new Map<string, string>();
+  rules = new Map<string, MakeRule>();
+  patternRules: MakeRule[] = [];
+  phony = new Set<string>();
+  defaultGoal: string | null = null;
+  plan: PlanLine[] = [];
+  rebuilt = new Set<string>();
+  visiting = new Set<string>();
+  warnedShell = false;
+  force = false;
+  ctx: HostCtx;
+
+  constructor(ctx: HostCtx) {
+    this.ctx = ctx;
+    for (const [k, v] of Object.entries((ctx as unknown as { env: Record<string, string> }).env ?? {})) {
+      this.vars.set(k, v);
+    }
+  }
+
+  abs(p: string): string {
+    return absPath(this.ctx.cwd, p);
+  }
+
+  exists(p: string): boolean {
+    return storeStat(this.abs(p)) !== null;
+  }
+
+  mtime(p: string): number | null {
+    const st = storeStat(this.abs(p));
+    return st ? st.mtimeMs : null;
+  }
+
+  // ---- expansion ----
+  expand(s: string, auto?: Record<string, string>): string {
+    let out = '';
+    let i = 0;
+    while (i < s.length) {
+      const c = s[i];
+      if (c !== '$' || i + 1 >= s.length) { out += c; i++; continue; }
+      const n = s[i + 1];
+      if (n === '$') { out += '$'; i += 2; continue; }
+      if (n === '(' || n === '{') {
+        const close = n === '(' ? ')' : '}';
+        let depth = 1;
+        let j = i + 2;
+        while (j < s.length && depth > 0) {
+          if (s[j] === n) depth++;
+          else if (s[j] === close) depth--;
+          j++;
+        }
+        const inner = s.slice(i + 2, j - 1);
+        out += this.expandInner(inner, auto);
+        i = j;
+        continue;
+      }
+      // Single-letter variable: $@ $< $^ $* or $x.
+      out += this.lookup(n, auto);
+      i += 2;
+    }
+    return out;
+  }
+
+  lookup(name: string, auto?: Record<string, string>): string {
+    if (auto && name in auto) return auto[name];
+    if (this.overrides.has(name)) return this.expand(this.overrides.get(name)!);
+    if (this.vars.has(name)) return this.expand(this.vars.get(name)!);
+    return '';
+  }
+
+  expandInner(inner: string, auto?: Record<string, string>): string {
+    const sp = inner.search(/[\s:]/);
+    const head = sp === -1 ? inner : inner.slice(0, sp);
+    const rest = sp === -1 ? '' : inner.slice(sp).trimStart();
+    const FUNCTIONS = ['wildcard', 'patsubst', 'subst', 'notdir', 'dir', 'basename',
+      'addsuffix', 'addprefix', 'filter', 'filter-out', 'sort', 'words',
+      'firstword', 'lastword', 'shell'];
+    if (!FUNCTIONS.includes(head)) {
+      // $(VAR:pat=repl) substitution reference, or a plain variable.
+      const colon = inner.indexOf(':');
+      if (colon > 0 && inner.indexOf('=', colon) > colon) {
+        const varName = inner.slice(0, colon);
+        const eq = inner.indexOf('=', colon);
+        const pat = this.expand(inner.slice(colon + 1, eq), auto);
+        const repl = this.expand(inner.slice(eq + 1), auto);
+        return this.patsubst(pat, repl, this.lookup(varName, auto));
+      }
+      return this.lookup(this.expand(inner, auto), auto);
+    }
+    if (head === 'shell') {
+      if (!this.warnedShell) {
+        this.warnedShell = true;
+        this.ctx.stderr(ENC.encode('make: $(shell ...) is not supported in the shell make; expanding to empty\n'));
+      }
+      return '';
+    }
+    // Split function arguments on top-level commas.
+    const args: string[] = [];
+    let depth = 0;
+    let cur = '';
+    for (const ch of rest) {
+      if (ch === '(' || ch === '{') depth++;
+      if (ch === ')' || ch === '}') depth--;
+      if (ch === ',' && depth === 0) { args.push(cur); cur = ''; } else cur += ch;
+    }
+    args.push(cur);
+    const ex = (x: string) => this.expand(x.trim(), auto);
+    const words = (x: string) => ex(x).split(/\s+/).filter(Boolean);
+    switch (head) {
+      case 'wildcard': {
+        const out: string[] = [];
+        for (const pat of words(args[0] ?? '')) {
+          const slash = pat.lastIndexOf('/');
+          const dir = slash >= 0 ? pat.slice(0, slash + 1) : '';
+          const base = slash >= 0 ? pat.slice(slash + 1) : pat;
+          const re = globToRegExp(base);
+          for (const name of storeList(this.abs(dir || '.'))) {
+            if (re.test(name)) out.push(dir + name);
+          }
+        }
+        return out.sort().join(' ');
+      }
+      case 'patsubst': return this.patsubst(ex(args[0] ?? ''), ex(args[1] ?? ''), ex(args[2] ?? ''));
+      case 'subst': {
+        const from = ex(args[0] ?? '');
+        const to = ex(args[1] ?? '');
+        return from ? ex(args[2] ?? '').split(from).join(to) : ex(args[2] ?? '');
+      }
+      case 'notdir': return words(args[0] ?? '').map((w) => w.slice(w.lastIndexOf('/') + 1)).join(' ');
+      case 'dir': return words(args[0] ?? '').map((w) => {
+        const i = w.lastIndexOf('/');
+        return i >= 0 ? w.slice(0, i + 1) : './';
+      }).join(' ');
+      case 'basename': return words(args[0] ?? '').map((w) => {
+        const d = w.lastIndexOf('.');
+        const s = w.lastIndexOf('/');
+        return d > s ? w.slice(0, d) : w;
+      }).join(' ');
+      case 'addsuffix': { const suf = ex(args[0] ?? ''); return words(args[1] ?? '').map((w) => w + suf).join(' '); }
+      case 'addprefix': { const pre = ex(args[0] ?? ''); return words(args[1] ?? '').map((w) => pre + w).join(' '); }
+      case 'filter': {
+        const pats = words(args[0] ?? '').map(globToRegExp);
+        return words(args[1] ?? '').filter((w) => pats.some((re) => re.test(w))).join(' ');
+      }
+      case 'filter-out': {
+        const pats = words(args[0] ?? '').map(globToRegExp);
+        return words(args[1] ?? '').filter((w) => !pats.some((re) => re.test(w))).join(' ');
+      }
+      case 'sort': return words(args[0] ?? '').sort().join(' ');
+      case 'words': return String(words(args[0] ?? '').length);
+      case 'firstword': return words(args[0] ?? '')[0] ?? '';
+      case 'lastword': { const w = words(args[0] ?? ''); return w[w.length - 1] ?? ''; }
+      default: return '';
+    }
+  }
+
+  patsubst(pat: string, repl: string, text: string): string {
+    const words = text.split(/\s+/).filter(Boolean);
+    const pct = pat.indexOf('%');
+    return words.map((w) => {
+      if (pct === -1) return w === pat ? repl : w;
+      const pre = pat.slice(0, pct);
+      const post = pat.slice(pct + 1);
+      if (w.length >= pre.length + post.length && w.startsWith(pre) && w.endsWith(post)) {
+        const stem = w.slice(pre.length, w.length - post.length);
+        return repl.replace('%', stem);
+      }
+      return w;
+    }).join(' ');
+  }
+
+  // ---- parsing ----
+  parse(text: string): void {
+    // Join continuation lines.
+    const joined = text.replace(/\\\r?\n/g, ' ');
+    let current: MakeRule[] = [];
+    for (const rawLine of joined.split('\n')) {
+      if (rawLine.startsWith('\t')) {
+        if (current.length === 0) {
+          throw new MakeError('recipe commences before first target');
+        }
+        for (const rule of current) rule.recipe.push(rawLine.slice(1));
+        continue;
+      }
+      let line = rawLine;
+      const hash = line.indexOf('#');
+      if (hash >= 0) line = line.slice(0, hash);
+      line = line.trim();
+      if (!line) continue;
+      if (/^(ifeq|ifneq|ifdef|ifndef|else|endif)\b/.test(line)) {
+        throw new MakeError('conditionals are not supported in the shell make');
+      }
+      if (/^include\b/.test(line)) {
+        this.ctx.stderr(ENC.encode('make: include directives are ignored by the shell make\n'));
+        continue;
+      }
+      const assign = line.match(/^([A-Za-z0-9_.-]+)\s*(\?=|\+=|:=|=)\s*(.*)$/);
+      if (assign && !line.includes(': ')) {
+        const [, name, op, value] = assign;
+        if (op === '?=') {
+          if (!this.vars.has(name) && !this.overrides.has(name)) this.vars.set(name, value);
+        } else if (op === '+=') {
+          const prev = this.overrides.get(name) ?? this.vars.get(name) ?? '';
+          this.vars.set(name, prev ? `${prev} ${value}` : value);
+        } else {
+          this.vars.set(name, value);
+        }
+        current = [];
+        continue;
+      }
+      const colon = line.indexOf(':');
+      if (colon === -1) throw new MakeError(`missing separator in '${line}'`);
+      const targetsPart = line.slice(0, colon).trim();
+      let restPart = line.slice(colon + 1);
+      let inlineRecipe: string | null = null;
+      const semi = restPart.indexOf(';');
+      if (semi >= 0) {
+        inlineRecipe = restPart.slice(semi + 1).trim();
+        restPart = restPart.slice(0, semi);
+      }
+      const targets = this.expand(targetsPart).split(/\s+/).filter(Boolean);
+      const prereqs = this.expand(restPart.trim()).split(/\s+/).filter(Boolean);
+      if (targets.length === 1 && targets[0] === '.PHONY') {
+        for (const p of prereqs) this.phony.add(p);
+        current = [];
+        continue;
+      }
+      if (targets.length === 1 && targets[0] === '.DEFAULT_GOAL') {
+        current = [];
+        continue;
+      }
+      current = [];
+      for (const target of targets) {
+        const rule: MakeRule = {
+          target,
+          prereqs: [...prereqs],
+          recipe: inlineRecipe ? [inlineRecipe] : [],
+          pattern: target.includes('%'),
+        };
+        if (rule.pattern) this.patternRules.push(rule);
+        else {
+          // A second rule for the same target merges prerequisites
+          // and replaces the recipe if it brings one.
+          const prev = this.rules.get(target);
+          if (prev) {
+            prev.prereqs.push(...rule.prereqs);
+            if (rule.recipe.length) prev.recipe = rule.recipe;
+            current.push(prev);
+          } else {
+            this.rules.set(target, rule);
+            current.push(rule);
+          }
+          if (!this.defaultGoal && !target.startsWith('.')) this.defaultGoal = target;
+        }
+      }
+    }
+    const dg = this.lookup('.DEFAULT_GOAL');
+    if (dg) this.defaultGoal = dg.split(/\s+/)[0];
+  }
+
+  // ---- building ----
+  findRule(target: string): { rule: MakeRule; stem: string } | null {
+    const exact = this.rules.get(target);
+    if (exact) return { rule: exact, stem: '' };
+    for (const rule of this.patternRules) {
+      const pct = rule.target.indexOf('%');
+      const pre = rule.target.slice(0, pct);
+      const post = rule.target.slice(pct + 1);
+      if (target.length >= pre.length + post.length && target.startsWith(pre) && target.endsWith(post)) {
+        const stem = target.slice(pre.length, target.length - post.length);
+        return {
+          rule: {
+            target,
+            prereqs: rule.prereqs.map((p) => p.replace('%', stem)),
+            recipe: rule.recipe,
+            pattern: true,
+          },
+          stem,
+        };
+      }
+    }
+    return null;
+  }
+
+  build(target: string): void {
+    if (this.visiting.has(target)) {
+      throw new MakeError(`circular dependency on '${target}'`);
+    }
+    const found = this.findRule(target);
+    if (!found) {
+      if (this.exists(target) || this.phony.has(target)) return;
+      throw new MakeError(`No rule to make target '${target}'`);
+    }
+    const { rule, stem } = found;
+    this.visiting.add(target);
+    for (const p of rule.prereqs) this.build(p);
+    this.visiting.delete(target);
+    const tMtime = this.mtime(target);
+    let stale = this.force || this.phony.has(target) || tMtime === null;
+    if (!stale) {
+      for (const p of rule.prereqs) {
+        if (this.phony.has(p) || this.rebuilt.has(p)) { stale = true; break; }
+        const pMtime = this.mtime(p);
+        if (pMtime !== null && tMtime !== null && pMtime > tMtime) { stale = true; break; }
+      }
+    }
+    if (!stale) {
+      if (rule.recipe.length) {
+        this.ctx.stdout(ENC.encode(`make: '${target}' is up to date.\n`));
+      }
+      return;
+    }
+    if (!rule.recipe.length) return;
+    const auto: Record<string, string> = {
+      '@': target,
+      '<': rule.prereqs[0] ?? '',
+      '^': [...new Set(rule.prereqs)].join(' '),
+      '*': stem,
+    };
+    for (const raw of rule.recipe) {
+      let flags = '';
+      let body = raw;
+      while (body.startsWith('@') || body.startsWith('-') || body.startsWith('+')) {
+        if (body[0] === '@') flags += 's';
+        else if (body[0] === '-') flags += 'i';
+        body = body.slice(1);
+      }
+      const text = this.expand(body, auto).trim();
+      if (text) this.plan.push({ flags, text });
+    }
+    this.rebuilt.add(target);
+  }
+}
+
+function makePlanBuiltin(ctx: HostCtx): number {
+  const fail = (msg: string) => {
+    ctx.stderr(ENC.encode(`make: *** ${msg}\n`));
+    return 2;
+  };
+  let makefile = 'Makefile';
+  let explicitFile = false;
+  let dryRun = false;
+  let silent = false;
+  const goals: string[] = [];
+  const mk = new MakePlan(ctx);
+  const args = ctx.argv.slice(1);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-f') { makefile = args[++i] ?? makefile; explicitFile = true; }
+    else if (a.startsWith('-f')) { makefile = a.slice(2); explicitFile = true; }
+    else if (a === '-n' || a === '--dry-run') dryRun = true;
+    else if (a === '-B' || a === '--always-make') mk.force = true;
+    else if (a === '-s' || a === '--silent') silent = true;
+    else if (a.startsWith('-')) return fail(`unsupported option ${a}`);
+    else if (/^[A-Za-z0-9_.-]+=/.test(a)) {
+      const eq = a.indexOf('=');
+      mk.overrides.set(a.slice(0, eq), a.slice(eq + 1));
+    } else goals.push(a);
+  }
+  let data = ctx.fs.read(makefile);
+  if (!data && !explicitFile) {
+    makefile = 'makefile';
+    data = ctx.fs.read(makefile);
+  }
+  if (!data) return fail('no makefile found');
+  try {
+    mk.parse(new TextDecoder().decode(data));
+    const targets = goals.length ? goals : mk.defaultGoal ? [mk.defaultGoal] : [];
+    if (!targets.length) return fail('no targets');
+    for (const t of targets) mk.build(t);
+  } catch (e) {
+    if (e instanceof MakeError) return fail(e.message);
+    throw e;
+  }
+  if (dryRun) {
+    for (const line of mk.plan) ctx.stdout(ENC.encode(line.text + '\n'));
+    // The driver function still reads (and removes) the plan file.
+    ctx.fs.write('/.make-plan', ENC.encode(''));
+    return 0;
+  }
+  if (silent) for (const line of mk.plan) line.flags += 's';
+  // The flags field is never empty ('-' when none): a plan line
+  // starting with a tab would be read as one field by the driver.
+  const body = mk.plan.map((l) => `${l.flags || '-'}\t${l.text}`).join('\n');
+  ctx.fs.write('/.make-plan', ENC.encode(body ? body + '\n' : ''));
+  return 0;
+}
+
 // ------------------------------------------------------------------
 
 serve({
@@ -334,7 +772,7 @@ serve({
       onError: (err: Error) =>
         self.postMessage({ type: 'shell-fs-error', error: String(err?.message || err) }),
     });
-    currentStore = store;
+    currentStore = store as unknown as ShellStore;
     return copyWrites(store);
   },
   async builtins() {
@@ -356,6 +794,15 @@ serve({
       },
       iverilog: iverilogBuiltin,
       vvp: vvpBuiltin,
+      __make_plan: makePlanBuiltin,
+      // The interactive `make` is a shell function (it has to run
+      // recipe lines in the live shell); this builtin only fires
+      // where the function is not defined, e.g. inside a script.
+      make(ctx: HostCtx) {
+        ctx.stderr(ENC.encode(
+          'make: recipes run through the interactive shell driver; run make at the prompt\n'));
+        return 1;
+      },
     };
   },
 });

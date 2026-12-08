@@ -23,7 +23,7 @@ const COMMANDS = [
   'test', '[', 'true', 'false', 'sleep', 'date', 'basename', 'dirname',
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
-  'iverilog', 'vvp',
+  'iverilog', 'vvp', 'make',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -212,7 +212,26 @@ export function completions(prefix: string, isCommand: boolean): string[] {
     .map((p) => (dir && p.startsWith(dir) ? p : p));
 }
 
-export async function runLine(line: string): Promise<number> {
+// The interactive half of make: __make_plan (a host builtin) only
+// plans, because a builtin cannot re-enter the shell; this function
+// executes the plan in the live shell, one subshell per recipe
+// line, so recipes get pipes, globs and the tool builtins, and a
+// failure stops the build with the recipe's exit code.
+const MAKE_FUNCTION =
+  'make() { __make_plan "$@" || return $?; __mk_rc=0; __mk_pwd=$PWD; ' +
+  'while IFS="$(printf \'\\t\')" read -r __mk_flags __mk_line; do ' +
+  'case "$__mk_flags" in *s*) ;; *) printf \'%s\\n\' "$__mk_line" ;; esac; ' +
+  'eval "$__mk_line" < /dev/null; __mk_r=$?; ' +
+  'if [ $__mk_r -ne 0 ]; then ' +
+  'case "$__mk_flags" in *i*) ;; *) __mk_rc=$__mk_r; break ;; esac; ' +
+  'fi; done < /.make-plan; cd "$__mk_pwd" 2>/dev/null; rm -f /.make-plan; return $__mk_rc; }\n';
+
+let captureSink: ((text: string) => void) | null = null;
+
+export async function runLine(
+  line: string,
+  capture?: (text: string) => void,
+): Promise<number> {
   if (running) return -1;
   checkProjectSwitch();
   if (line.trim()) {
@@ -246,15 +265,20 @@ export async function runLine(line: string): Promise<number> {
   });
   worker.postMessage({ type: 'shell-dir', handle });
   const escapedCwd = cwd.replace(/(["$`\\])/g, '\\$1');
-  const wrapped = `cd "${escapedCwd}" 2>/dev/null; ${line}\n__rc=$?; __sync; exit $__rc`;
+  const wrapped = `${MAKE_FUNCTION}cd "${escapedCwd}" 2>/dev/null; ${line}\n__rc=$?; __sync; exit $__rc`;
   const dec = new TextDecoder();
+  captureSink = capture ?? null;
   try {
     const res = await run({
       worker,
       command: wrapped,
       env,
       wasm: BUSYBOX_URL,
-      onOutput: (bytes: Uint8Array) => emitText(dec.decode(bytes, { stream: true })),
+      onOutput: (bytes: Uint8Array) => {
+        const text = dec.decode(bytes, { stream: true });
+        emitText(text);
+        captureSink?.(text);
+      },
     });
     // If the line itself called exit, __sync never ran; don't hang.
     await Promise.race([statePromise, delay(500)]);
@@ -267,6 +291,7 @@ export async function runLine(line: string): Promise<number> {
     void refreshPathCache();
     return res.exitCode;
   } finally {
+    captureSink = null;
     running = null;
     worker.terminate();
     notify();
@@ -280,3 +305,51 @@ export function interrupt() {
   emitText('^C\n');
   notify();
 }
+
+// ------------------------------------------------------------------
+// Button delegation: when the project carries a Makefile, the
+// Compile/Simulate buttons run it through the shell instead of the
+// built-in pipeline. Compile uses the `compile` target when there
+// is one, else the default goal; Simulate needs a `sim` or
+// `simulate` target. Artifacts the recipes produce are adopted by
+// the usual signature watch, so registration needs no extra wiring.
+// ------------------------------------------------------------------
+
+async function runMakeForButton(
+  kind: 'compile' | 'simulate',
+): Promise<{ handled: boolean; ok: boolean; lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> }> {
+  const cur = projectService.getCurrent();
+  if (!cur) return { handled: false, ok: false, lines: [] };
+  let makefile = await store.readProjectFile(cur.name, 'Makefile');
+  if (makefile === null) makefile = await store.readProjectFile(cur.name, 'makefile');
+  if (makefile === null) return { handled: false, ok: false, lines: [] };
+  const targets = new Set<string>();
+  let defaultGoal: string | null = null;
+  for (const raw of makefile.split('\n')) {
+    if (raw.startsWith('\t')) continue;
+    const m = raw.match(/^([A-Za-z0-9_.][A-Za-z0-9_./-]*)\s*:(?![=])\s*(.*)$/);
+    if (!m) continue;
+    targets.add(m[1]);
+    if (!defaultGoal && !m[1].startsWith('.')) defaultGoal = m[1];
+  }
+  let goal: string | null = null;
+  if (kind === 'compile') goal = targets.has('compile') ? 'compile' : defaultGoal;
+  else if (targets.has('sim')) goal = 'sim';
+  else if (targets.has('simulate')) goal = 'simulate';
+  if (!goal) return { handled: false, ok: false, lines: [] };
+  // Wait for any interactive shell command to finish first.
+  for (let i = 0; i < 120 && running; i++) {
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (running) return { handled: false, ok: false, lines: [] };
+  emitText(`\n--- ${kind} via make: make ${goal} ---\n`);
+  const chunks: string[] = [];
+  const code = await runLine(`make ${goal}`, (text) => { chunks.push(text); });
+  const lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> = [];
+  for (const part of chunks.join('').split('\n')) {
+    if (part) lines.push({ stream: 'stdout', text: part });
+  }
+  return { handled: true, ok: code === 0, lines };
+}
+
+projectService.setMakeRunner(runMakeForButton);

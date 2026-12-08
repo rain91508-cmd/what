@@ -59,6 +59,21 @@ let current: OpenProject | null = null;
 let version = 0;
 let runNonce = 0;
 let abort: AbortController | null = null;
+/** Shell registers its make runner here; compile()/simulate()
+ * delegate to it when the project carries a Makefile. */
+let makeRunner: ((
+  kind: 'compile' | 'simulate',
+) => Promise<{
+  handled: boolean;
+  ok: boolean;
+  lines: Array<{ stream: 'stdout' | 'stderr'; text: string }>;
+}>) | null = null;
+export function setMakeRunner(
+  fn: typeof makeRunner,
+): void {
+  makeRunner = fn;
+}
+
 /** App registers its §3.10 state capture here; called before exit/runs. */
 let stateCapture: (() => unknown | null) | null = null;
 
@@ -334,6 +349,20 @@ export async function compile(): Promise<RunResult> {
     await persistState();
     await saveAllFiles();
     await checkQuota();
+    if (makeRunner) {
+      const viaMake = await makeRunner('compile').catch(() => null);
+      if (viaMake?.handled) {
+        for (const l of viaMake.lines) proj.compileLog.push(l);
+        proj.compileLog.push({
+          stream: viaMake.ok ? 'stdout' : 'stderr',
+          text: viaMake.ok ? '— compile ok (make) —' : '— compile failed (make) —',
+        });
+        proj.lastOutcome = { kind: 'compile', ok: viaMake.ok, nonce: ++runNonce };
+        await persistLogs();
+        notify();
+        return { ok: viaMake.ok, error: viaMake.ok ? undefined : 'make failed' };
+      }
+    }
     const includeFiles: Array<{ dir: string; file: { name: string; content: Uint8Array } }> = [];
     for (const inc of proj.manifest.includeFiles) {
       const text = await store.readProjectFile(proj.name, store.includeRelPath(inc.dir, inc.name));
@@ -401,6 +430,32 @@ export async function compile(): Promise<RunResult> {
 export async function simulate(): Promise<RunResult> {
   if (!current || current.simulating || current.building) return { ok: false, error: 'busy' };
   const proj = current;
+  if (makeRunner) {
+    // The recipes read the files from disk, so unsaved editor
+    // changes must be flushed before delegating.
+    await persistState();
+    await saveAllFiles();
+    const viaMake = await makeRunner('simulate').catch(() => null);
+    if (viaMake?.handled) {
+      proj.simulating = true;
+      proj.simulateLog = [{ stream: 'stdout', text: `— simulate ${proj.name} (make) —` }];
+      notify();
+      try {
+        for (const l of viaMake.lines) proj.simulateLog.push(l);
+        proj.simulateLog.push({
+          stream: viaMake.ok ? 'stdout' : 'stderr',
+          text: viaMake.ok ? '— simulate ok (make) —' : '— simulate failed (make) —',
+        });
+        proj.lastOutcome = { kind: 'simulate', ok: viaMake.ok, nonce: ++runNonce };
+        await persistLogs();
+        notify();
+        return { ok: viaMake.ok, error: viaMake.ok ? undefined : 'make failed' };
+      } finally {
+        proj.simulating = false;
+        notify();
+      }
+    }
+  }
   if (await isStale()) {
     const r = await compile();
     if (!r.ok) return r;
