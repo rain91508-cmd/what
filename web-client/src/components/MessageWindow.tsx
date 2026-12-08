@@ -731,7 +731,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
           >
             ☰
           </button>
-          {tabMenuOpen && (
+          {tabMenuOpen && overflowDefs.length > 0 && (
             <div
               className="message-tab-menu"
               style={{
@@ -740,7 +740,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
                 zIndex: 1000, minWidth: '180px',
               }}
             >
-              {(overflowDefs.length > 0 ? overflowDefs : orderedDefs).map(d => (
+              {overflowDefs.map(d => (
                 <div
                   key={d.id}
                   className={`message-tab-menu-item ${d.className ?? ''}`}
