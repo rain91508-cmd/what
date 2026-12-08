@@ -24,6 +24,17 @@ import { WebAccess } from '@zenfs/dom';
 
 let dirResolve: (h: FileSystemDirectoryHandle) => void = () => {};
 const dirPromise = new Promise<FileSystemDirectoryHandle>((r) => { dirResolve = r; });
+
+// Tools are lazy (Phase 4): the page downloads the tool engines in
+// the background and posts, per command line, which tools that line
+// needs together with their wasm bytes. Only those are warmed
+// before the guest starts; a line that uses no tool never waits.
+interface ToolsMsg {
+  tools: string[];
+  bytes: Record<string, ArrayBuffer>;
+}
+let toolsResolve: (m: ToolsMsg) => void = () => {};
+const toolsPromise = new Promise<ToolsMsg>((r) => { toolsResolve = r; });
 interface ShellStore {
   flush(): Promise<void>;
   statSync(path: string): { size: number; mtimeMs: number; mode: number };
@@ -32,8 +43,14 @@ interface ShellStore {
 let currentStore: ShellStore | null = null;
 
 self.addEventListener('message', (e: MessageEvent) => {
-  const d = e.data as { type?: string; handle?: FileSystemDirectoryHandle } | null;
+  const d = e.data as {
+    type?: string; handle?: FileSystemDirectoryHandle;
+    tools?: string[]; bytes?: Record<string, ArrayBuffer>;
+  } | null;
   if (d?.type === 'shell-dir' && d.handle) dirResolve(d.handle);
+  if (d?.type === 'shell-tools') {
+    toolsResolve({ tools: d.tools ?? [], bytes: d.bytes ?? {} });
+  }
   if (d?.type === 'shell-flush') {
     void (async () => {
       try {
@@ -81,8 +98,14 @@ interface StageModule {
   callMain(argv: string[]): number;
 }
 
-type StageName = 'ivlpp' | 'ivl' | 'vvp';
-const pools: Record<StageName, StageModule[]> = { ivlpp: [], ivl: [], vvp: [] };
+type StageName = 'ivlpp' | 'ivl' | 'vvp' | 'tcc64' | 'tcc32';
+const pools: Record<StageName, StageModule[]> = {
+  ivlpp: [], ivl: [], vvp: [], tcc64: [], tcc32: [],
+};
+// Wasm bytes the page downloaded and handed over for this line's
+// tools; when present they are fed to the factory as wasmBinary so
+// the worker does not fetch the engine again.
+const toolBytes: Partial<Record<StageName, ArrayBuffer>> = {};
 let stageOut: ((s: string) => void) | null = null;
 let stageErr: ((s: string) => void) | null = null;
 
@@ -96,15 +119,40 @@ function baseUrl(): string {
 // loses its statically linked system.vpi module).
 let warmChain: Promise<void> = Promise.resolve();
 
+const TCC_HEADERS = [
+  'float.h', 'stdalign.h', 'stdarg.h', 'stdatomic.h', 'stdbool.h',
+  'stddef.h', 'stdnoreturn.h', 'tccdefs.h', 'tgmath.h', 'varargs.h',
+];
+
+// A fresh TCC instance needs its runtime files in MEMFS: the
+// compiler's own headers under /tcc/include and the target's
+// libtcc1.a under /tcc/lib (the paths are compiled into the build).
+async function prepareTcc(mod: StageModule, target: 'tcc64' | 'tcc32'): Promise<void> {
+  memMkdirP(mod, '/tcc/include');
+  memMkdirP(mod, '/tcc/lib');
+  for (const h of TCC_HEADERS) {
+    const res = await fetch(`${baseUrl()}tcc/include/${h}`);
+    if (res.ok) mod.FS.writeFile(`/tcc/include/${h}`, new Uint8Array(await res.arrayBuffer()));
+  }
+  const lib = target === 'tcc64' ? 'riscv64-libtcc1.a' : 'riscv32-libtcc1.a';
+  const res = await fetch(`${baseUrl()}tcc/lib/${lib}`);
+  if (res.ok) mod.FS.writeFile(`/tcc/lib/${lib}`, new Uint8Array(await res.arrayBuffer()));
+}
+
 function warm(stage: StageName): Promise<void> {
   warmChain = warmChain.then(async () => {
     try {
-      const init = (await import(/* @vite-ignore */ `${baseUrl()}icarus/${stage}.js`)).default;
-      const mod = (await init({
+      const isTcc = stage === 'tcc64' || stage === 'tcc32';
+      const dir = isTcc ? 'tcc' : 'icarus';
+      const init = (await import(/* @vite-ignore */ `${baseUrl()}${dir}/${stage}.js`)).default;
+      const cfg: Record<string, unknown> = {
         print: (s: string) => { if (stageOut) stageOut(s + '\n'); },
         printErr: (s: string) => { if (stageErr) stageErr(s + '\n'); },
-        locateFile: (path: string) => `${baseUrl()}icarus/${path}`,
-      })) as StageModule;
+        locateFile: (path: string) => `${baseUrl()}${dir}/${path}`,
+      };
+      if (toolBytes[stage]) cfg.wasmBinary = toolBytes[stage];
+      const mod = (await init(cfg)) as StageModule;
+      if (isTcc) await prepareTcc(mod, stage as 'tcc64' | 'tcc32');
       pools[stage].push(mod);
     } catch {
       // Pool stays short; the builtin reports the tool as unavailable.
@@ -166,6 +214,8 @@ interface HostCtx {
     read(p: string): Uint8Array | null;
     write(p: string, data: Uint8Array): boolean;
     exists(p: string): boolean;
+    list(p: string): string[] | null;
+    stat(p: string): { type: 'dir' | 'file'; size: number } | null;
   };
 }
 
@@ -762,6 +812,132 @@ function makePlanBuiltin(ctx: HostCtx): number {
   return 0;
 }
 
+
+// ------------------------------------------------------------------
+// TCC: a one-target-per-binary C compiler (sellicott tree, which
+// carries both RISC-V backends; upstream TCC is riscv64-only).
+// `tcc` defaults to the 64-bit target; tcc32/tcc64 pick explicitly.
+// The builtin stages sources and -I trees from the shell filesystem
+// into the instance's MEMFS, passes the rest of the command line
+// through, and writes the -o product back. Headers and libtcc1.a
+// were staged at warm time (prepareTcc). There is no RISC-V libc
+// in the browser build: hosted links fail at the missing crt/libc,
+// freestanding (-nostdlib) links work.
+// ------------------------------------------------------------------
+
+function tccBuiltin(ctx: HostCtx, target: 'tcc64' | 'tcc32'): number {
+  const args = ctx.argv.slice(1);
+  const fail = (msg: string) => {
+    ctx.stderr(ENC.encode(`tcc: ${msg}\n`));
+    return 1;
+  };
+  let out: string | null = null;
+  let compileOnly = false;
+  let preprocessOnly = false;
+  const sources: string[] = [];
+  const incDirs: string[] = [];
+  const extraFiles: string[] = [];
+  const VALUE_OPTS = new Set([
+    '-o', '-I', '-D', '-L', '-l', '-B', '-MF', '-MT', '-x',
+    '-include', '-isystem', '-idirafter',
+  ]);
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-run') return fail('-run is not available in the browser build');
+    if (a === '-c') compileOnly = true;
+    else if (a === '-E') preprocessOnly = true;
+    else if (a === '-o') out = args[++i] ?? null;
+    else if (a.startsWith('-o') && a.length > 2) out = a.slice(2);
+    else if (a === '-I') { if (i + 1 < args.length) incDirs.push(args[i + 1]); i++; }
+    else if (a.startsWith('-I') && a.length > 2) incDirs.push(a.slice(2));
+    else if (a === '-include') { if (i + 1 < args.length) extraFiles.push(args[i + 1]); i++; }
+    else if (VALUE_OPTS.has(a)) i++;
+    else if (!a.startsWith('-')) sources.push(a);
+  }
+  if (sources.length === 0) {
+    ctx.stderr(ENC.encode(
+      'usage: tcc [-c] [-o out] [-Idir]... [-Dname]... [-nostdlib] file.c...\n' +
+      '       tcc64 = RISC-V 64 target, tcc32 = RISC-V 32 target (tcc = tcc64)\n'));
+    return 1;
+  }
+  const mod = take(target);
+  if (!mod) {
+    return fail(`${target} engine is not loaded (tools download in the background; try again shortly)`);
+  }
+  const stageFile = (rel: string): string | null => {
+    const data = ctx.fs.read(rel);
+    if (!data) return null;
+    const abs = absPath(ctx.cwd, rel);
+    memWrite(mod, abs, data);
+    return abs;
+  };
+  const srcAbs: string[] = [];
+  for (const src of sources) {
+    const abs = stageFile(src);
+    if (!abs) return fail(`${src}: no such file`);
+    srcAbs.push(abs);
+  }
+  for (const f of extraFiles) {
+    if (!stageFile(f)) return fail(`${f}: no such file`);
+  }
+  // Stage each -I tree so #include finds project headers.
+  const incAbs: string[] = [];
+  for (const dir of incDirs) {
+    const walk = (rel: string, depth: number) => {
+      const names = ctx.fs.list(rel);
+      if (!names) return;
+      for (const n of names) {
+        const child = rel.endsWith('/') ? rel + n : `${rel}/${n}`;
+        const st = ctx.fs.stat(child);
+        if (!st) continue;
+        if (st.type === 'dir') { if (depth < 4) walk(child, depth + 1); }
+        else stageFile(child);
+      }
+    };
+    walk(dir, 0);
+    incAbs.push(absPath(ctx.cwd, dir));
+  }
+  // Run from the shell cwd inside MEMFS, like vvp.
+  const cwdParts = ctx.cwd.split('/').filter(Boolean);
+  let cur = '';
+  for (const part of cwdParts) {
+    cur += '/' + part;
+    try { mod.FS.mkdir(cur); } catch { /* already exists */ }
+  }
+  try { mod.FS.chdir?.(ctx.cwd); } catch { /* stay at root */ }
+  // Rebuild argv with absolute paths for everything staged.
+  const srcQueue = [...srcAbs];
+  const incQueue = [...incAbs];
+  const argv: string[] = [];
+  const absOut = absPath(ctx.cwd, out ?? 'a.out');
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-o') { argv.push('-o', absOut); i++; }
+    else if (a.startsWith('-o') && a.length > 2) argv.push('-o', absOut);
+    else if (a === '-I') { argv.push('-I', incQueue.shift() ?? a); i++; }
+    else if (a.startsWith('-I') && a.length > 2) argv.push('-I' + (incQueue.shift() ?? a.slice(2)));
+    else if (a === '-include') { argv.push('-include', absPath(ctx.cwd, args[i + 1] ?? '')); i++; }
+    else if (!a.startsWith('-')) argv.push(srcQueue.shift() ?? a);
+    else argv.push(a);
+  }
+  const rc = runStageSync(ctx, mod, argv);
+  if (preprocessOnly || rc !== 0) return rc;
+  const candidates = [absOut];
+  if (compileOnly && out === null && sources.length === 1) {
+    const base = sources[0].split('/').pop()!.replace(/\.[^.]*$/, '');
+    candidates.push(absPath(ctx.cwd, `${base}.o`));
+  }
+  for (const cand of candidates) {
+    const bytes = memRead(mod, cand);
+    if (bytes) {
+      const rel = cand === absOut ? (out ?? 'a.out') : cand.slice(ctx.cwd === '/' ? 1 : ctx.cwd.length + 1);
+      if (!ctx.fs.write(rel, bytes)) return fail(`cannot write ${rel}`);
+      return 0;
+    }
+  }
+  return fail('compiler produced no output');
+}
+
 // ------------------------------------------------------------------
 
 serve({
@@ -776,15 +952,36 @@ serve({
     return copyWrites(store);
   },
   async builtins() {
-    // Warm two instances of each stage before the guest starts, so a
-    // tool call never has to wait on async instantiation.
+    // Warm the tools this line needs (two instances each) before
+    // the guest starts, so a tool call never waits on async
+    // instantiation. The page posts the manifest before the run;
+    // if it somehow never arrives, fall back to warming everything.
     await dirPromise;
-    await warm('ivlpp');
-    await warm('ivlpp');
-    await warm('ivl');
-    await warm('ivl');
-    await warm('vvp');
-    await warm('vvp');
+    const msg = await Promise.race([
+      toolsPromise,
+      new Promise<ToolsMsg>((r) =>
+        setTimeout(() => r({ tools: ['icarus', 'tcc64', 'tcc32'], bytes: {} }), 1500)),
+    ]);
+    for (const [k, v] of Object.entries(msg.bytes)) {
+      toolBytes[k as StageName] = v;
+    }
+    const want = new Set(msg.tools);
+    if (want.has('icarus')) {
+      await warm('ivlpp');
+      await warm('ivlpp');
+      await warm('ivl');
+      await warm('ivl');
+      await warm('vvp');
+      await warm('vvp');
+    }
+    if (want.has('tcc64')) {
+      await warm('tcc64');
+      await warm('tcc64');
+    }
+    if (want.has('tcc32')) {
+      await warm('tcc32');
+      await warm('tcc32');
+    }
     return {
       // Reports the guest's live cwd/env to the page after each line,
       // so the REPL can persist them across one-shot guests.
@@ -794,6 +991,9 @@ serve({
       },
       iverilog: iverilogBuiltin,
       vvp: vvpBuiltin,
+      tcc: (ctx: HostCtx) => tccBuiltin(ctx, 'tcc64'),
+      tcc64: (ctx: HostCtx) => tccBuiltin(ctx, 'tcc64'),
+      tcc32: (ctx: HostCtx) => tccBuiltin(ctx, 'tcc32'),
       __make_plan: makePlanBuiltin,
       // The interactive `make` is a shell function (it has to run
       // recipe lines in the live shell); this builtin only fires

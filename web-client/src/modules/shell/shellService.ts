@@ -23,7 +23,7 @@ const COMMANDS = [
   'test', '[', 'true', 'false', 'sleep', 'date', 'basename', 'dirname',
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
-  'iverilog', 'vvp', 'make',
+  'iverilog', 'vvp', 'make', 'tcc', 'tcc32', 'tcc64',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -226,6 +226,153 @@ const MAKE_FUNCTION =
   'case "$__mk_flags" in *i*) ;; *) __mk_rc=$__mk_r; break ;; esac; ' +
   'fi; done < /.make-plan; cd "$__mk_pwd" 2>/dev/null; rm -f /.make-plan; return $__mk_rc; }\n';
 
+
+// ------------------------------------------------------------------
+// Tool downloads (Phase 4): the wasm tool engines are large (the
+// Icarus stages ~3.2 MB, the two TCC builds ~0.8 MB), so they are
+// fetched in the background once the app is up — first paint never
+// waits on them. A command line that needs a tool blocks in
+// runLine until that tool's download has finished, then the bytes
+// are handed to the line's worker, which warms only those tools.
+// ------------------------------------------------------------------
+
+interface ToolDef {
+  id: string;
+  label: string;
+  commands: string[];
+  assets: string[];
+}
+
+const TOOLS: ToolDef[] = [
+  {
+    id: 'icarus', label: 'Icarus Verilog', commands: ['iverilog', 'vvp'],
+    assets: ['icarus/ivlpp.wasm', 'icarus/ivl.wasm', 'icarus/vvp.wasm'],
+  },
+  {
+    id: 'tcc64', label: 'TCC (RISC-V 64)', commands: ['tcc', 'tcc64'],
+    assets: ['tcc/tcc64.wasm'],
+  },
+  {
+    id: 'tcc32', label: 'TCC (RISC-V 32)', commands: ['tcc32'],
+    assets: ['tcc/tcc32.wasm'],
+  },
+];
+
+export interface ToolState {
+  id: string;
+  label: string;
+  status: 'idle' | 'downloading' | 'ready' | 'error';
+  loaded: number;
+  total: number;
+}
+
+const toolStates = new Map<string, ToolState>();
+const toolBytesCache = new Map<string, Map<string, ArrayBuffer>>();
+const toolPromises = new Map<string, Promise<void>>();
+for (const t of TOOLS) {
+  toolStates.set(t.id, { id: t.id, label: t.label, status: 'idle', loaded: 0, total: 0 });
+}
+
+export function getToolStates(): ToolState[] {
+  return TOOLS.map((t) => toolStates.get(t.id)!);
+}
+
+function setToolState(id: string, patch: Partial<ToolState>) {
+  Object.assign(toolStates.get(id)!, patch);
+  notify();
+}
+
+function ensureTool(id: string): Promise<void> {
+  const st = toolStates.get(id)!;
+  if (st.status === 'ready') return Promise.resolve();
+  const existing = toolPromises.get(id);
+  if (existing) return existing;
+  const def = TOOLS.find((t) => t.id === id)!;
+  const p = (async () => {
+    setToolState(id, { status: 'downloading', loaded: 0, total: 0 });
+    const bytes = new Map<string, ArrayBuffer>();
+    let total = 0;
+    let loaded = 0;
+    try {
+      for (const asset of def.assets) {
+        const res = await fetch(`${import.meta.env.BASE_URL}${asset}`);
+        if (!res.ok) throw new Error(`${asset}: HTTP ${res.status}`);
+        const len = Number(res.headers.get('content-length') || 0);
+        total += len;
+        setToolState(id, { total });
+        if (res.body && len > 0) {
+          const reader = res.body.getReader();
+          const chunks: Uint8Array[] = [];
+          let alen = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            chunks.push(value);
+            alen += value.byteLength;
+            loaded += value.byteLength;
+            setToolState(id, { loaded });
+          }
+          const merged = new Uint8Array(alen);
+          let off = 0;
+          for (const c of chunks) {
+            merged.set(c, off);
+            off += c.byteLength;
+          }
+          bytes.set(asset, merged.buffer as ArrayBuffer);
+        } else {
+          const buf = await res.arrayBuffer();
+          loaded += buf.byteLength;
+          setToolState(id, { loaded });
+          bytes.set(asset, buf);
+        }
+      }
+      toolBytesCache.set(id, bytes);
+      setToolState(id, { status: 'ready' });
+    } catch {
+      setToolState(id, { status: 'error' });
+      toolPromises.delete(id); // a later command retries the download
+    }
+  })();
+  toolPromises.set(id, p);
+  return p;
+}
+
+// Which tools a command line needs: the line's own command names,
+// plus — for make — the Makefile's text, and any project .sh file
+// the line runs. Anything missed still fails safe in the worker
+// with a "not loaded" message.
+const COMMAND_TO_TOOL = new Map<string, string>();
+for (const t of TOOLS) for (const c of t.commands) COMMAND_TO_TOOL.set(c, t.id);
+
+async function toolsNeededFor(line: string): Promise<Set<string>> {
+  const needed = new Set<string>();
+  let sawMake = false;
+  const scan = (text: string) => {
+    for (const tok of text.split(/[^A-Za-z0-9_+./-]+/)) {
+      const base = tok.split('/').pop()!;
+      if (base === 'make') sawMake = true;
+      const id = COMMAND_TO_TOOL.get(base);
+      if (id) needed.add(id);
+    }
+  };
+  scan(line);
+  const cur = projectService.getCurrent();
+  if (cur) {
+    if (sawMake) {
+      const mk = (await store.readProjectFile(cur.name, 'Makefile'))
+        ?? (await store.readProjectFile(cur.name, 'makefile'));
+      if (mk) scan(mk);
+    }
+    for (const tok of line.split(/[^A-Za-z0-9_+./-]+/)) {
+      if (!tok.endsWith('.sh')) continue;
+      const rel = tok.replace(/^\.\//, '').replace(/^\//, '');
+      const text = await store.readProjectFile(cur.name, rel);
+      if (text) scan(text);
+    }
+  }
+  return needed;
+}
+
 let captureSink: ((text: string) => void) | null = null;
 
 export async function runLine(
@@ -238,6 +385,17 @@ export async function runLine(
     history.push(line);
     if (history.length > 200) history.shift();
   }
+  // Block until the tools this line needs have downloaded (they
+  // fetch in the background from app start; this only waits when
+  // the user outruns the downloads).
+  const needed = await toolsNeededFor(line);
+  const pending = [...needed].filter((id) => toolStates.get(id)!.status !== 'ready');
+  if (pending.length) {
+    emitText(
+      `[shell] waiting for tool download: ${pending.map((id) => toolStates.get(id)!.label).join(', ')}…\n`,
+    );
+  }
+  await Promise.all([...needed].map((id) => ensureTool(id)));
   const handle = await rootHandle();
   const worker = new Worker(
     new URL('../../workers/shellWorker.ts', import.meta.url),
@@ -264,6 +422,15 @@ export async function runLine(
     }
   });
   worker.postMessage({ type: 'shell-dir', handle });
+  const toolBytesMsg: Record<string, ArrayBuffer> = {};
+  for (const id of needed) {
+    const per = toolBytesCache.get(id);
+    if (!per) continue;
+    for (const [asset, buf] of per) {
+      toolBytesMsg[asset.split('/').pop()!.replace(/\.wasm$/, '')] = buf;
+    }
+  }
+  worker.postMessage({ type: 'shell-tools', tools: [...needed], bytes: toolBytesMsg });
   const escapedCwd = cwd.replace(/(["$`\\])/g, '\\$1');
   const wrapped = `${MAKE_FUNCTION}cd "${escapedCwd}" 2>/dev/null; ${line}\n__rc=$?; __sync; exit $__rc`;
   const dec = new TextDecoder();
@@ -353,3 +520,18 @@ async function runMakeForButton(
 }
 
 projectService.setMakeRunner(runMakeForButton);
+
+// Background tool downloads: sequential and quiet; a failure is
+// carried in the tool state and retried by the next command that
+// needs the tool.
+setTimeout(() => {
+  void (async () => {
+    for (const t of TOOLS) {
+      try {
+        await ensureTool(t.id);
+      } catch {
+        /* the state carries the error */
+      }
+    }
+  })();
+}, 1500);

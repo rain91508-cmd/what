@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -10,6 +10,9 @@ import * as shell from '../modules/shell/shellService';
 // loses nothing — on mount the scrollback is replayed.
 export default function ShellPane() {
   const hostRef = useRef<HTMLDivElement>(null);
+  const [tools, setTools] = useState<shell.ToolState[]>(() => shell.getToolStates());
+
+  useEffect(() => shell.subscribe(() => setTools(shell.getToolStates())), []);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -161,15 +164,34 @@ export default function ShellPane() {
     };
   }, []);
 
+  const busy = tools.filter((t) => t.status === 'downloading' || t.status === 'error');
   return (
-    <div
-      className="shell-pane"
-      ref={hostRef}
-      style={{ flex: 1, minHeight: 0, background: '#fff', padding: '2px 0 2px 6px' }}
-      onClick={() => {
-        const ta = hostRef.current?.querySelector('textarea');
-        if (ta) (ta as HTMLTextAreaElement).focus();
-      }}
-    />
+    <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+      {busy.length > 0 && (
+        <div
+          className="shell-tools-status"
+          style={{
+            padding: '2px 8px', fontSize: 11, color: '#555',
+            background: '#f5f5f5', borderBottom: '1px solid #e0e0e0',
+            fontFamily: 'Consolas, Menlo, monospace',
+          }}
+        >
+          {busy.map((t) => {
+            if (t.status === 'error') return `${t.label}: download failed`;
+            const pct = t.total > 0 ? Math.floor((100 * t.loaded) / t.total) : 0;
+            return `${t.label}: downloading ${pct}%`;
+          }).join('  ·  ')}
+        </div>
+      )}
+      <div
+        className="shell-pane"
+        ref={hostRef}
+        style={{ flex: 1, minHeight: 0, background: '#fff', padding: '2px 0 2px 6px' }}
+        onClick={() => {
+          const ta = hostRef.current?.querySelector('textarea');
+          if (ta) (ta as HTMLTextAreaElement).focus();
+        }}
+      />
+    </div>
   );
 }
