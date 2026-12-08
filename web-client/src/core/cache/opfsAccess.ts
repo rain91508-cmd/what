@@ -47,6 +47,23 @@ function toWaveCachePath(path: string): string {
 }
 
 /**
+ * Drop every persisted tile cached for a waveform. Tile paths are
+ * keyed by waveform name only, so when the bytes behind a name are
+ * replaced (a re-run simulation, a re-import) or the wave's
+ * version changes, the old tiles must go or the provider keeps
+ * rendering the previous data.
+ */
+export async function opfsDeleteWaveCache(waveName: string): Promise<void> {
+  try {
+    const root = await getOpfsRoot();
+    const cacheDir = await root.getDirectoryHandle(WAVE_CACHE_DIR, { create: false });
+    await cacheDir.removeEntry(waveName, { recursive: true });
+  } catch {
+    /* nothing cached for this wave */
+  }
+}
+
+/**
  * Initialize OPFS root
  */
 async function getOpfsRoot(): Promise<FileSystemDirectoryHandle> {

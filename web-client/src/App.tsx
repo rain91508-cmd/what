@@ -59,6 +59,7 @@ import { CachedKdbDialog } from './components/CachedKdbDialog'
 import { WaveSelectionDialog } from './components/WaveSelectionDialog'
 import { setWaveServedLocally, registerLocalBlobWave, importWaveFromUrl } from './modules/wSignal/localWaveStore'
 import { setWaveFallbackListener, getWaveGeneration } from './modules/wSignal/localWaveCore'
+import { opfsDeleteWaveCache } from './core/cache/opfsAccess'
 import * as projectService from './modules/sim/projectService'
 import * as projectStore from './modules/sim/projectStore'
 import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
@@ -442,6 +443,10 @@ function App() {
   // empty array forever and live jumps duplicate tabs (batch 2 #6).
   const tabsRef = useRef<Tab[]>([]);
   useEffect(() => { tabsRef.current = tabs; }, [tabs]);
+  const currentWaveNameRef = useRef<string | null>(null);
+  useEffect(() => { currentWaveNameRef.current = currentWaveName; }, [currentWaveName]);
+  const currentWaveTimeStampRef = useRef<number>(0);
+  useEffect(() => { currentWaveTimeStampRef.current = currentWaveTimeStamp; }, [currentWaveTimeStamp]);
   // Separate counters for each tab type to ensure correct numbering
   const tabCounters = useRef({
     source: 1,
@@ -2147,12 +2152,6 @@ function App() {
       console.error('[App] Failed to get waveform info:', error)
     }
 
-    // Close all waveform tabs before loading new waveform
-    setTabs(prev => prev.filter(tab => tab.type !== 'waveform'))
-    if (tabs.some(tab => tab.type === 'waveform')) {
-      addMessage('Closed all waveform tabs for new waveform')
-    }
-
     // A locally registered wave (picked file / fresh simulation)
     // has no server modified_time; use its registration
     // generation as the cache key so re-running a simulation
@@ -2160,6 +2159,23 @@ function App() {
     const localGeneration = getWaveGeneration(waveName)
     if (localGeneration > 0) {
       waveTimeStamp = localGeneration
+    }
+
+    // Re-selecting the wave that is already open (a re-run
+    // simulation, a manual reload) refreshes its data in place:
+    // the waveform tabs stay open and re-render from the
+    // recreated provider. Only a different wave closes them.
+    const isRefresh = currentWaveNameRef.current === waveName
+    if (!isRefresh) {
+      // Close all waveform tabs before loading new waveform
+      setTabs(prev => prev.filter(tab => tab.type !== 'waveform'))
+      if (tabsRef.current.some(tab => tab.type === 'waveform')) {
+        addMessage('Closed all waveform tabs for new waveform')
+      }
+    } else if (waveTimeStamp !== currentWaveTimeStampRef.current && waveTimeStamp !== 0) {
+      // Same wave, new version: persisted tiles are keyed by
+      // name only, so drop them before the new provider reads.
+      void opfsDeleteWaveCache(waveName)
     }
 
     setCurrentWaveName(waveName)

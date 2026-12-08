@@ -21,6 +21,7 @@
  */
 import { apiService } from '../../services/api';
 import { notePickedWaveFile, forgetLocalWave } from './localWaveCore';
+import { opfsDeleteWaveCache } from '../../core/cache/opfsAccess';
 
 const LOCAL_WAVE_DIR = 'localwaves';
 
@@ -186,6 +187,7 @@ export async function importWaveFromUrl(url: string, onProgress?: WaveDownloadPr
     throw new Error(`Failed to download waveform from ${url}: HTTP ${response.status}`);
   }
   const data = await readBodyWithProgress(response, onProgress);
+  void opfsDeleteWaveCache(stem);
   const dir = await localWaveDir();
   await writeFile(dir, `${stem}.fst`, data);
   await writeFile(dir, `${stem}.local`, '1');
@@ -204,6 +206,9 @@ export async function importWaveFromUrl(url: string, onProgress?: WaveDownloadPr
 
 export async function registerLocalBlobWave(file: File): Promise<string> {
   const stem = file.name.replace(/\.fst$/i, '');
+  // The bytes behind this name were (re)produced: any tiles the
+  // waveform provider persisted for the previous bytes are stale.
+  void opfsDeleteWaveCache(stem);
   pickedFiles.set(stem, file);
   notePickedWaveFile(stem, file);
   installBlobBridge();
