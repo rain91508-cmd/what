@@ -94,11 +94,20 @@ export function WaveformProviderProvider({
   // invalidated on every unrelated re-render.
   useEffect(() => {
     const prevProps = prevPropsRef.current;
+    // A valid config with NO live provider also needs creation:
+    // when the wave was closed, this effect's cleanup nulled
+    // providerRef, but prevPropsRef kept the old props — so when
+    // the same wave is selected again (e.g. re-opening a project
+    // restores its waveform tab), the props compare equal and,
+    // without this clause, neither the reuse branch (no ref) nor
+    // the creation branch (no prop change) ever ran, leaving the
+    // tab with no provider forever.
     const needsNewProvider =
       prevProps.serverUrl !== serverUrl ||
       prevProps.waveformName !== waveformName ||
       prevProps.timeStamp !== timeStamp ||
-      prevProps.enableMemoryCache !== enableMemoryCache;
+      prevProps.enableMemoryCache !== enableMemoryCache ||
+      !!(serverUrl && waveformName && !providerRef?.current);
 
     // 只有在有有效的配置时才创建 Provider
     // 必须要有 waveformName，否则我们不知道要渲染什么波形
