@@ -1417,9 +1417,12 @@ export function WaveformWindow({
            
           // 如果宽度变化了，更新 viewport 的 timeEnd 保持 pixelsPerTime 不变
           if (newWidth !== lastWidth && !useMockData && wasmProviderRef.current) {
-            // 使用 React state 中的 viewport，而不是 Adapter 中的 viewport
-            const oldTimeStart = viewport.timeStart;
-            const oldTimeEnd = viewport.timeEnd;
+            // Read the current viewport from the ref, so this
+            // effect does not depend on (and get recreated by)
+            // every viewport change — a fresh ResizeObserver
+            // fires immediately, adding a render per pan/zoom.
+            const oldTimeStart = viewportRef.current.timeStart;
+            const oldTimeEnd = viewportRef.current.timeEnd;
             const oldTimeSpan = oldTimeEnd - oldTimeStart;
             const newTimeEnd = oldTimeStart + (oldTimeSpan * newWidth / lastWidth);
             
@@ -1457,7 +1460,7 @@ export function WaveformWindow({
       if (resizeTimeout) clearTimeout(resizeTimeout);
       resizeObserver.disconnect();
     };
-  }, [useMockData, providerReady, viewport.timeStart, viewport.timeEnd]);
+  }, [useMockData, providerReady]);
 
   // 监听时间配置变化，更新 viewport（保留当前时间范围）
   useEffect(() => {
@@ -1504,11 +1507,15 @@ export function WaveformWindow({
   }, [viewport.timeStart, viewport.timeEnd, canvasWidth, onMessage]);
 
   // 监听 timeConfig 变化，重新渲染波形（影响标尺显示）
+  // Depend on the display-unit VALUE: App recreates the config
+  // object on every render, and an object-identity dependency
+  // scheduled a full waveform render for every App state change
+  // (cursor moves, message tab switches, log updates).
   useEffect(() => {
     if (canvasWidth > 0) {
       throttledRenderWaveform();
     }
-  }, [timeConfig, throttledRenderWaveform]);
+  }, [timeConfig.DisplayUnitPerLoD0Unit, throttledRenderWaveform]);
 
   // 监听拖动状态变化，拖动结束后触发完整的数据获取
   useEffect(() => {
@@ -1572,11 +1579,15 @@ export function WaveformWindow({
     }
   }, [getTreeNodeAtCanvasY, onSignalDoubleClick, onSignalTraceLoads]);
 
-  const handleCanvasMouseDown = useCallback(async (e: React.MouseEvent<HTMLCanvasElement>) => {
+  const handleCanvasMouseDown = useCallback((e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+
+    // Only the left button pans/selects; other buttons must not
+    // arm the pan/selection state machines.
+    if (e.button !== 0) return;
 
     // 判断是否在标尺区域（canvas 顶部 20px）
     const isInRuler = y < RULER_HEIGHT;
@@ -1602,6 +1613,25 @@ export function WaveformWindow({
       // 立即设置 cursor 位置（在鼠标按下时刻）
       const canvasWidth = rect.width;
       const clickTime = viewport.timeStart + (x / canvasWidth) * (viewport.timeEnd - viewport.timeStart);
+
+      // The cursor and the drag selection are set SYNCHRONOUSLY
+      // here, before the async snap lookup below. Previously the
+      // lookup ran first: a click shorter than the worker
+      // round-trip had its mouseup processed while the selection
+      // was not yet armed, the selection then armed anyway and
+      // stayed live with no button held, and a later mouseup
+      // (a canvas click, or a message-tab click through the
+      // document handler) zoomed the view from its stale
+      // geometry. The cursor also waited for the round-trip.
+      setCursor({ position: clickTime, visible: true });
+      setIsSelecting(true);
+      setSelectionStartX(x);
+      setSelectionStartY(y);
+      setSelectionEndX(x);
+      setSelectionEndY(y);
+      selectionStartRef.current = x;
+      selectionEndXRef.current = x;
+      selectionEndYRef.current = y;
 
       // 获取可见信号列表进行吸附
       let finalTime = clickTime;
@@ -1652,7 +1682,9 @@ export function WaveformWindow({
 
         // Debug: console.log(`[WaveformWindow] Cursor snap: signal=${signalName}, clickTime=${clickTime}, threshold=${snapThreshold}, nodeIndex=${nodeIndex}`);
 
-        try {
+        // Fire-and-forget: the correction lands when the lookup
+        // returns, if this mousedown is still the latest one.
+        void (async () => { try {
           const transitions = await wasmProvider.find_transitions_around(signalName, clickTime);
           // Debug: console.log(`[WaveformWindow] Cursor snap: transitions=`, transitions);
           if (transitions && Array.isArray(transitions) && transitions.length >= 2) {
@@ -1675,9 +1707,12 @@ export function WaveformWindow({
             finalTime = next;
           }
           }
+          if (snapSeq === snapSeqRef.current && finalTime !== clickTime) {
+            setCursor({ position: finalTime, visible: true });
+          }
         } catch (error) {
           console.error('[WaveformWindow] Failed to find transitions:', error);
-        }
+        } })();
       }
       // Rows absent from rowSnapNameRef (group rows, unpacked-array parents)
       // fall through with no snap, as before.
@@ -1691,14 +1726,6 @@ export function WaveformWindow({
       if (snapSeq === snapSeqRef.current) {
         setCursor({ position: finalTime, visible: true });
       }
-      
-      // 开始拖动选择
-      setIsSelecting(true);
-      setSelectionStartX(x);
-      setSelectionStartY(y);
-      setSelectionEndX(x);
-      setSelectionEndY(y);
-      selectionStartRef.current = x;
 
       // 添加全局鼠标事件监听，支持鼠标移出canvas后继续拖动
       const handleGlobalMouseMove = (e: MouseEvent) => {
@@ -1752,6 +1779,8 @@ export function WaveformWindow({
           setSelectionEndX(null);
           setSelectionEndY(null);
           selectionStartRef.current = null;
+          selectionEndXRef.current = null;
+          selectionEndYRef.current = null;
           return;
         }
         
@@ -1824,6 +1853,8 @@ export function WaveformWindow({
         setSelectionEndX(null);
         setSelectionEndY(null);
         selectionStartRef.current = null;
+        selectionEndXRef.current = null;
+        selectionEndYRef.current = null;
       };
 
       document.addEventListener('mousemove', handleGlobalMouseMove);
@@ -2022,6 +2053,8 @@ export function WaveformWindow({
     setSelectionEndX(null);
     setSelectionEndY(null);
     selectionStartRef.current = null;
+    selectionEndXRef.current = null;
+    selectionEndYRef.current = null;
   }, [isSelecting, isPanning, selectionStartX, selectionStartY, selectionEndX, selectionEndY, viewport, setViewport, cursor, waveformRange, cleanupPanTimeout, cleanupSelectionTimeout]);
 
   // Use refs for all cursor state to avoid dependency on React state in rAF loop
