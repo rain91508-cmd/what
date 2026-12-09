@@ -263,7 +263,7 @@ export interface NavigationHistoryEntry {
 export interface Tab {
   id: string;
   label: string;
-  type: 'source' | 'waveform' | 'tableview' | 'diagram';
+  type: 'source' | 'waveform' | 'tableview' | 'diagram' | 'hex';
   // Tab-specific data
   moduleIndex?: number | null;  // For source tabs - 1-based module index (selected instance)
   displayModuleIndex?: number | null; // For source tabs - 1-based module index (displayed instance, e.g., def_module)
@@ -272,6 +272,7 @@ export interface Tab {
   signalDeclarationLine?: number; // For source tabs - jump to signal declaration line
   jumpSeq?: number;             // For source tabs - bumped on every explicit jump, so a repeat jump to the SAME line still re-reveals it
   projectFile?: { project: string; path: string };  // For source tabs - live local-project file (path = project-relative src name)
+  hexFile?: { project: string; path: string };  // For hex tabs - binary project file shown in the hex viewer
   projectLine?: number;         // For project source tabs - reveal target line (1-based)
   projectJumpSeq?: number;      // For project source tabs - bumped on every explicit jump to re-reveal
   moduleStartLine?: number;     // For source tabs - module definition start line (display range)

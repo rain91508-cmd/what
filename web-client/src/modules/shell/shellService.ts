@@ -23,7 +23,7 @@ const COMMANDS = [
   'test', '[', 'true', 'false', 'sleep', 'date', 'basename', 'dirname',
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
-  'iverilog', 'vvp', 'make', 'tcc', 'tcc32', 'tcc64',
+  'iverilog', 'vvp', 'make', 'tcc', 'tcc32', 'tcc64', 'elf2hex',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -455,6 +455,7 @@ export async function runLine(
     // Files the shell changed are now on OPFS; pull them into the
     // project model (files being edited in the UI are left alone).
     void projectService.refreshCleanFilesFromDisk();
+    void projectService.refreshTree();
     void refreshPathCache();
     return res.exitCode;
   } finally {

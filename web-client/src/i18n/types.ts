@@ -372,6 +372,13 @@ export interface Translations {
     stop: string;
     settings: string;
     newFile: string;
+    newFolder: string;
+    refresh: string;
+    deleteEntry: string;
+    deleteEntryConfirm: string;
+    addToProject: string;
+    removeFromProject: string;
+    projectSource: string;
     addFiles: string;
     remove: string;
     rename: string;

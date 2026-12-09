@@ -352,6 +352,25 @@ function vvpBuiltin(ctx: HostCtx): number {
   if (!vv) return fail('tool engine not available (vvp failed to load)');
   const absDesign = absPath(ctx.cwd, design);
   memWrite(vv, absDesign, data);
+  // Stage the files sitting next to the design (bounded): a
+  // testbench's $readmemh / $readmem / $fopen data files live
+  // there and would otherwise not exist in MEMFS.
+  const designDir = design.includes('/')
+    ? design.slice(0, design.lastIndexOf('/'))
+    : '.';
+  let stagedBytes = 0;
+  for (const name of (ctx.fs.list(designDir) ?? []).slice(0, 64)) {
+    if (name === design.split('/').pop()) continue;
+    const rel = designDir === '.' ? name : `${designDir}/${name}`;
+    const st = ctx.fs.stat(rel);
+    if (!st || st.type !== 'file' || st.size > 4 * 1024 * 1024) continue;
+    if (stagedBytes + st.size > 16 * 1024 * 1024) break;
+    const bytes = ctx.fs.read(rel);
+    if (bytes) {
+      memWrite(vv, absPath(ctx.cwd, rel), bytes);
+      stagedBytes += bytes.byteLength;
+    }
+  }
   // Run with the MEMFS cwd at the shell cwd, so a relative $dumpfile
   // lands where the user expects.
   const cwdParts = ctx.cwd.split('/').filter(Boolean);
@@ -813,6 +832,127 @@ function makePlanBuiltin(ctx: HostCtx): number {
 }
 
 
+
+// ------------------------------------------------------------------
+// elf2hex: a small pure-JS tool (no wasm engine, always loaded).
+// Converts a linked ELF (32/64-bit, little-endian) into a
+// $readmemh word image for a memory loaded at address 0: PT_LOAD
+// segments land at their virtual addresses, gaps and bss are
+// zero-filled, and word 0 is patched with a `jal x0, entry`
+// trampoline so a core resetting to 0 reaches the ELF entry point
+// wherever the linker placed it.
+// ------------------------------------------------------------------
+
+function elfToHex(bytes: Uint8Array, minSize: number): string {
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const bad = (msg: string) => new Error(msg);
+  if (bytes.length < 64 || bytes[0] !== 0x7f || bytes[1] !== 0x45 ||
+      bytes[2] !== 0x4c || bytes[3] !== 0x46) {
+    throw bad('not an ELF file');
+  }
+  if (bytes[5] !== 1) throw bad('only little-endian ELF is supported');
+  const cls = bytes[4];
+  let entry = 0;
+  let phoff = 0;
+  let phentsize = 0;
+  let phnum = 0;
+  if (cls === 1) {
+    entry = dv.getUint32(24, true);
+    phoff = dv.getUint32(28, true);
+    phentsize = dv.getUint16(42, true);
+    phnum = dv.getUint16(44, true);
+  } else if (cls === 2) {
+    entry = Number(dv.getBigUint64(24, true));
+    phoff = Number(dv.getBigUint64(32, true));
+    phentsize = dv.getUint16(54, true);
+    phnum = dv.getUint16(56, true);
+  } else {
+    throw bad(`bad ELF class ${cls}`);
+  }
+  interface Seg { off: number; vaddr: number; filesz: number; memsz: number }
+  const segs: Seg[] = [];
+  let maxEnd = 0;
+  for (let i = 0; i < phnum; i++) {
+    const off = phoff + i * phentsize;
+    let pType = 0, pOff = 0, pVaddr = 0, pFilesz = 0, pMemsz = 0;
+    if (cls === 1) {
+      pType = dv.getUint32(off, true);
+      pOff = dv.getUint32(off + 4, true);
+      pVaddr = dv.getUint32(off + 8, true);
+      pFilesz = dv.getUint32(off + 16, true);
+      pMemsz = dv.getUint32(off + 20, true);
+    } else {
+      pType = dv.getUint32(off, true);
+      pOff = Number(dv.getBigUint64(off + 8, true));
+      pVaddr = Number(dv.getBigUint64(off + 16, true));
+      pFilesz = Number(dv.getBigUint64(off + 32, true));
+      pMemsz = Number(dv.getBigUint64(off + 40, true));
+    }
+    if (pType !== 1) continue; // PT_LOAD only
+    segs.push({ off: pOff, vaddr: pVaddr, filesz: pFilesz, memsz: pMemsz });
+    if (pVaddr + pMemsz > maxEnd) maxEnd = pVaddr + pMemsz;
+  }
+  if (!segs.length) throw bad('no PT_LOAD segments');
+  if (minSize > 0 && maxEnd > minSize) {
+    throw bad(`image needs ${maxEnd} bytes, more than --size ${minSize}`);
+  }
+  const wordCount = Math.ceil(Math.max(maxEnd, minSize) / 4);
+  const words = new Uint32Array(wordCount);
+  for (const seg of segs) {
+    for (let i = 0; i < seg.filesz; i++) {
+      const addr = seg.vaddr + i;
+      words[addr >> 2] |= bytes[seg.off + i] << (8 * (addr & 3));
+    }
+  }
+  if (entry !== 0) {
+    if (entry >= 0x100000 || (entry & 3) !== 0) {
+      throw bad(`entry 0x${entry.toString(16)} is out of trampoline range (needs 4-aligned, below 1 MiB)`);
+    }
+    const imm = entry;
+    const word = (((imm >> 20) & 1) << 31) | (((imm >> 1) & 0x3ff) << 21) |
+      (((imm >> 11) & 1) << 20) | (((imm >> 12) & 0xff) << 12) | 0x6f;
+    words[0] = word >>> 0;
+  }
+  const lines = [`// elf2hex: ${wordCount} words, entry 0x${entry.toString(16)}`];
+  for (const w of words) lines.push(w.toString(16).padStart(8, '0'));
+  return lines.join('\n') + '\n';
+}
+
+function elf2hexBuiltin(ctx: HostCtx): number {
+  const args = ctx.argv.slice(1);
+  const fail = (msg: string) => {
+    ctx.stderr(ENC.encode(`elf2hex: ${msg}\n`));
+    return 1;
+  };
+  let size = 0;
+  const files: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--size') size = parseInt(args[++i] ?? '0', 0) || 0;
+    else if (a.startsWith('--size=')) size = parseInt(a.slice(7), 0) || 0;
+    else if (a === '-h' || a === '--help') {
+      ctx.stdout(ENC.encode('usage: elf2hex [--size bytes] in.elf out.hex\n'));
+      return 0;
+    } else if (a.startsWith('-')) return fail(`unknown option ${a}`);
+    else files.push(a);
+  }
+  if (files.length !== 2) {
+    ctx.stderr(ENC.encode('usage: elf2hex [--size bytes] in.elf out.hex\n'));
+    return 1;
+  }
+  const data = ctx.fs.read(files[0]);
+  if (!data) return fail(`${files[0]}: no such file`);
+  try {
+    const hex = elfToHex(data, size);
+    if (!ctx.fs.write(files[1], ENC.encode(hex))) {
+      return fail(`cannot write ${files[1]}`);
+    }
+  } catch (e) {
+    return fail((e as Error).message);
+  }
+  return 0;
+}
+
 // ------------------------------------------------------------------
 // TCC: a one-target-per-binary C compiler (sellicott tree, which
 // carries both RISC-V backends; upstream TCC is riscv64-only).
@@ -920,6 +1060,13 @@ function tccBuiltin(ctx: HostCtx, target: 'tcc64' | 'tcc32'): number {
     else if (!a.startsWith('-')) argv.push(srcQueue.shift() ?? a);
     else argv.push(a);
   }
+  // The output's parent directories must exist in MEMFS first:
+  // Emscripten's fopen does not create them, so a -o into a
+  // subdirectory fails with ENOENT.
+  {
+    const dir = absOut.slice(0, absOut.lastIndexOf('/'));
+    if (dir) memMkdirP(mod, dir);
+  }
   const rc = runStageSync(ctx, mod, argv);
   if (preprocessOnly || rc !== 0) return rc;
   const candidates = [absOut];
@@ -991,6 +1138,7 @@ serve({
       },
       iverilog: iverilogBuiltin,
       vvp: vvpBuiltin,
+      elf2hex: elf2hexBuiltin,
       tcc: (ctx: HostCtx) => tccBuiltin(ctx, 'tcc64'),
       tcc64: (ctx: HostCtx) => tccBuiltin(ctx, 'tcc64'),
       tcc32: (ctx: HostCtx) => tccBuiltin(ctx, 'tcc32'),

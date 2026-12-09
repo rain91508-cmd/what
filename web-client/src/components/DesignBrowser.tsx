@@ -3,10 +3,9 @@ import { kdbManager, type TreeNode } from '../modules/knowledge/kdbManager';
 import type { SourceFileInfo } from '../types/kdb';
 import { useT } from '../i18n';
 import { ProjectFilesPanel, type ProjectPanelProps } from './ProjectFilesPanel';
-import { readArtifact } from '../modules/sim/projectStore';
 
 /** What App supplies; DesignBrowser adds the artifact/snapshot sections. */
-export type ProjectPanelBaseProps = Omit<ProjectPanelProps, 'artifacts' | 'snapshotFiles' | 'onOpenArtifact' | 'onOpenSnapshotFile'>;
+export type ProjectPanelBaseProps = Omit<ProjectPanelProps, 'snapshotFiles' | 'onOpenSnapshotFile'>;
 
 interface DesignBrowserProps {
   onModuleSelect: (moduleIndex: number) => void;
@@ -23,7 +22,6 @@ interface DesignBrowserProps {
   // Local project mode (phase2-spec §3.2): when set, the Files tab shows
   // the project view; projectBar renders the slim entry bar otherwise.
   project?: ProjectPanelBaseProps | null;
-  onOpenArtifact?: (kind: 'kdb' | 'fst') => void;
   projectBar?: {
     onNewProject: () => void;
     onOpenProject: () => void;
@@ -57,8 +55,7 @@ export function DesignBrowser({
   paginationMap: controlledPagination,
   onPaginationChange,
   project,
-  projectBar,
-  onOpenArtifact
+  projectBar
 }: DesignBrowserProps) {
   const { t } = useT();
   const [activeTab, setActiveTab] = useState<TabType>('hierarchy');
@@ -68,24 +65,6 @@ export function DesignBrowser({
     }
   }, [project?.name]);
 
-  // Build-artifact presence for the unified Files tree (fix 4): probed
-  // from OPFS whenever the project changes or a build finishes.
-  const [artifacts, setArtifacts] = useState<{ kdb: boolean; fst: boolean }>({ kdb: false, fst: false });
-  useEffect(() => {
-    let cancelled = false;
-    if (!project) {
-      setArtifacts({ kdb: false, fst: false });
-      return;
-    }
-    void (async () => {
-      const [k, f] = await Promise.all([
-        readArtifact(project.name, 'design.kdb'),
-        readArtifact(project.name, 'dump.fst'),
-      ]);
-      if (!cancelled) setArtifacts({ kdb: !!k, fst: !!f });
-    })();
-    return () => { cancelled = true; };
-  }, [project?.name, project?.buildNonce]);
   // Use controlled expanded modules if provided, otherwise use internal state
   const isControlled = controlledExpanded !== undefined;
   const [internalExpandedNodes, setInternalExpandedNodes] = useState<Set<number>>(new Set());
@@ -785,9 +764,7 @@ export function DesignBrowser({
       return (
         <ProjectFilesPanel
           {...project}
-          artifacts={artifacts}
           snapshotFiles={snapshotFiles}
-          onOpenArtifact={(kind) => onOpenArtifact?.(kind)}
           onOpenSnapshotFile={(fileId) => {
             const f = files.find(x => x.id === fileId);
             if (f) handleFileDoubleClick(f);

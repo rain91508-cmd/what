@@ -62,6 +62,8 @@ import { setWaveFallbackListener, getWaveGeneration } from './modules/wSignal/lo
 import { opfsDeleteWaveCache } from './core/cache/opfsAccess'
 import * as projectService from './modules/sim/projectService'
 import * as projectStore from './modules/sim/projectStore'
+import { HexWindow } from './components/HexWindow'
+import { monacoLanguageFor } from './components/sourceLanguage'
 import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
 import { NewProjectDialog, OpenProjectDialog, ProjectSettingsDialog, DumpBlockDialog, RestoreConflictDialog, UnsavedChangesDialog } from './components/ProjectDialogs'
 import { getLineDiff } from './modules/sim/diffService'
@@ -2471,9 +2473,12 @@ function App() {
       const restoredTabs: Tab[] = []
       for (const st of state.sourceTabs ?? []) {
         if (st.kind === 'project') {
-          if (!proj.files.some(f => f.name === st.path)) continue
+          if (!proj.files.some(f => f.name === st.path)) {
+            try { await projectService.openExplorerFile(st.path) }
+            catch { continue }
+          }
           restoredTabs.push({
-            id: st.id, label: st.path, type: 'source',
+            id: st.id, label: st.path.split('/').pop() ?? st.path, type: 'source',
             projectFile: { project: name, path: st.path },
             projectLine: st.line ?? 1, projectJumpSeq: 1,
           })
@@ -2591,24 +2596,6 @@ function App() {
   }, [setMessages])
 
   // Fix 4: (re)load a build artifact from the Files tree.
-  const handleOpenArtifact = useCallback(async (kind: 'kdb' | 'fst') => {
-    const cur = projectService.getCurrent()
-    if (!cur) return
-    if (kind === 'kdb') {
-      const bytes = await projectStore.readArtifact(cur.name, 'design.kdb')
-      if (bytes) {
-        await registerProjectKdb(bytes)
-        addMessage('Reloaded design.kdb')
-      }
-    } else {
-      const bytes = await projectStore.readArtifact(cur.name, 'dump.fst')
-      if (bytes) {
-        await registerProjectWave(bytes, 'dump.fst')
-        addMessage('Reloaded dump.fst')
-      }
-    }
-  }, [registerProjectKdb, registerProjectWave, setMessages])
-
   const exitProjectFlow = useCallback(async () => {
     const cur = projectService.getCurrent()
     if (cur && (cur.compileLog.length > 0 || cur.simulateLog.length > 0)) {
@@ -2857,6 +2844,166 @@ function App() {
     setTabs(prev => [...prev, newTab])
     setActiveTab(newTab.id)
   }, [])
+
+
+  // ---- File explorer (explorer grill, 2026-12-08) ----
+
+  const openExplorerTab = useCallback((path: string) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    const existing = tabsRef.current.find(
+      tb => tb.type === 'source' && tb.projectFile?.path === path)
+    if (existing) { setActiveTab(existing.id); return }
+    const counter = tabCounters.current.source++
+    const newTab: Tab = {
+      id: `source-${counter}`,
+      label: path.split('/').pop() ?? path,
+      type: 'source',
+      projectFile: { project: projNow.name, path },
+      projectLine: 1,
+      projectJumpSeq: 1,
+    }
+    setTabs(prev => [...prev, newTab])
+    setActiveTab(newTab.id)
+  }, [])
+
+  const openHexTab = useCallback((path: string) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    const existing = tabsRef.current.find(
+      tb => tb.type === 'hex' && tb.hexFile?.path === path)
+    if (existing) { setActiveTab(existing.id); return }
+    const counter = tabCounters.current.source++
+    const newTab: Tab = {
+      id: `hex-${counter}`,
+      label: path.split('/').pop() ?? path,
+      type: 'hex',
+      hexFile: { project: projNow.name, path },
+    }
+    setTabs(prev => [...prev, newTab])
+    setActiveTab(newTab.id)
+  }, [])
+
+  const handleOpenEntry = useCallback(async (path: string) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    const base = path.split('/').pop() ?? path
+    const ext = base.includes('.') ? base.split('.').pop()!.toLowerCase() : ''
+    if (ext === 'kdb') {
+      const bytes = await projectStore.readProjectBytes(projNow.name, path)
+      if (bytes) {
+        await registerProjectKdb(bytes)
+        addMessage(path === 'build/design.kdb'
+          ? 'Reloaded design.kdb'
+          : `Loaded ${path} as the design`)
+      }
+      return
+    }
+    if (ext === 'fst' || ext === 'vcd') {
+      const bytes = await projectStore.readProjectBytes(projNow.name, path)
+      if (bytes) {
+        await registerProjectWave(bytes, base)
+        addMessage(path === 'build/dump.fst'
+          ? 'Reloaded dump.fst'
+          : `Loaded ${path} as the waveform`)
+      }
+      return
+    }
+    // A manifest source opens its name-keyed live tab.
+    if (path.startsWith('src/') && !path.slice(4).includes('/') &&
+        projNow.manifest.files.includes(path.slice(4))) {
+      openProjectFileTab(path.slice(4))
+      return
+    }
+    const TEXT_EXTS = new Set(['v', 'sv', 'vh', 'svh', 'c', 'h', 'cc',
+      'cpp', 'cxx', 'hpp', 'hh', 'json', 'md', 'txt', 'log', 'hex',
+      'mem', 's', 'py', 'js', 'mjs', 'ts', 'yaml', 'yml', 'toml',
+      'ini', 'cfg', 'sh', 'bash', 'xml', 'html', 'csv', ''])
+    if (TEXT_EXTS.has(ext) || base === 'Makefile' || base === 'makefile') {
+      try {
+        await projectService.openExplorerFile(path)
+        openExplorerTab(path)
+      } catch (err) {
+        addMessage(String((err as Error)?.message ?? err))
+        openHexTab(path)
+      }
+      return
+    }
+    openHexTab(path)
+  }, [openProjectFileTab, openExplorerTab, openHexTab,
+      registerProjectKdb, registerProjectWave, setMessages])
+
+  const retargetProjectTabs = useCallback((fn: (path: string) => string) => {
+    setTabs(prev => prev.map(tb => {
+      if (tb.type === 'source' && tb.projectFile) {
+        const np = fn(tb.projectFile.path)
+        return np === tb.projectFile.path ? tb
+          : { ...tb, projectFile: { ...tb.projectFile, path: np },
+              label: np.split('/').pop() ?? np }
+      }
+      if (tb.type === 'hex' && tb.hexFile) {
+        const np = fn(tb.hexFile.path)
+        return np === tb.hexFile.path ? tb
+          : { ...tb, hexFile: { ...tb.hexFile, path: np },
+              label: np.split('/').pop() ?? np }
+      }
+      return tb
+    }))
+  }, [])
+
+  const handleRenameEntry = useCallback((oldPath: string, newPath: string) => {
+    void projectService.renameExplorerEntry(oldPath, newPath).then(() => {
+      const oldMember = oldPath.startsWith('src/') && !oldPath.slice(4).includes('/')
+        ? oldPath.slice(4) : null
+      const newMember = newPath.startsWith('src/') && !newPath.slice(4).includes('/')
+        ? newPath.slice(4) : null
+      retargetProjectTabs((p) => {
+        if (oldMember && p === oldMember) return newMember ?? newPath
+        if (p === oldPath) return newPath
+        if (p.startsWith(oldPath + '/')) return newPath + p.slice(oldPath.length)
+        return p
+      })
+    }).catch(err => addMessage(String((err as Error)?.message ?? err)))
+  }, [retargetProjectTabs, setMessages])
+
+  const handleDeleteEntry = useCallback((path: string) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    const isDir = projNow.tree.find(e => e.path === path)?.kind === 'dir'
+    const memberNames = path === 'src'
+      ? new Set(projNow.manifest.files)
+      : new Set<string>()
+    void projectService.deleteExplorerEntry(path).then(() => {
+      setTabs(prev => prev.filter(tb => {
+        const p = tb.projectFile?.path ?? tb.hexFile?.path
+        if (!p) return true
+        if (p === path) return false
+        if (path.startsWith('src/') && !path.slice(4).includes('/') &&
+            p === path.slice(4)) return false
+        if (memberNames.has(p)) return false
+        if (isDir && p.startsWith(path + '/')) return false
+        return true
+      }))
+    }).catch(err => addMessage(String((err as Error)?.message ?? err)))
+  }, [setMessages])
+
+  const handleAddToProject = useCallback((path: string) => {
+    void projectService.addToProject(path).then(() => {
+      if (path.startsWith('src/') && !path.slice(4).includes('/')) {
+        const name = path.slice(4)
+        retargetProjectTabs((p) => (p === path ? name : p))
+      }
+    }).catch(err => addMessage(String((err as Error)?.message ?? err)))
+  }, [retargetProjectTabs, setMessages])
+
+  const handleRemoveFromProject = useCallback((path: string) => {
+    void projectService.removeFromProject(path).then(() => {
+      if (path.startsWith('src/') && !path.slice(4).includes('/')) {
+        const name = path.slice(4)
+        retargetProjectTabs((p) => (p === name ? path : p))
+      }
+    }).catch(err => addMessage(String((err as Error)?.message ?? err)))
+  }, [retargetProjectTabs, setMessages])
 
   const handleFileDoubleClick = async (fileId: number) => {
     console.log('[App] handleFileDoubleClick called, fileId:', fileId);
@@ -6157,11 +6304,25 @@ function App() {
                   name: proj.name,
                   readOnly: proj.readOnly,
                   files: proj.files.map(f => ({ name: f.name, dirty: f.content !== f.savedContent })),
+                  tree: proj.tree,
+                  includePaths: proj.manifest.includeFiles.map(i => `include/${i.dir}/${i.name}`),
+                  explorerFiles: proj.explorerFiles.map(f => ({ path: f.path, dirty: f.content !== f.savedContent })),
                   stale: projectStale,
                   building: proj.building,
                   simulating: proj.simulating,
                   buildNonce: proj.lastOutcome?.nonce ?? 0,
-                  onOpenFile: (name: string) => openProjectFileTab(name),
+                  onOpenEntry: (path: string) => { void handleOpenEntry(path) },
+                  onRefresh: () => { void projectService.refreshTree() },
+                  onCreateEntry: (path: string, kind: 'file' | 'dir') => {
+                    const op = kind === 'dir'
+                      ? projectService.createExplorerDir(path)
+                      : projectService.createExplorerFile(path)
+                    void op.catch(err => addMessage(String((err as Error)?.message ?? err)))
+                  },
+                  onRenameEntry: handleRenameEntry,
+                  onDeleteEntry: handleDeleteEntry,
+                  onAddToProject: handleAddToProject,
+                  onRemoveFromProject: handleRemoveFromProject,
                   onAddFiles: (list: FileList) => {
                     void (async () => {
                       for (const f of Array.from(list)) {
@@ -6171,12 +6332,8 @@ function App() {
                       }
                     })()
                   },
-                  onNewFile: (name: string) => { void projectService.addFile(name).then(() => openProjectFileTab(name)).catch(err => addMessage(String(err?.message ?? err))) },
-                  onRemoveFile: (name: string) => { void projectService.removeFile(name) },
-                  onRenameFile: (oldName: string, newName: string) => { void projectService.renameFile(oldName, newName).catch(err => addMessage(String(err?.message ?? err))) },
                   onMoveFile: (name: string, delta: -1 | 1) => { void projectService.moveFile(name, delta) },
                 } : null}
-                onOpenArtifact={handleOpenArtifact}
                 projectBar={{
                   onNewProject: () => setShowNewProjectDialog(true),
                   onOpenProject: () => setShowOpenProjectDialog(true),
@@ -6279,31 +6436,50 @@ function App() {
             onTabRename={handleRenameTab}
             onTabsReorder={setTabs}
           >
-            {activeTabData?.type === 'source' && activeTabData.projectFile && proj ? (
+            {activeTabData?.type === 'hex' && activeTabData.hexFile ? (
+              <HexWindow
+                key={activeTabData.id}
+                project={activeTabData.hexFile.project}
+                path={activeTabData.hexFile.path}
+              />
+            ) : activeTabData?.type === 'source' && activeTabData.projectFile && proj ? (
               <Suspense fallback={<div style={{ padding: '20px', color: '#888' }}>Loading editor...</div>}>
                 {(() => {
                   const path = activeTabData.projectFile!.path
                   const fileState = proj.files.find(f => f.name === path)
-                  const snapshotFid = proj.kdbFileMap
+                  const explorerState = fileState
+                    ? undefined
+                    : proj.explorerFiles.find(f => f.path === path)
+                  const snapshotFid = explorerState ? null : (proj.kdbFileMap
                     ? (Array.from(proj.kdbFileMap.entries()).find(([, n]) => n === path)?.[0] ?? null)
-                    : null
+                    : null)
+                  const language = monacoLanguageFor(path)
                   return (
                     <ProjectSourceWindow
                       key={activeTabData.id}
                       tabId={activeTabData.id}
                       fileName={path}
                       modelScope={proj.name}
-                      content={fileState?.content ?? ''}
-                      savedContent={fileState?.savedContent ?? ''}
-                      readOnly={proj.readOnly}
+                      content={fileState?.content ?? explorerState?.content ?? ''}
+                      savedContent={fileState?.savedContent ?? explorerState?.savedContent ?? ''}
+                      readOnly={proj.readOnly || (explorerState ? explorerState.readOnly : false)}
+                      language={language}
                       jumpLine={activeTabData.projectLine}
                       jumpSeq={activeTabData.projectJumpSeq}
                       snapshotFileId={snapshotFid}
                       snapshotVersion={proj.lastOutcome?.nonce ?? 0}
-                      onChange={(c) => projectService.updateFileContent(path, c)}
-                      onSave={() => { void projectService.saveFile(path) }}
+                      onChange={(c) => {
+                        if (explorerState) projectService.updateExplorerContent(path, c)
+                        else projectService.updateFileContent(path, c)
+                      }}
+                      onSave={() => {
+                        if (explorerState) { void projectService.saveExplorerFile(path) }
+                        else { void projectService.saveFile(path) }
+                      }}
                       onCursor={(line, scrollTop) => projectCursorRef.current.set(activeTabData.id, { line, scrollTop })}
-                      onWordClick={(w, l, d, a) => { void handleProjectWordClick(snapshotFid, path, w, l, d, a) }}
+                      onWordClick={language === 'verilog'
+                        ? (w, l, d, a) => { void handleProjectWordClick(snapshotFid, path, w, l, d, a) }
+                        : undefined}
                       currentTime={getLastActiveWaveformCursorTime()}
                       signalRadixMap={getSignalRadixMap()}
                       signalPrefix={currentWaveSignalPrefix}

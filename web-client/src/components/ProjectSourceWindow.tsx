@@ -116,6 +116,8 @@ export interface ProjectSourceWindowProps {
   snapshotVersion: number;
   onChange: (content: string) => void;
   onSave: () => void;
+  /** Monaco language id; defaults to the custom Verilog language. */
+  language?: string;
   onCursor: (line: number, scrollTop: number) => void;
   /** Word clicks for driver tracing, mirroring the snapshot
    *  source window: App resolves the word against the compiled
@@ -839,7 +841,7 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }} className="project-source-window" data-file={props.fileName}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }} className="project-source-window" data-file={props.fileName} data-language={props.language ?? 'verilog'}>
       <div
         style={{
           display: 'flex', alignItems: 'center', gap: '10px',
@@ -874,7 +876,7 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
           path={`project://${props.modelScope}/${props.fileName}`}
           keepCurrentModel
           defaultValue={props.content}
-          language="verilog"
+          language={props.language ?? 'verilog'}
           onMount={handleMount}
           onChange={(value) => {
             const v = value ?? '';

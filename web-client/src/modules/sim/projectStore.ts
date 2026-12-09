@@ -476,7 +476,135 @@ export async function exportProjectZip(project: string): Promise<Uint8Array> {
       entries.push({ name: includeRelPath(inc.dir, inc.name), data: new TextEncoder().encode(text) });
     }
   }
+  // A root Makefile travels with the project: the shell's make and
+  // the Compile/Simulate delegation look for it at the root.
+  for (const mkName of ['Makefile', 'makefile']) {
+    const text = await readProjectFile(project, mkName);
+    if (text !== null) {
+      entries.push({ name: 'Makefile', data: new TextEncoder().encode(text) });
+      break;
+    }
+  }
   return makeZip(entries);
+}
+
+
+// ---------- project file explorer ----------
+
+export interface ProjectTreeEntry {
+  /** Project-relative path, '/'-separated. */
+  path: string;
+  kind: 'dir' | 'file';
+  /** File size in bytes (0 for directories). */
+  size: number;
+  /** Last-modified time in ms (0 for directories). */
+  mtime: number;
+}
+
+const TREE_MAX = 2000;
+
+/**
+ * Walk the whole project folder (the explorer's source of truth).
+ * what-state.json is skipped: it is transient app UI state, not a
+ * project file (explorer grill, 2026-12-08).
+ */
+export async function listProjectTree(name: string): Promise<ProjectTreeEntry[]> {
+  const out: ProjectTreeEntry[] = [];
+  const walk = async (
+    dir: FileSystemDirectoryHandle,
+    prefix: string
+  ): Promise<void> => {
+    const entries: Array<{ name: string; kind: string; handle: FileSystemHandle }> = [];
+    for await (const handle of (dir as any).values()) {
+      entries.push({ name: (handle as FileSystemHandle).name, kind: (handle as FileSystemHandle).kind, handle: handle as FileSystemHandle });
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    entries.sort((a, b) =>
+      a.kind === b.kind ? 0 : a.kind === 'directory' ? -1 : 1);
+    for (const e of entries) {
+      if (out.length >= TREE_MAX) return;
+      if (!prefix && e.name === 'what-state.json') continue;
+      const path = prefix ? `${prefix}/${e.name}` : e.name;
+      if (e.kind === 'directory') {
+        out.push({ path, kind: 'dir', size: 0, mtime: 0 });
+        await walk(e.handle as FileSystemDirectoryHandle, path);
+      } else {
+        try {
+          const f = await (e.handle as FileSystemFileHandle).getFile();
+          out.push({ path, kind: 'file', size: f.size, mtime: f.lastModified });
+        } catch {
+          out.push({ path, kind: 'file', size: 0, mtime: 0 });
+        }
+      }
+    }
+  };
+  try {
+    await walk(await projectDir(name), '');
+  } catch { /* project dir gone */ }
+  return out;
+}
+
+export async function readProjectBytes(
+  name: string,
+  relPath: string
+): Promise<Uint8Array | null> {
+  const parts = relPath.split('/');
+  const dir = await subDir(await projectDir(name), parts.slice(0, -1));
+  return readBytesFile(dir, parts[parts.length - 1]);
+}
+
+export async function writeProjectBytes(
+  name: string,
+  relPath: string,
+  data: Uint8Array
+): Promise<void> {
+  const parts = relPath.split('/');
+  const dir = await subDir(await projectDir(name), parts.slice(0, -1), true);
+  await writeFileAtomic(dir, parts[parts.length - 1], data);
+}
+
+export async function createProjectDirEntry(
+  name: string,
+  relPath: string
+): Promise<void> {
+  await subDir(await projectDir(name), relPath.split('/'), true);
+}
+
+export async function deleteProjectEntry(
+  name: string,
+  relPath: string
+): Promise<void> {
+  const parts = relPath.split('/');
+  const dir = await subDir(await projectDir(name), parts.slice(0, -1));
+  await dir.removeEntry(parts[parts.length - 1], { recursive: true });
+}
+
+/** Rename/move an entry (file or directory) within the project. */
+export async function renameProjectEntry(
+  name: string,
+  oldRel: string,
+  newRel: string
+): Promise<void> {
+  const root = await projectDir(name);
+  const copyRec = async (from: string[], to: string[]): Promise<boolean> => {
+    // File?
+    try {
+      const fromDir = await subDir(root, from.slice(0, -1));
+      const fh = await fromDir.getFileHandle(from[from.length - 1]);
+      const bytes = new Uint8Array(await (await fh.getFile()).arrayBuffer());
+      await writeProjectBytes(name, to.join('/'), bytes);
+      return true;
+    } catch { /* not a file: fall through to directory copy */ }
+    const fromDir = await subDir(root, from);
+    await subDir(root, to, true);
+    for await (const handle of (fromDir as any).values()) {
+      const child = handle as FileSystemHandle;
+      await copyRec([...from, child.name], [...to, child.name]);
+    }
+    return true;
+  };
+  await copyRec(oldRel.split('/'), newRel.split('/'));
+  await deleteProjectEntry(name, oldRel);
 }
 
 export interface ImportResult {
@@ -540,6 +668,12 @@ export async function importProjectZip(
       }
     }
     m.includeFiles = keptInc;
+    // A root Makefile in the zip is restored to the project root,
+    // where the shell's make and the button delegation look.
+    const mkEntry = byName.get('Makefile') ?? byName.get('makefile');
+    if (mkEntry) {
+      await writeProjectFile(name, 'Makefile', dec.decode(mkEntry.data));
+    }
   } else {
     // Manifest-less: adopt every source-looking file by basename.
     const seen = new Set<string>();

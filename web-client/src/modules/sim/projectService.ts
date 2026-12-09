@@ -10,7 +10,9 @@
 
 import * as store from './projectStore';
 import { runBuild, runSimulation, SimStageError } from './simService';
-import type { ProjectManifest } from './projectStore';
+import type { ProjectManifest, ProjectTreeEntry } from './projectStore';
+
+export type { ProjectTreeEntry };
 
 export interface LogLine {
   stream: 'stdout' | 'stderr';
@@ -21,6 +23,14 @@ export interface ProjectFileState {
   name: string;
   content: string;
   savedContent: string;
+}
+
+/** An open non-manifest text file, keyed by project-relative path. */
+export interface ExplorerFileState {
+  path: string;
+  content: string;
+  savedContent: string;
+  readOnly: boolean;
 }
 
 export interface LastBuild {
@@ -42,6 +52,12 @@ export interface OpenProject {
   lastOutcome: { kind: 'compile' | 'simulate'; ok: boolean; nonce: number } | null;
   /** KDB fileId -> src file name, set by App after KDB registration. */
   kdbFileMap: Map<number, string> | null;
+  /** The project folder as it actually is (explorer grill, 2026-12-08):
+   * the Files panel renders this tree; the manifest stays the
+   * compile truth. */
+  tree: ProjectTreeEntry[];
+  /** Open text files that are not manifest members, by path. */
+  explorerFiles: ExplorerFileState[];
 }
 
 export const TOOL_VERSION = 'icarus-what-1';
@@ -56,6 +72,7 @@ const listeners = new Set<Listener>();
 const eventListeners = new Set<(e: ProjectEvent) => void>();
 
 let current: OpenProject | null = null;
+let treeSig = '';
 let version = 0;
 let runNonce = 0;
 let abort: AbortController | null = null;
@@ -171,7 +188,10 @@ export async function enterProject(name: string): Promise<OpenProject> {
     simulating: false,
     lastOutcome: null,
     kdbFileMap: null,
+    tree: await store.listProjectTree(name),
+    explorerFiles: [],
   };
+  treeSig = '';
   notify();
   return current;
 }
@@ -220,7 +240,17 @@ export function isDirty(name: string): boolean {
 }
 
 export function anyDirty(): boolean {
-  return !!current && current.files.some((f) => f.content !== f.savedContent);
+  return !!current && (
+    current.files.some((f) => f.content !== f.savedContent) ||
+    current.explorerFiles.some((f) => f.content !== f.savedContent)
+  );
+}
+
+export function dirtyExplorerPaths(): string[] {
+  if (!current) return [];
+  return current.explorerFiles
+    .filter((f) => f.content !== f.savedContent)
+    .map((f) => f.path);
 }
 
 export async function saveFile(name: string): Promise<void> {
@@ -235,6 +265,9 @@ export async function saveAllFiles(): Promise<void> {
   if (!current) return;
   for (const f of current.files) {
     if (f.content !== f.savedContent) await saveFile(f.name);
+  }
+  for (const f of [...current.explorerFiles]) {
+    if (f.content !== f.savedContent) await saveExplorerFile(f.path);
   }
 }
 
@@ -264,6 +297,7 @@ export async function addFile(name: string, content = ''): Promise<void> {
   current.manifest.files.push(name);
   await store.saveManifest(current.name, current.manifest);
   notify();
+  void refreshTree();
 }
 
 export async function removeFile(name: string): Promise<void> {
@@ -273,6 +307,7 @@ export async function removeFile(name: string): Promise<void> {
   current.manifest.files = current.manifest.files.filter((f) => f !== name);
   await store.saveManifest(current.name, current.manifest);
   notify();
+  void refreshTree();
 }
 
 export async function renameFile(oldName: string, newName: string): Promise<void> {
@@ -285,6 +320,7 @@ export async function renameFile(oldName: string, newName: string): Promise<void
   current.manifest.files = current.manifest.files.map((x) => (x === oldName ? newName : x));
   await store.saveManifest(current.name, current.manifest);
   notify();
+  void refreshTree();
 }
 
 export async function moveFile(name: string, delta: -1 | 1): Promise<void> {
@@ -297,6 +333,265 @@ export async function moveFile(name: string, delta: -1 | 1): Promise<void> {
   current.files.sort((a, b) => arr.indexOf(a.name) - arr.indexOf(b.name));
   await store.saveManifest(current.name, current.manifest);
   notify();
+}
+
+
+// ---------- file explorer (folder is the view; the manifest stays
+// the compile truth — explorer grill, 2026-12-08) ----------
+
+/** Re-walk the project folder; notifies only when something changed. */
+export async function refreshTree(): Promise<void> {
+  if (!current) return;
+  const tree = await store.listProjectTree(current.name);
+  const sig = tree.map((e) => `${e.path}:${e.size}:${e.mtime}`).join('|');
+  current.tree = tree;
+  if (sig !== treeSig) {
+    treeSig = sig;
+    notify();
+  }
+}
+
+function explorerFileOf(path: string): ExplorerFileState {
+  const f = current?.explorerFiles.find((x) => x.path === path);
+  if (!f) throw new Error(`no such explorer file: ${path}`);
+  return f;
+}
+
+export async function openExplorerFile(path: string): Promise<ExplorerFileState> {
+  if (!current) throw new Error('no project open');
+  const existing = current.explorerFiles.find((f) => f.path === path);
+  if (existing) return existing;
+  const text = await store.readProjectFile(current.name, path);
+  if (text === null) throw new Error(`cannot read ${path}`);
+  const f: ExplorerFileState = {
+    path,
+    content: text,
+    savedContent: text,
+    // what-project.json is the app's own live state: Settings is
+    // its editor, so the explorer opens it read-only.
+    readOnly: current.readOnly || path === 'what-project.json',
+  };
+  current.explorerFiles.push(f);
+  notify();
+  return f;
+}
+
+export function updateExplorerContent(path: string, content: string) {
+  const f = explorerFileOf(path);
+  if (f.content === content) return;
+  f.content = content;
+  notify();
+}
+
+export async function saveExplorerFile(path: string): Promise<void> {
+  if (!current) return;
+  const f = explorerFileOf(path);
+  await store.writeProjectFile(current.name, path, f.content);
+  f.savedContent = f.content;
+  notify();
+  void refreshTree();
+}
+
+export function closeExplorerFile(path: string) {
+  if (!current) return;
+  current.explorerFiles = current.explorerFiles.filter((f) => f.path !== path);
+  notify();
+}
+
+
+/** 'src/<name>' (flat) -> name, when it is a manifest member shape. */
+function srcMemberName(path: string): string | null {
+  if (!path.startsWith('src/')) return null;
+  const rest = path.slice(4);
+  return rest.includes('/') ? null : rest;
+}
+
+/** 'include/<dir>/<name>' -> {dir, name} or null. */
+function includeMember(path: string): { dir: string; name: string } | null {
+  const parts = path.split('/');
+  return parts.length === 3 && parts[0] === 'include'
+    ? { dir: parts[1], name: parts[2] }
+    : null;
+}
+
+export function isManifestMember(path: string): boolean {
+  if (!current) return false;
+  const n = srcMemberName(path);
+  if (n !== null) return current.manifest.files.includes(n);
+  const inc = includeMember(path);
+  if (inc) {
+    return current.manifest.includeFiles.some(
+      (x) => x.dir === inc.dir && x.name === inc.name);
+  }
+  return false;
+}
+
+export async function createExplorerFile(path: string): Promise<void> {
+  if (!current || current.readOnly) return;
+  const member = srcMemberName(path);
+  if (member !== null) {
+    // Created as a project source (matches the old New File).
+    await addFile(member, '');
+  } else {
+    await store.writeProjectFile(current.name, path, '');
+  }
+  await refreshTree();
+}
+
+export async function createExplorerDir(path: string): Promise<void> {
+  if (!current || current.readOnly) return;
+  await store.createProjectDirEntry(current.name, path);
+  await refreshTree();
+}
+
+async function syncManifestAfterDelete(path: string): Promise<void> {
+  if (!current) return;
+  let changed = false;
+  const member = srcMemberName(path);
+  if (member !== null && current.manifest.files.includes(member)) {
+    current.manifest.files = current.manifest.files.filter((x) => x !== member);
+    current.files = current.files.filter((f) => f.name !== member);
+    changed = true;
+  }
+  const inc = includeMember(path);
+  if (inc && current.manifest.includeFiles.some(
+    (x) => x.dir === inc.dir && x.name === inc.name)) {
+    current.manifest.includeFiles = current.manifest.includeFiles.filter(
+      (x) => !(x.dir === inc.dir && x.name === inc.name));
+    changed = true;
+  }
+  if (changed) await store.saveManifest(current.name, current.manifest);
+}
+
+export async function deleteExplorerEntry(path: string): Promise<void> {
+  if (!current || current.readOnly) return;
+  if (path === 'what-project.json') {
+    throw new Error('what-project.json is managed by the app');
+  }
+  await store.deleteProjectEntry(current.name, path);
+  await syncManifestAfterDelete(path);
+  current.explorerFiles = current.explorerFiles.filter(
+    (f) => f.path !== path && !f.path.startsWith(path + '/'));
+  notify();
+  await refreshTree();
+}
+
+export async function renameExplorerEntry(
+  oldPath: string,
+  newPath: string
+): Promise<void> {
+  if (!current || current.readOnly) return;
+  if (oldPath === 'what-project.json' || newPath === 'what-project.json') {
+    throw new Error('what-project.json is managed by the app');
+  }
+  const oldMember = srcMemberName(oldPath);
+  const wasMember = oldMember !== null &&
+    current.manifest.files.includes(oldMember);
+  const openState = wasMember
+    ? current.files.find((f) => f.name === oldMember)
+    : undefined;
+  await store.renameProjectEntry(current.name, oldPath, newPath);
+  let manifestChanged = false;
+  const newMember = srcMemberName(newPath);
+  if (wasMember && oldMember !== null) {
+    if (newMember !== null) {
+      current.manifest.files = current.manifest.files.map(
+        (x) => (x === oldMember ? newMember : x));
+      if (openState) openState.name = newMember;
+      manifestChanged = true;
+    } else {
+      // Moved out of src/: membership ends, the open editor state
+      // follows the file as an explorer file.
+      current.manifest.files = current.manifest.files.filter(
+        (x) => x !== oldMember);
+      current.files = current.files.filter((f) => f.name !== oldMember);
+      if (openState) {
+        current.explorerFiles.push({
+          path: newPath,
+          content: openState.content,
+          savedContent: openState.content,
+          readOnly: false,
+        });
+      }
+      manifestChanged = true;
+    }
+  }
+  const inc = includeMember(oldPath);
+  const newInc = includeMember(newPath);
+  if (inc && current.manifest.includeFiles.some(
+    (x) => x.dir === inc.dir && x.name === inc.name)) {
+    current.manifest.includeFiles = current.manifest.includeFiles.filter(
+      (x) => !(x.dir === inc.dir && x.name === inc.name));
+    if (newInc) current.manifest.includeFiles.push(newInc);
+    manifestChanged = true;
+  }
+  // Open explorer files follow the rename (files and children of a
+  // renamed directory alike).
+  for (const f of current.explorerFiles) {
+    if (f.path === oldPath) f.path = newPath;
+    else if (f.path.startsWith(oldPath + '/')) {
+      f.path = newPath + f.path.slice(oldPath.length);
+    }
+  }
+  if (manifestChanged) await store.saveManifest(current.name, current.manifest);
+  notify();
+  await refreshTree();
+}
+
+/** Join the manifest without touching the file on disk. */
+export async function addToProject(path: string): Promise<void> {
+  if (!current || current.readOnly) return;
+  const member = srcMemberName(path);
+  if (member !== null) {
+    if (current.manifest.files.includes(member)) return;
+    const content = (await store.readProjectFile(
+      current.name, store.srcRelPath(member))) ?? '';
+    current.manifest.files.push(member);
+    current.files.push({ name: member, content, savedContent: content });
+    current.explorerFiles = current.explorerFiles.filter((f) => f.path !== path);
+    await store.saveManifest(current.name, current.manifest);
+    notify();
+    return;
+  }
+  const inc = includeMember(path);
+  if (inc) {
+    if (current.manifest.includeFiles.some(
+      (x) => x.dir === inc.dir && x.name === inc.name)) return;
+    current.manifest.includeFiles.push(inc);
+    await store.saveManifest(current.name, current.manifest);
+    notify();
+  }
+}
+
+/** Leave the manifest; the file stays on disk (and stays open, as
+ * an explorer file, when it was open as a source). */
+export async function removeFromProject(path: string): Promise<void> {
+  if (!current || current.readOnly) return;
+  const member = srcMemberName(path);
+  if (member !== null && current.manifest.files.includes(member)) {
+    const openState = current.files.find((f) => f.name === member);
+    current.manifest.files = current.manifest.files.filter((x) => x !== member);
+    current.files = current.files.filter((f) => f.name !== member);
+    if (openState) {
+      current.explorerFiles.push({
+        path,
+        content: openState.content,
+        savedContent: openState.savedContent,
+        readOnly: false,
+      });
+    }
+    await store.saveManifest(current.name, current.manifest);
+    notify();
+    return;
+  }
+  const inc = includeMember(path);
+  if (inc && current.manifest.includeFiles.some(
+    (x) => x.dir === inc.dir && x.name === inc.name)) {
+    current.manifest.includeFiles = current.manifest.includeFiles.filter(
+      (x) => !(x.dir === inc.dir && x.name === inc.name));
+    await store.saveManifest(current.name, current.manifest);
+    notify();
+  }
 }
 
 export async function updateSettings(patch: Partial<{
@@ -422,6 +717,7 @@ export async function compile(): Promise<RunResult> {
     return { ok: false, error: String(e?.message ?? e) };
   } finally {
     proj.building = false;
+    void refreshTree();
     abort = null;
     notify();
   }
@@ -503,6 +799,7 @@ export async function simulate(): Promise<RunResult> {
     return { ok: false, error: String(e?.message ?? e) };
   } finally {
     proj.simulating = false;
+    void refreshTree();
     abort = null;
     notify();
   }
@@ -538,6 +835,7 @@ export async function noteShellArtifacts(input: {
     await store.writeArtifact(current.name, input.fst.name, input.fst.bytes);
     emit({ type: 'waveReady', fst: input.fst.bytes, fstName: input.fst.name });
   }
+  void refreshTree();
 }
 
 export function stopCurrent() {

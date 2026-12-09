@@ -123,7 +123,7 @@ interface ToolBarProps {
   onTableEndTimeChange?: (time: number) => void;
   onTableStartTimeChangeWithSpan?: (start: number, end: number) => void;
   onTableTimeApply?: () => void;
-  currentTabType?: 'source' | 'waveform' | 'tableview' | 'diagram';
+  currentTabType?: 'source' | 'waveform' | 'tableview' | 'diagram' | 'hex';
   currentWaveDisplayUnitPerLoD0?: number;
   // Local project controls (issue batch fix 2)
   projectMode?: boolean;
