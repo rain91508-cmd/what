@@ -13,15 +13,16 @@ option is forced on and cannot be changed).
 Usage:
     python3 make_static_index.py <data-dir> [--out <file>]
 
-Scans <data-dir> (non-recursively) for *.kdb and *.fst files and
-writes <data-dir>/what-index.json (or --out). <data-dir> must be
-served as the folder kdb_fst/ under the root the web client
-connects to, with the manifest and the data files next to each
-other, e.g.:
+Scans <data-dir> (non-recursively) for *.kdb, *.fst and *.zip
+files and writes <data-dir>/what-index.json (or --out). The .zip
+files are downloadable demo projects, listed under "projects".
+<data-dir> must be served as the folder kdb_fst/ under the root
+the web client connects to, with the manifest and the data files
+next to each other, e.g.:
 
     python3 make_static_index.py /srv/www/kdb_fst
-    # /srv/www/kdb_fst now holds what-index.json, *.kdb, *.fst
-    # and the web client itself is served from /srv/www
+    # /srv/www/kdb_fst now holds what-index.json, *.kdb, *.fst,
+    # *.zip and the web client itself is served from /srv/www
 
 Manifest entries carry the file size and a sha256 checksum; the
 checksum lets the client skip re-downloading a KDB it already has.
@@ -67,11 +68,13 @@ def main() -> int:
         return 1
 
     index = {"kdbs": entries(data_dir, ".kdb"),
-             "waves": entries(data_dir, ".fst")}
+             "waves": entries(data_dir, ".fst"),
+             "projects": entries(data_dir, ".zip")}
     out = Path(args.out) if args.out else data_dir / "what-index.json"
     out.write_text(json.dumps(index, indent=2) + "\n")
     print(f"wrote {out}: {len(index['kdbs'])} kdb(s), "
-          f"{len(index['waves'])} wave(s)")
+          f"{len(index['waves'])} wave(s), "
+          f"{len(index['projects'])} project(s)")
     return 0
 
 

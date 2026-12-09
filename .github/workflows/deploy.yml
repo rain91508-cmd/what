@@ -102,14 +102,18 @@ jobs:
             tar -xJf /tmp/release-data/examples_kdb_waves.tar.xz -C /tmp/release-data
             find /tmp/release-data -name '*.kdb' -exec cp {} /tmp/kdb_fst/ \;
             find /tmp/release-data -name '*.fst' -exec cp {} /tmp/kdb_fst/ \;
-            python3 examples/make_static_index.py /tmp/kdb_fst
-            mkdir -p web-client/dist/kdb_fst
-            cp -r /tmp/kdb_fst/. web-client/dist/kdb_fst/
-            echo 'Bundled example data for static mode:'
-            ls web-client/dist/kdb_fst
           else
-            echo 'Latest release has no examples_kdb_waves.tar.xz asset; deploying the client only.'
+            echo 'Latest release has no examples_kdb_waves.tar.xz asset; bundling demo projects only.'
           fi
+          # Demo projects live in the repo and are always bundled:
+          # the static index lists them under "projects" and the
+          # client offers them in the open dialog's Projects tab.
+          cp examples/projects/*.zip /tmp/kdb_fst/
+          python3 examples/make_static_index.py /tmp/kdb_fst
+          mkdir -p web-client/dist/kdb_fst
+          cp -r /tmp/kdb_fst/. web-client/dist/kdb_fst/
+          echo 'Bundled example data for static mode:'
+          ls web-client/dist/kdb_fst
 
       # 7. GitHub Pages 发布设置
       - name: Setup Pages
