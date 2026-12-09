@@ -45,14 +45,16 @@ export function KdbSelectionDialog({ onSelect, onCancel, onSelectProject }: KdbS
       setProjects(staticProjects);
       if (staticProjects.length > 0) {
         setSelectedProject(staticProjects[0].name);
+        // When the host offers any projects, land on the Projects
+        // tab: a project is the one-click path (it carries its own
+        // design), while raw KDBs remain one click away.
+        setTab('project');
       }
       if (response.status === 'success' && response.data && response.data.kdbs) {
         const validKdbs = response.data.kdbs.filter((kdb: KdbInfo) => kdb.is_valid);
         setKdbs(validKdbs);
         if (validKdbs.length > 0) {
           setSelectedKdb(validKdbs[0].name);
-        } else if (staticProjects.length > 0) {
-          setTab('project');
         }
       } else {
         setError(t('dialog.kdbSelection.error'));
