@@ -102,7 +102,7 @@ jobs:
             tar -xJf /tmp/release-data/examples_kdb_waves.tar.xz -C /tmp/release-data
             find /tmp/release-data -name '*.kdb' -exec cp {} /tmp/kdb_fst/ \;
             find /tmp/release-data -name '*.fst' -exec cp {} /tmp/kdb_fst/ \;
-            python3 make_static_index.py /tmp/kdb_fst
+            python3 examples/make_static_index.py /tmp/kdb_fst
             mkdir -p web-client/dist/kdb_fst
             cp -r /tmp/kdb_fst/. web-client/dist/kdb_fst/
             echo 'Bundled example data for static mode:'

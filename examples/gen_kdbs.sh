@@ -30,10 +30,10 @@ fi
 # ------------------------- derive flists if missing ------------------------
 # cva6.flist: convert -F (nested flist include) to -f so hpdcache sources are
 # inlined into a single flat file list.
-if [ ! -f "$HWDA/cva6.flist" ]; then
+if [ ! -f "$HWDA/examples/cva6.flist" ]; then
   if [ -f /home/cp/cva6/core/Flist.cva6 ]; then
     step "deriving cva6.flist from /home/cp/cva6/core/Flist.cva6 (-F -> -f)"
-    sed 's|^-F |-f |' /home/cp/cva6/core/Flist.cva6 > "$HWDA/cva6.flist"
+    sed 's|^-F |-f |' /home/cp/cva6/core/Flist.cva6 > "$HWDA/examples/cva6.flist"
   else
     echo "WARN: /home/cp/cva6/core/Flist.cva6 missing; cannot derive cva6.flist" >&2
   fi
@@ -41,12 +41,12 @@ fi
 
 # xiangshan.flist: every .sv and .v file (NO .fir) in the XiangShan rtl dir,
 # using absolute paths so CWD does not matter.
-if [ ! -f "$HWDA/xiangshan.flist" ]; then
+if [ ! -f "$HWDA/examples/xiangshan.flist" ]; then
   if [ -d /home/cp/XiangShan/build/rtl ]; then
     step "deriving xiangshan.flist from /home/cp/XiangShan/build/rtl"
     ( cd /home/cp/XiangShan/build/rtl && \
       find "$(pwd)" -maxdepth 1 -type f \( -name '*.sv' -o -name '*.v' \) | sort \
-      > "$HWDA/xiangshan.flist" )
+      > "$HWDA/examples/xiangshan.flist" )
   else
     echo "WARN: /home/cp/XiangShan/build/rtl missing; cannot derive xiangshan.flist" >&2
   fi
@@ -71,16 +71,16 @@ gen /home/cp/openc910/C910_RTL_FACTORY/gen_rtl/filelists/C910_asic_rtl.fl \
 gen /home/cp/cv32e40p/cv32e40p_dut.flist \
     cv32e40p_top cv32e40p.kdb /home/cp/cv32e40p
 
-gen "$HWDA/cva6.flist" cva6 cva6.kdb "$HWDA" \
+gen "$HWDA/examples/cva6.flist" cva6 cva6.kdb "$HWDA" \
     "CVA6_REPO_DIR=/home/cp/cva6 TARGET_CFG=cv64a6_imafdc_sv39 HPDCACHE_DIR=/home/cp/cva6/core/cache_subsystem/hpdcache"
 
-gen "$HWDA/ibex_simple_system.flist" \
+gen "$HWDA/examples/ibex_simple_system.flist" \
     ibex_simple_system ibex.kdb "$HWDA"
 
-gen "$HWDA/veer_eh2_v3.flist" \
+gen "$HWDA/examples/veer_eh2_v3.flist" \
     eh2_veer_wrapper veer_eh2.kdb "$HWDA"
 
-gen "$HWDA/xiangshan.flist" \
+gen "$HWDA/examples/xiangshan.flist" \
     XSTop xiangshan.kdb "$HWDA"
 
 # --------------------------- move into place ------------------------------
@@ -95,9 +95,9 @@ done
 
 # ------------------------------ packaging ---------------------------------
 step "packaging kdb/ + waves/ into examples_kdb_waves.tar.xz"
-( cd "$HWDA" && tar -cJf examples_kdb_waves.tar.xz -C server/examples kdb waves )
+( cd "$HWDA" && tar -cJf examples/examples_kdb_waves.tar.xz -C server/examples kdb waves )
 
 step "done"
 ls -la "$OUT"
 echo
-echo "archive: $(ls -la "$HWDA/examples_kdb_waves.tar.xz")"
+echo "archive: $(ls -la "$HWDA/examples/examples_kdb_waves.tar.xz")"
