@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README_EN.md) | [日本語](README_JA.md) | [Français](README_FR.md) | [Deutsch](README_DE.md) | [Русский](README_RU.md)
 
-WHAT is a web-based HDL (Hardware Description Language) code and waveform analysis tool.
+WHAT is a web-based HDL (Hardware Description Language) code and waveform analysis tool. It can also compile and simulate Verilog projects entirely in the browser — no server or local toolchain installation required.
 
 ## Project Motivation
 
@@ -13,31 +13,55 @@ Therefore, I conceived the idea of using AI to develop an analysis tool that fit
 Special thanks to:
 - **Trae IDE** for providing an excellent development environment and free AI computing power support
 - **Doubao-seed-2.0**, **Kimi K2.5**, **GLM-5** and other large models for providing powerful code generation capabilities
+- **Muse** (Meta's personal AI agent) for developing the local simulation, project management, shell terminal, and block diagram features, together with their automated regression test suites
 
 ## Features
+
+### Local Simulation and Project Management
+- **In-browser Compile and Simulate**: Icarus Verilog compiled to WebAssembly (preprocessor, compiler, and the vvp runtime) compiles and simulates Verilog projects entirely on the page; simulation emits FST directly into the waveform view
+- **KDB Generation While Compiling**: A custom Icarus target (`tgt-kdb`) produces a KDB with driver information during compilation, so hierarchy browsing, source jumps, driver tracing, and value back-annotation all work on locally compiled designs
+- **Project Management**: Create, open, close, import, and export (zip) projects stored in the browser's local storage (OPFS); no server is involved
+- **File Explorer**: A true project explorer — full file/folder create, rename, and delete, per-language source tabs, a read-only hex viewer for binary files, and a project manifest (top module, file order) that stays the compile truth
+- **Makefile Support**: When a project has a Makefile, the Compile and Simulate buttons delegate to it; otherwise sources are compiled directly in manifest order
+- **Demo Projects**: Ready-to-run examples (including a PicoRV32 SoC that compiles C firmware and boots it on the CPU) can be downloaded from the deployed site and imported with one click
+
+### Built-in Shell Terminal
+- **Real Shell in the Browser**: A BusyBox `ash` terminal (WASI) working directly on the project files, with persistent storage
+- **Toolchain Builtins**: `iverilog` and `vvp` run as shell commands; TCC cross-compilers for RISC-V 32/64 build firmware; an `elf2hex` builtin converts ELF files to `$readmemh` images
+- **Make Support**: A `make` driver runs project Makefiles in the shell, the same files the Compile/Simulate buttons use
+- **Scripting**: A `js` builtin runs JavaScript in the shell for small automation tasks
 
 ### Source Code Analysis
 - **Verilog/SystemVerilog Support**: Complete syntax highlighting and code folding
 - **Design Hierarchy Browsing**: Visual display of module instantiation hierarchy
 - **Smart Code Navigation**: Support for definition jumping, driver tracing, and load tracing
+- **Signal Path Tracing**: Trace a signal's complete driver/load paths across module boundaries in the Trace tab, with flop boundaries and loop detection
 - **Bookmark Function**: Quickly mark and jump to key code locations
 - **Navigation History**: Support for forward/backward browsing of code locations
 - **Signal Value Expansion Display**: View signal values at current cursor time directly in source code, supporting multi-radix display
 
 ### Waveform Analysis
 - **FST Waveform File Support**: High-performance reading of large waveform files
+- **Local Waveforms Without a Server**: Open FST files from your computer or by URL; waveform data is served by an in-browser engine, no connection required
 - **Multi-signal Display**: Support for signal grouping management and custom column widths
 - **Flexible Zoom and Pan**: Mouse wheel zoom, drag pan, full-screen fit
 - **Cursor Operation**: Click to set cursor position, precisely view signal values
 - **Value Search Function**: Support for binary, hexadecimal, octal and other format pattern searches
 - **Search History**: Save search history for quick repeated searches
 - **Table View**: View signal values in tabular format for specific time ranges, supporting multi-radix display, metadata filtering, and pagination
+- **Fresh Data After Re-simulation**: Re-running a simulation refreshes the open waveform in place — same signals, new data, at every zoom level
+
+### Block Diagram
+- **Module Block Diagrams**: Draw a module and its sub-blocks as connected blocks, with bus grouping and one wire per bus-to-bus connection
+- **Manual Wire Routing**: Orthogonal routing with draggable turn knobs, segment sliding, crossing hops, and magnetic snap
+- **Diagram Editing**: Extend a block's connections from its IOs, hide/show sub-block subtrees, and export the diagram to draw.io or SVG
 
 ### Integration Features
 - **Source-Waveform Linkage**: Double-click a signal in the code to view its driver source
 - **Design Browser**: Quickly add signals to the waveform window from the module hierarchy tree
 - **Session Management**: Save and restore complete working states
-- **Multi-tab Support**: Open multiple source code and waveform windows simultaneously
+- **Multi-tab Support**: Open multiple source code, waveform, table, diagram, and shell windows simultaneously
+- **Static Deployment**: The web client can be served as plain static files (e.g. GitHub Pages); server-hosted designs and downloadable demo projects are offered from a static index
 
 ## System Architecture
 
@@ -65,6 +89,11 @@ Special thanks to:
 │                         - Waveform Viewer                       │
 │                         - Design Browser                        │
 │                                                                 │
+│   Local mode (no server): the Web Client also hosts the whole   │
+│   flow in the browser — projects live in OPFS, Icarus Verilog   │
+│   (WebAssembly) compiles them and generates the KDB, vvp runs   │
+│   the simulation, and an in-page wave engine serves the FST.    │
+│                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -74,18 +103,31 @@ Special thanks to:
 |-----------|-----------|----------|
 | Interpreter | `interpreter/` | Parse Verilog/SV source code, generate KDB knowledge database |
 | Server | `server/` | Provide HTTP API, serve KDB and waveform files |
-| Web Client | `web-client/` | Browser frontend interface, code and waveform viewing |
+| Web Client | `web-client/` | Browser frontend interface, code and waveform viewing, local projects and simulation |
+| In-browser Toolchain | `web-client/public/` | Icarus Verilog, TCC, and the shell runtime, compiled to WebAssembly |
 
 ## Quick Start
 
-### Requirements
+### Just Open the Page (no installation)
+
+The fastest way to use WHAT is the deployed web client: **https://what.chenp.eu.org**
+
+Everything runs in your browser:
+
+- **Local projects**: create or import a Verilog project, edit, compile, and simulate it in the page (see 4.3.6) — or download one of the bundled demo projects from the open dialog and run it directly
+- **Local waveforms**: open an FST file from your computer (File → Open Local Waveform) and analyze it without any server
+- **Server-hosted designs**: optionally connect to a WHAT server (see below) to browse its KDB and waveform files
+
+### Self-hosting
+
+#### Requirements
 
 - **Node.js** 18+ (for Web Client)
 - **Rust** (for Server)
 - **CMake** + **C++ Compiler** (for Interpreter)
 - **Surelog** (for Interpreter, parsing SystemVerilog)
 
-### Startup Steps
+#### Startup Steps
 
 1. **Start Server**
    ```bash
@@ -103,6 +145,8 @@ Special thanks to:
 3. **Access Interface**
    
    Open browser and visit `http://localhost:3000`
+
+The built web client (`web-client/dist`) is plain static files and can also be hosted on any static file service; in that mode it reads a static index of KDB/waveform files and downloadable projects instead of talking to a server API.
 
 ## User Guide
 
@@ -420,13 +464,13 @@ Server provides the following main APIs:
 - `GET /api/wave/{name}/signals` - Get signal list in waveform file
 - `GET /api/wave/{name}/lod/{lod}/tile/{start}/{span}/{count}/signals/{signal_ids}/data` - Get waveform data
 
-For detailed API documentation, please refer to `server/API.md`.
+For detailed API documentation, please refer to `server/docs/API.md`.
 
 ### 4.3 Web Client
 
 #### 4.3.1 Connect to Server
 
-When opening the application for the first time, you need to connect to the Server:
+Connecting to a server is **optional**. Local projects (4.3.6), local KDB files, and local waveform files all work with no connection at all. Connect only when you want to browse KDB and waveform files hosted on a WHAT server:
 
 1. Enter the server address and port in the connection dialog
 2. Default address is `localhost:8080`
@@ -436,14 +480,14 @@ When opening the application for the first time, you need to connect to the Serv
 #### 4.3.2 Load KDB and Waveform Files
 
 **Load KDB File:**
-1. Click menu **File → Open KDB**
-2. Select KDB file from the list
-3. After loading, the module hierarchy will be displayed in the left design browser
+1. Click menu **File → Open KDB** to pick from a connected server's list, **Open Local KDB** to pick a file from your computer, or **Open KDB URL** to fetch one by address; **Open Cached KDB** reopens a previously cached design
+2. After loading, the module hierarchy will be displayed in the left design browser
 
 **Load Waveform File:**
-1. Click menu **File → Open Waveform**
-2. Select waveform file (FST format) from the list
-3. Or select "Use Mock Data" to use simulated data for testing
+1. Click menu **File → Open Waveform** to pick from a connected server's list, **Open Local Waveform** to pick an FST file from your computer, or **Open Waveform URL** to fetch one by address
+2. Or select "Use Mock Data" to use simulated data for testing
+
+Local files are read and served entirely in the browser — nothing is uploaded.
 
 #### 4.3.3 Design Browser
 
@@ -473,6 +517,11 @@ The source code window is used to view Verilog/SystemVerilog code:
 2. Select "Find Drivers" in the popup menu
 3. Tracing results will be displayed in the message window at the bottom
 4. Double-click tracing results to jump to corresponding source code location
+
+**Signal Path Tracing:**
+- The Trace tab follows a signal's complete driver and load paths across module boundaries, not just the first hop
+- Paths stop at flop boundaries, and loops in the path are detected and marked
+- In a live project source tab, double-clicking a signal word traces it against the compiled snapshot, even after further edits (line numbers are re-calibrated)
 
 **Bookmark Function:**
 - Click menu **Navigate → Add Bookmark** to add bookmark
@@ -521,7 +570,51 @@ The waveform window is used to view simulation waveforms:
 - Each window can display different signal combinations
 - Support multiple source code windows open simultaneously
 
-#### 4.3.6 Table View
+#### 4.3.6 Local Projects
+
+A project is a self-contained Verilog workspace stored in your browser (OPFS). While a project is open, server KDB/waveform loading is disabled so local and server data never mix.
+
+**Project Operations:**
+- **Project → New Project**: Create an empty project
+- **Project → Open Project**: Reopen a project stored in the browser; its open tabs and waveform setup are restored as you left them
+- **Project → Import Project**: Import a project zip (for example one of the demo projects offered on the deployed site)
+- **Project → Export Project**: Download the project as a zip
+- **Project → Close Project**: Close the project (you are prompted about unsaved edits); its KDB and waveform are unloaded
+- **Project → Project Settings**: Edit the manifest — project name, top module, and the source file list; the file order in the manifest is the compile order
+
+**File Explorer:**
+- The Files panel is a full explorer: create, rename, and delete files and folders; changes sync to the manifest automatically
+- Text files open in source tabs; binary files (e.g. `.elf`, `.o`) open in a read-only paged hex viewer
+- Renaming a source tab's title renames the project file
+
+**Compile and Simulate:**
+- Click the toolbar **Compile** button (or Project → Compile): the design is compiled in the browser and a KDB with driver information is generated, so the design browser, source jumps, and driver tracing work immediately
+- Click **Simulate**: the simulation runs in the browser and the resulting FST opens in the waveform view; re-simulating after an edit refreshes the open waveform in place with the new data
+- If the project has a Makefile, both buttons delegate to its `compile` / `sim` targets (a stale indicator tracks edits since the last build, and Simulate rebuilds only when sources changed)
+- Compile and Simulate output streams live into their own message tabs; **Stop** halts a running build or simulation
+
+#### 4.3.7 Shell Terminal
+
+Click the "+" button in the toolbar and select "Shell" to open a terminal tab:
+
+- A BusyBox `ash` shell working directly on the open project's files (changes persist with the project)
+- `iverilog` and `vvp` are available as ordinary commands, so you can compile and simulate by hand with exactly the toolchain the buttons use
+- `tcc32` / `tcc64` cross-compile C firmware for RISC-V; `elf2hex` converts an ELF file to a `$readmemh` image
+- `make` runs the project's Makefile
+- `js` evaluates JavaScript for small scripting tasks
+- Toolchain programs download in the background shortly after the page loads; a command that needs one waits for its download to finish
+
+#### 4.3.8 Block Diagram
+
+Click the "+" button in the toolbar and select "Diagram" to open a block diagram tab:
+
+- Pick a module to draw it as a block; extending through an IO draws the connected module and the wire between them (or use Draw-all to draw every module a block connects to)
+- Bus connections draw as a single bus wire with a bus companion node; wire labels ride the drawn path
+- Route wires by hand: double-click a wire segment to add turn knobs, drag segments and knobs to reroute, drag a knob onto another to snap; routes follow their blocks when blocks move
+- The sub-block panel lists the selected block's sub-blocks — hide or show a whole subtree and its wires, or draw an undrawn sub-block
+- Export the diagram to draw.io or SVG from the right-click menu; diagrams persist with the session
+
+#### 4.3.9 Table View
 
 The table view displays signal values in a tabular format for a specific time range, suitable for viewing and analyzing signal states:
 
@@ -558,15 +651,18 @@ The table view displays signal values in a tabular format for a specific time ra
 - Enter filter conditions in the input box of column header
 - Supports hexadecimal value filtering (e.g., `0x1a`)
 
-#### 4.3.7 Message Window
+#### 4.3.10 Message Window
 
-The message window is located at the bottom panel:
+The message window is located at the bottom panel. Its views are tabs on a strip — when they do not all fit, the rest spill into an overflow menu, and tabs can be dragged to reorder:
 
-- **Driver Tracing Results**: Display signal driver sources
-- **System Messages**: Display operation results and error information
-- **Double-click Jump**: Double-click tracing results to jump to corresponding code
+- **Messages**: Display operation results and error information
+- **Compile / Simulate**: Live-streamed output of the current project's build and simulation runs
+- **Drivers / Loads / Trace**: Driver tracing, load tracing, and signal path tracing results
+- **Bookmarks**: The bookmark list
+- **Download Progress**: Waveform downloads report their progress here
+- **Double-click Jump**: Double-click a tracing result or a compile message to jump to the corresponding code — the jump reuses the file's already-open tab
 
-#### 4.3.8 Session Management
+#### 4.3.11 Session Management
 
 **Save Session:**
 1. Click menu **File → Save Session**
@@ -591,24 +687,40 @@ The message window is located at the bottom panel:
 - Can delete unwanted Sessions in save/restore dialog
 - Support searching saved Sessions
 - Session data is stored in browser LocalStorage
+- Sessions apply to server/local-file work; an open project keeps its own state in the project instead (the session menu items are disabled while a project is open)
 
-#### 4.3.8 Menu Bar
+#### 4.3.12 Menu Bar
 
 | Menu | Function |
 |------|----------|
 | **File** | |
-| Connect | Connect to server |
-| Disconnect | Disconnect from server |
-| Open KDB | Open KDB file selection dialog |
-| Open Waveform | Open waveform file selection dialog |
+| Connect / Disconnect | Connect to or disconnect from a server |
+| Open KDB | Open a KDB from the connected server's list |
+| Open Cached KDB | Reopen a previously cached KDB |
+| Open KDB URL | Open a KDB by URL |
+| Open Local KDB | Open a KDB file from your computer |
+| Open Waveform | Open a waveform from the connected server's list |
+| Open Local Waveform | Open an FST file from your computer |
+| Open Waveform URL | Open a waveform by URL |
 | Close KDB | Close current KDB |
 | Close Waveform | Close current waveform |
 | Save Session | Save current working state |
 | Restore Session | Restore saved working state |
+| **Project** | |
+| New Project | Create a new local project |
+| Open Project | Open a project stored in the browser |
+| Import Project | Import a project from a zip file |
+| Compile | Compile the open project in the browser |
+| Simulate | Simulate the open project in the browser |
+| Stop | Stop the running compile or simulation |
+| Project Settings | Edit the project manifest |
+| Export Project | Download the project as a zip file |
+| Close Project | Close the open project |
 | **View** | |
 | Zoom In | Zoom in waveform timeline |
 | Zoom Out | Zoom out waveform timeline |
 | Zoom Full | Fit waveform to window width |
+| Language | Switch the interface language |
 | **Navigate** | |
 | History Back | Navigate to previous code location |
 | History Forward | Navigate to next code location |
@@ -620,24 +732,34 @@ The message window is located at the bottom panel:
 | Remove Signal | Remove signal from waveform window |
 | OPFS Cache | Toggle OPFS cache switch |
 | Memory Cache | Toggle memory cache switch |
+| Prefetch | Toggle tile prefetch (requires OPFS + Memory cache) |
 | **Help** | |
 | KDB Debug Tool | Open KDB debug tool |
 | About | Open project GitHub page |
 
-#### 4.3.9 Toolbar
+#### 4.3.13 Toolbar
+
+The toolbar groups its buttons by task (all icons are stroke-style SVG):
 
 | Button | Function |
 |--------|----------|
-| 🔍+ | Zoom in waveform |
-| 🔍- | Zoom out waveform |
-| 🔍↔ | Fit waveform to window |
-| 🔍 | Search value |
-| ← | Navigate back |
-| → | Navigate forward |
-| + | Add new tab |
-| 📍 | Add bookmark |
+| Connect | Connect to server (shows connection state) |
+| Open KDB / Open Waveform | Open a server-hosted KDB or waveform |
+| New Project / Open Project / Close Project | Manage the local project |
+| Compile / Simulate / Stop | Build and run the open project (Stop is always available while a run is active) |
+| Zoom In / Zoom Out / Zoom Full | Adjust the waveform view |
+| Display unit + Start / Cursor fields | Show and edit the viewport start and cursor position in the chosen time unit (Enter confirms) |
+| Search | Search signal values, forward and backward |
+| + (Add Tab) | Add a Source, Waveform, Table, Diagram, or Shell tab |
+| Add Bookmark | Add bookmark to current location |
+| Refresh Check / Auto Check | Re-check or automatically check for updated files |
+| ← / → | Navigate back / forward through code locations |
 
 ## FAQ
+
+### Q: Do I need a server or a local toolchain to simulate my design?
+
+No. Open the web client, create or import a project (Project menu), and use Compile and Simulate — Icarus Verilog runs in the browser as WebAssembly, and the project lives in your browser's local storage. A server is only needed to browse KDB/waveform files that a WHAT server hosts, and the Interpreter only to pre-generate KDB files outside the browser.
 
 ### Q: Connection to server failed?
 
@@ -645,6 +767,7 @@ The message window is located at the bottom panel:
 2. Check if server address and port are correct
 3. Check firewall settings
 4. View browser console for error messages
+5. Note that local projects and local files keep working without a connection
 
 ### Q: Waveform loading is slow?
 

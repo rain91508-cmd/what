@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README_EN.md) | [日本語](README_JA.md) | [Français](README_FR.md) | [Deutsch](README_DE.md) | [Русский](README_RU.md)
 
-WHAT ist ein webbasiertes HDL (Hardware Description Language) Code- und Wellenformanalyse-Tool.
+WHAT ist ein webbasiertes HDL (Hardware Description Language) Code- und Wellenformanalyse-Tool. Es kann Verilog-Projekte auch vollständig im Browser kompilieren und simulieren — kein Server und keine lokale Toolchain-Installation erforderlich.
 
 ## Projektmotivation
 
@@ -13,31 +13,55 @@ Daher kam mir die Idee, mit Hilfe von KI ein Analyse-Tool zu entwickeln, das mei
 Besonderer Dank an:
 - **Trae IDE** für die Bereitstellung einer ausgezeichneten Entwicklungsumgebung und kostenloser KI-Rechenleistung
 - **Doubao-seed-2.0**, **Kimi K2.5**, **GLM-5** und andere große Modelle für die Bereitstellung leistungsstarker Code-Generierungsfähigkeiten
+- **Muse** (Metas persönlicher KI-Agent) für die Entwicklung der lokalen Simulation, der Projektverwaltung, des Shell-Terminals und der Blockdiagramm-Funktionen samt ihrer automatisierten Regressionstest-Suiten
 
 ## Funktionsmerkmale
+
+### Lokale Simulation und Projektverwaltung
+- **Kompilieren und Simulieren im Browser**: Icarus Verilog, zu WebAssembly kompiliert (Präprozessor, Compiler und die vvp-Laufzeitumgebung), kompiliert und simuliert Verilog-Projekte vollständig auf der Seite; die Simulation gibt FST direkt in die Wellenformansicht aus
+- **KDB-Generierung beim Kompilieren**: Ein benutzerdefiniertes Icarus-Target (`tgt-kdb`) erzeugt während der Kompilierung eine KDB mit Driver-Informationen, sodass Hierarchie-Browsing, Quellcode-Sprünge, Driver-Tracing und Wert-Rückannotation auch bei lokal kompilierten Designs funktionieren
+- **Projektverwaltung**: Projekte im lokalen Speicher des Browsers (OPFS) erstellen, öffnen, schließen, importieren und exportieren (zip); kein Server beteiligt
+- **Datei-Explorer**: Ein echter Projekt-Explorer — vollständiges Erstellen, Umbenennen und Löschen von Dateien/Ordnern, Quellcode-Tabs je Sprache, ein schreibgeschützter Hex-Viewer für Binärdateien und ein Projekt-Manifest (Top-Modul, Dateireihenfolge), das die Kompilier-Wahrheit bleibt
+- **Makefile-Unterstützung**: Hat ein Projekt ein Makefile, delegieren die Buttons Compile und Simulate an dieses; andernfalls werden die Quellen direkt in Manifest-Reihenfolge kompiliert
+- **Demo-Projekte**: Sofort lauffähige Beispiele (darunter ein PicoRV32-SoC, das C-Firmware kompiliert und auf der CPU bootet) können von der bereitgestellten Website heruntergeladen und mit einem Klick importiert werden
+
+### Integriertes Shell-Terminal
+- **Echte Shell im Browser**: Ein BusyBox-`ash`-Terminal (WASI), das direkt mit den Projektdateien arbeitet, mit persistentem Speicher
+- **Toolchain-Builtins**: `iverilog` und `vvp` laufen als Shell-Befehle; TCC-Cross-Compiler für RISC-V 32/64 bauen Firmware; ein `elf2hex`-Builtin wandelt ELF-Dateien in `$readmemh`-Images um
+- **Make-Unterstützung**: Ein `make`-Treiber führt Projekt-Makefiles in der Shell aus — dieselben Dateien, die auch die Buttons Compile/Simulate verwenden
+- **Skripting**: Ein `js`-Builtin führt JavaScript in der Shell für kleine Automatisierungsaufgaben aus
 
 ### Quellcode-Analyse
 - **Verilog/SystemVerilog-Unterstützung**: Vollständige Syntax-Hervorhebung und Code-Faltung
 - **Design-Hierarchie-Browsing**: Visuelle Darstellung der Modul-Instanziierungshierarchie
 - **Intelligente Code-Navigation**: Unterstützung für Definitions-Sprung, Driver-Tracing und Load-Tracing
+- **Signalpfad-Verfolgung**: Die vollständigen Driver-/Load-Pfade eines Signals über Modulgrenzen hinweg im Trace-Tab verfolgen, mit Flop-Grenzen und Schleifenerkennung
 - **Lesezeichen-Funktion**: Schnelles Markieren und Springen zu wichtigen Code-Positionen
 - **Navigationsverlauf**: Unterstützung für Vorwärts-/Rückwärts-Browsing von Code-Positionen
 - **Erweiterte Signalauswertung**: Anzeigen von Signalwerten zur aktuellen Cursor-Zeit direkt im Quellcode, Unterstützung mehrerer Zahlensysteme
 
 ### Wellenformanalyse
 - **FST-Wellenformdatei-Unterstützung**: Hochleistungslesen großer Wellenformdateien
+- **Lokale Wellenformen ohne Server**: FST-Dateien vom eigenen Computer oder per URL öffnen; die Wellenformdaten liefert eine Engine im Browser, keine Verbindung erforderlich
 - **Multi-Signal-Anzeige**: Unterstützung für Signalgruppenverwaltung und benutzerdefinierte Spaltenbreiten
 - **Flexible Zoom- und Pan-Funktionen**: Mausrad-Zoom, Drag-Pan, Vollbild-Anpassung
 - **Cursor-Operation**: Klicken, um Cursor-Position festzulegen und Signalwerte präzise anzuzeigen
 - **Wertesuchfunktion**: Unterstützung für Mustersuchen in verschiedenen Formaten (Binär, Hexadezimal, Oktal)
 - **Suchverlauf**: Speichern des Suchverlaufs für schnelle wiederholte Suchen
 - **Tabellenansicht**: Anzeigen von Signalwerten in Tabellenform für bestimmte Zeitbereiche, Unterstützung von Multi-Radix-Anzeige, Metadatenfilterung und Seitennummerierung
+- **Frische Daten nach erneuter Simulation**: Ein erneuter Simulationslauf aktualisiert die geöffnete Wellenform an Ort und Stelle — gleiche Signale, neue Daten, auf jeder Zoomstufe
+
+### Blockdiagramm
+- **Modul-Blockdiagramme**: Ein Modul und seine Unterblöcke als verbundene Blöcke zeichnen, mit Bus-Gruppierung und einer Leitung pro Bus-zu-Bus-Verbindung
+- **Manuelles Verdrahtungs-Routing**: Orthogonales Routing mit ziehbaren Abbiege-Knöpfen, Segmentverschiebung, Kreuzungssprüngen und magnetischem Einrasten
+- **Diagramm-Bearbeitung**: Die Verbindungen eines Blocks von seinen IOs aus erweitern, Unterblock-Teilbäume ein-/ausblenden und das Diagramm nach draw.io oder SVG exportieren
 
 ### Integrationsfunktionen
 - **Quellcode-Wellenform-Verknüpfung**: Doppelklick auf ein Signal im Code, um seine Driver-Quelle anzuzeigen
 - **Design-Browser**: Schnelles Hinzufügen von Signalen zum Wellenformfenster aus dem Modulhierarchie-Baum
 - **Sitzungsverwaltung**: Speichern und Wiederherstellen des vollständigen Arbeitszustands
-- **Multi-Tab-Unterstützung**: Gleichzeitiges Öffnen mehrerer Quellcode- und Wellenformfenster
+- **Multi-Tab-Unterstützung**: Gleichzeitiges Öffnen mehrerer Quellcode-, Wellenform-, Tabellen-, Diagramm- und Shell-Fenster
+- **Statische Bereitstellung**: Der Web-Client kann als einfache statische Dateien bereitgestellt werden (z. B. GitHub Pages); servergehostete Designs und herunterladbare Demo-Projekte werden aus einem statischen Index angeboten
 
 ## Systemarchitektur
 
@@ -65,6 +89,12 @@ Besonderer Dank an:
 │   (FST)                 - Wellenform-Viewer                     │
 │                         - Design-Browser                        │
 │                                                                 │
+│   Lokaler Modus (ohne Server): Der Web-Client hostet den        │
+│   gesamten Ablauf im Browser — Projekte liegen in OPFS,         │
+│   Icarus Verilog (WebAssembly) kompiliert sie und generiert     │
+│   die KDB, vvp führt die Simulation aus, und eine In-Page-      │
+│   Wave-Engine liefert die FST.                                  │
+│                                                                 │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -74,18 +104,31 @@ Besonderer Dank an:
 |-----------|-------------|----------|
 | Interpreter | `interpreter/` | Verilog/SV-Quellcode analysieren, KDB-Wissensdatenbank generieren |
 | Server | `server/` | HTTP-API bereitstellen, KDB- und Wellenformdateien bedienen |
-| Web-Client | `web-client/` | Browser-Frontend-Oberfläche, Code- und Wellenformanzeige |
+| Web-Client | `web-client/` | Browser-Frontend-Oberfläche, Code- und Wellenformanzeige, lokale Projekte und Simulation |
+| Im Browser laufende Toolchain | `web-client/public/` | Icarus Verilog, TCC und die Shell-Laufzeitumgebung, zu WebAssembly kompiliert |
 
 ## Schnellstart
 
-### Voraussetzungen
+### Einfach die Seite öffnen (keine Installation)
+
+Der schnellste Weg, WHAT zu nutzen, ist der bereitgestellte Web-Client: **https://what.chenp.eu.org**
+
+Alles läuft in Ihrem Browser:
+
+- **Lokale Projekte**: Ein Verilog-Projekt erstellen oder importieren, es auf der Seite bearbeiten, kompilieren und simulieren (siehe 4.3.6) — oder eines der mitgelieferten Demo-Projekte aus dem Öffnen-Dialog herunterladen und direkt ausführen
+- **Lokale Wellenformen**: Eine FST-Datei vom eigenen Computer öffnen (File → Open Local Waveform) und ohne jeden Server analysieren
+- **Servergehostete Designs**: Optional mit einem WHAT-Server verbinden (siehe unten), um dessen KDB- und Wellenformdateien zu durchsuchen
+
+### Selbst hosten
+
+#### Voraussetzungen
 
 - **Node.js** 18+ (für Web-Client)
 - **Rust** (für Server)
 - **CMake** + **C++-Compiler** (für Interpreter)
 - **Surelog** (für Interpreter, SystemVerilog-Parsing)
 
-### Startschritte
+#### Startschritte
 
 1. **Server starten**
    ```bash
@@ -103,6 +146,8 @@ Besonderer Dank an:
 3. **Auf die Oberfläche zugreifen**
    
    Browser öffnen und `http://localhost:3000` besuchen
+
+Der gebaute Web-Client (`web-client/dist`) besteht aus einfachen statischen Dateien und kann auch auf jedem statischen Dateidienst gehostet werden; in diesem Modus liest er einen statischen Index von KDB-/Wellenformdateien und herunterladbaren Projekten, statt mit einer Server-API zu kommunizieren.
 
 ## Benutzerhandbuch
 
@@ -420,13 +465,13 @@ Der Server bietet die folgenden Haupt-APIs:
 - `GET /api/wave/{name}/signals` - Signalliste in Wellenformdatei abrufen
 - `GET /api/wave/{name}/lod/{lod}/tile/{start}/{span}/{count}/signals/{signal_ids}/data` - Wellenformdaten abrufen
 
-Detaillierte API-Dokumentation finden Sie in `server/API.md`.
+Detaillierte API-Dokumentation finden Sie in `server/docs/API.md`.
 
 ### 4.3 Web-Client
 
 #### 4.3.1 Mit Server verbinden
 
-Beim ersten Öffnen der Anwendung müssen Sie sich mit dem Server verbinden:
+Die Verbindung zu einem Server ist **optional**. Lokale Projekte (4.3.6), lokale KDB-Dateien und lokale Wellenformdateien funktionieren ganz ohne Verbindung. Verbinden Sie sich nur, wenn Sie auf einem WHAT-Server gehostete KDB- und Wellenformdateien durchsuchen möchten:
 
 1. Serveradresse und Port im Verbindungsdialog eingeben
 2. Standardadresse ist `localhost:8080`
@@ -436,14 +481,14 @@ Beim ersten Öffnen der Anwendung müssen Sie sich mit dem Server verbinden:
 #### 4.3.2 KDB- und Wellenformdateien laden
 
 **KDB-Datei laden:**
-1. Auf Menü **File → Open KDB** klicken
-2. KDB-Datei aus der Liste auswählen
-3. Nach dem Laden wird die Modulhierarchie im linken Design-Browser angezeigt
+1. Auf Menü **File → Open KDB** klicken, um aus der Liste eines verbundenen Servers zu wählen, **Open Local KDB**, um eine Datei vom eigenen Computer zu wählen, oder **Open KDB URL**, um eine Datei per Adresse abzurufen; **Open Cached KDB** öffnet ein zuvor zwischengespeichertes Design erneut
+2. Nach dem Laden wird die Modulhierarchie im linken Design-Browser angezeigt
 
 **Wellenformdatei laden:**
-1. Auf Menü **File → Open Waveform** klicken
-2. Wellenformdatei (FST-Format) aus der Liste auswählen
-3. Oder "Use Mock Data" auswählen, um simulierte Daten für Tests zu verwenden
+1. Auf Menü **File → Open Waveform** klicken, um aus der Liste eines verbundenen Servers zu wählen, **Open Local Waveform**, um eine FST-Datei vom eigenen Computer zu wählen, oder **Open Waveform URL**, um eine Datei per Adresse abzurufen
+2. Oder "Use Mock Data" auswählen, um simulierte Daten für Tests zu verwenden
+
+Lokale Dateien werden vollständig im Browser gelesen und bereitgestellt — es wird nichts hochgeladen.
 
 #### 4.3.3 Design-Browser
 
@@ -473,6 +518,11 @@ Das Quellcode-Fenster wird verwendet, um Verilog/SystemVerilog-Code anzuzeigen:
 2. "Find Drivers" im Popup-Menü auswählen
 3. Tracing-Ergebnisse werden im Nachrichtenfenster unten angezeigt
 4. Auf Tracing-Ergebnisse doppelklicken, um zur entsprechenden Quellcode-Position zu springen
+
+**Signalpfad-Verfolgung:**
+- Der Trace-Tab folgt den vollständigen Driver- und Load-Pfaden eines Signals über Modulgrenzen hinweg, nicht nur dem ersten Hop
+- Pfade enden an Flop-Grenzen, und Schleifen im Pfad werden erkannt und markiert
+- In einem Live-Projekt-Quellcode-Tab verfolgt ein Doppelklick auf ein Signalwort dieses anhand des kompilierten Snapshots, auch nach weiteren Bearbeitungen (Zeilennummern werden neu kalibriert)
 
 **Lesezeichen-Funktion:**
 - Auf Menü **Navigate → Add Bookmark** klicken, um Lesezeichen hinzuzufügen
@@ -521,7 +571,51 @@ Das Wellenformfenster wird verwendet, um Simulationswellenformen anzuzeigen:
 - Jedes Fenster kann verschiedene Signalkombinationen anzeigen
 - Unterstützung für gleichzeitiges Öffnen mehrerer Quellcode-Fenster
 
-#### 4.3.6 Tabellenansicht
+#### 4.3.6 Lokale Projekte
+
+Ein Projekt ist ein eigenständiger Verilog-Arbeitsbereich, der in Ihrem Browser gespeichert wird (OPFS). Solange ein Projekt geöffnet ist, ist das Laden von Server-KDB/Wellenformen deaktiviert, damit sich lokale und Server-Daten nie vermischen.
+
+**Projektoperationen:**
+- **Project → New Project**: Ein leeres Projekt erstellen
+- **Project → Open Project**: Ein im Browser gespeichertes Projekt erneut öffnen; seine geöffneten Tabs und die Wellenform-Einrichtung werden so wiederhergestellt, wie Sie sie verlassen haben
+- **Project → Import Project**: Eine Projekt-Zip importieren (zum Beispiel eines der Demo-Projekte, die auf der bereitgestellten Website angeboten werden)
+- **Project → Export Project**: Das Projekt als Zip herunterladen
+- **Project → Close Project**: Das Projekt schließen (Sie werden auf ungespeicherte Bearbeitungen hingewiesen); seine KDB und Wellenform werden entladen
+- **Project → Project Settings**: Das Manifest bearbeiten — Projektname, Top-Modul und die Liste der Quelldateien; die Dateireihenfolge im Manifest ist die Kompilierreihenfolge
+
+**Datei-Explorer:**
+- Das Files-Panel ist ein vollständiger Explorer: Dateien und Ordner erstellen, umbenennen und löschen; Änderungen werden automatisch mit dem Manifest synchronisiert
+- Textdateien öffnen sich in Quellcode-Tabs; Binärdateien (z. B. `.elf`, `.o`) öffnen sich in einem schreibgeschützten, seitenweisen Hex-Viewer
+- Das Umbenennen des Titels eines Quellcode-Tabs benennt die Projektdatei um
+
+**Kompilieren und Simulieren:**
+- Auf den Toolbar-Button **Compile** klicken (oder Project → Compile): Das Design wird im Browser kompiliert und eine KDB mit Driver-Informationen generiert, sodass Design-Browser, Quellcode-Sprünge und Driver-Tracing sofort funktionieren
+- Auf **Simulate** klicken: Die Simulation läuft im Browser und die resultierende FST öffnet sich in der Wellenformansicht; ein erneutes Simulieren nach einer Bearbeitung aktualisiert die geöffnete Wellenform mit den neuen Daten an Ort und Stelle
+- Hat das Projekt ein Makefile, delegieren beide Buttons an dessen `compile`- / `sim`-Targets (eine Veraltet-Anzeige verfolgt Bearbeitungen seit dem letzten Build, und Simulate baut nur neu, wenn sich die Quellen geändert haben)
+- Die Ausgabe von Compile und Simulate wird live in ihre eigenen Nachrichten-Tabs gestreamt; **Stop** hält einen laufenden Build oder eine laufende Simulation an
+
+#### 4.3.7 Shell-Terminal
+
+Auf den Button "+" in der Toolbar klicken und "Shell" auswählen, um einen Terminal-Tab zu öffnen:
+
+- Eine BusyBox-`ash`-Shell, die direkt mit den Dateien des geöffneten Projekts arbeitet (Änderungen bleiben mit dem Projekt erhalten)
+- `iverilog` und `vvp` sind als gewöhnliche Befehle verfügbar, sodass Sie von Hand mit genau der Toolchain kompilieren und simulieren können, die auch die Buttons verwenden
+- `tcc32` / `tcc64` cross-kompilieren C-Firmware für RISC-V; `elf2hex` wandelt eine ELF-Datei in ein `$readmemh`-Image um
+- `make` führt das Makefile des Projekts aus
+- `js` wertet JavaScript für kleine Skripting-Aufgaben aus
+- Toolchain-Programme werden kurz nach dem Laden der Seite im Hintergrund heruntergeladen; ein Befehl, der eines benötigt, wartet, bis sein Download abgeschlossen ist
+
+#### 4.3.8 Blockdiagramm
+
+Auf den Button "+" in der Toolbar klicken und "Diagram" auswählen, um einen Blockdiagramm-Tab zu öffnen:
+
+- Ein Modul auswählen, um es als Block zu zeichnen; das Erweitern über ein IO zeichnet das verbundene Modul und die Leitung dazwischen (oder Draw-all verwenden, um jedes Modul zu zeichnen, mit dem ein Block verbunden ist)
+- Bus-Verbindungen werden als eine einzige Bus-Leitung mit einem Bus-Begleitknoten gezeichnet; Leitungsbeschriftungen folgen dem gezeichneten Pfad
+- Leitungen von Hand routen: Auf ein Leitungssegment doppelklicken, um Abbiege-Knöpfe hinzuzufügen, Segmente und Knöpfe ziehen, um umzurouten, einen Knopf auf einen anderen ziehen, um einzurasten; Routen folgen ihren Blöcken, wenn Blöcke bewegt werden
+- Das Unterblock-Panel listet die Unterblöcke des ausgewählten Blocks — einen ganzen Teilbaum und seine Leitungen ein- oder ausblenden oder einen noch nicht gezeichneten Unterblock zeichnen
+- Das Diagramm aus dem Kontextmenü nach draw.io oder SVG exportieren; Diagramme bleiben mit der Sitzung erhalten
+
+#### 4.3.9 Tabellenansicht
 
 Die Tabellenansicht zeigt Signalwerte in Tabellenform für einen bestimmten Zeitbereich an und ist geeignet für die Anzeige und Analyse von Signalzuständen:
 
@@ -558,15 +652,18 @@ Die Tabellenansicht zeigt Signalwerte in Tabellenform für einen bestimmten Zeit
 - Filterbedingungen in das Eingabefeld der Spaltenüberschrift eingeben
 - Unterstützung für Hexadezimalwertfilterung (z.B. `0x1a`)
 
-#### 4.3.7 Nachrichtenfenster
+#### 4.3.10 Nachrichtenfenster
 
-Das Nachrichtenfenster befindet sich im unteren Panel:
+Das Nachrichtenfenster befindet sich im unteren Panel. Seine Ansichten sind Tabs auf einer Leiste — wenn sie nicht alle passen, laufen die übrigen in ein Überlaufmenü über, und Tabs können per Ziehen neu angeordnet werden:
 
-- **Driver-Tracing-Ergebnisse**: Driver-Quellen von Signalen anzeigen
-- **Systemnachrichten**: Betriebsergebnisse und Fehlerinformationen anzeigen
-- **Doppelklick-Sprung**: Auf Tracing-Ergebnisse doppelklicken, um zum entsprechenden Code zu springen
+- **Messages**: Betriebsergebnisse und Fehlerinformationen anzeigen
+- **Compile / Simulate**: Live gestreamte Ausgabe der Build- und Simulationsläufe des aktuellen Projekts
+- **Drivers / Loads / Trace**: Ergebnisse von Driver-Tracing, Load-Tracing und Signalpfad-Verfolgung
+- **Bookmarks**: Die Lesezeichenliste
+- **Download-Fortschritt**: Wellenform-Downloads melden hier ihren Fortschritt
+- **Doppelklick-Sprung**: Auf ein Tracing-Ergebnis oder eine Compile-Nachricht doppelklicken, um zum entsprechenden Code zu springen — der Sprung verwendet den bereits geöffneten Tab der Datei erneut
 
-#### 4.3.8 Sitzungsverwaltung
+#### 4.3.11 Sitzungsverwaltung
 
 **Sitzung speichern:**
 1. Auf Menü **File → Save Session** klicken
@@ -591,24 +688,40 @@ Das Nachrichtenfenster befindet sich im unteren Panel:
 - Möglichkeit, unerwünschte Sitzungen im Speichern/Wiederherstellen-Dialog zu löschen
 - Unterstützung für die Suche nach gespeicherten Sitzungen
 - Sitzungsdaten werden im Browser-LocalStorage gespeichert
+- Sitzungen gelten für die Arbeit mit Server-/lokalen Dateien; ein geöffnetes Projekt hält seinen eigenen Zustand stattdessen im Projekt (die Sitzungs-Menüpunkte sind deaktiviert, solange ein Projekt geöffnet ist)
 
-#### 4.3.9 Menüleiste
+#### 4.3.12 Menüleiste
 
 | Menü | Funktion |
 |------|----------|
 | **File** | |
-| Connect | Mit Server verbinden |
-| Disconnect | Vom Server trennen |
-| Open KDB | KDB-Dateiauswahldialog öffnen |
-| Open Waveform | Wellenformdateiauswahldialog öffnen |
-| Close KDB | Aktuelles KDB schließen |
+| Connect / Disconnect | Mit einem Server verbinden oder die Verbindung trennen |
+| Open KDB | Eine KDB aus der Liste des verbundenen Servers öffnen |
+| Open Cached KDB | Eine zuvor zwischengespeicherte KDB erneut öffnen |
+| Open KDB URL | Eine KDB per URL öffnen |
+| Open Local KDB | Eine KDB-Datei vom eigenen Computer öffnen |
+| Open Waveform | Eine Wellenform aus der Liste des verbundenen Servers öffnen |
+| Open Local Waveform | Eine FST-Datei vom eigenen Computer öffnen |
+| Open Waveform URL | Eine Wellenform per URL öffnen |
+| Close KDB | Aktuelle KDB schließen |
 | Close Waveform | Aktuelle Wellenform schließen |
 | Save Session | Aktuellen Arbeitszustand speichern |
 | Restore Session | Gespeicherten Arbeitszustand wiederherstellen |
+| **Project** | |
+| New Project | Ein neues lokales Projekt erstellen |
+| Open Project | Ein im Browser gespeichertes Projekt öffnen |
+| Import Project | Ein Projekt aus einer Zip-Datei importieren |
+| Compile | Das geöffnete Projekt im Browser kompilieren |
+| Simulate | Das geöffnete Projekt im Browser simulieren |
+| Stop | Die laufende Kompilierung oder Simulation stoppen |
+| Project Settings | Das Projekt-Manifest bearbeiten |
+| Export Project | Das Projekt als Zip-Datei herunterladen |
+| Close Project | Das geöffnete Projekt schließen |
 | **View** | |
 | Zoom In | In Wellenform-Zeitleiste zoomen |
 | Zoom Out | Aus Wellenform-Zeitleiste zoomen |
 | Zoom Full | Wellenform an Fensterbreite anpassen |
+| Language | Die Sprache der Oberfläche wechseln |
 | **Navigate** | |
 | History Back | Zur vorherigen Code-Position navigieren |
 | History Forward | Zur nächsten Code-Position navigieren |
@@ -620,24 +733,34 @@ Das Nachrichtenfenster befindet sich im unteren Panel:
 | Remove Signal | Signal aus Wellenformfenster entfernen |
 | OPFS Cache | OPFS-Cache-Schalter umschalten |
 | Memory Cache | Speicher-Cache-Schalter umschalten |
+| Prefetch | Tile-Prefetch umschalten (erfordert OPFS- + Memory-Cache) |
 | **Help** | |
 | KDB Debug Tool | KDB-Debug-Tool öffnen |
 | About | Projekt-GitHub-Seite öffnen |
 
-#### 4.3.9 Toolbar
+#### 4.3.13 Toolbar
+
+Die Toolbar gruppiert ihre Buttons nach Aufgabe (alle Icons sind SVG im Strichstil):
 
 | Button | Funktion |
 |--------|----------|
-| 🔍+ | In Wellenform zoomen |
-| 🔍- | Aus Wellenform zoomen |
-| 🔍↔ | Wellenform an Fenster anpassen |
-| 🔍 | Wert suchen |
-| ← | Rückwärts navigieren |
-| → | Vorwärts navigieren |
-| + | Neuen Tab hinzufügen |
-| 📍 | Lesezeichen hinzufügen |
+| Connect | Mit Server verbinden (zeigt den Verbindungszustand) |
+| Open KDB / Open Waveform | Eine servergehostete KDB oder Wellenform öffnen |
+| New Project / Open Project / Close Project | Das lokale Projekt verwalten |
+| Compile / Simulate / Stop | Das geöffnete Projekt bauen und ausführen (Stop ist immer verfügbar, solange ein Lauf aktiv ist) |
+| Zoom In / Zoom Out / Zoom Full | Die Wellenformansicht anpassen |
+| Display unit + Start / Cursor fields | Start des sichtbaren Bereichs und Cursor-Position in der gewählten Zeiteinheit anzeigen und bearbeiten (Enter bestätigt) |
+| Search | Signalwerte suchen, vorwärts und rückwärts |
+| + (Add Tab) | Einen Source-, Waveform-, Table-, Diagram- oder Shell-Tab hinzufügen |
+| Add Bookmark | Lesezeichen zur aktuellen Position hinzufügen |
+| Refresh Check / Auto Check | Erneut auf aktualisierte Dateien prüfen oder automatisch prüfen |
+| ← / → | Durch Code-Positionen rückwärts / vorwärts navigieren |
 
 ## FAQ
+
+### F: Brauche ich einen Server oder eine lokale Toolchain, um mein Design zu simulieren?
+
+Nein. Öffnen Sie den Web-Client, erstellen oder importieren Sie ein Projekt (Project-Menü) und verwenden Sie Compile und Simulate — Icarus Verilog läuft als WebAssembly im Browser, und das Projekt liegt im lokalen Speicher Ihres Browsers. Ein Server wird nur benötigt, um KDB-/Wellenformdateien zu durchsuchen, die ein WHAT-Server hostet, und der Interpreter nur, um KDB-Dateien außerhalb des Browsers vorab zu generieren.
 
 ### F: Verbindung zum Server fehlgeschlagen?
 
@@ -645,6 +768,7 @@ Das Nachrichtenfenster befindet sich im unteren Panel:
 2. Überprüfen, ob Serveradresse und Port korrekt sind
 3. Firewall-Einstellungen überprüfen
 4. Browser-Konsole auf Fehlermeldungen überprüfen
+5. Beachten Sie, dass lokale Projekte und lokale Dateien auch ohne Verbindung weiter funktionieren
 
 ### F: Wellenform-Laden ist langsam?
 
