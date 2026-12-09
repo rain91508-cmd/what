@@ -23,7 +23,7 @@ const COMMANDS = [
   'test', '[', 'true', 'false', 'sleep', 'date', 'basename', 'dirname',
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
-  'iverilog', 'vvp', 'make', 'tcc', 'tcc32', 'tcc64', 'elf2hex',
+  'iverilog', 'vvp', 'make', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -405,8 +405,8 @@ export async function runLine(
   notify();
   let stateResolve: () => void = () => {};
   const statePromise = new Promise<void>((r) => { stateResolve = r; });
-  let flushResolve: (ok: boolean) => void = () => {};
-  const flushPromise = new Promise<boolean>((r) => { flushResolve = r; });
+  let flushResolve: (r: { ok: boolean; error?: string }) => void = () => {};
+  const flushPromise = new Promise<{ ok: boolean; error?: string }>((r) => { flushResolve = r; });
   worker.addEventListener('message', (e: MessageEvent) => {
     const d = e.data as {
       type?: string; cwd?: string; env?: Record<string, string>; ok?: boolean; error?: string;
@@ -416,7 +416,7 @@ export async function runLine(
       env = { ...(d.env || {}) };
       stateResolve();
     } else if (d?.type === 'shell-flushed') {
-      flushResolve(!!d.ok);
+      flushResolve({ ok: !!d.ok, error: d.error });
     } else if (d?.type === 'shell-fs-error') {
       emitText(`\n[shell] filesystem error: ${d.error}\n`);
     }
@@ -450,8 +450,20 @@ export async function runLine(
     // If the line itself called exit, __sync never ran; don't hang.
     await Promise.race([statePromise, delay(500)]);
     worker.postMessage({ type: 'shell-flush' });
-    const flushed = await Promise.race([flushPromise, delay(10000).then(() => false)]);
-    if (!flushed) emitText('\n[shell] warning: filesystem flush did not confirm\n');
+    // 30 s, not 10: a line that renames a directory decomposes
+    // into dozens of backing ops (see renameViaPrimitives in the
+    // worker), and the queue drains them serially — on a loaded
+    // machine that legitimately takes longer than 10 s, and a
+    // false 'did not confirm' warning trains users to ignore
+    // the real one. The data lands either way; this wait is
+    // what makes 'confirmed' mean confirmed.
+    const flushed = await Promise.race([
+      flushPromise,
+      delay(30000).then(() => ({ ok: false, error: 'timed out' })),
+    ]);
+    if (!flushed.ok) {
+      emitText(`\n[shell] warning: filesystem flush did not confirm${flushed.error ? `: ${flushed.error}` : ''}\n`);
+    }
     // Files the shell changed are now on OPFS; pull them into the
     // project model (files being edited in the UI are left alone).
     void projectService.refreshCleanFilesFromDisk();
@@ -485,6 +497,7 @@ export function interrupt() {
 
 async function runMakeForButton(
   kind: 'compile' | 'simulate',
+  onLine?: (l: { stream: 'stdout' | 'stderr'; text: string }) => void,
 ): Promise<{ handled: boolean; ok: boolean; lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> }> {
   const cur = projectService.getCurrent();
   if (!cur) return { handled: false, ok: false, lines: [] };
@@ -512,10 +525,27 @@ async function runMakeForButton(
   if (running) return { handled: false, ok: false, lines: [] };
   emitText(`\n--- ${kind} via make: make ${goal} ---\n`);
   const chunks: string[] = [];
-  const code = await runLine(`make ${goal}`, (text) => { chunks.push(text); });
   const lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> = [];
-  for (const part of chunks.join('').split('\n')) {
-    if (part) lines.push({ stream: 'stdout', text: part });
+  let carry = '';
+  const feed = (text: string) => {
+    chunks.push(text);
+    carry += text;
+    let idx: number;
+    while ((idx = carry.indexOf('\n')) >= 0) {
+      const part = carry.slice(0, idx);
+      carry = carry.slice(idx + 1);
+      if (part) {
+        const line = { stream: 'stdout' as const, text: part };
+        lines.push(line);
+        onLine?.(line);
+      }
+    }
+  };
+  const code = await runLine(`make ${goal}`, feed);
+  if (carry) {
+    const line = { stream: 'stdout' as const, text: carry };
+    lines.push(line);
+    onLine?.(line);
   }
   return { handled: true, ok: code === 0, lines };
 }

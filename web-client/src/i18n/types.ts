@@ -125,6 +125,11 @@ export interface Translations {
       empty: string;
       noMatching: string;
       selectPrompt: string;
+      selectProjectPrompt: string;
+      tabDesigns: string;
+      tabProjects: string;
+      downloadAndImport: string;
+      downloading: string;
       filterPlaceholder: string;
       size: string;
     };

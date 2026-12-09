@@ -6691,6 +6691,19 @@ function App() {
         <KdbSelectionDialog
           onSelect={handleKdbSelect}
           onCancel={() => setShowKdbSelectionDialog(false)}
+          onSelectProject={(name, bytes) => {
+            void (async () => {
+              try {
+                const result = await projectStore.importProjectZip(
+                  bytes, name.replace(/\.zip$/i, ''), 'WHAT local simulation')
+                await enterProjectFlow(result.name)
+                if (!result.hasManifest) setShowProjectSettings(true)
+                addMessage(`Project downloaded and imported: ${result.name}`)
+              } catch (err) {
+                addMessage(`Project download failed: ${err instanceof Error ? err.message : err}`)
+              }
+            })()
+          }}
         />
       )}
 

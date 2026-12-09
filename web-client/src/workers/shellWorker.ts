@@ -67,6 +67,88 @@ self.addEventListener('message', (e: MessageEvent) => {
   }
 });
 
+interface SyncStore {
+  statSync(path: string): { size: number; mode: number; mtimeMs: number; atimeMs: number; uid: number; gid: number };
+  readdirSync(path: string): string[];
+  readSync(path: string, buffer: Uint8Array, start: number, end: number): void;
+  writeSync(path: string, buffer: Uint8Array, offset: number): void;
+  createFileSync(path: string, options: { mode: number; uid: number; gid: number }): void;
+  unlinkSync(path: string): void;
+  mkdirSync(path: string, options: { mode: number; uid: number; gid: number }): void;
+  rmdirSync(path: string): void;
+  touchSync(path: string, metadata: Record<string, number>): void;
+  renameSync(from: string, to: string): void;
+}
+
+/**
+ * Rename, decomposed into create/write/unlink primitives.
+ *
+ * The backing store's own rename never completes its OPFS sync
+ * (flush() hangs past the service's 10 s timeout), so any guest
+ * command that renames — mv, sed -i, temp-file-and-rename tools —
+ * silently lost the whole line's writes. The primitives below are
+ * the ops the backend syncs reliably (make outputs, redirects),
+ * so a rename expressed in them persists. The destination's
+ * replacement follows rename(2): a file replaces a file, an empty
+ * directory replaces a directory. The source's mtime is carried
+ * over, so a moved file does not look freshly edited to make.
+ */
+function renameViaPrimitives(store: SyncStore, from: string, to: string): void {
+  if (from === to) return;
+  const isDirMode = (mode: number) => (mode & 0o170000) === 0o040000;
+  const st = store.statSync(from);
+  let dst: { mode: number } | null = null;
+  try {
+    dst = store.statSync(to);
+  } catch {
+    dst = null;
+  }
+  if (dst) {
+    if (isDirMode(dst.mode)) store.rmdirSync(to);
+    else store.unlinkSync(to);
+  }
+  const copyFile = (src: string, dest: string, size: number, mtimeMs: number, atimeMs: number) => {
+    const buf = new Uint8Array(size);
+    if (size) store.readSync(src, buf, 0, size);
+    const sst = store.statSync(src);
+    store.createFileSync(dest, { mode: sst.mode & 0o7777, uid: sst.uid || 0, gid: sst.gid || 0 });
+    if (size) store.writeSync(dest, buf.slice(), 0);
+    try {
+      store.touchSync(dest, { mtimeMs, atimeMs });
+    } catch {
+      /* metadata is best-effort; the bytes are the rename */
+    }
+  };
+  if (!isDirMode(st.mode)) {
+    copyFile(from, to, st.size, st.mtimeMs, st.atimeMs);
+    store.unlinkSync(from);
+    return;
+  }
+  const dirs: string[] = [];
+  const files: Array<{ rel: string; size: number; mtimeMs: number; atimeMs: number }> = [];
+  const walk = (rel: string) => {
+    const abs = rel ? `${from}/${rel}` : from;
+    for (const name of store.readdirSync(abs)) {
+      const childRel = rel ? `${rel}/${name}` : name;
+      const cs = store.statSync(`${from}/${childRel}`);
+      if (isDirMode(cs.mode)) {
+        dirs.push(childRel);
+        walk(childRel);
+      } else {
+        files.push({ rel: childRel, size: cs.size, mtimeMs: cs.mtimeMs, atimeMs: cs.atimeMs });
+      }
+    }
+  };
+  walk('');
+  const dirOpts = { mode: st.mode & 0o7777, uid: st.uid || 0, gid: st.gid || 0 };
+  store.mkdirSync(to, dirOpts);
+  for (const d of dirs) store.mkdirSync(`${to}/${d}`, dirOpts);
+  for (const f of files) copyFile(`${from}/${f.rel}`, `${to}/${f.rel}`, f.size, f.mtimeMs, f.atimeMs);
+  for (const f of files) store.unlinkSync(`${from}/${f.rel}`);
+  for (const d of [...dirs].reverse()) store.rmdirSync(`${from}/${d}`);
+  store.rmdirSync(from);
+}
+
 function copyWrites<T extends object>(store: T): T {
   return new Proxy(store, {
     get(target, key) {
@@ -74,6 +156,19 @@ function copyWrites<T extends object>(store: T): T {
         return (path: string, buffer: Uint8Array, offset: number) =>
           (target as { writeSync(p: string, b: Uint8Array, o: number): void })
             .writeSync(path, buffer.slice(), offset);
+      }
+      if (key === 'renameSync') {
+        return (from: string, to: string) => {
+          try {
+            renameViaPrimitives(target as unknown as SyncStore, from, to);
+          } catch (err) {
+            self.postMessage({
+              type: 'shell-fs-error',
+              error: `rename ${from} -> ${to}: ${String((err as Error)?.message || err)}`,
+            });
+            throw err;
+          }
+        };
       }
       const value = (target as Record<string | symbol, unknown>)[key];
       return typeof value === 'function' ? value.bind(target) : value;
@@ -954,6 +1049,108 @@ function elf2hexBuiltin(ctx: HostCtx): number {
 }
 
 // ------------------------------------------------------------------
+// js: run a JavaScript file against the shell's filesystem —
+// `js script.js [args...]`. Host builtins are synchronous, so the
+// script runs synchronously in this worker with a small Node-like
+// surface:
+//
+//   argv              [scriptPath, ...args]
+//   env               the shell's environment
+//   fs.readFile(p)    utf8 text (throws when missing)
+//   fs.readBytes(p)   Uint8Array
+//   fs.writeFile(p, string | Uint8Array)
+//   fs.exists(p)      boolean
+//   fs.list(p)        entry names ([] for a missing dir)
+//   fs.stat(p)        { size, isDirectory } | null
+//   print(...) / console.log(...)    to stdout
+//   console.error(...) / console.warn(...)  to stderr
+//   exit(code)        end the script with a status
+//
+// Paths resolve against the shell cwd, like every builtin. No
+// async: a script whose top level returns a promise is an error.
+// This is the escape hatch that lets a Makefile recipe do text
+// work the toolbox lacks (generators, converters, report
+// scrapers) without another wasm tool.
+// ------------------------------------------------------------------
+
+class JsExit extends Error {
+  constructor(public code: number) {
+    super(`exit ${code}`);
+  }
+}
+
+function jsBuiltin(ctx: HostCtx): number {
+  const args = ctx.argv.slice(1);
+  const fail = (msg: string) => {
+    ctx.stderr(ENC.encode(`js: ${msg}\n`));
+    return 1;
+  };
+  if (!args.length) return fail('usage: js <script.js> [args...]');
+  const [script, ...rest] = args;
+  const bytes = ctx.fs.read(script);
+  if (!bytes) return fail(`${script}: no such file`);
+  const source = new TextDecoder().decode(bytes);
+  const render = (vals: unknown[]) =>
+    vals.map((v) => (typeof v === 'string' ? v : String(v))).join(' ');
+  const print = (...vals: unknown[]) => ctx.stdout(ENC.encode(`${render(vals)}\n`));
+  const printErr = (...vals: unknown[]) => ctx.stderr(ENC.encode(`${render(vals)}\n`));
+  const scriptFs = {
+    readFile: (p: string): string => {
+      const b = ctx.fs.read(p);
+      if (!b) throw new Error(`${p}: no such file`);
+      return new TextDecoder().decode(b);
+    },
+    readBytes: (p: string): Uint8Array => {
+      const b = ctx.fs.read(p);
+      if (!b) throw new Error(`${p}: no such file`);
+      return b;
+    },
+    writeFile: (p: string, data: string | Uint8Array): void => {
+      const b = typeof data === 'string' ? ENC.encode(data) : data;
+      if (!ctx.fs.write(p, b)) throw new Error(`${p}: cannot write`);
+    },
+    exists: (p: string): boolean => ctx.fs.exists(p),
+    list: (p: string): string[] => ctx.fs.list(p) ?? [],
+    stat: (p: string): { size: number; isDirectory: boolean } | null => {
+      const st = ctx.fs.stat(p);
+      return st ? { size: st.size, isDirectory: st.type === 'dir' } : null;
+    },
+  };
+  try {
+    const fn = new Function(
+      'argv', 'env', 'fs', 'print', 'console', 'exit',
+      source,
+    ) as (
+      argv: string[],
+      env: Record<string, string>,
+      fs: typeof scriptFs,
+      print: (...vals: unknown[]) => void,
+      console: {
+        log: (...vals: unknown[]) => void;
+        error: (...vals: unknown[]) => void;
+        warn: (...vals: unknown[]) => void;
+      },
+      exit: (code?: number) => never,
+    ) => unknown;
+    const result = fn(
+      [script, ...rest],
+      (ctx as { env?: Record<string, string> }).env ?? {},
+      scriptFs,
+      print,
+      { log: print, error: printErr, warn: printErr },
+      (code = 0) => { throw new JsExit(code | 0); },
+    );
+    if (result && typeof (result as { then?: unknown }).then === 'function') {
+      return fail('async scripts are not supported (top-level promise returned)');
+    }
+    return 0;
+  } catch (e) {
+    if (e instanceof JsExit) return e.code;
+    return fail(`${script}: ${(e as Error)?.message || e}`);
+  }
+}
+
+// ------------------------------------------------------------------
 // TCC: a one-target-per-binary C compiler (sellicott tree, which
 // carries both RISC-V backends; upstream TCC is riscv64-only).
 // `tcc` defaults to the 64-bit target; tcc32/tcc64 pick explicitly.
@@ -1139,6 +1336,7 @@ serve({
       iverilog: iverilogBuiltin,
       vvp: vvpBuiltin,
       elf2hex: elf2hexBuiltin,
+      js: jsBuiltin,
       tcc: (ctx: HostCtx) => tccBuiltin(ctx, 'tcc64'),
       tcc64: (ctx: HostCtx) => tccBuiltin(ctx, 'tcc64'),
       tcc32: (ctx: HostCtx) => tccBuiltin(ctx, 'tcc32'),

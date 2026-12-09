@@ -35,6 +35,7 @@ export interface StaticIndexEntry {
 export interface StaticIndex {
   kdbs: StaticIndexEntry[];
   waves: StaticIndexEntry[];
+  projects: StaticIndexEntry[];
 }
 
 /** Resolve with the first promise that fulfills; reject when all reject. */
@@ -155,6 +156,7 @@ class ApiService {
       this.staticIndex = {
         kdbs: Array.isArray(body.kdbs) ? body.kdbs : [],
         waves: Array.isArray(body.waves) ? body.waves : [],
+        projects: Array.isArray(body.projects) ? body.projects : [],
       };
       return 'static';
     })();
@@ -222,6 +224,22 @@ class ApiService {
       if (entry) return this.resolveStaticPath(entry.path);
     }
     return `${this.baseUrl}/api/wave/${encodeURIComponent(waveName)}/file`;
+  }
+
+  /** Project zips a static server offers for download, from its
+   * index (empty in API mode or when the index lists none). */
+  getStaticProjects(): StaticIndexEntry[] {
+    return this.staticIndex?.projects ?? [];
+  }
+
+  /** Fetch one file from a static server (an index entry's path,
+   * resolved against <base>/kdb_fst/ like every static file). */
+  async downloadStaticFile(path: string): Promise<Uint8Array> {
+    const response = await this.fetchWithTimeout(this.resolveStaticPath(path), 120000);
+    if (!response.ok) {
+      throw new Error(`download failed: HTTP ${response.status} for ${path}`);
+    }
+    return new Uint8Array(await response.arrayBuffer());
   }
 
   private resolveStaticPath(path: string): string {

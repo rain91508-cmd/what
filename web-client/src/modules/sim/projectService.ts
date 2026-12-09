@@ -80,6 +80,7 @@ let abort: AbortController | null = null;
  * delegate to it when the project carries a Makefile. */
 let makeRunner: ((
   kind: 'compile' | 'simulate',
+  onLine?: (l: { stream: 'stdout' | 'stderr'; text: string }) => void,
 ) => Promise<{
   handled: boolean;
   ok: boolean;
@@ -645,9 +646,14 @@ export async function compile(): Promise<RunResult> {
     await saveAllFiles();
     await checkQuota();
     if (makeRunner) {
-      const viaMake = await makeRunner('compile').catch(() => null);
+      let streamed = 0;
+      const viaMake = await makeRunner('compile', (l) => {
+        streamed++;
+        proj.compileLog.push(l);
+        notify();
+      }).catch(() => null);
       if (viaMake?.handled) {
-        for (const l of viaMake.lines) proj.compileLog.push(l);
+        if (!streamed) for (const l of viaMake.lines) proj.compileLog.push(l);
         proj.compileLog.push({
           stream: viaMake.ok ? 'stdout' : 'stderr',
           text: viaMake.ok ? '— compile ok (make) —' : '— compile failed (make) —',
@@ -726,18 +732,29 @@ export async function compile(): Promise<RunResult> {
 export async function simulate(): Promise<RunResult> {
   if (!current || current.simulating || current.building) return { ok: false, error: 'busy' };
   const proj = current;
+  proj.simulating = true;
+  proj.simulateLog = [{ stream: 'stdout', text: `— simulate ${proj.name} —` }];
+  notify();
   if (makeRunner) {
     // The recipes read the files from disk, so unsaved editor
     // changes must be flushed before delegating.
     await persistState();
     await saveAllFiles();
-    const viaMake = await makeRunner('simulate').catch(() => null);
-    if (viaMake?.handled) {
-      proj.simulating = true;
-      proj.simulateLog = [{ stream: 'stdout', text: `— simulate ${proj.name} (make) —` }];
+    let streamed = 0;
+    const viaMake = await makeRunner('simulate', (l) => {
+      if (!streamed) {
+        proj.simulateLog[0] = { stream: 'stdout', text: `— simulate ${proj.name} (make) —` };
+      }
+      streamed++;
+      proj.simulateLog.push(l);
       notify();
+    }).catch(() => null);
+    if (viaMake?.handled) {
       try {
-        for (const l of viaMake.lines) proj.simulateLog.push(l);
+        if (!streamed) {
+          proj.simulateLog[0] = { stream: 'stdout', text: `— simulate ${proj.name} (make) —` };
+          for (const l of viaMake.lines) proj.simulateLog.push(l);
+        }
         proj.simulateLog.push({
           stream: viaMake.ok ? 'stdout' : 'stderr',
           text: viaMake.ok ? '— simulate ok (make) —' : '— simulate failed (make) —',
@@ -754,10 +771,8 @@ export async function simulate(): Promise<RunResult> {
   }
   if (await isStale()) {
     const r = await compile();
-    if (!r.ok) return r;
+    if (!r.ok) { proj.simulating = false; notify(); return r; }
   }
-  proj.simulating = true;
-  proj.simulateLog = [{ stream: 'stdout', text: `— simulate ${proj.name} —` }];
   notify();
   abort = new AbortController();
   try {

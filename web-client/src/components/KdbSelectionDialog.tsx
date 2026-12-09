@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { apiService } from '../services/api';
+import { apiService, StaticIndexEntry } from '../services/api';
 import { useT } from '../i18n';
 
 interface KdbInfo {
@@ -11,15 +11,23 @@ interface KdbInfo {
 interface KdbSelectionDialogProps {
   onSelect: (kdbName: string) => void;
   onCancel: () => void;
+  /** A project zip picked from a static server, already
+   * downloaded: the app imports it and no wave selection
+   * follows (the project carries its own design). */
+  onSelectProject?: (name: string, bytes: Uint8Array) => void;
 }
 
-export function KdbSelectionDialog({ onSelect, onCancel }: KdbSelectionDialogProps) {
+export function KdbSelectionDialog({ onSelect, onCancel, onSelectProject }: KdbSelectionDialogProps) {
   const { t } = useT();
   const [kdbs, setKdbs] = useState<KdbInfo[]>([]);
   const [selectedKdb, setSelectedKdb] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState('');
+  const [tab, setTab] = useState<'kdb' | 'project'>('kdb');
+  const [projects, setProjects] = useState<StaticIndexEntry[]>([]);
+  const [selectedProject, setSelectedProject] = useState<string>('');
+  const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
     loadKdbList();
@@ -33,11 +41,18 @@ export function KdbSelectionDialog({ onSelect, onCancel }: KdbSelectionDialogPro
       setSelectedKdb('');
 
       const response = await apiService.getKdbList();
+      const staticProjects = apiService.isStaticMode() ? apiService.getStaticProjects() : [];
+      setProjects(staticProjects);
+      if (staticProjects.length > 0) {
+        setSelectedProject(staticProjects[0].name);
+      }
       if (response.status === 'success' && response.data && response.data.kdbs) {
         const validKdbs = response.data.kdbs.filter((kdb: KdbInfo) => kdb.is_valid);
         setKdbs(validKdbs);
         if (validKdbs.length > 0) {
           setSelectedKdb(validKdbs[0].name);
+        } else if (staticProjects.length > 0) {
+          setTab('project');
         }
       } else {
         setError(t('dialog.kdbSelection.error'));
@@ -80,16 +95,37 @@ export function KdbSelectionDialog({ onSelect, onCancel }: KdbSelectionDialogPro
     onCancel();
   };
 
+  const handleProjectSelect = async (name: string) => {
+    const entry = projects.find((p) => p.name === name);
+    if (!entry || !onSelectProject || downloading) return;
+    setDownloading(true);
+    try {
+      const bytes = await apiService.downloadStaticFile(entry.path);
+      onSelectProject(entry.name, bytes);
+      onCancel();
+    } catch {
+      setDownloading(false);
+      setError(t('dialog.kdbSelection.error'));
+    }
+  };
+
   const handleDoubleClick = (kdbName: string) => {
     onSelect(kdbName);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (selectedKdb) {
+    if (tab === 'project') {
+      if (selectedProject) void handleProjectSelect(selectedProject);
+    } else if (selectedKdb) {
       handleSelect(selectedKdb);
     }
   };
+
+  const filteredProjects = projects.filter((p) => {
+    if (!filter.trim()) return true;
+    return wildcardMatch(filter, p.name);
+  });
 
   if (loading) {
     return (
@@ -126,7 +162,7 @@ export function KdbSelectionDialog({ onSelect, onCancel }: KdbSelectionDialogPro
     );
   }
 
-  if (kdbs.length === 0) {
+  if (kdbs.length === 0 && projects.length === 0) {
     return (
       <div className="dialog-overlay" onClick={onCancel}>
         <div className="dialog" onClick={e => e.stopPropagation()}>
@@ -154,8 +190,40 @@ export function KdbSelectionDialog({ onSelect, onCancel }: KdbSelectionDialogPro
         </div>
         <form onSubmit={handleSubmit}>
           <div className="dialog-body">
+            {projects.length > 0 && (
+              <div style={{ display: 'flex', gap: '6px', marginBottom: '10px' }}>
+                <button
+                  type="button"
+                  data-tab="kdb"
+                  onClick={() => setTab('kdb')}
+                  style={{
+                    padding: '5px 12px', fontSize: '12px', cursor: 'pointer',
+                    borderRadius: '3px', border: '1px solid #c0c0c0',
+                    backgroundColor: tab === 'kdb' ? '#e3f2fd' : '#fff',
+                    fontWeight: tab === 'kdb' ? 'bold' : 'normal',
+                  }}
+                >
+                  {t('dialog.kdbSelection.tabDesigns')}
+                </button>
+                <button
+                  type="button"
+                  data-tab="project"
+                  onClick={() => setTab('project')}
+                  style={{
+                    padding: '5px 12px', fontSize: '12px', cursor: 'pointer',
+                    borderRadius: '3px', border: '1px solid #c0c0c0',
+                    backgroundColor: tab === 'project' ? '#e3f2fd' : '#fff',
+                    fontWeight: tab === 'project' ? 'bold' : 'normal',
+                  }}
+                >
+                  {t('dialog.kdbSelection.tabProjects')}
+                </button>
+              </div>
+            )}
             <div style={{ marginBottom: '10px', color: '#666', fontSize: '12px' }}>
-              {t('dialog.kdbSelection.selectPrompt')}
+              {tab === 'project'
+                ? t('dialog.kdbSelection.selectProjectPrompt')
+                : t('dialog.kdbSelection.selectPrompt')}
             </div>
             <div style={{ marginBottom: '10px' }}>
               <input
@@ -173,6 +241,40 @@ export function KdbSelectionDialog({ onSelect, onCancel }: KdbSelectionDialogPro
                 }}
               />
             </div>
+            {tab === 'project' ? (
+            <div className="kdb-list" style={{ maxHeight: '200px', overflowY: 'auto' }}>
+              {filteredProjects.length === 0 ? (
+                <div style={{ padding: '10px', color: '#999', textAlign: 'center' }}>
+                  {t('dialog.kdbSelection.noMatching')}
+                </div>
+              ) : (
+                filteredProjects.map((p) => (
+                  <div
+                    key={p.name}
+                    className={`kdb-item ${selectedProject === p.name ? 'selected' : ''}`}
+                    onClick={() => setSelectedProject(p.name)}
+                    onDoubleClick={() => void handleProjectSelect(p.name)}
+                    style={{
+                      padding: '10px',
+                      border: '1px solid #e0e0e0',
+                      borderRadius: '4px',
+                      marginBottom: '8px',
+                      cursor: 'pointer',
+                      backgroundColor: selectedProject === p.name ? '#e3f2fd' : '#fff',
+                      borderColor: selectedProject === p.name ? '#2196f3' : '#e0e0e0',
+                    }}
+                  >
+                    <div style={{ fontWeight: 'bold', marginBottom: '4px' }}>
+                      {p.name}
+                    </div>
+                    <div style={{ fontSize: '11px', color: '#666' }}>
+                      {t('dialog.kdbSelection.size')}: {formatBytes(p.size ?? 0)}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+            ) : (
             <div className="kdb-list" style={{ maxHeight: '200px', overflowY: 'auto' }}>
               {filteredKdbs.length === 0 ? (
                 <div style={{ padding: '10px', color: '#999', textAlign: 'center' }}>
@@ -205,13 +307,22 @@ export function KdbSelectionDialog({ onSelect, onCancel }: KdbSelectionDialogPro
                 ))
               )}
             </div>
+            )}
           </div>
           <div className="dialog-footer">
             <button type="button" className="btn" onClick={onCancel}>
               {t('dialog.cancel')}
             </button>
-            <button type="submit" className="btn btn-primary" disabled={!selectedKdb}>
-              {t('dialog.downloadAndLoad')}
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={tab === 'project' ? !selectedProject || downloading : !selectedKdb}
+            >
+              {tab === 'project'
+                ? downloading
+                  ? t('dialog.kdbSelection.downloading')
+                  : t('dialog.kdbSelection.downloadAndImport')
+                : t('dialog.downloadAndLoad')}
             </button>
           </div>
         </form>
