@@ -3277,13 +3277,20 @@ if tile_missing_signals.is_empty() {
                 }
                 // If not merge_buckets, skip (do nothing)
             } else {
-                // Add new tile bucket data
+                // Add new tile bucket data. Keep the list sorted by
+                // tile_start: tiles arrive in fetch order (cache hits
+                // and fresh fetches interleave), and segment
+                // generation assumes ascending tile order — an
+                // out-of-order tail tile makes the trailing-gap fill
+                // paint its value over the later tiles' range.
                 existing_data.bucket_data.push((tile_start, buckets));
+                existing_data.bucket_data.sort_by_key(|(ts, _)| *ts);
             }
 
             // Store start value in tile_info for compatibility
             if let Some(sv) = start_value {
                 existing_data.tile_info.push((tile_start, tile_end, BOUNDARY_TIME_START, sv));
+                existing_data.tile_info.sort_by_key(|(ts, _, _, _)| *ts);
             }
         } else {
             let width = width.unwrap_or_else(|| self.get_signal_width(signal_name));
@@ -3817,7 +3824,7 @@ if tile_missing_signals.is_empty() {
             if let Some(data) = self.signal_data.get(&signal.name) {
                 // Determine which format to use based on current LoD
                 let lod = self.current_lod.unwrap_or(0);
-                
+
                 if lod > 0 {
                     // LoD 1+: Use bucket-based segment generation
                     self.generate_lod_segments_from_buckets(
@@ -4758,10 +4765,17 @@ if tile_missing_signals.is_empty() {
         let viewport_start = self.viewport.time_start;
         let viewport_end = self.viewport.time_end;
 
-        // Fill leading gap: if the first full_segment starts after viewport_start,
-        // prepend a segment from viewport_start to the first segment using the
-        // first segment's own value (already bit-extracted by the caller).
-        if let Some(first) = full_segments.first() {
+        // Fill leading/trailing gaps. Coverage is measured by the
+        // segments' actual extents (min x0 / max x1), NOT by list
+        // position: if the segment list were ever out of time order,
+        // first()/last() would fabricate a fill segment over range
+        // that other segments already cover, painting a flat line
+        // over correct data.
+        let first_cov = full_segments.iter()
+            .min_by(|a, b| a.x0.partial_cmp(&b.x0)
+                .unwrap_or(std::cmp::Ordering::Equal))
+            .cloned();
+        if let Some(first) = first_cov {
             if first.x0 > viewport_start {
                 full_segments.insert(0, RenderSegment {
                     x0: viewport_start, x1: first.x0.min(viewport_end),
@@ -4770,8 +4784,11 @@ if tile_missing_signals.is_empty() {
                 });
             }
         }
-        // Fill trailing gap similarly
-        if let Some(last) = full_segments.last() {
+        let last_cov = full_segments.iter()
+            .max_by(|a, b| a.x1.partial_cmp(&b.x1)
+                .unwrap_or(std::cmp::Ordering::Equal))
+            .cloned();
+        if let Some(last) = last_cov {
             if last.x1 < viewport_end {
                 full_segments.push(RenderSegment {
                     x0: last.x1.max(viewport_start), x1: viewport_end,
