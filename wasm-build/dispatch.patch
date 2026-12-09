@@ -1,0 +1,24 @@
+diff --git a/t-dll.cc b/t-dll.cc
+--- a/t-dll.cc
++++ b/t-dll.cc
+@@ -595,6 +595,10 @@
+       }
+ }
+ 
++/* WASM static targets: tgt-vvp and tgt-kdb are both linked into ivl;
++   the DLL flag of the selected target configuration picks between them. */
++extern "C" int kdb_target_design(ivl_design_t);
++
+ bool dll_target::start_design(const Design*des)
+ {
+       const char*dll_path_ = des->get_flag("DLL");
+@@ -644,7 +648,8 @@ bool dll_target::start_design(const Design*des)
+ 	    add_root(*cur);
+       }
+ 
+-      target_ = &target_design; /* WASM: statically linked tgt-vvp */
++      target_ = (dll_path_ && strstr(dll_path_, "kdb")) ? &kdb_target_design
++                                                        : &target_design;
+       if (target_ == 0) {
+ 	    cerr << dll_path_ << ": error: target_design entry "
+ 		 << "point is missing." << endl;
