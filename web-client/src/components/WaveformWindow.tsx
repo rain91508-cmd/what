@@ -282,6 +282,15 @@ export function WaveformWindow({
 
   // Initialize WASM Adapter and Register Canvas when shared provider is ready
   // 使用 ref 来跟踪 Canvas 是否已 transfer，防止 StrictMode 下的重复 transfer
+  // transferControlToOffscreen() is irreversible for a canvas element: once
+  // transferred, its width/height can never be set again (InvalidStateError)
+  // and the OffscreenCanvas itself can never be transferred a second time
+  // (DataCloneError — postMessage detaches it). So while this component is
+  // mounted the DOM canvas is transferred exactly once, the worker keeps
+  // the OffscreenCanvas under this canvasId, and effect re-runs only mark
+  // a fresh adapter registered and re-render. The canvas is unregistered
+  // from the worker only on true unmount (see the unmount-only effect
+  // below), never in this effect's cleanup.
   const canvasTransferredRef = useRef(false);
   
   // 添加一个 forceRender 状态，用于在 tab 切换时强制重新渲染
@@ -297,9 +306,11 @@ export function WaveformWindow({
   useEffect(() => {
     if (activeTabId) {
       console.log(`[WaveformWindow] Tab activated: ${activeTabId}, triggering force render`);
-      // Reset canvas registration AND adapter so a fresh adapter is created
-      // and the worker re-registers the OffscreenCanvas (fixes tab-switch blank canvas).
-      canvasTransferredRef.current = false;
+      // Drop the adapter so a fresh one is created and the worker
+      // re-registers the OffscreenCanvas (fixes tab-switch blank canvas).
+      // NOTE: do NOT reset canvasTransferredRef here — the DOM canvas was
+      // already transferred and can never be resized again; the registration
+      // effect re-registers the stored OffscreenCanvas instead.
       wasmProviderRef.current = null;
       setForceRender(prev => !prev);
       // 延迟触发一次渲染，确保 renderWaveformRef 已经赋值
@@ -314,7 +325,71 @@ export function WaveformWindow({
     }
   }, [activeTabId]);
   
+  // Deferred unregistration: the unmount-only effect below schedules the
+  // worker unregister on a short timer; a re-mount (StrictMode double-mount
+  // in dev, or a fast tab re-open) cancels it before it fires.
+  const unmountTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // The canvas element that was transferred to a worker. A transferred
+  // element can never be transferred again, so when the provider (worker)
+  // is recreated the element itself must be replaced (see below).
+  const transferredElementRef = useRef<HTMLCanvasElement | null>(null);
+  // Remount key for the <canvas> element; bumped when the provider changes.
+  const [canvasKey, setCanvasKey] = useState(0);
+  // The provider instance the current canvas element was transferred to.
+  const providerInstanceRef = useRef<typeof sharedProvider>(null);
+
+  // Unmount-only cleanup: unregister this tab's canvas from the worker when
+  // the window is truly destroyed (tab closed / switched away — only the
+  // active tab's window is mounted). Declared BEFORE the registration
+  // effect so its cleanup runs first on unmount, while the adapter is
+  // still available. It must NOT run on effect re-runs: the DOM canvas
+  // stays transferred and the worker must keep the OffscreenCanvas.
   useEffect(() => {
+    return () => {
+      const adapter = wasmProviderRef.current;
+      if (!adapter) return;
+      console.log(`[WaveformWindow] Scheduling canvas unregister on unmount: ${canvasIdRef.current}`);
+      unmountTimerRef.current = setTimeout(() => {
+        unmountTimerRef.current = null;
+        adapter.unregisterCanvas().catch((e) => {
+          console.warn('[WaveformWindow] Unregister canvas on unmount failed:', e);
+        });
+      }, 100);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Provider-change handling: the WaveformProviderContext recreates the
+  // provider (a brand-new Worker with an empty canvas map) whenever the
+  // wave name or its timestamp changes — e.g. a fresh simulation
+  // re-selecting the wave. The old canvas element's OffscreenCanvas was
+  // transferred to the DEAD worker and can never be transferred again
+  // (re-transfer throws DataCloneError), so the only way the new worker
+  // can draw is a fresh canvas element. Remount the <canvas> (new key)
+  // and reset the transferred flag; the registration effect below
+  // transfers the new element to the new worker. Declared before the
+  // registration effect so it runs first in the same commit.
+  useEffect(() => {
+    if (sharedProvider && providerInstanceRef.current && sharedProvider !== providerInstanceRef.current) {
+      providerInstanceRef.current = sharedProvider;
+      if (canvasTransferredRef.current) {
+        console.log(`[WaveformWindow] Provider recreated — remounting canvas for the new worker: ${canvasIdRef.current}`);
+        canvasTransferredRef.current = false;
+        setCanvasKey((k) => k + 1);
+      }
+    } else if (sharedProvider) {
+      providerInstanceRef.current = sharedProvider;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sharedProvider]);
+
+  useEffect(() => {
+    // A re-mount right after an (apparent) unmount cancels the deferred
+    // unregister — the worker still holds this canvas and must keep it.
+    if (unmountTimerRef.current) {
+      clearTimeout(unmountTimerRef.current);
+      unmountTimerRef.current = null;
+    }
     console.log(`[WaveformWindow] Provider init check: useMockData=${useMockData}, providerLoading=${providerLoading}, sharedProvider=${sharedProvider ? 'yes' : 'no'}`);
 
     // 创建 Adapter（如果还没有创建）
@@ -330,8 +405,22 @@ export function WaveformWindow({
       console.log(`[WaveformWindow] Waiting for adapter or canvas: adapter=${wasmProviderRef.current ? 'yes' : 'no'}, canvas=${canvasRef.current ? 'yes' : 'no'}`);
       return;
     }
-    
+
+    // A canvas remount is in flight: the provider changed and the key was
+    // bumped, but the new <canvas> element hasn't mounted yet — the DOM
+    // still holds the old element, whose OffscreenCanvas belongs to the
+    // dead worker. Skip this run; the key change re-triggers the effect
+    // once the fresh element exists.
+    if (!canvasTransferredRef.current && transferredElementRef.current && canvasRef.current === transferredElementRef.current) {
+      console.log(`[WaveformWindow] Waiting for remounted canvas: ${canvasIdRef.current}`);
+      return;
+    }
+
     // 如果已经 transfer 过，标记 adapter 中的 canvas 为已注册（StrictMode 场景）
+    // The worker still holds this OffscreenCanvas under this canvasId (it is
+    // only unregistered on true unmount), so marking the fresh adapter
+    // registered and re-rendering is sufficient — never resize or
+    // re-transfer the DOM canvas here.
     if (canvasTransferredRef.current) {
       console.log(`[WaveformWindow] Canvas already transferred, marking adapter as registered: ${canvasIdRef.current}`);
       wasmProviderRef.current.markCanvasRegistered();
@@ -346,24 +435,28 @@ export function WaveformWindow({
       try {
         // 防止重复 transfer
         if (canvasTransferredRef.current) return;
-        
+
         const canvas = canvasRef.current!;
         const containerRect = containerRef.current!.getBoundingClientRect();
         const width = containerRect.width;
         const height = containerRect.height - 30; // Subtract ruler height
-        
+
         // 保持 CSS 尺寸和 canvas 物理尺寸 1:1，禁用 devicePixelRatio 缩放
         // 这样不需要进行任何坐标转换
+        // NOTE: this size assignment runs only before the first (and only)
+        // transferControlToOffscreen() for this canvas element — afterwards
+        // it throws InvalidStateError and the canvas can never render again.
         canvas.width = width;
         canvas.height = height;
-        
+
         const offscreenCanvas = canvas.transferControlToOffscreen();
+        transferredElementRef.current = canvas;
         canvasTransferredRef.current = true;
-        
+
         // 传递 dpr=1，禁用缩放
         await wasmProviderRef.current!.registerCanvas(offscreenCanvas, 1);
         console.log(`[WaveformWindow] Canvas registered: ${canvasIdRef.current}, dpr=1 (1:1 mapping)`);
-        
+
         // Canvas 注册完成后延迟触发渲染
         setTimeout(() => {
           renderWaveform();
@@ -376,18 +469,18 @@ export function WaveformWindow({
 
     registerCanvas();
 
-    // Cleanup: unregister the canvas from the worker so a new canvas
-    // can be registered on the next mount (fixes tab-switch blank canvas
-    // where the worker was still rendering to the old OffscreenCanvas).
+    // Cleanup: only drop the adapter so a fresh one is created on the next
+    // run (e.g. the provider changed after a simulation re-selected the
+    // wave). Do NOT unregister the canvas from the worker and do NOT reset
+    // canvasTransferredRef here — the DOM canvas stays transferred while
+    // mounted and the worker must keep the OffscreenCanvas, or the next
+    // run cannot re-register it (re-transfer throws DataCloneError) and
+    // every render fails with "Canvas not found". Unregistration happens
+    // only on true unmount (see the unmount-only effect above).
     return () => {
-      if (wasmProviderRef.current) {
-        console.log(`[WaveformWindow] Unregistering canvas: ${canvasIdRef.current}`);
-        wasmProviderRef.current.unregisterCanvas();
-        wasmProviderRef.current = null;
-      }
-      canvasTransferredRef.current = false;
+      wasmProviderRef.current = null;
     };
-  }, [useMockData, sharedProvider, providerLoading, forceRender]);
+  }, [useMockData, sharedProvider, providerLoading, forceRender, canvasKey]);
   
   // 根据 canvas 宽度和时间配置计算 viewport
   // 所有时间值使用 LoD0Unit（整数）
@@ -3987,7 +4080,11 @@ export function WaveformWindow({
         {/* Waveform canvas layers */}
         <div style={{ position: 'relative', flex: 1, pointerEvents: 'auto' }}>
           {/* Waveform layer - heavy rendering */}
+          {/* key remounts the element when the provider (worker) is recreated:
+              a transferred canvas can never be transferred again, so the new
+              worker needs a fresh element (see the provider-change effect). */}
           <canvas
+            key={canvasKey}
             ref={canvasRef}
             className="waveform-canvas"
             style={{ 
