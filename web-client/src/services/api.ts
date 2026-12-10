@@ -393,6 +393,29 @@ class ApiService {
       try {
         data = await response.json();
       } catch (parseError) {
+        // A static host answers unknown /api/wave/* paths with its SPA
+        // fallback HTML and HTTP 200, so a non-JSON 200 here usually means
+        // the service worker is not serving the local wave (blocked or
+        // broken install) and the request reached the server instead.
+        // Give the in-page local-wave fallback its chance before
+        // reporting PARSE_ERROR — without this, every signal lookup
+        // fails and adding a signal ends in "Signal not found".
+        const local = await this.tryLocalWave(
+          endpoint,
+          options?.method ?? 'GET',
+          undefined,
+          bodyBytes
+        );
+        if (local && local.ok) {
+          try {
+            const localData: any = await local.json();
+            const localResponseData =
+              localData.data !== undefined ? localData.data : localData;
+            return { status: 'success', data: localResponseData, error: null };
+          } catch {
+            /* fall through to the original PARSE_ERROR */
+          }
+        }
         const apiError: ApiError = {
           code: 'PARSE_ERROR',
           message: `Server returned non-JSON response for ${response.status}`,
@@ -485,6 +508,26 @@ class ApiService {
 
       if (!response.ok && response.status !== 206) {
         return null;
+      }
+
+      // A static host answers unknown /api/wave/* paths with its SPA
+      // fallback HTML and HTTP 200. Binary wave data is never HTML, so
+      // an HTML content-type here means the service worker is not serving
+      // the local wave and the request reached the server instead — hand
+      // the in-page local-wave fallback the request rather than returning
+      // the HTML bytes as wave data.
+      const contentType = response.headers.get('Content-Type') || '';
+      if (contentType.includes('text/html')) {
+        const local = await this.tryLocalWave(
+          endpoint,
+          'GET',
+          range ? `bytes=${range.start}-${range.end}` : undefined
+        );
+        if (local && (local.ok || local.status === 206)) {
+          response = local;
+        } else {
+          return null;
+        }
       }
 
       const data = await response.arrayBuffer();
