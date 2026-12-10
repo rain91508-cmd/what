@@ -21,14 +21,23 @@ compiler and simulator, cross-built to WebAssembly with the custom
   it dispatches on the target configuration's DLL flag (a path
   containing `kdb` selects `kdb_target_design`). It is applied by
   the script and is deliberately not part of the fork.
+- **`zstd.c` / `zstd.h`** — the zstd 1.5.6 single-file
+  amalgamation and its header. The script only compiles
+  `$W/zstd.c` (`emcc -O2 -c`); it does not fetch it, so copy
+  `zstd.c` into the build area first (see Layout).
 - **`run_stage.mjs`** — a small Node harness that runs one built
   stage (`callMain` with arguments and files) for smoke testing.
+- **`test_what_e2e.mjs`** — an end-to-end check over the built
+  stages (ivlpp → ivl/tgt-vvp → vvp -fst, and ivl/tgt-kdb); run
+  it with Node from `$W/out` after a build.
 
 ## Prerequisites
 
-- Emscripten **6.0.0** (emsdk).
+- Emscripten **6.0.0** (emsdk) — installed by hand; the script
+  only sources its `emsdk_env.sh`.
 - `gperf`, `git`, `curl`, and network access for the zlib tarball
-  (zlib 1.3.1 and zstd are built by the script).
+  (the script fetches and builds zlib 1.3.1 itself; zstd comes
+  from the `zstd.c` in this directory, per above).
 
 ## Layout the script expects
 
@@ -43,11 +52,16 @@ move it; the original build used `/Local/chenpeng/wasmbuild`):
   `/Local/chenpeng/gperf/bin`).
 - `dispatch.patch` copied to `/tmp/wasmpatch/dispatch.patch`
   (the path the script applies it from).
+- `zstd.c` copied into `$W` itself. The script does not re-sync
+  or clean `$W/iverilog` either: re-check that tree out from the
+  fork's `what-sim` branch before a reproduction run, since a
+  used build tree carries local modifications.
 
 ## Build
 
 ```sh
 mkdir -p /tmp/wasmpatch && cp dispatch.patch /tmp/wasmpatch/
+cp zstd.c /Local/chenpeng/wasmbuild/   # $W, if you edited it
 bash build_what.sh
 ```
 
