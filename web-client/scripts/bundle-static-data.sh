@@ -43,8 +43,16 @@ if [ -n "${GH_TOKEN:-}" ]; then
           -o "$TMP/examples_kdb_waves.tar.xz"; then
         mkdir -p "$TMP/release-data"
         tar -xJf "$TMP/examples_kdb_waves.tar.xz" -C "$TMP/release-data"
-        find "$TMP/release-data" -name '*.kdb' -exec cp {} "$TMP/kdb_fst/" \;
-        find "$TMP/release-data" -name '*.fst' -exec cp {} "$TMP/kdb_fst/" \;
+        # Cloudflare Pages rejects files over 25 MiB, so oversized
+        # data files are skipped (with a warning) instead of breaking
+        # the whole deployment. As of v1.3.0 this drops
+        # waves/c910-smoke-bus.fst (29.7 MB); everything else fits.
+        find "$TMP/release-data" \( -name '*.kdb' -o -name '*.fst' \) -size +25M -print \
+          | while IFS= read -r f; do
+              echo "WARNING: skipping $f ($(stat -c%s "$f") bytes) — over the 25 MiB Pages file limit."
+            done
+        find "$TMP/release-data" -name '*.kdb' -size -25M -exec cp {} "$TMP/kdb_fst/" \;
+        find "$TMP/release-data" -name '*.fst' -size -25M -exec cp {} "$TMP/kdb_fst/" \;
         echo "Unpacked example KDB/FST data."
       else
         echo "WARNING: could not download the release asset; continuing with demo projects only."
