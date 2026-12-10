@@ -7,13 +7,11 @@ interface ConnectionDialogProps {
 }
 
 function getCurrentHost(): string {
-  let hostname = window.location.hostname;
-
-  if (hostname === 'what.chenp.eu.org') {
-    hostname = 'what-server.chenp.eu.org';
-  }
-
-  return hostname || 'localhost';
+  // The deployed site serves its own data in static-server mode, so
+  // the auto-detected server is the page's own host. (It used to
+  // rewrite what.chenp.eu.org to the Rust API server
+  // what-server.chenp.eu.org, but the static site is the default now.)
+  return window.location.hostname || 'localhost';
 }
 
 function getDefaultPort(): string {
