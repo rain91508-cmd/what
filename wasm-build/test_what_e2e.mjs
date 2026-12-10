@@ -1,85 +1,74 @@
 // WHAT Phase-1 WASM e2e: ivlpp -> ivl(tgt-vvp) -> vvp -fst, and ivl(tgt-kdb).
-import initIvlpp from './ivlpp.js';
-import initIvl from './ivl.js';
-import initVvp from './vvp.js';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+// Driver over run_stage.mjs — one stage per process (fresh module instance
+// per stage, like a fresh Worker). Re-instantiating the MODULARIZE factory
+// twice in one Node process aborts ('preloadPlugins' was not exported), so
+// the stages must NOT share a process; the previous in-process harness
+// failed identically on shipped and rebuilt binaries for that reason.
+// Usage (from $W/out, where ivlpp.js/ivl.js/vvp.js + run_stage.mjs live):
+//   node test_what_e2e.mjs [picorv32.v]
+// Fixtures ship in ./fixtures/smoke/; picorv32.v is an optional CLI argument
+// (if absent, that section is skipped with a clear message). No host-absolute
+// paths: all inputs resolve relative to this script.
+import { spawnSync } from 'node:child_process';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 
-mkdirSync('/tmp/wasm_e2e', { recursive: true });
-const quiet = { print: () => {}, printErr: () => {} };
-const loud = (tag) => ({ print: s => console.log(`[${tag}]`, s), printErr: s => console.log(`[${tag}!]`, s) });
+const here = dirname(fileURLToPath(import.meta.url));
+const runStage = join(here, 'run_stage.mjs');
 
-async function preprocess(files) {
-  const pp = await initIvlpp(quiet);
-  for (const [name, content] of files) pp.FS.writeFile(name, content);
-  const rc = pp.callMain(['-o/pre.v', '-L', ...files.map(f => f[0])]);
-  if (rc !== 0) throw new Error('ivlpp rc=' + rc);
-  return pp.FS.readFile('/pre.v', { encoding: 'utf8' });
+function stage(name, work, srcs) {
+  const r = spawnSync(process.execPath, [runStage, name, work, ...srcs],
+    { encoding: 'utf8' });
+  const out = (r.stdout || '') + (r.stderr || '');
+  if (r.status !== 0) {
+    throw new Error(`${name} failed (status ${r.status}):\n${out.slice(0, 2000)}`);
+  }
+  return out;
 }
 
-const VVP_CONF = `basedir:/
-module:system.vpi
-generation:2005
-generation:no-specify
-out:/sim.vvp
-iwidth:32
-widthcap:65536
-functor:cprop
-functor:nodangle
-flag:DLL=vvp.tgt
-`;
-const KDB_CONF = `basedir:/
-generation:2005
-generation:no-specify
-out:/design.kdb
-iwidth:32
-widthcap:65536
-flag:DLL=kdb.tgt
-`;
-
-async function compileKdb(pre, files) {
-  const ivl = await initIvl(loud('ivl-kdb'));
-  ivl.FS.writeFile('/ivl_kdb.conf', KDB_CONF);
-  ivl.FS.writeFile('/pre.v', pre);
-  for (const [name, content] of files) ivl.FS.writeFile(name, content);
-  const rc = ivl.callMain(['-C/ivl_kdb.conf', '--', '/pre.v']);
-  if (rc !== 0) throw new Error('ivl kdb rc=' + rc);
-  return ivl.FS.readFile('/design.kdb');
+function assertMagic(path, label) {
+  const b = readFileSync(path);
+  const magic = Buffer.from(b.subarray(0, 4)).toString('latin1');
+  console.log(`${label} bytes: ${b.length} magic: ${magic}`);
+  if (magic !== 'CWDK') throw new Error(`${label} magic is ${magic}, expected CWDK`);
+  return b.length;
 }
 
 // ---------- smoke design: full sim path ----------
-const design = readFileSync('/tmp/fsttest/design.v', 'utf8');
-const tb = readFileSync('/tmp/fsttest/tb.v', 'utf8');
-const files = [['/design.v', design], ['/tb.v', tb]];
-const pre = await preprocess(files);
+const smokeWork = join(here, 'e2e-work');
+mkdirSync(smokeWork, { recursive: true });
+const design = join(here, 'fixtures', 'smoke', 'design.v');
+const tb = join(here, 'fixtures', 'smoke', 'tb.v');
+for (const f of [design, tb]) if (!existsSync(f)) throw new Error('missing fixture ' + f);
+
+stage('pp', smokeWork, [design, tb]);
+const pre = readFileSync(join(smokeWork, 'pre.v'));
 console.log('preprocessed bytes:', pre.length);
 
-const ivl = await initIvl(loud('ivl'));
-ivl.FS.writeFile('/ivl_vvp.conf', VVP_CONF);
-ivl.FS.writeFile('/pre.v', pre);
-let rc = ivl.callMain(['-C/ivl_vvp.conf', '--', '/pre.v']);
-console.log('ivl(vvp) rc:', rc);
-const vvpCode = ivl.FS.readFile('/sim.vvp');
-console.log('sim.vvp bytes:', vvpCode.length);
+stage('ivl-vvp', smokeWork, []);
+const simVvp = readFileSync(join(smokeWork, 'sim.vvp'));
+console.log('sim.vvp bytes:', simVvp.length);
 
-const kdb = await compileKdb(pre, files);
-writeFileSync('/tmp/wasm_e2e/smoke.kdb', kdb);
-console.log('smoke.kdb bytes:', kdb.length, 'magic:', Buffer.from(kdb.slice(0, 4)).toString('latin1'));
-
-const out = [];
-const vvp = await initVvp({ print: s => out.push(s), printErr: s => out.push('[e] ' + s) });
-vvp.FS.writeFile('/sim.vvp', vvpCode);
-rc = vvp.callMain(['/sim.vvp', '-fst']);
-console.log('vvp rc:', rc, '| output:', out.join(' ').slice(0, 200));
-const fst = vvp.FS.readFile('/smoke.fst');
-writeFileSync('/tmp/wasm_e2e/dump.fst', fst);
+stage('ivl-kdb', smokeWork, [design, tb]);
+assertMagic(join(smokeWork, 'design.kdb'), 'smoke.kdb');
+const vvpLog = stage('vvp', smokeWork, []);
+const fst = readFileSync(join(smokeWork, 'dump.fst'));
 console.log('dump.fst bytes:', fst.length);
+if (!/SMOKE count=\d+/.test(vvpLog)) throw new Error('smoke stdout missing SMOKE count line: ' + vvpLog.slice(0, 500));
+console.log('smoke stdout ok');
 
 // ---------- picorv32: kdb path on a real design ----------
-const pico = readFileSync('/Local/chenpeng/rebuild/picorv32/src/picorv32.v', 'utf8');
-const picoFiles = [['/picorv32.v', pico]];
-const picoPre = await preprocess(picoFiles);
-console.log('picorv32 preprocessed bytes:', picoPre.length);
-const picoKdb = await compileKdb(picoPre, picoFiles);
-writeFileSync('/tmp/wasm_e2e/pico.kdb', picoKdb);
-console.log('pico.kdb bytes:', picoKdb.length, 'magic:', Buffer.from(picoKdb.slice(0, 4)).toString('latin1'));
+const picoArg = process.argv[2];
+if (!picoArg) {
+  console.log('picorv32 section SKIPPED: no picorv32.v path given (node test_what_e2e.mjs [picorv32.v])');
+} else {
+  const picoWork = join(here, 'e2e-work-pico');
+  mkdirSync(picoWork, { recursive: true });
+  stage('pp', picoWork, [picoArg]);
+  const picoPre = readFileSync(join(picoWork, 'pre.v'));
+  console.log('picorv32 preprocessed bytes:', picoPre.length);
+  stage('ivl-kdb', picoWork, [picoArg]);
+  assertMagic(join(picoWork, 'design.kdb'), 'pico.kdb');
+}
 console.log('E2E_DONE');

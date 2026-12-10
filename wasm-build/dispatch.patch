@@ -21,4 +21,4 @@ diff --git a/t-dll.cc b/t-dll.cc
 +                                                        : &target_design;
        if (target_ == 0) {
  	    cerr << dll_path_ << ": error: target_design entry "
- 		 << "point is missing." << endl;
+ 		  "point is missing." << endl;

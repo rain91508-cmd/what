@@ -36,6 +36,11 @@ if (stage === 'pp') {
                 m.FS.readFile(isKdb ? '/design.kdb' : '/sim.vvp'));
   console.log(stage + ' ok');
 } else if (stage === 'vvp') {
+  // F3: forward the DBG_VPI_DIAG env var to the module's globalThis flag
+  // (the module reads globalThis.__dbg_diag fresh on every diag print;
+  // getenv is dead in this Emscripten build — see README).
+  if (process.env.DBG_VPI_DIAG && process.env.DBG_VPI_DIAG !== '0')
+    globalThis.__dbg_diag = 1;
   const { default: init } = await import('./vvp.js');
   const out = [];
   const m = await init({ print: s => out.push(s), printErr: s => out.push('[e] ' + s) });
