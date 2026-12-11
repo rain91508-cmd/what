@@ -11,7 +11,7 @@ interface SignalPanelProps {
   onSignalAddToTableView?: (signal: Signal) => void;  // Called when double-click to add to tableview
   onSignalDoubleClick?: (signal: Signal, moduleIndex: number, options?: { traceLoads?: boolean }) => void;
   onSignalSelect?: (signal: Signal) => void;  // Called when a signal is selected
-  activeTabType?: 'source' | 'waveform' | 'tableview' | 'diagram' | 'hex' | null;  // Current active tab type
+  activeTabType?: 'source' | 'waveform' | 'tableview' | 'diagram' | 'hex' | 'debug' | null;  // Current active tab type
   onSignalDrop?: (signalData: {
     globalId: number;
     parentModuleId: number;

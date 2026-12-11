@@ -1,9 +1,33 @@
 #!/usr/bin/env bash
-# WHAT WASM build: ivlpp / ivl (tgt-vvp + tgt-kdb static) / vvp (system.vpi + FST)
+# WHAT WASM build: ivlpp / ivl (tgt-vvp + tgt-kdb static) /
+# vvp MAIN MODULE (system.vpi static + FST) + dbg_vpi SIDE MODULE.
 # Adapted from VeriSim's build.sh (Emscripten 6.0.0, Icarus c7530db + tgt-kdb).
+#
+# Shape (grill 1, item 2.3): one simulator binary. vvp links
+# -sMAIN_MODULE=2 with an explicit export list (dbg_vpi's imported
+# symbols); dbg_vpi.c compiles -fPIC and links -sSIDE_MODULE=1 as
+# dbg_vpi.wasm, fetched and dlopen'ed (-m) only for debug sessions.
+# Batch Simulate never loads it. The loader in vvp refuses to
+# simulate on a missing/mismatched dbg_vpi (ABI check in
+# iverilog-wasm.patch; bump discipline in dbg_vpi.c).
+#
+# PIC decision (item 2.3, measured): the main module is NON-PIC
+# except the two files the dynload spike recompiled -fPIC
+# (vvp/vpi_modules.cc, vpi/sys_table.c); the side module is -fPIC.
+# Uniform PIC was tried first in the clean build and rejected on
+# evidence: vvp.wasm 1,016,872 -> 1,230,089 B and batch demo wall
+# time 8.3 s -> 21.7 s median (2.6x) in Node. Emscripten supports a
+# non-PIC main module (at memory base 0) hosting a PIC side module;
+# the spike proved callbacks both ways, and the export list is
+# explicit + ABI-versioned, so future export growth is a deliberate
+# ABI bump re-verified by the p3f suite, not a silent reachability
+# change. ivl/ivlpp/zlib/zstd/tgt-kdb are non-PIC (nothing dlopens
+# them).
 set -uo pipefail
-W=/Local/chenpeng/wasmbuild
+W=${W:-/Local/chenpeng/wasmbuild}
 OUT=$W/out
+PATCHDIR=${PATCHDIR:-/tmp/wasmpatch}
+JOBS=${JOBS:-8}
 mkdir -p "$OUT"
 export PATH=/Local/chenpeng/gperf/bin:$PATH
 set +u; source $W/emsdk/emsdk_env.sh; set -u
@@ -17,7 +41,7 @@ if [ ! -f $W/zlib-prefix/lib/libz.a ]; then
   fi
   cd zlib-1.3.1
   emconfigure ./configure --prefix=$W/zlib-prefix --static > /tmp/wz_conf.log 2>&1 || { echo ZLIB_CONF_FAILED; exit 1; }
-  emmake make -j8 > /tmp/wz_make.log 2>&1 || { echo ZLIB_MAKE_FAILED; exit 1; }
+  emmake make -j$JOBS > /tmp/wz_make.log 2>&1 || { echo ZLIB_MAKE_FAILED; exit 1; }
   emmake make install > /tmp/wz_inst.log 2>&1 || { echo ZLIB_INSTALL_FAILED; exit 1; }
   cd $W
 fi
@@ -25,18 +49,20 @@ ls -la $W/zlib-prefix/lib/libz.a || { echo ZLIB_FAILED; exit 1; }
 
 # ---------- patches (fail loudly: any failure aborts the build) ----------
 # Order matters: VeriSim first (it creates the static-target lines
-# dispatch.patch expects), then dispatch, then dbg_vpi.
+# dispatch.patch expects), then dispatch. There is no dbg_vpi.patch
+# any more (item 2.3): dbg_vpi is a side module with its own startup
+# table, not registered in vpi/sys_table.c.
 cd $W/iverilog
-git apply /tmp/wasmpatch/iverilog-wasm.patch || { echo VERISIM_PATCH_FAILED; exit 1; }
+git apply $PATCHDIR/iverilog-wasm.patch || { echo VERISIM_PATCH_FAILED; exit 1; }
 echo VERISIM_PATCH_OK
-git apply /tmp/wasmpatch/dispatch.patch || { echo DISPATCH_PATCH_FAILED; exit 1; }
+git apply $PATCHDIR/dispatch.patch || { echo DISPATCH_PATCH_FAILED; exit 1; }
 echo DISPATCH_PATCH_OK
-git apply /tmp/wasmpatch/dbg_vpi.patch || { echo DBG_VPI_PATCH_FAILED; exit 1; }
-echo DBG_VPI_PATCH_OK
 # Verify the patched tree contains what the build needs.
 grep -q 'WASM: static target' t-dll.cc || { echo VERISIM_PATCH_VERIFY_FAILED; exit 1; }
 grep -q 'kdb_target_design' t-dll.cc || { echo DISPATCH_PATCH_VERIFY_FAILED; exit 1; }
-grep -q 'dbg_startup' vpi/sys_table.c || { echo DBG_VPI_PATCH_VERIFY_FAILED; exit 1; }
+grep -q 'dbg_vpi ABI version mismatch' vvp/vpi_modules.cc || { echo DBG_ABI_CHECK_VERIFY_FAILED; exit 1; }
+if grep -q 'dbg_startup' vpi/sys_table.c; then echo DBG_STATIC_REGISTRATION_PRESENT; exit 1; fi
+echo DBG_SIDE_MODULE_SHAPE_OK
 
 # ---------- configure ----------
 sh autoconf.sh > /tmp/ww_autoconf.log 2>&1 || { echo AUTOCONF_FAILED; exit 1; }
@@ -64,13 +90,13 @@ grep -q 'HAVE_LIBZ 1' config.h || { echo HAVE_LIBZ_FAILED; exit 1; }
 # build could mask a fresh compile failure, so always build from a clean
 # checkout (see README).
 emmake make version_tag.h > /tmp/ww_vtag.log 2>&1 || { echo VTAG_FAILED; exit 1; }
-emmake make -j8 -C ivlpp > /tmp/ww_ivlpp.log 2>&1; IVLPP_RC=$?; echo IVLPP=$IVLPP_RC
+emmake make -j$JOBS -C ivlpp > /tmp/ww_ivlpp.log 2>&1; IVLPP_RC=$?; echo IVLPP=$IVLPP_RC
 [ $IVLPP_RC -eq 0 ] || { echo IVLPP_FAILED; exit 1; }
-emmake make -j8 ivl > /tmp/ww_ivl.log 2>&1 || true
-emmake make -j8 -C tgt-vvp vvp.tgt > /tmp/ww_tgtvvp.log 2>&1; TGT_RC=$?; echo TGT_VVP=$TGT_RC
+emmake make -j$JOBS ivl > /tmp/ww_ivl.log 2>&1 || true
+emmake make -j$JOBS -C tgt-vvp vvp.tgt > /tmp/ww_tgtvvp.log 2>&1; TGT_RC=$?; echo TGT_VVP=$TGT_RC
 [ $TGT_RC -eq 0 ] || { echo TGT_VVP_FAILED; exit 1; }
-emmake make -j8 -C vvp vvp > /tmp/ww_vvp.log 2>&1 || true
-emmake make -j8 -C vpi system.vpi > /tmp/ww_vpi.log 2>&1 || true
+emmake make -j$JOBS -C vvp vvp > /tmp/ww_vvp.log 2>&1 || true
+emmake make -j$JOBS -C vpi system.vpi > /tmp/ww_vpi.log 2>&1 || true
 ls vpi/sys_fst.o vpi/fstapi.o 2>/dev/null || { echo FST_OBJECTS_MISSING; exit 1; }
 
 # ---------- tgt-kdb object (renamed entry points) + zstd ----------
@@ -83,14 +109,29 @@ emcc -O2 -c $W/zstd.c -o $W/zstd.o > /tmp/ww_zstd.log 2>&1
 ZSTD_RC=$?; echo ZSTD_OBJ=$ZSTD_RC
 [ $ZSTD_RC -eq 0 ] || { echo ZSTD_OBJ_FAILED; exit 1; }
 
-# ---------- debug VPI module (dbg_vpi.c) ----------
-# Compiled here; linked into the vvp link below. Its dbg_startup() is
-# listed in vpi/sys_table.c's combined vlog_startup_routines table via
-# dbg_vpi.patch (a second table cannot link: wasm-ld duplicate symbol).
-# The module is inert without a host-posted SharedArrayBuffer, so one
-# debug vvp serves both the batch and the live-debug paths.
-( cd $W/iverilog && emcc -O2 -I. -c $W/dbg_vpi.c -o $W/dbg_vpi.o ) > /tmp/ww_dbg.log 2>&1
-DBG_RC=$?; echo DBG_OBJ=$DBG_RC; [ $DBG_RC -eq 0 ] || exit 1
+# ---------- PIC recompiles for the main module ----------
+# The two files the dynload spike recompiled -fPIC (see PIC decision
+# in the header): the module loader (dlopen/ABI check) and the
+# system startup table. Everything else in the main module is the
+# ordinary non-PIC object from emmake above.
+em++ -std=c++11 -O2 -fPIC -I. -Ivvp -c vvp/vpi_modules.cc -o vvp/vpi_modules.o > /tmp/ww_pic1.log 2>&1
+PIC1_RC=$?; echo PIC_VPI_MODULES=$PIC1_RC; [ $PIC1_RC -eq 0 ] || { echo PIC_VPI_MODULES_FAILED; exit 1; }
+emcc -O2 -fPIC -I. -Ivpi -c vpi/sys_table.c -o vpi/sys_table.o > /tmp/ww_pic2.log 2>&1
+PIC2_RC=$?; echo PIC_SYS_TABLE=$PIC2_RC; [ $PIC2_RC -eq 0 ] || { echo PIC_SYS_TABLE_FAILED; exit 1; }
+
+# ---------- debug VPI side module (dbg_vpi.c -> dbg_vpi.wasm) ----------
+# Compiled -fPIC, linked -sSIDE_MODULE=1 as its own artifact. The
+# client fetches it only for debug sessions and stages it in MEMFS
+# for `-m /dbg_vpi.wasm`; vvp dlopens it and ABI-checks it before
+# calling dbg_startup (see iverilog-wasm.patch). Its imported
+# symbols (llvm-nm -u on dbg_vpi.o, minus EM_JS and PIC globals)
+# are exactly the vvp export list below; keep the two in sync and
+# bump the ABI version on incompatible change (dbg_vpi.c).
+( cd $W/iverilog && emcc -O2 -fPIC -I. -c $W/dbg_vpi.c -o $W/dbg_vpi.o ) > /tmp/ww_dbg.log 2>&1
+DBG_RC=$?; echo DBG_OBJ=$DBG_RC; [ $DBG_RC -eq 0 ] || { echo DBG_OBJ_FAILED; exit 1; }
+emcc -O2 $W/dbg_vpi.o -o "$OUT/dbg_vpi.wasm" -sSIDE_MODULE=1 > /tmp/ww_dbg_link.log 2>&1
+DBG_LINK_RC=$?; echo DBG_SIDE_LINK=$DBG_LINK_RC
+[ $DBG_LINK_RC -eq 0 ] || { echo DBG_SIDE_LINK_FAILED; exit 1; }
 
 # ---------- link ----------
 LINK_FLAGS=(
@@ -147,15 +188,20 @@ VPI_OBJS="sys_table.o sys_convert.o sys_countdrivers.o sys_darray.o
   vcd_priv.o mt19937int.o sys_priv.o sdf_parse.o sdf_lexor.o stringheap.o
   vams_simparam.o table_mod.o table_mod_parse.o table_mod_lexor.o vcd_priv2.o
   sys_fst.o fstapi.o fastlz.o lz4.o sys_lxt2.o lxt2_write.o"
+# vvp main module: MAIN_MODULE=2 (not =1, which pulls in all system
+# libraries) + explicit exports = _main + dbg_vpi.o's undefined
+# non-EM_JS symbols (re-derived item 2.3: 8 VPI functions +
+# snprintf/strcmp/strncmp; malloc/free no longer imported).
+VVP_EXPORTS='["_main","_vpi_control","_vpi_get_time","_vpi_get_value","_vpi_get_vlog_info","_vpi_handle_by_name","_vpi_printf","_vpi_put_value","_vpi_register_cb","_snprintf","_strcmp","_strncmp"]'
 ( cd vvp && em++ -std=c++11 -O2 $VVP_OBJS $(printf '../vpi/%s ' $VPI_OBJS) \
-  $W/dbg_vpi.o \
   $W/zlib-prefix/lib/libz.a \
-  -o "$OUT/vvp.js" "${LINK_FLAGS[@]}" ) > /tmp/ww_link3.log 2>&1
+  -o "$OUT/vvp.js" "${LINK_FLAGS[@]}" \
+  -sMAIN_MODULE=2 -sEXPORTED_FUNCTIONS="$VVP_EXPORTS" ) > /tmp/ww_link3.log 2>&1
 LINK_VVP_RC=$?; echo LINK_VVP=$LINK_VVP_RC
 [ $LINK_VVP_RC -eq 0 ] || { echo LINK_VVP_FAILED; exit 1; }
 # No partial out/ presented as success: all six outputs must exist and be
 # non-empty before BUILD_WHAT_DONE.
-for f in "$OUT/ivlpp.js" "$OUT/ivlpp.wasm" "$OUT/ivl.js" "$OUT/ivl.wasm" "$OUT/vvp.js" "$OUT/vvp.wasm"; do
+for f in "$OUT/ivlpp.js" "$OUT/ivlpp.wasm" "$OUT/ivl.js" "$OUT/ivl.wasm" "$OUT/vvp.js" "$OUT/vvp.wasm" "$OUT/dbg_vpi.wasm"; do
   [ -s "$f" ] || { echo "OUTPUT_MISSING: $f"; exit 1; }
 done
 ls -la "$OUT"

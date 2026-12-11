@@ -61,6 +61,7 @@ const TbStop = () => (<svg {...tbIconProps}><rect x="6" y="6" width="12" height=
 const TbWrench = () => (<svg {...tbIconProps}><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" /></svg>);
 const TbPlayCircle = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M10 8.2v7.6L16.5 12Z" fill="currentColor" stroke="none" /></svg>);
 const TbFwd = () => (<svg {...tbIconProps}><path d="M5 12h14" /><polyline points="12 5 19 12 12 19" /></svg>);
+const TbBug = () => (<svg {...tbIconProps}><path d="M8 2v4M16 2v4M9 6h6M5 10H2M22 10h-3M5 16H2M22 16h-3" /><rect x="7" y="6" width="10" height="14" rx="5" /><path d="M12 6v14" /></svg>);
 
 interface ToolBarProps {
   onZoomIn: () => void;
@@ -123,7 +124,7 @@ interface ToolBarProps {
   onTableEndTimeChange?: (time: number) => void;
   onTableStartTimeChangeWithSpan?: (start: number, end: number) => void;
   onTableTimeApply?: () => void;
-  currentTabType?: 'source' | 'waveform' | 'tableview' | 'diagram' | 'hex';
+  currentTabType?: 'source' | 'waveform' | 'tableview' | 'diagram' | 'hex' | 'debug';
   currentWaveDisplayUnitPerLoD0?: number;
   // Local project controls (issue batch fix 2)
   projectMode?: boolean;
@@ -135,6 +136,8 @@ interface ToolBarProps {
   onProjectClose?: () => void;
   onProjectCompile?: () => void;
   onProjectSimulate?: () => void;
+  onProjectDebug?: () => void;
+  projectDebugLive?: boolean;
   onProjectStop?: () => void;
 }
 
@@ -210,6 +213,8 @@ export function ToolBar({
   onProjectClose,
   onProjectCompile,
   onProjectSimulate,
+  onProjectDebug,
+  projectDebugLive,
   onProjectStop,
 }: ToolBarProps) {
   const { t } = useT();
@@ -710,6 +715,14 @@ export function ToolBar({
           />
         )}
       </span>
+      <button
+        className="tool-bar-button toolbar-debug-btn"
+        title={t('debug.title')}
+        onClick={onProjectDebug}
+        disabled={!projectMode || projectReadOnly || (projectRunning && !projectDebugLive)}
+      >
+        <TbBug />
+      </button>
       {projectMode && (
         <button
           className="tool-bar-button toolbar-stop-btn"

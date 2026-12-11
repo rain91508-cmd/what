@@ -1,5 +1,5 @@
 diff --git a/t-dll.cc b/t-dll.cc
-index 1d130db..9521b09 100644
+index 1d130dbca..9521b0972 100644
 --- a/t-dll.cc
 +++ b/t-dll.cc
 @@ -599,7 +599,7 @@ bool dll_target::start_design(const Design*des)
@@ -21,25 +21,98 @@ index 1d130db..9521b09 100644
  	    cerr << dll_path_ << ": error: target_design entry "
  		  "point is missing." << endl;
 diff --git a/vvp/vpi_modules.cc b/vvp/vpi_modules.cc
-index 9257447..b1b639d 100644
+index 9257447e9..3333f292f 100644
 --- a/vvp/vpi_modules.cc
 +++ b/vvp/vpi_modules.cc
-@@ -142,8 +142,18 @@ void load_module_delete(void)
+@@ -142,8 +142,48 @@ void load_module_delete(void)
        dll_list_cnt = 0;
  }
  
 +extern "C" void (*vlog_startup_routines[])(void);
++
++/* WHAT WASM (item 2.3): `system` is statically linked into the vvp
++ * main module and registered from its table above. Every other
++ * module falls through to the upstream dlopen path below, which is
++ * how the debug side module (dbg_vpi.wasm, -sSIDE_MODULE=1) is
++ * loaded at runtime for debug sessions only.
++ *
++ * The debug module is mandatory when requested: a missing file, a
++ * wrong module, or an ABI version mismatch is FATAL (exit 1, no
++ * simulation) rather than the upstream warn-and-continue, so a
++ * debug session can never silently run without its debugger.
++ * DBG_VPI_ABI_VERSION must match dbg_vpi.c; bump both together
++ * when the ring protocol, the main-module export list, or the
++ * startup contract changes incompatibly (see dbg_vpi.c). */
++# define DBG_VPI_ABI_VERSION 1
++static bool wasm_is_dbg_vpi(const char*name)
++{
++      const char*wbase = strrchr(name, '/');
++      wbase = wbase ? wbase + 1 : name;
++      return strstr(wbase, "dbg_vpi") != 0;
++}
++static void wasm_dbg_fatal(const char*name, const char*what)
++{
++      fprintf(stderr, "%s: %s -- refusing to simulate with a "
++              "missing/mismatched debug module "
++              "(dbg_vpi ABI version %d required)\n",
++              name, what, DBG_VPI_ABI_VERSION);
++      exit(1);
++}
++
  void vpip_load_module(const char*name)
  {
++      const bool wasm_dbg = wasm_is_dbg_vpi(name);
 +      { const char*wbase=strrchr(name,'/'); wbase=wbase?wbase+1:name;
 +        if(strcmp(wbase,"system")==0||strcmp(wbase,"system.vpi")==0){
 +              static bool wasm_done=false;
 +              if(!wasm_done){ wasm_done=true; vpi_mode_flag=VPI_MODE_REGISTER;
 +                    for(unsigned wi=0; vlog_startup_routines[wi]; wi+=1) vlog_startup_routines[wi]();
 +                    vpi_mode_flag=VPI_MODE_NONE; }
-+              return; }
-+        return; }
++              return; } }
 +
        struct stat sb;
        int rc;
        bool export_flag = false;
+@@ -184,6 +224,7 @@ void vpip_load_module(const char*name)
+ 		  if (rc != 0) {
+ 			fprintf(stderr, "%s: Unable to find module file `%s' "
+ 				"or `%s.vpi'.\n", name, name, name);
++			if (wasm_dbg) wasm_dbg_fatal(name, "module file not found");
+ 			return;
+ 		  }
+ 	    } else {
+@@ -212,6 +253,7 @@ void vpip_load_module(const char*name)
+ 		  fprintf(stderr, "%s: Unable to find a "
+ 			  "`%s.vpi' module on the search path.\n",
+ 			  name, name);
++		  if (wasm_dbg) wasm_dbg_fatal(name, "module file not found");
+ 		  return;
+ 	    }
+ 
+@@ -225,6 +267,7 @@ void vpip_load_module(const char*name)
+ 	/* hmm, this failed, let the user know what has really gone wrong */
+ 	fprintf(stderr,"%s:`%s' failed to open using dlopen() because:\n"
+ 		"    %s.\n",name,buf,dlerror());
++	if (wasm_dbg) wasm_dbg_fatal(name, "dlopen failed");
+ 
+ 	return;
+       }
+@@ -241,9 +284,18 @@ void vpip_load_module(const char*name)
+       }
+ #endif
+ 
++      if (wasm_dbg) {
++	    typedef int (*dbg_abi_f)(void);
++	    void*abi_sym = ivl_dlsym(dll, LU "dbg_vpi_abi_version" TU);
++	    if (abi_sym == 0 ||
++	        reinterpret_cast<dbg_abi_f>(abi_sym)() != DBG_VPI_ABI_VERSION)
++		  wasm_dbg_fatal(name, "dbg_vpi ABI version mismatch");
++      }
++
+       void*table = ivl_dlsym(dll, LU "vlog_startup_routines" TU);
+       if (table == 0) {
+ 	    fprintf(stderr, "%s: no vlog_startup_routines\n", name);
++	    if (wasm_dbg) wasm_dbg_fatal(name, "no vlog_startup_routines");
+ 	    ivl_dlclose(dll);
+ 	    return;
+       }

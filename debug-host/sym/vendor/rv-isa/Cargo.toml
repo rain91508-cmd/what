@@ -1,0 +1,18 @@
+# Vendored from https://github.com/juanmmm21/rvscope
+# (crates/rv-isa @ 169ea6dd0f247bd2c5741529aefad3815cfa06b1).
+# See VENDORED.md for provenance and local modifications: upstream
+# inherits these fields from its workspace; the values below are
+# the same ones spelled out concretely.
+[package]
+name = "rv-isa"
+description = "RISC-V instruction table, encoder and decoder for rvscope"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/juanmmm21/rvscope"
+authors = ["juanmmm21"]
+rust-version = "1.85"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"

@@ -54,6 +54,8 @@ interface MenuBarProps {
   onCloseProject?: () => void;
   onProjectCompile?: () => void;
   onProjectSimulate?: () => void;
+  onProjectDebug?: () => void;
+  projectDebugLive?: boolean;
   onProjectStop?: () => void;
   onProjectSettings?: () => void;
   projectRunning?: boolean;
@@ -81,7 +83,7 @@ export function MenuBar({
   onAddSignal, onRemoveSignal, canAddSignal, canRemoveSignal,
   onLanguageChange,
   projectMode, projectName, onNewProject, onOpenProject, onImportProject, onExportProject, onCloseProject,
-  onProjectCompile, onProjectSimulate, onProjectStop, onProjectSettings, projectRunning, projectReadOnly
+  onProjectCompile, onProjectSimulate, onProjectDebug, projectDebugLive, onProjectStop, onProjectSettings, projectRunning, projectReadOnly
 }: MenuBarProps) {
   const { t, language, languages, setLanguage } = useT();
   const [openMenu, setOpenMenu] = useState<string | null>(null);
@@ -141,6 +143,7 @@ export function MenuBar({
         { separator: true, label: '' },
         { label: t('project.compile'), onClick: onProjectCompile, disabled: !projectMode || !!projectRunning || !!projectReadOnly },
         { label: t('project.simulate'), onClick: onProjectSimulate, disabled: !projectMode || !!projectRunning || !!projectReadOnly },
+        { label: t('debug.title'), onClick: onProjectDebug, disabled: !projectMode || !!projectReadOnly || (!!projectRunning && !projectDebugLive) },
         { label: t('project.stop'), onClick: onProjectStop, disabled: !projectMode || !projectRunning },
         { separator: true, label: '' },
         { label: t('project.settings'), onClick: onProjectSettings, disabled: !projectMode },

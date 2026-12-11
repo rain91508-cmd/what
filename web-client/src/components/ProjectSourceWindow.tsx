@@ -38,8 +38,13 @@ function injectCss() {
     .what-changed-line { background: rgba(255, 193, 7, 0.14); }
     .what-jump-line { background: rgba(33, 150, 243, 0.22); }
     .what-jump-bar { border-left: 3px solid #1976d2; margin-left: 2px; width: 3px; }
+    .what-exec-line { background: rgba(255, 160, 0, 0.30); }
+    .what-exec-bar { border-left: 3px solid #ef6c00; margin-left: 2px; width: 3px; }
     .what-changed-bar { border-left: 3px solid #ffb300; margin-left: 2px; width: 3px; }
     .what-deleted-glyph { background: #ef5350; width: 6px; height: 6px; border-radius: 50%; margin-left: 5px; margin-top: 5px; }
+    .monaco-editor .what-bp-enabled { background: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="%23d32f2f" stroke="%238e1414"/></svg>') center no-repeat; cursor: pointer; }
+    .monaco-editor .what-bp-disabled { background: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="none" stroke="%23d32f2f" stroke-width="1.6"/></svg>') center no-repeat; cursor: pointer; }
+    .monaco-editor .what-bp-unresolved { background: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5" fill="none" stroke="%239e9e9e" stroke-width="1.6"/><line x1="3.5" y1="10.5" x2="10.5" y2="3.5" stroke="%239e9e9e" stroke-width="1.6"/></svg>') center no-repeat; cursor: pointer; }
     .monaco-editor .signal-expand-icon { background: url('data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="%23666" d="M6 4l4 4-4 4V4z"/></svg>') center no-repeat; cursor: pointer; opacity: 0; transition: opacity 0.2s; }
     .monaco-editor .view-line:hover .signal-expand-icon { opacity: 0.5; }
     .monaco-editor .signal-expand-icon:hover { opacity: 1 !important; }
@@ -109,6 +114,11 @@ export interface ProjectSourceWindowProps {
   readOnly: boolean;
   jumpLine?: number;
   jumpSeq?: number;
+  /** Debugger execution line (current PC) in this file, if any.
+   *  Distinct from the jump/navigation highlight: selecting a
+   *  call-stack frame moves the jump highlight, never this one,
+   *  so the view never lies about where execution is paused. */
+  executionLine?: number;
   /** KDB file id of this file in the project KDB, or null when the file
    *  is not in the snapshot. The snapshot text is fetched internally. */
   snapshotFileId: number | null;
@@ -128,6 +138,12 @@ export interface ProjectSourceWindowProps {
    *  the signals named on a line, resolved against the compiled
    *  snapshot's module for that line. */
   currentTime?: number;
+  /** Breakpoint gutter markers for this file (item 5.2): display
+   *  line is the resolved actual line when known. */
+  breakpointMarkers?: Array<{ line: number; state: 'enabled' | 'disabled' | 'unresolved' }>;
+  /** Gutter click toggles a breakpoint (C/C++ files; Verilog
+   *  gutter clicks keep the signal-expansion behavior). */
+  onToggleBreakpoint?: (line: number) => void;
   signalRadixMap?: Map<string, DisplayFormat>;
   signalPrefix?: string;
   serverPrefix?: string;
@@ -140,6 +156,10 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
   const lastEmitted = useRef(props.content);
   const decorationsRef = useRef<editor.IEditorDecorationsCollection | null>(null);
   const jumpDecorationsRef = useRef<editor.IEditorDecorationsCollection | null>(null);
+  const execDecorationsRef = useRef<editor.IEditorDecorationsCollection | null>(null);
+  const bpDecorationsRef = useRef<editor.IEditorDecorationsCollection | null>(null);
+  const bpPropsRef = useRef({ markers: props.breakpointMarkers, onToggle: props.onToggleBreakpoint, language: props.language });
+  bpPropsRef.current = { markers: props.breakpointMarkers, onToggle: props.onToggleBreakpoint, language: props.language };
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showChanged, setShowChanged] = useState(true);
   const [snapshotText, setSnapshotText] = useState<string | null>(null);
@@ -763,6 +783,25 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
     jumpDecorationsRef.current?.set([]);
   }, [props.content]);
 
+  const applyBreakpointDecorations = () => {
+    const ed = editorRef.current;
+    if (!ed || !bpDecorationsRef.current) return;
+    const markers = bpPropsRef.current.markers ?? [];
+    bpDecorationsRef.current.set(markers.map((mk) => ({
+      range: new monaco.Range(mk.line, 1, mk.line, 1),
+      options: {
+        isWholeLine: true,
+        glyphMarginClassName:
+          mk.state === 'enabled' ? 'what-bp-enabled'
+            : mk.state === 'disabled' ? 'what-bp-disabled'
+              : 'what-bp-unresolved',
+        glyphMarginHoverMessage: { value: `breakpoint (${mk.state})` },
+      },
+    })));
+  };
+
+  useEffect(() => { applyBreakpointDecorations(); }, [props.breakpointMarkers]);
+
   const applyJumpHighlight = () => {
     const ed = editorRef.current;
     if (!ed || !jumpDecorationsRef.current || !props.jumpLine) return;
@@ -793,17 +832,47 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
     applyJumpHighlight();
   }, [props.jumpSeq]);
 
+  // Execution-line decoration (debugger current PC): follows
+  // executionLine only, independent of jump/navigation.
+  useEffect(() => {
+    if (!execDecorationsRef.current) return;
+    execDecorationsRef.current.set(props.executionLine ? [{
+      range: new monaco.Range(props.executionLine, 1, props.executionLine, 1),
+      options: { isWholeLine: true, className: 'what-exec-line', linesDecorationsClassName: 'what-exec-bar' },
+    }] : []);
+  }, [props.executionLine]);
+
   const handleMount = (ed: editor.IStandaloneCodeEditor, m: typeof monaco) => {
     editorRef.current = ed;
     injectCss();
     registerVerilog(m);
     decorationsRef.current = ed.createDecorationsCollection([]);
     jumpDecorationsRef.current = ed.createDecorationsCollection([]);
+    execDecorationsRef.current = ed.createDecorationsCollection(
+      props.executionLine ? [{
+        range: new monaco.Range(props.executionLine, 1, props.executionLine, 1),
+        options: { isWholeLine: true, className: 'what-exec-line', linesDecorationsClassName: 'what-exec-bar' },
+      }] : [],
+    );
+    bpDecorationsRef.current = ed.createDecorationsCollection([]);
     expandDecoRef.current = ed.createDecorationsCollection([]);
     ed.onMouseDown((e) => {
-      if (e.target.type !== m.editor.MouseTargetType.GUTTER_GLYPH_MARGIN) return;
       const lineNumber = e.target.position?.lineNumber;
       if (!lineNumber) return;
+      // Breakpoint toggle shares the gutter handler (item 5.2):
+      // C/C++ files toggle breakpoints from the glyph margin or
+      // the line-number gutter; other files keep signal expansion.
+      const bp = bpPropsRef.current;
+      if (
+        bp.onToggle &&
+        (bp.language === 'c' || bp.language === 'cpp') &&
+        (e.target.type === m.editor.MouseTargetType.GUTTER_GLYPH_MARGIN ||
+          e.target.type === m.editor.MouseTargetType.GUTTER_LINE_NUMBERS)
+      ) {
+        bp.onToggle(lineNumber);
+        return;
+      }
+      if (e.target.type !== m.editor.MouseTargetType.GUTTER_GLYPH_MARGIN) return;
       if (!expandableLiveLines().has(lineNumber)) return;
       void toggleLineExpansion(lineNumber);
     });
@@ -836,6 +905,7 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
       applyJumpHighlight();
     }
     applyDecorations();
+    applyBreakpointDecorations();
     updateExpandDecorations();
     restoreExpansions();
   };

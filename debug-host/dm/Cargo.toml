@@ -1,0 +1,23 @@
+[package]
+name = "host_dm"
+version = "0.1.0"
+edition = "2021"
+description = "Host debug module for the WHAT RISC-V debugger (Phase 3 skeleton)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# gdbstub 0.7.10 resolves from crates.io (verified 2026-12-10) and
+# compiles for wasm32-unknown-unknown. The Target trait is NOT
+# implemented in this item (that is 3.2); the dependency is present
+# so 3.2 starts from a proven resolution. See dm_gdbstub_probe().
+gdbstub = "0.7.10"
+gdbstub_arch = "0.3"
+
+[profile.release]
+# wasm32-unknown-unknown has no unwinding; abort keeps panics a trap
+# and the binary small.
+panic = "abort"
+opt-level = "s"

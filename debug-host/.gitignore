@@ -1,0 +1,6 @@
+/dm/target
+/sym/target
+
+# Shipped wasm must rebuild reproducibly; keep lockfiles despite repo-wide ignore
+!dm/Cargo.lock
+!sym/Cargo.lock

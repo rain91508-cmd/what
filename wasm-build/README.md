@@ -1,10 +1,24 @@
 # Icarus Verilog WebAssembly build
 
 This directory holds everything needed to reproduce the simulator
-binaries the web client ships in `web-client/public/icarus/`
-(`ivlpp`, `ivl`, `vvp` — `.js` + `.wasm`): the Icarus Verilog
-compiler and simulator, cross-built to WebAssembly with the custom
-`tgt-kdb` target statically linked into `ivl`.
+binaries the web client ships: `ivlpp`, `ivl`, `vvp` (`.js` +
+`.wasm`) in `web-client/public/icarus/`, plus the debug side module
+`dbg_vpi.wasm` in `web-client/public/debug/`. The Icarus Verilog
+compiler and simulator are cross-built to WebAssembly with the
+custom `tgt-kdb` target statically linked into `ivl`.
+
+**Shape (grill 1, item 2.3): one simulator binary.** `vvp` links
+`-sMAIN_MODULE=2` with an explicit export list; `dbg_vpi.c` compiles
+`-fPIC` and links `-sSIDE_MODULE=1` as `dbg_vpi.wasm`. Batch
+Simulate never fetches or loads the side module. A debug session
+fetches it, stages it in MEMFS, and passes `-m /dbg_vpi.wasm`;
+`vvp` dlopens it, checks `dbg_vpi_abi_version()` before calling any
+startup routine, and refuses to simulate (exit 1) on a missing
+file, wrong module, or ABI mismatch. PIC decision (item 2.3,
+measured): side module `-fPIC`; main module non-PIC except
+`vvp/vpi_modules.cc` and `vpi/sys_table.c` — uniform PIC cost
++213 KB and 2.6x batch wall time and was rejected (see
+`build_what.sh` header).
 
 ## Inputs
 
@@ -16,29 +30,33 @@ compiler and simulator, cross-built to WebAssembly with the custom
 - **`build_what.sh`** — the build script (adapted from VeriSim's
   `build.sh`). This is the exact script that produced the shipped
   binaries.
-- **`iverilog-wasm.patch`** — VeriSim's build patch
-  (`senolgulgonul/verisim`, `build/iverilog-wasm.patch`), vendored
-  here. Two hunks: `t-dll.cc` (static-target selection) and
-  `vvp/vpi_modules.cc` (static `system.vpi` load via
-  `vlog_startup_routines`). The script applies it **before**
-  `dispatch.patch`: dispatch's `-` line is created by this patch
-  and exists in no fork commit.
+- **`iverilog-wasm.patch`** — derived from VeriSim's build patch
+  (`senolgulgonul/verisim`, `build/iverilog-wasm.patch`). Two hunks:
+  `t-dll.cc` (static-target selection) and `vvp/vpi_modules.cc`
+  (static `system.vpi` load via `vlog_startup_routines`; every other
+  module falls through to upstream dlopen; `dbg_vpi` loads are
+  mandatory with the ABI-version check, fatal on skew). The script
+  applies it **before** `dispatch.patch`: dispatch's `-` line is
+  created by this patch and exists in no fork commit.
 - **`dispatch.patch`** — a build-time-only patch to `t-dll.cc`:
   with both tgt-vvp and tgt-kdb statically linked into one `ivl`,
   it dispatches on the target configuration's DLL flag (a path
   containing `kdb` selects `kdb_target_design`). It is applied by
   the script and is deliberately not part of the fork.
-- **`dbg_vpi.c` / `dbg_vpi.patch`** — the debug VPI module (S4/S5:
-  EM_JS SharedArrayBuffer ring, pause/resume/ABORT, sim times in
-  picoseconds) and the build-time patch that registers its
-  `dbg_startup()` in `vpi/sys_table.c`'s single combined
-  `vlog_startup_routines` table. A second table cannot coexist in
-  the static link (wasm-ld duplicate symbol), so the module joins
-  that table. The module is inert without a host-posted
-  SharedArrayBuffer, so the kit builds one debug `vvp` that serves
-  both the batch and the live-debug paths. The module evolves with
-  the ring protocol, so it lives in this kit (versioned with the
-  WHAT client that speaks the protocol), not in the Icarus fork.
+- **`dbg_vpi.c`** — the debug VPI side module (EM_JS
+  SharedArrayBuffer ring, pause/resume/ABORT, breakpoints,
+  watchpoint, sim times in picoseconds). It defines its own
+  `vlog_startup_routines[]` table and exports
+  `dbg_vpi_abi_version()`; there is no `dbg_vpi.patch` and no
+  registration in `vpi/sys_table.c` (that was the pre-2.3 static
+  shape). **ABI bump discipline:** bump `DBG_VPI_ABI_VERSION` in
+  `dbg_vpi.c` and the expected value in `iverilog-wasm.patch`
+  together whenever the ring protocol, the `vvp` export list
+  (`build_what.sh` `VVP_EXPORTS` = `dbg_vpi.o`'s undefined
+  non-EM_JS symbols), or the startup contract changes
+  incompatibly. The module evolves with the ring protocol, so it
+  lives in this kit (versioned with the WHAT client that speaks
+  the protocol), not in the Icarus fork.
 - **`zstd.c` / `zstd.h`** — the zstd 1.5.6 single-file
   amalgamation and its header. The script only compiles
   `$W/zstd.c` (`emcc -O2 -c`); it does not fetch it, so copy
@@ -87,10 +105,11 @@ The debug `vvp` build's sources are published under **GPL-2.0**
 alongside the shipped binary (user ruling, UI-11 + W-3,
 2026-12-10): the public fork branch `what-sim` + this kit's
 patch/module files. GPL-2.0 in this kit: `iverilog-wasm.patch`
-(VeriSim, GPL-2.0; touches GPL Icarus sources), `dispatch.patch`
-(a modification to GPL Icarus sources), `dbg_vpi.c` +
-`dbg_vpi.patch` (new code using the VPI API, statically linked
-into `vvp.wasm`). NOT GPL: `zstd.c`/`zstd.h` (BSD amalgamation);
+(VeriSim-derived, GPL-2.0; touches GPL Icarus sources),
+`dispatch.patch` (a modification to GPL Icarus sources), and
+`dbg_vpi.c` (new code using the VPI API, shipped as the
+`dbg_vpi.wasm` side module; `vvp.wasm` itself is the GPL Icarus
+simulator). NOT GPL: `zstd.c`/`zstd.h` (BSD amalgamation);
 `build_what.sh`, `run_stage.mjs`, `test_what_e2e.mjs`, this
 README, and the `fixtures/` (kit orchestration). A GPL-2.0 notice
 covering the GPL files lives in this directory; the WHAT repo's
@@ -108,9 +127,11 @@ move it; the original build used `/Local/chenpeng/wasmbuild`):
 - `gperf` on the script's `PATH` line (originally
   `/Local/chenpeng/gperf/bin`). With gperf installed system-wide
   (see Prerequisites) this line is harmless and can be dropped.
-- All three patches copied to `/tmp/wasmpatch/`:
-  `iverilog-wasm.patch`, `dispatch.patch`, `dbg_vpi.patch`
-  (the paths the script applies them from, in that order).
+- Both patches copied to `$PATCHDIR` (default `/tmp/wasmpatch/`):
+  `iverilog-wasm.patch`, `dispatch.patch` (the paths the script
+  applies them from, in that order). `W`, `PATCHDIR`, and `JOBS`
+  are environment-overridable; defaults are the original build
+  machine's values.
 - `zstd.c`, `zstd.h`, and `dbg_vpi.c` copied into `$W` itself.
   (`zstd.h` is required: `tgt-kdb/kdb.cc` includes `<zstd.h>` and the
   kdb compile uses `-I$W`. A run with only `zstd.c` copied fails at
@@ -123,40 +144,40 @@ move it; the original build used `/Local/chenpeng/wasmbuild`):
 ## Build
 
 ```sh
-mkdir -p /tmp/wasmpatch && cp iverilog-wasm.patch dispatch.patch dbg_vpi.patch /tmp/wasmpatch/
+mkdir -p /tmp/wasmpatch && cp iverilog-wasm.patch dispatch.patch /tmp/wasmpatch/
 cp zstd.c zstd.h dbg_vpi.c /Local/chenpeng/wasmbuild/   # $W, if you edited it
 bash build_what.sh
 ```
 
-What it does, in order: builds zlib with emconfigure/emmake for
-vvp's FST dumper; applies the three patches in order
-(`iverilog-wasm.patch`, then `dispatch.patch`, then
-`dbg_vpi.patch`) — **any patch failure aborts the build**
-(`VERISIM_PATCH_FAILED` / `DISPATCH_PATCH_FAILED` /
-`DBG_VPI_PATCH_FAILED`), then verifies the patched tree
-(`WASM: static target`, `kdb_target_design`, `dbg_startup`);
-configures Icarus with `emconfigure ./configure
---host=wasm32-unknown-emscripten`; builds ivlpp, ivl, tgt-vvp,
-vvp and system.vpi with emmake; compiles `tgt-kdb/kdb.cc` by hand
-with `em++`, its entry points renamed
+What it does, in order: builds zlib with
+emconfigure/emmake for vvp's FST dumper; applies the two patches in
+order (`iverilog-wasm.patch`, then `dispatch.patch`) — **any patch
+failure aborts the build** (`VERISIM_PATCH_FAILED` /
+`DISPATCH_PATCH_FAILED`), then verifies the patched tree
+(`WASM: static target`, `kdb_target_design`, the dbg ABI check
+present, no static `dbg_startup` registration); configures Icarus
+with `emconfigure ./configure --host=wasm32-unknown-emscripten`;
+builds ivlpp, ivl, tgt-vvp, vvp and
+system.vpi with emmake; compiles `tgt-kdb/kdb.cc` by hand with
+`em++`, its entry points renamed
 (`-Dtarget_design=kdb_target_design -Dtarget_query=kdb_target_query`),
-plus a WASM `zstd.o` and the debug VPI module `dbg_vpi.o`; then
-links the three stages with explicit object lists as MODULARIZE
-ES6 factories (`-sMODULARIZE=1 -sEXPORT_ES6=1 -sINVOKE_RUN=0 ...`).
+plus a WASM `zstd.o`; compiles `dbg_vpi.c -fPIC` and links it
+`-sSIDE_MODULE=1` as `dbg_vpi.wasm`; then links the three stages
+with explicit object lists as MODULARIZE ES6 factories
+(`-sMODULARIZE=1 -sEXPORT_ES6=1 -sINVOKE_RUN=0 ...`), `vvp`
+additionally `-sMAIN_MODULE=2` with the explicit export list.
 
-Outputs land in `$W/out/{ivlpp,ivl,vvp}.js` and `.wasm`; copy them
-into `web-client/public/icarus/` to ship.
+Outputs land in `$W/out/{ivlpp,ivl,vvp}.js`, `.wasm`, and
+`dbg_vpi.wasm`. Copy the stages into `web-client/public/icarus/`
+and `dbg_vpi.wasm` into `web-client/public/debug/` to ship —
+together, since the ABI check binds them.
 
-**Scope note:** this kit builds the **debug** `vvp` (with the
-`dbg_vpi` module linked in), not the batch-only `vvp` the client
-originally shipped. `vvp.wasm` therefore differs from the shipped
-binary by design (S5: 1,014,021 B vs 1,011,419 B); the check on it
-is the presence of the `DBG_VPI` strings plus a passing demo run.
-`vvp.js` differs too (+550 B: the EM_JS glue from `dbg_vpi.c` is
-emitted into the `.js`). The byte-identical set for the debug build
-is `ivl.js`, `ivlpp.js`, `pre.v`, `design.kdb`, and `dump.fst`
-(422,719 B with `-fst`, differing only in `$date`) — not `vvp.js`
-or `vvp.wasm`.
+**Scope note:** one `vvp` serves batch and debug; the debug code
+itself is only in `dbg_vpi.wasm`, fetched only for debug sessions.
+Checks on a build: batch demo cycle-identical (`$finish
+601540000`), debug session through the loaded side module, ABI
+skew cases failing loudly, `dump.fst` 422,719 B with `-fst`
+(differing only in `$date`).
 
 **Diagnostics (`DBG_VPI_DIAG` / `globalThis.__dbg_diag`).** The `dbg_vpi`
 module's diagnostic prints (`DBG_VPI: ...` lines: start marker,

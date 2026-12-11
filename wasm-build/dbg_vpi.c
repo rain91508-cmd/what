@@ -93,9 +93,20 @@
  *   [47] halt-observed sim time, ps
  *   [48] halt-observed wall ms, low 32 bits
  *   [49] halt-observed wall ms, high 32 bits
- *   [50] watchpoint addr (0 = disabled; write watchpoint only)
+ *   [50] watchpoint addr (0 = disabled; write watchpoint only;
+ *        cached at start of simulation, re-read on every resume)
  *   [51] watchpoint hit data (mem_wdata at the hit)
  *   [52] watchpoint hit addr
+ *        A hit deposits the halt level and pauses through the
+ *        debug-mode entry confirm as cause 8 (WP-as-halt-entry,
+ *        Phase 5 watchpoints, mirroring BP Fix 2): the store
+ *        retires, dpc is the next instruction, and a step from
+ *        the pause is an ordinary CMD step. The old direct
+ *        mid-transaction freeze could not step exactly +1 (the
+ *        next instruction was already prefetched past a
+ *        temporary breakpoint). A hit while already in Debug
+ *        Mode (a ROM store to the watched address) still pauses
+ *        directly, since no new entry can occur.
  *   [53] terminal flags: bit0 = done_seen, bit1 = trap_seen
  *   [54] reg_pc callback invocation count (hist mode)
  *   [55] count_instr at the pause
@@ -117,10 +128,13 @@
  *   halt_a is the O-06 (a) carrier (clk value-change deposits into
  *   dbg_vpi_halt_r); the pause is the debug-mode entry in all modes.
  *
- * Static linking (S4 finding, VPI grill O-2): this file does NOT define
- * its own vlog_startup_routines[] -- wasm-ld rejects a second table
- * (duplicate symbol with sys_table.o). dbg_startup() is non-static and
- * is listed in vpi/sys_table.c's combined table (scratch-tree edit).
+ * Side-module linking (item 2.3, grill 1): this file is compiled
+ * -fPIC and linked -sSIDE_MODULE=1 as dbg_vpi.wasm, loaded by the
+ * main-module vvp at runtime via `-m /dbg_vpi.wasm` (dlopen) only
+ * for debug sessions; batch Simulate never loads it. It therefore
+ * defines its own vlog_startup_routines[] table (below) and exports
+ * dbg_vpi_abi_version(). It is NOT statically linked into vvp and
+ * dbg_startup() is NOT in vpi/sys_table.c's table.
  * No $stop/vpiStop anywhere (O-5: banned as the pause mechanism).
  * No $finish from the module except on host ABORT (vpiFinish).
  */
@@ -258,6 +272,10 @@ static int dbg_bp[4] = {0, 0, 0, 0};
 static int dbg_bp_gen = 0;
 /* Watchpoint addr cache (-1 = never read yet; 0 = disabled). */
 static int dbg_wp_addr = -1;
+/* WP-as-halt-entry state: a confirmed write hit whose pause is
+ * owed by the next debug-mode entry confirm (shim cause 3).
+ * Hit data/addr are already in ring[51]/[52]. */
+static int dbg_wp_pending = 0;
 
 /* Histogram (hist mode): distinct PCs, linear search (demo has <1000). */
 #define HIST_MAX 1024
@@ -970,15 +988,42 @@ static PLI_INT32 dbg_confirm_cb(p_cb_data cb)
         dbg_report_finished(CAUSE_DONE);
         return 0;
     }
-    /* Write watchpoint hit: pause (the transaction completes
-     * normally on resume). */
+    /* Write watchpoint hit (WP-as-halt-entry): record the hit,
+     * deposit the halt level, and let the core retire the store
+     * and enter Debug Mode at the next fetch boundary; the
+     * entry confirm reports the pause as cause 8 with dpc at
+     * the next instruction. If the core is already in Debug
+     * Mode (a ROM store to the watched address) no new entry
+     * can occur, so pause directly as the old freeze did. */
     if (h_mem_wdata) {
         s_vpi_value v; v.format = vpiIntVal;
         vpi_get_value(h_mem_wdata, &v);
         dbg_ring_write_js(51, (int)v.value.integer);
     }
     dbg_ring_write_js(52, addr);
-    dbg_pause(CAUSE_WP, 0, -1, 0, 0);
+    dbg_cache_handles();
+    {
+        int in_debug = 0;
+        if (h_dbg_mode) {
+            s_vpi_value v; v.format = vpiIntVal;
+            vpi_get_value(h_dbg_mode, &v);
+            in_debug = (int)v.value.integer == 1;
+        }
+        if (in_debug || !h_halt_req) {
+            DBG_PRINTF("DBG_VPI: watchpoint hit addr=0x%08x in debug mode (or no halt handle): direct pause\n",
+                       (unsigned)addr);
+            dbg_pause(CAUSE_WP, -1, -1, 0, 0);
+            return 0;
+        }
+    }
+    dbg_wp_pending = 1;
+    if (!dbg_halt_deposited) {
+        s_vpi_value v; v.format = vpiIntVal; v.value.integer = 1;
+        vpi_put_value(h_halt_req, &v, NULL, vpiForceFlag);
+        dbg_halt_deposited = 1;
+    }
+    DBG_PRINTF("DBG_VPI: watchpoint hit addr=0x%08x: halt deposited, entry will pause\n",
+               (unsigned)addr);
     return 0;
 }
 
@@ -1260,10 +1305,23 @@ static PLI_INT32 dbg_entry_confirm_cb(p_cb_data cb)
      * the pending hit is dropped and the matched PC re-matches on a
      * later fetch. Consumed in all paths, including the glitch skip
      * below. */
-    if (dbg_bp_pending_slot >= 0 && dpc == dbg_bp_pending_pc) {
+    /* WP-as-halt-entry: a confirmed watchpoint hit owed this
+     * entry. It wins over a breakpoint pending at the same dpc
+     * (the store retired, then the next fetch matched): the BP
+     * is not suppressed, so it re-matches on the resume fetch
+     * and pauses then -- both hits are reported, in order.
+     * Only a halt entry (shim cause 3) can be the watchpoint's;
+     * an ebreak/step entry in between is reported as itself and
+     * the pending hit is dropped (ring[51]/[52] still hold it).
+     * Consumed in all paths, including the glitch skip below. */
+    if (dbg_wp_pending && cause_code == 3) {
+        cause = CAUSE_WP;
+        hitid = -1;
+    } else if (dbg_bp_pending_slot >= 0 && dpc == dbg_bp_pending_pc) {
         cause = CAUSE_BP;
         hitid = dbg_bp_pending_slot;
     }
+    dbg_wp_pending = 0;
     dbg_bp_pending_slot = -1;
     dbg_bp_pending_pc = 0;
     /* Reset-block glitch guard: if a 1 -> 0 fall was observed within
@@ -1553,3 +1611,20 @@ void dbg_startup(void)
     }
     DBG_PRINTF("DBG_VPI: startup mode=%d (watchers register at start of simulation)\n", dbg_mode);
 }
+
+/* ---- side-module entry points (item 2.3) ----
+ * vvp (main module) dlopens this module for `-m .../dbg_vpi.wasm`,
+ * checks dbg_vpi_abi_version() BEFORE calling any startup routine
+ * (loader check in iverilog-wasm.patch, vvp/vpi_modules.cc), then
+ * calls the routines in this table.
+ *
+ * ABI VERSION DISCIPLINE: bump DBG_VPI_ABI_VERSION here AND the
+ * expected value in iverilog-wasm.patch together whenever any of
+ * these change incompatibly: the ring protocol (slot layout or
+ * semantics), the set of main-module symbols this module imports
+ * (the vvp EXPORTED_FUNCTIONS list in build_what.sh), or the
+ * startup/plusarg contract. A mismatch is fatal at load: the
+ * loader refuses to simulate rather than run with a skewed module. */
+#define DBG_VPI_ABI_VERSION 1
+int dbg_vpi_abi_version(void) { return DBG_VPI_ABI_VERSION; }
+void (*vlog_startup_routines[])(void) = { dbg_startup, 0 };

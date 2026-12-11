@@ -263,7 +263,7 @@ export interface NavigationHistoryEntry {
 export interface Tab {
   id: string;
   label: string;
-  type: 'source' | 'waveform' | 'tableview' | 'diagram' | 'hex';
+  type: 'source' | 'waveform' | 'tableview' | 'diagram' | 'hex' | 'debug';
   // Tab-specific data
   moduleIndex?: number | null;  // For source tabs - 1-based module index (selected instance)
   displayModuleIndex?: number | null; // For source tabs - 1-based module index (displayed instance, e.g., def_module)

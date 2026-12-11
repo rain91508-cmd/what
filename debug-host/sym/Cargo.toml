@@ -1,0 +1,32 @@
+[package]
+name = "host_sym"
+version = "0.1.0"
+edition = "2021"
+description = "Host symbol layer for the WHAT RISC-V debugger (Phase 4, split from host_dm in item 4.2)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Phase 4 symbol layer, split out of host_dm in item 4.2 so the DM
+# module stays lean and symbols load only when a debug session has an
+# ELF. Keep features narrow: ELF reading only, DWARF reading only, and
+# addr2line's DWARF context. This avoids pulling writers/other object
+# formats into the browser module.
+object = { version = "0.36", default-features = false, features = ["read_core", "elf"] }
+gimli = { version = "0.31", default-features = false, features = ["read", "std", "endian-reader"] }
+addr2line = { version = "0.24", default-features = false, features = ["std"] }
+# Phase 5 disassembly: rv-isa instruction table/decoder vendored
+# as source (MIT) from github.com/juanmmm21/rvscope crates/rv-isa
+# @ 169ea6dd0f247bd2c5741529aefad3815cfa06b1. See
+# vendor/rv-isa/VENDORED.md for provenance and modifications
+# (sources unmodified; manifest de-workspaced).
+rv-isa = { path = "vendor/rv-isa" }
+
+[profile.release]
+# wasm32-unknown-unknown has no unwinding; abort keeps panics a trap
+# and the binary small. Same profile as host_dm so the split does not
+# change codegen choices.
+panic = "abort"
+opt-level = "s"

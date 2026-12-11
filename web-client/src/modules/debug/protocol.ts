@@ -1,0 +1,235 @@
+// Debug session wire protocol between the main thread, the DM/symbol
+// worker, and the simulation worker (Phase 5 item 5.1).
+//
+// The DM worker blocks in dm_wait_pause (Atomics.wait) while the sim
+// runs, so it cannot receive messages then. Halt and Stop therefore
+// go through the ring from the main thread (halt_req slot [41]);
+// Resume/Step/Abort are posted to the DM worker only while paused,
+// when it is idle. See debugSession.ts for the state machine.
+
+import type { BreakpointResolution, DebugBreakpoint } from './breakpoints';
+import type { DebugWatchpoint } from './watchpoint';
+
+export type { BreakpointResolution, DebugBreakpoint, DebugWatchpoint };
+
+export interface DebugLocation {
+  function: string | null;
+  file: string | null;
+  line: number | null;
+  alternateLines: number[];
+}
+
+/** One frame of the s0/ra-chain heuristic (Phase 5 call stack).
+ *  Frame 0 is the current PC; caller frames carry the return
+ *  address in `pc` and the call instruction in `callSitePc`
+ *  (location resolves the call site, i.e. the calling line).
+ *  `s0` is the frame pointer the walk used for this frame.
+ *  There are no per-frame registers: the snapshot registers are
+ *  the current frame's only. */
+export interface DebugFrame {
+  index: number;
+  pc: number;
+  callSitePc: number | null;
+  s0: number;
+  current: boolean;
+  location: DebugLocation | null;
+}
+
+export type CallStackEndReason =
+  | 'ra-zero'
+  | 's0-zero'
+  | 's0-invalid'
+  | 's0-nonmonotonic'
+  | 'ra-outside-ram'
+  | 'depth-cap'
+  | 'sba-failed';
+
+export interface DebugCallStack {
+  frames: DebugFrame[];
+  /** Why the walk stopped; always stated, never a silently
+   *  short stack presented as complete. */
+  endReason: CallStackEndReason;
+  /** Offending s0/ra value for the invalid/nonmonotonic/outside
+   *  reasons, the frame cap for depth-cap, else null. */
+  endValue: number | null;
+}
+
+export interface DebugSnapshot {
+  pc: number;
+  /** Ring cause: 0 timed, 1 breakpoint/ebreak, 2 halt/resethalt,
+   *  3 step-complete, 4 done, 5 timeout, 6 trap, 7 aborted,
+   *  8 watchpoint. */
+  cause: number;
+  /** Shim dcsr.cause at a pause (-1 when unknown/terminal). */
+  shimCause: number;
+  hitId: number;
+  /** Address in the hit slot, or null when hitId is not a slot. */
+  hitAddress: number | null;
+  /** Watchpoint hit (cause 8): watched address and the store
+   *  data (ring[52]/[51]), read at the pause. WP-as-halt-entry:
+   *  the store has retired and pc is the next instruction.
+   *  Null for every other cause. */
+  watchpointHit: { address: number; data: number } | null;
+  countInstr: number;
+  timePs: number;
+  seq: number;
+  regs: number[];
+  location: DebugLocation | null;
+  /** s0/ra call stack walked while paused; null at a terminal
+   *  state (SBA reads are paused-only). */
+  callStack: DebugCallStack | null;
+}
+
+export type EntryMode = 'breakpoint' | 'reset-halt';
+
+/** One memory-view window read via SBA while paused (Phase 5
+ *  memory view). `bytes[i]` is null when that byte is unreadable
+ *  (outside design RAM or an SBA error) — never a fabricated 0.
+ *  `error` states the SBA failure for a fully unreadable window,
+ *  or the partial-coverage note for a window straddling the RAM
+ *  end. */
+export interface DebugMemoryWindow {
+  base: number;
+  size: number;
+  bytes: (number | null)[];
+  error: string | null;
+  /** sbcs.sberror from the failing access, when one was issued. */
+  sberror: number | null;
+}
+
+/** Result of one memory edit: the value written and the value
+ *  read back through SBA. `ok` only when the write succeeded and
+ *  the readback equals the written value. */
+export interface DebugMemoryWrite {
+  address: number;
+  size: 1 | 4;
+  value: number;
+  readback: number | null;
+  ok: boolean;
+  error: string | null;
+  sberror: number | null;
+}
+
+/** One disassembly row (Phase 5 disassembly, vendored rv-isa
+ *  decoder in host_sym). `text` is mnemonic + operands; it is
+ *  null for an illegal encoding or an unreadable word — never a
+ *  fabricated mnemonic. `error` names the honest failure:
+ *  illegal encoding, legal only on the other base
+ *  (needs-rv64 / only-rv32, text shows that base's decode), or
+ *  unreadable (outside design RAM / SBA error). `substituted`
+ *  marks the UI-13 ORIG substitution: the word in memory is a
+ *  patched ebreak and the row shows the original instruction
+ *  from the DM ORIG slot instead. */
+export interface DebugDisasmRow {
+  address: number;
+  /** Raw instruction bits as read (halfword zero-extended when
+   *  len is 2); null when unreadable. */
+  word: number | null;
+  len: 2 | 4;
+  mnemonic: string | null;
+  text: string | null;
+  error: 'illegal' | 'needs-rv64' | 'only-rv32' | 'unreadable' | null;
+  /** Function name when this address is a known function entry. */
+  label: string | null;
+  location: DebugLocation | null;
+  current: boolean;
+  substituted: boolean;
+  /** The ORIG word shown instead of the patched ebreak. */
+  origWord: number | null;
+}
+
+/** One disassembly window read via SBA while paused. In follow
+ *  mode the window is built around the pause PC (context before
+ *  it when decode-forward from PC-64 lands exactly on PC);
+ *  a go-to address decodes forward from there. */
+export interface DebugDisassembly {
+  /** Address of the first row. */
+  base: number;
+  /** Pause PC the window was built for. */
+  pc: number;
+  rows: DebugDisasmRow[];
+  /** SBA failure note for unreadable rows, when one was issued. */
+  error: string | null;
+  sberror: number | null;
+}
+
+/** What the session ELF actually provides (item 5.3 detection):
+ *  DWARF line info, function symbols only, or neither. */
+export type ElfMode = 'source' | 'function' | 'address';
+
+// ---- main -> DM worker ----
+export type DmWorkerRequest =
+  | {
+      type: 'init';
+      ringSab: SharedArrayBuffer;
+      dmBytes: ArrayBuffer;
+      symBytes: ArrayBuffer | null;
+      elfBytes: ArrayBuffer | null;
+      entryPc: number;
+      entryMode: EntryMode;
+      breakpoints: DebugBreakpoint[];
+      /** The one write watchpoint armed at entry (ring[50] is
+       *  stored before the sim starts, so a write before the
+       *  entry pause is caught too). Null = none. */
+      watchpoint: DebugWatchpoint | null;
+    }
+  | { type: 'set-breakpoints'; breakpoints: DebugBreakpoint[] }
+  // Live watchpoint change: posted only while paused (the
+  // module re-reads ring[50] on resume); the session queues it
+  // while running, like breakpoint updates.
+  | { type: 'set-watchpoint'; watchpoint: DebugWatchpoint | null }
+  | { type: 'wait-entry' }
+  | { type: 'resume' }
+  | { type: 'step' }
+  | { type: 'step-over' }
+  | { type: 'abort' }
+  // Memory view: posted only while paused (the worker blocks in
+  // dm_wait_pause while running; a queued message would execute
+  // at the next pause, which is never what the user asked for).
+  | { type: 'read-memory'; id: number; address: number; size: number }
+  | { type: 'write-memory'; id: number; address: number; size: 1 | 4; value: number }
+  // Disassembly: same paused-only rule. address null = follow
+  // the pause PC; an explicit address decodes forward from there.
+  | { type: 'read-disassembly'; id: number; address: number | null };
+
+// ---- DM worker -> main ----
+export type DmWorkerEvent =
+  | {
+      type: 'ready';
+      symLoaded: boolean;
+      elfMode: ElfMode;
+      detail: string;
+      /** Actual entry mode after breakpoint resolution: 4 enabled
+       *  non-entry breakpoints leave no slot for the entry BP, so
+       *  entry falls back to reset-halt (grills 3+5). */
+      entryMode: EntryMode;
+      entryFallbackSlotsFull: boolean;
+      breakpointResolutions: BreakpointResolution[];
+    }
+  | { type: 'breakpoints'; breakpointResolutions: BreakpointResolution[]; detail: string }
+  | { type: 'pause'; snapshot: DebugSnapshot; entry: boolean; detail: string }
+  | { type: 'terminal'; snapshot: DebugSnapshot }
+  | { type: 'timeout'; phase: string; detail: string }
+  | { type: 'refused'; command: string; rc: number; detail: string; snapshot?: DebugSnapshot }
+  | { type: 'memory'; id: number; window: DebugMemoryWindow }
+  | { type: 'memory-write'; id: number; result: DebugMemoryWrite }
+  | { type: 'disassembly'; id: number; disassembly: DebugDisassembly }
+  | { type: 'error'; message: string };
+
+// ---- main -> sim worker ----
+export interface SimWorkerRequest {
+  type: 'run';
+  baseUrl: string;
+  ringSab: SharedArrayBuffer;
+  designBytes: ArrayBuffer;
+  firmwareHexBytes: ArrayBuffer;
+  dbgVpiBytes: ArrayBuffer;
+  timeoutCycles: number;
+}
+
+// ---- sim worker -> main ----
+export type SimWorkerEvent =
+  | { type: 'stdout'; text: string }
+  | { type: 'stderr'; text: string }
+  | { type: 'done'; rc: number; fst: ArrayBuffer | null }
+  | { type: 'error'; message: string };

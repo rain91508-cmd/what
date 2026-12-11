@@ -63,6 +63,14 @@ import { opfsDeleteWaveCache } from './core/cache/opfsAccess'
 import * as projectService from './modules/sim/projectService'
 import * as projectStore from './modules/sim/projectStore'
 import { HexWindow } from './components/HexWindow'
+import { DebugWindow, type DebugPickerOption } from './components/DebugWindow'
+import {
+  debugSession,
+  type DebugArtifactSource,
+  type DebugState,
+} from './modules/debug/debugSession'
+import { breakpointManager, normalizeBreakpointFile, MAX_ENABLED_BREAKPOINTS } from './modules/debug/breakpoints'
+import { watchpointManager, type DebugWatchpoint } from './modules/debug/watchpoint'
 import { monacoLanguageFor } from './components/sourceLanguage'
 import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
 import { NewProjectDialog, OpenProjectDialog, ProjectSettingsDialog, DumpBlockDialog, RestoreConflictDialog, UnsavedChangesDialog } from './components/ProjectDialogs'
@@ -233,6 +241,50 @@ function App() {
   const [showDumpBlockDialog, setShowDumpBlockDialog] = useState(false)
   const [showRestoreConflict, setShowRestoreConflict] = useState(false)
   const [projectStale, setProjectStale] = useState(false)
+  const [debugState, setDebugState] = useState<DebugState>(() => debugSession.getState())
+  useEffect(() => debugSession.subscribe(setDebugState), [])
+  // Call-stack frame selection: navigation only, valid for the
+  // pause it was made at (pauseSeq mismatch = stale, ignored).
+  // It never moves the execution highlight or the registers.
+  const [debugFrameSel, setDebugFrameSel] = useState<
+    { pauseSeq: number; index: number; file: string; line: number } | null
+  >(null)
+  // Generic design/ELF picker (item 5.3): defaults are the project
+  // compile outputs, so Debug stays one click; explicit choices
+  // (other project files, uploads) apply on the next start/restart.
+  const [debugDesignKey, setDebugDesignKey] = useState('project:build/sim.vvp')
+  const [debugElfKey, setDebugElfKey] = useState('project:build/hello.elf')
+  const [debugUploads, setDebugUploads] = useState<
+    Array<{ key: string; name: string; bytes: Uint8Array; kind: 'design' | 'elf' }>
+  >([])
+  const [, setBreakpointVersion] = useState(0)
+  useEffect(() => breakpointManager.subscribe(() => setBreakpointVersion(v => v + 1)), [])
+  useEffect(() => watchpointManager.subscribe(() => setBreakpointVersion(v => v + 1)), [])
+  // Cache session resolutions for gutter display after the session
+  // ends; cleared when the source is edited (re-resolved at the
+  // next session start).
+  useEffect(() => {
+    if (debugState.projectName && debugState.breakpointResolutions.length > 0) {
+      breakpointManager.setResolutions(debugState.projectName, debugState.breakpointResolutions)
+    }
+  }, [debugState.projectName, debugState.breakpointResolutions])
+  useEffect(() => {
+    debugSession.setWaveformHandler((fst, fstName, projectName) => {
+      void projectStore.writeArtifact(projectName, 'dump.fst', fst).catch(() => undefined)
+      if (projectService.getCurrent()?.name === projectName) {
+        void projectHandlersRef.current?.registerWave(fst, fstName)
+      }
+    })
+    return () => debugSession.setWaveformHandler(null)
+  }, [])
+  // Project switch/close ends a live debug session (grill 7); the
+  // debug tab stays and names the terminal state.
+  useEffect(() => {
+    if (debugState.projectName && debugSession.isLive() &&
+        proj?.name !== debugState.projectName) {
+      void debugSession.stop('project-closed')
+    }
+  }, [proj?.name, debugState.projectName, debugState.status])
   const projectImportInputRef = useRef<HTMLInputElement>(null)
   const pendingRestoreNameRef = useRef<string | null>(null)
   const projectWaveBypassRef = useRef(false)
@@ -2422,6 +2474,8 @@ function App() {
     })
     return {
       version: 1,
+      debugBreakpoints: breakpointManager.get(proj.name),
+      debugWatchpoint: watchpointManager.get(proj.name),
       sourceTabs,
       activeTabId: activeTab,
       nextWaveformSignalId: nextWaveformSignalIdRef.current,
@@ -2469,6 +2523,8 @@ function App() {
     if (!state || state.version !== 1) return
     const proj = projectService.getCurrent()
     if (!proj) return
+    breakpointManager.setProject(name, state.debugBreakpoints ?? [])
+    watchpointManager.setProject(name, state.debugWatchpoint ?? null)
     try {
       const restoredTabs: Tab[] = []
       for (const st of state.sourceTabs ?? []) {
@@ -2710,6 +2766,212 @@ function App() {
       return
     }
     void projectService.simulate()
+  }, [])
+
+  const openDebugTab = useCallback(() => {
+    const existing = tabsRef.current.find(tb => tb.type === 'debug')
+    if (existing) {
+      setActiveTab(existing.id)
+      return
+    }
+    const newTab: Tab = {
+      id: 'debug-1',
+      label: t('debug.title') as string,
+      type: 'debug',
+    }
+    setTabs(prev => [...prev, newTab])
+    setActiveTab(newTab.id)
+  }, [t])
+
+  // ---- Breakpoints (item 5.2) ----
+  const syncBreakpointsToSession = useCallback((projectName: string) => {
+    debugSession.updateBreakpoints(breakpointManager.get(projectName))
+    void projectService.persistState()
+  }, [])
+
+  const handleToggleBreakpoint = useCallback((file: string, line: number) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    const normFile = normalizeBreakpointFile(file)
+    // Clicking the resolved actual line removes the breakpoint
+    // whose dot sits there, even if it was requested elsewhere.
+    const resolutions = breakpointManager.getResolutions(projNow.name)
+    const existing = breakpointManager.get(projNow.name).find(bp =>
+      bp.file === normFile &&
+      (bp.line === line ||
+        resolutions.find(r => r.id === bp.id)?.actualLine === line))
+    if (existing) {
+      breakpointManager.remove(projNow.name, existing.id)
+    } else {
+      const r = breakpointManager.toggle(projNow.name, normFile, line)
+      if (r.limitReached) {
+        addMessage((t('debug.breakpointLimit') as string)
+          .replace('{max}', String(MAX_ENABLED_BREAKPOINTS)))
+      }
+    }
+    syncBreakpointsToSession(projNow.name)
+  }, [addMessage, syncBreakpointsToSession, t])
+
+  const handleSetBreakpointEnabled = useCallback((id: string, enabled: boolean): boolean => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return false
+    const r = breakpointManager.setEnabled(projNow.name, id, enabled)
+    if (r.ok) syncBreakpointsToSession(projNow.name)
+    return r.ok
+  }, [syncBreakpointsToSession])
+
+  const handleRemoveBreakpoint = useCallback((id: string) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    breakpointManager.remove(projNow.name, id)
+    syncBreakpointsToSession(projNow.name)
+  }, [syncBreakpointsToSession])
+
+  // Watchpoint (Phase 5 final item): one write watchpoint,
+  // persisted per project like breakpoints; live changes go to
+  // the session (queued while running, applied on resume).
+  const handleWatchpointChange = useCallback((wp: DebugWatchpoint | null) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    const r = watchpointManager.set(projNow.name, wp)
+    if (!r.ok) return
+    debugSession.updateWatchpoint(watchpointManager.get(projNow.name))
+    void projectService.persistState()
+  }, [])
+
+  const breakpointMarkersFor = useCallback((projectName: string, file: string) => {
+    const normFile = normalizeBreakpointFile(file)
+    const resolutions = breakpointManager.getResolutions(projectName)
+    return breakpointManager.get(projectName)
+      .filter(bp => bp.file === normFile)
+      .map(bp => {
+        const res = resolutions.find(r => r.id === bp.id)
+        return {
+          line: res?.status === 'resolved' && res.actualLine !== null ? res.actualLine : bp.line,
+          state: (res?.status === 'unresolved'
+            ? 'unresolved'
+            : bp.enabled ? 'enabled' : 'disabled') as 'enabled' | 'disabled' | 'unresolved',
+        }
+      })
+  }, [])
+
+  // Picker candidates (item 5.3): compiled designs (.vvp) and ELFs
+  // anywhere in the project tree (compile outputs first), explicit
+  // uploads, and "(none)" for the ELF. Detection happens from the
+  // artifacts at session start, never from project metadata.
+  const debugPickerOptions = useCallback((): {
+    design: DebugPickerOption[];
+    elf: DebugPickerOption[];
+  } => {
+    const projNow = projectService.getCurrent()
+    const files = (projNow?.tree ?? []).filter(e => e.kind === 'file')
+    const byDefaultFirst = (def: string) => (a: string, b: string) =>
+      a === def ? -1 : b === def ? 1 : a.localeCompare(b)
+    const design: DebugPickerOption[] = files
+      .map(e => e.path)
+      .filter(p => /\.vvp$/i.test(p))
+      .sort(byDefaultFirst('build/sim.vvp'))
+      .map(p => ({ key: `project:${p}`, label: p, source: { kind: 'project', path: p } as const }))
+    if (!design.some(o => o.key === 'project:build/sim.vvp')) {
+      design.unshift({
+        key: 'project:build/sim.vvp',
+        label: 'build/sim.vvp',
+        source: { kind: 'project', path: 'build/sim.vvp' },
+      })
+    }
+    const elf: DebugPickerOption[] = files
+      .map(e => e.path)
+      .filter(p => /\.elf$/i.test(p))
+      .sort(byDefaultFirst('build/hello.elf'))
+      .map(p => ({ key: `project:${p}`, label: p, source: { kind: 'project', path: p } as const }))
+    if (!elf.some(o => o.key === 'project:build/hello.elf')) {
+      elf.unshift({
+        key: 'project:build/hello.elf',
+        label: 'build/hello.elf',
+        source: { kind: 'project', path: 'build/hello.elf' },
+      })
+    }
+    for (const u of debugUploads) {
+      const opt: DebugPickerOption = {
+        key: u.key,
+        label: `upload: ${u.name}`,
+        source: { kind: 'upload', name: u.name, bytes: u.bytes },
+      }
+      if (u.kind === 'design') design.push(opt)
+      else elf.push(opt)
+    }
+    elf.push({
+      key: 'none',
+      label: t('debug.elfNone') as string,
+      source: { kind: 'none' },
+    })
+    return { design, elf }
+  }, [debugUploads, t])
+
+  const debugSelection = useCallback((): {
+    designSource: DebugArtifactSource;
+    elfSource: DebugArtifactSource;
+    selectionKey: string;
+  } => {
+    const opts = debugPickerOptions()
+    const design = opts.design.find(o => o.key === debugDesignKey) ?? opts.design[0]
+    const elf = opts.elf.find(o => o.key === debugElfKey) ?? opts.elf[0]
+    return {
+      designSource: design.source,
+      elfSource: elf.source,
+      selectionKey: `${design.key}|${elf.key}`,
+    }
+  }, [debugDesignKey, debugElfKey, debugPickerOptions])
+
+  const handleDebugUpload = useCallback(async (kind: 'design' | 'elf', file: File) => {
+    const bytes = new Uint8Array(await file.arrayBuffer())
+    const key = `upload:${kind}:${file.name}:${bytes.length}:${Date.now()}`
+    setDebugUploads(prev => [...prev.filter(u => u.key !== key),
+      { key, name: file.name, bytes, kind }])
+    if (kind === 'design') setDebugDesignKey(key)
+    else setDebugElfKey(key)
+  }, [])
+
+  const handleProjectDebug = useCallback(() => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    openDebugTab()
+    const st = debugSession.getState()
+    // A live or terminal session for this project is reopened, not
+    // restarted (close hides, Debug reopens; Restart is in the tab).
+    if (st.projectName === projNow.name &&
+        !['idle', 'stopped', 'error', 'project-closed'].includes(st.status)) {
+      return
+    }
+    void debugSession.start({
+      projectName: projNow.name,
+      ...debugSelection(),
+      breakpoints: breakpointManager.get(projNow.name),
+      watchpoint: watchpointManager.get(projNow.name),
+    })
+  }, [debugSelection, openDebugTab])
+
+  const handleDebugRestart = useCallback(() => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    const sel = debugSelection()
+    // Unchanged selection: plain restart. Changed picker: fresh
+    // session with the newly chosen artifacts.
+    if (sel.selectionKey === debugSession.getState().selectionKey) {
+      void debugSession.restart()
+    } else {
+      void debugSession.restart({
+        projectName: projNow.name,
+        ...sel,
+        breakpoints: breakpointManager.get(projNow.name),
+        watchpoint: watchpointManager.get(projNow.name),
+      })
+    }
+  }, [debugSelection])
+
+  const handleProjectStop = useCallback(() => {
+    if (debugSession.isLive()) void debugSession.stop()
+    else projectService.stopCurrent()
   }, [])
 
   const appendDumpBlockAndSimulate = useCallback(() => {
@@ -6098,6 +6360,9 @@ function App() {
     )
   }
 
+  const debugLive = ['starting', 'running', 'paused', 'stopping'].includes(debugState.status)
+  const projectRunning = !!proj && (proj.building || proj.simulating || debugLive)
+
   return (
     <WaveformProviderProvider
       providerRef={providerRef}
@@ -6135,9 +6400,11 @@ function App() {
         onCloseProject={() => void requestExitProject()}
         onProjectCompile={handleProjectCompile}
         onProjectSimulate={handleProjectSimulate}
-        onProjectStop={() => projectService.stopCurrent()}
+        onProjectDebug={handleProjectDebug}
+        projectDebugLive={debugLive}
+        onProjectStop={handleProjectStop}
         onProjectSettings={() => setShowProjectSettings(true)}
-        projectRunning={!!proj && (proj.building || proj.simulating)}
+        projectRunning={projectRunning}
         projectReadOnly={!!proj?.readOnly}
         hasKdbLoaded={kdbLoaded}
         hasWaveLoaded={!!currentWaveName}
@@ -6214,7 +6481,7 @@ function App() {
         onOpenKdb={() => setShowKdbSelectionDialog(true)}
         onOpenWaveform={() => setShowWaveSelectionDialog(true)}
         projectMode={!!proj}
-        projectRunning={!!proj && (proj.building || proj.simulating)}
+        projectRunning={projectRunning}
         projectReadOnly={!!proj?.readOnly}
         projectStale={projectStale}
         onProjectNew={() => setShowNewProjectDialog(true)}
@@ -6222,7 +6489,9 @@ function App() {
         onProjectClose={() => void requestExitProject()}
         onProjectCompile={handleProjectCompile}
         onProjectSimulate={handleProjectSimulate}
-        onProjectStop={() => projectService.stopCurrent()}
+        onProjectDebug={handleProjectDebug}
+        projectDebugLive={debugLive}
+        onProjectStop={handleProjectStop}
         connected={connected}
         onRefreshCheck={handleManualRefreshCheck}
         onToggleAutoCheck={handleToggleAutoCheck}
@@ -6436,7 +6705,113 @@ function App() {
             onTabRename={handleRenameTab}
             onTabsReorder={setTabs}
           >
-            {activeTabData?.type === 'hex' && activeTabData.hexFile ? (
+            {activeTabData?.type === 'debug' ? (
+              <DebugWindow
+                key={activeTabData.id}
+                state={debugState}
+                breakpoints={proj ? breakpointManager.get(proj.name) : []}
+                designOptions={debugPickerOptions().design}
+                elfOptions={debugPickerOptions().elf}
+                designKey={debugDesignKey}
+                elfKey={debugElfKey}
+                onPickDesign={setDebugDesignKey}
+                onPickElf={setDebugElfKey}
+                onUploadDesign={(f) => void handleDebugUpload('design', f)}
+                onUploadElf={(f) => void handleDebugUpload('elf', f)}
+                onSetBreakpointEnabled={handleSetBreakpointEnabled}
+                onRemoveBreakpoint={handleRemoveBreakpoint}
+                watchpoint={proj ? watchpointManager.get(proj.name) : null}
+                onWatchpointChange={handleWatchpointChange}
+                selectedFrameIndex={
+                  debugFrameSel && debugFrameSel.pauseSeq === debugState.pauseSeq
+                    ? debugFrameSel.index : null
+                }
+                onSelectFrame={(frame) => {
+                  if (frame.location?.file && frame.location.line !== null) {
+                    setDebugFrameSel({
+                      pauseSeq: debugState.pauseSeq,
+                      index: frame.index,
+                      file: frame.location.file,
+                      line: frame.location.line,
+                    })
+                  }
+                }}
+                sourceView={(() => {
+                  const execLoc = debugState.snapshot?.location
+                  const sel = debugFrameSel && debugFrameSel.pauseSeq === debugState.pauseSeq
+                    ? debugFrameSel : null
+                  const loc = sel
+                    ? { file: sel.file, line: sel.line }
+                    : execLoc
+                  if (!proj || !loc?.file || !loc.line) return null
+                  const base = loc.file.split('/').pop() ?? loc.file
+                  const fileState = proj.files.find(f => f.name === loc.file || f.name === base)
+                  const explorerState = fileState
+                    ? undefined
+                    : proj.explorerFiles.find(f => f.path === loc.file || f.path.split('/').pop() === base)
+                  if (!fileState && !explorerState) return null
+                  const path = fileState?.name ?? explorerState!.path
+                  const snapshotFid = explorerState ? null : (proj.kdbFileMap
+                    ? (Array.from(proj.kdbFileMap.entries()).find(([, n]) => n === path)?.[0] ?? null)
+                    : null)
+                  return (
+                    <div
+                      data-testid="debug-source-view"
+                      data-file={path}
+                      data-line={loc.line}
+                      data-exec-line={
+                        execLoc?.file && execLoc.line !== null &&
+                        (execLoc.file === loc.file ||
+                          execLoc.file.split('/').pop() === loc.file.split('/').pop())
+                          ? execLoc.line : ''
+                      }
+                      data-selected-frame={sel ? sel.index : ''}
+                      style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column' }}
+                    >
+                    <Suspense fallback={<div style={{ padding: '20px', color: '#888' }}>Loading editor...</div>}>
+                      <ProjectSourceWindow
+                        key={`${activeTabData.id}-${path}`}
+                        tabId={`${activeTabData.id}-${path}`}
+                        fileName={path}
+                        modelScope={proj.name}
+                        content={fileState?.content ?? explorerState?.content ?? ''}
+                        savedContent={fileState?.savedContent ?? explorerState?.savedContent ?? ''}
+                        readOnly
+                        language={monacoLanguageFor(path)}
+                        jumpLine={loc.line}
+                        jumpSeq={debugState.pauseSeq * 1000 + (sel ? sel.index + 1 : 0)}
+                        executionLine={
+                          execLoc?.file && execLoc.line !== null &&
+                          (execLoc.file === loc.file ||
+                            execLoc.file.split('/').pop() === loc.file.split('/').pop())
+                            ? execLoc.line : undefined
+                        }
+                        snapshotFileId={snapshotFid}
+                        snapshotVersion={proj.lastOutcome?.nonce ?? 0}
+                        breakpointMarkers={breakpointMarkersFor(proj.name, path)}
+                        onToggleBreakpoint={(line) => handleToggleBreakpoint(path, line)}
+                        onChange={() => {}}
+                        onSave={() => {}}
+                        onCursor={() => {}}
+                      />
+                    </Suspense>
+                    </div>
+                  )
+                })()}
+                onRun={() => debugSession.resume()}
+                onHalt={() => debugSession.halt()}
+                onResume={() => debugSession.resume()}
+                onStep={() => debugSession.step()}
+                onStepOver={() => debugSession.stepOver()}
+                onReadMemory={(address) => debugSession.readMemory(address)}
+                onWriteMemory={(address, size, value) =>
+                  debugSession.writeMemory(address, size, value)}
+                onReadDisassembly={(address) =>
+                  debugSession.readDisassembly(address)}
+                onStop={() => void debugSession.stop()}
+                onRestart={handleDebugRestart}
+              />
+            ) : activeTabData?.type === 'hex' && activeTabData.hexFile ? (
               <HexWindow
                 key={activeTabData.id}
                 project={activeTabData.hexFile.project}
@@ -6468,7 +6843,10 @@ function App() {
                       jumpSeq={activeTabData.projectJumpSeq}
                       snapshotFileId={snapshotFid}
                       snapshotVersion={proj.lastOutcome?.nonce ?? 0}
+                      breakpointMarkers={breakpointMarkersFor(proj.name, path)}
+                      onToggleBreakpoint={(line) => handleToggleBreakpoint(path, line)}
                       onChange={(c) => {
+                        if (!debugSession.isLive()) breakpointManager.clearResolutions(proj.name)
                         if (explorerState) projectService.updateExplorerContent(path, c)
                         else projectService.updateFileContent(path, c)
                       }}

@@ -1,18 +1,21 @@
 GPL-2.0 NOTICE — wasm-build/ kit
 =================================
 
-The debug `vvp` build's sources are published under the GNU
-General Public License, version 2, alongside the shipped binary
-(user ruling, UI-11 + W-3, 2026-12-10). The corresponding source
-is the public Icarus fork branch `what-sim`
-(https://github.com/rain91508-cmd/iverilog) plus the kit files
-listed below.
+The shipped simulator binaries' sources are published under the GNU
+General Public License, version 2, alongside the shipped binaries
+(user ruling, UI-11 + W-3, 2026-12-10). This covers both shipped
+GPL artifacts: `vvp.wasm` (the Icarus simulator, main module) and
+`dbg_vpi.wasm` (the debug VPI side module, loaded by vvp at runtime
+for debug sessions). The corresponding source is the public Icarus
+fork branch `what-sim` (https://github.com/rain91508-cmd/iverilog)
+plus the kit files listed below.
 
 GPL-2.0 files in this directory:
-- iverilog-wasm.patch (VeriSim; touches GPL Icarus sources)
+- iverilog-wasm.patch (VeriSim-derived; touches GPL Icarus sources,
+  including the dbg_vpi loader/ABI check in vvp/vpi_modules.cc)
 - dispatch.patch (a modification to GPL Icarus sources)
-- dbg_vpi.c, dbg_vpi.patch (new code using the VPI API, statically
-  linked into vvp.wasm)
+- dbg_vpi.c (new code using the VPI API; shipped as the
+  dbg_vpi.wasm side module)
 
 NOT GPL in this directory:
 - zstd.c / zstd.h (BSD, zstd 1.5.6 single-file amalgamation)
