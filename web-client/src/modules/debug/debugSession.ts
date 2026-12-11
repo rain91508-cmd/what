@@ -450,7 +450,9 @@ class DebugSessionManager {
 
     const ringSab = new SharedArrayBuffer(64 * 4);
     this.ring = new Int32Array(ringSab);
-    const optionsSab = new SharedArrayBuffer(4);
+    // Options SAB: [0] waveform-snapshot opt-in, [1] immediate-
+    // snapshot request counter (enable-while-paused).
+    const optionsSab = new SharedArrayBuffer(8);
     this.options = new Int32Array(optionsSab);
     Atomics.store(this.options, 0, options.fstSnapshotOnHalt ? 1 : 0);
 
@@ -870,12 +872,21 @@ class DebugSessionManager {
   }
 
   /** Live waveform-snapshot toggle: write the options SAB the
-   *  dbg_vpi hook reads at each pause, so the change applies at
-   *  the next qualifying pause with no restart (including
-   *  toggling on while paused at entry). lastOptions is updated
-   *  too so Restart reuses the current value. */
+   *  dbg_vpi hook reads at each pause. Enabling while paused
+   *  also requests an immediate snapshot of the CURRENT pause
+   *  (options[1] request counter + ring notify wakes the module's
+   *  wait loop with cmd 6); enabling while running applies at
+   *  the next qualifying pause. No restart either way.
+   *  lastOptions is updated too so Restart reuses the value. */
   updateFstSnapshotOnHalt(enabled: boolean): void {
     if (this.options) Atomics.store(this.options, 0, enabled ? 1 : 0);
+    if (enabled && this.options && this.ring &&
+        this.state.status === 'paused' &&
+        (Atomics.load(this.ring, 0) === 2 ||
+         Atomics.load(this.ring, 0) === 5)) {
+      Atomics.add(this.options, 1, 1);
+      Atomics.notify(this.ring, 0);
+    }
     if (this.lastOptions) {
       this.lastOptions = { ...this.lastOptions, fstSnapshotOnHalt: enabled };
     }

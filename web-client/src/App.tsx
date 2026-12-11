@@ -2499,6 +2499,10 @@ function App() {
       debugBreakpoints: breakpointManager.get(proj.name),
       debugWatchpoint: watchpointManager.get(proj.name),
       debugFstSnapshotOnHalt: fstSnapshotManager.get(proj.name),
+      // Migration marker: pre-default-on state persisted false-by-
+      // default indistinguishably from an explicit off; without
+      // this marker the stored value is ignored (default on).
+      debugFstSnapshotV2: true,
       debugBottomTab: debugLayoutManager.get(proj.name),
       debugLayoutProportions: debugLayoutManager.getProportions(proj.name),
       sourceTabs,
@@ -2550,7 +2554,8 @@ function App() {
     if (!proj) return
     breakpointManager.setProject(name, state.debugBreakpoints ?? [])
     watchpointManager.setProject(name, state.debugWatchpoint ?? null)
-    fstSnapshotManager.setProject(name, state.debugFstSnapshotOnHalt ?? false)
+    fstSnapshotManager.setProject(name,
+      state.debugFstSnapshotV2 ? state.debugFstSnapshotOnHalt : undefined)
     debugLayoutManager.setProject(name, state.debugBottomTab)
     debugLayoutManager.setProportionsProject(name, state.debugLayoutProportions)
     try {
@@ -6780,7 +6785,7 @@ function App() {
                 onRemoveBreakpoint={handleRemoveBreakpoint}
                 watchpoint={proj ? watchpointManager.get(proj.name) : null}
                 onWatchpointChange={handleWatchpointChange}
-                fstSnapshotOnHalt={proj ? fstSnapshotManager.get(proj.name) : false}
+                fstSnapshotOnHalt={proj ? fstSnapshotManager.get(proj.name) : true}
                 onFstSnapshotChange={handleFstSnapshotChange}
                 bottomTab={proj ? debugLayoutManager.get(proj.name) : 'registers'}
                 onBottomTabChange={handleDebugBottomTabChange}

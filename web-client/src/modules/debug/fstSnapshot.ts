@@ -103,10 +103,9 @@ export function synthesizeSnapshot(
 
 // Per-project opt-in, mirroring watchpointManager: persisted
 // through the workspace-state mechanism (what-state.json via App
-// capture/restore), default off. The flag is read once at
-// session start (it becomes a sim-worker global before callMain),
-// so toggling it while a session is live applies on restart —
-// the tab says so instead of pretending otherwise.
+// capture/restore). Default ON (user request 2026-12-11); the
+// flag rides a live options SAB, so toggling applies immediately
+// (enabling while paused snapshots the current pause).
 
 type Listener = () => void;
 
@@ -124,14 +123,14 @@ class FstSnapshotManager {
   }
 
   get(project: string): boolean {
-    return this.byProject.get(project) ?? false;
+    return this.byProject.get(project) ?? true;
   }
 
-  /** Restore from persisted workspace state. Anything that is
-   *  not exactly `true` (hand-edited state, older state without
-   *  the key) drops to the default: off. */
+  /** Restore from persisted workspace state. Only an explicit
+   *  `false` (written since the default-on migration marker)
+   *  disables; absent/hand-edited values take the default: on. */
   setProject(project: string, raw: unknown): void {
-    this.byProject.set(project, raw === true);
+    this.byProject.set(project, raw !== false);
     this.notify();
   }
 

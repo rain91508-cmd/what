@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# WHAT WASM build: ivlpp / ivl (tgt-vvp + tgt-kdb static) /
+# WHAT WASM build: ivlpp / ivl (tgt-vvp + tgt-kdb static, system.vpi
+# static for return-type harvest) /
 # vvp MAIN MODULE (system.vpi static + FST) + dbg_vpi SIDE MODULE.
 # Adapted from VeriSim's build.sh (Emscripten 6.0.0, Icarus c7530db + tgt-kdb).
 #
@@ -67,6 +68,7 @@ echo FST_SNAPSHOT_PATCH_OK
 grep -q 'WASM: static target' t-dll.cc || { echo VERISIM_PATCH_VERIFY_FAILED; exit 1; }
 grep -q 'kdb_target_design' t-dll.cc || { echo DISPATCH_PATCH_VERIFY_FAILED; exit 1; }
 grep -q 'dbg_vpi ABI version mismatch' vvp/vpi_modules.cc || { echo DBG_ABI_CHECK_VERIFY_FAILED; exit 1; }
+grep -q 'WHAT WASM: ivl is linked without dynamic linking' vpi_modules.cc || { echo IVL_STATIC_SYSTEM_VERIFY_FAILED; exit 1; }
 grep -q 'int what_fst_snapshot(' vpi/sys_fst.c || { echo FST_SNAPSHOT_VERIFY_FAILED; exit 1; }
 if grep -q 'dbg_startup' vpi/sys_table.c; then echo DBG_STATIC_REGISTRATION_PRESENT; exit 1; fi
 echo DBG_SIDE_MODULE_SHAPE_OK
@@ -125,6 +127,14 @@ em++ -std=c++11 -O2 -fPIC -I. -Ivvp -c vvp/vpi_modules.cc -o vvp/vpi_modules.o >
 PIC1_RC=$?; echo PIC_VPI_MODULES=$PIC1_RC; [ $PIC1_RC -eq 0 ] || { echo PIC_VPI_MODULES_FAILED; exit 1; }
 emcc -O2 -fPIC -I. -Ivpi -c vpi/sys_table.c -o vpi/sys_table.o > /tmp/ww_pic2.log 2>&1
 PIC2_RC=$?; echo PIC_SYS_TABLE=$PIC2_RC; [ $PIC2_RC -eq 0 ] || { echo PIC_SYS_TABLE_FAILED; exit 1; }
+# Non-PIC sys_table for ivl (below): ivl links the system objects
+# statically so load_vpi_module("system.vpi") can run their startup
+# routines and harvest system-function return types (the ivl-side
+# half of the static-system shape; without it $time truncates to
+# 32 bits and $realtime into a real aborts). Separate object so the
+# PIC copy above stays vvp-only.
+emcc -O2 -I. -Ivpi -c vpi/sys_table.c -o vpi/sys_table_ivl.o > /tmp/ww_ivlsystable.log 2>&1
+IVL_SYS_RC=$?; echo IVL_SYS_TABLE=$IVL_SYS_RC; [ $IVL_SYS_RC -eq 0 ] || { echo IVL_SYS_TABLE_FAILED; exit 1; }
 
 # ---------- debug VPI side module (dbg_vpi.c -> dbg_vpi.wasm) ----------
 # Compiled -fPIC, linked -sSIDE_MODULE=1 as its own artifact. The
@@ -172,8 +182,21 @@ TGT_VVP_OBJS="vvp.o draw_class.o draw_delay.o draw_enum.o draw_mux.o
   eval_condit.o eval_expr.o eval_object.o eval_real.o eval_string.o
   eval_vec4.o modpath.o stmt_assign.o vvp_process.o vvp_proc_loops.o
   vvp_scope.o"
+VPI_OBJS="sys_table.o sys_convert.o sys_countdrivers.o sys_darray.o
+  sys_deposit.o sys_display.o sys_fileio.o sys_finish.o sys_icarus.o
+  sys_plusargs.o sys_queue.o sys_random.o sys_random_mti.o sys_readmem.o
+  sys_readmem_lex.o sys_scanf.o sys_sdf.o sys_time.o sys_vcd.o sys_vcdoff.o
+  vcd_priv.o mt19937int.o sys_priv.o sdf_parse.o sdf_lexor.o stringheap.o
+  vams_simparam.o table_mod.o table_mod_parse.o table_mod_lexor.o vcd_priv2.o
+  sys_fst.o fstapi.o fastlz.o lz4.o sys_lxt2.o lxt2_write.o"
+# ivl also links the system objects (non-PIC sys_table copy) + zlib:
+# load_vpi_module("system.vpi") runs their startup routines against
+# ivl's stub VPI to harvest return types. Registration only; the
+# calltf bodies are never executed at compile time.
+IVL_VPI_OBJS=$(echo $VPI_OBJS | sed 's/sys_table\.o/sys_table_ivl.o/')
 em++ -std=c++11 -O2 $IVL_OBJS $(printf 'tgt-vvp/%s ' $TGT_VVP_OBJS) \
-  tgt-kdb/kdb.o $W/zstd.o \
+  tgt-kdb/kdb.o $W/zstd.o $(printf 'vpi/%s ' $IVL_VPI_OBJS) \
+  $W/zlib-prefix/lib/libz.a \
   -o "$OUT/ivl.js" "${LINK_FLAGS[@]}" > /tmp/ww_link2.log 2>&1
 LINK_IVL_RC=$?; echo LINK_IVL=$LINK_IVL_RC
 [ $LINK_IVL_RC -eq 0 ] || { echo LINK_IVL_FAILED; exit 1; }
@@ -188,18 +211,11 @@ VVP_OBJS="main.o lib_main.o parse.o parse_misc.o lexor.o arith.o
   vpi_scope.o vpi_real.o vpi_signal.o vpi_string.o vpi_tasks.o vpi_time.o
   vpi_vthr_vector.o vpip_bin.o vpip_hex.o vpip_oct.o vpip_to_dec.o
   vpip_format.o vvp_vpi.o"
-VPI_OBJS="sys_table.o sys_convert.o sys_countdrivers.o sys_darray.o
-  sys_deposit.o sys_display.o sys_fileio.o sys_finish.o sys_icarus.o
-  sys_plusargs.o sys_queue.o sys_random.o sys_random_mti.o sys_readmem.o
-  sys_readmem_lex.o sys_scanf.o sys_sdf.o sys_time.o sys_vcd.o sys_vcdoff.o
-  vcd_priv.o mt19937int.o sys_priv.o sdf_parse.o sdf_lexor.o stringheap.o
-  vams_simparam.o table_mod.o table_mod_parse.o table_mod_lexor.o vcd_priv2.o
-  sys_fst.o fstapi.o fastlz.o lz4.o sys_lxt2.o lxt2_write.o"
 # vvp main module: MAIN_MODULE=2 (not =1, which pulls in all system
 # libraries) + explicit exports = _main + dbg_vpi.o's undefined
 # non-EM_JS symbols (re-derived item 2.3: 8 VPI functions +
 # snprintf/strcmp/strncmp; malloc/free no longer imported;
-# +what_fst_snapshot for waveform-on-halt, ABI 2).
+# +what_fst_snapshot for waveform-on-halt, ABI 3).
 VVP_EXPORTS='["_main","_vpi_control","_vpi_get_time","_vpi_get_value","_vpi_get_vlog_info","_vpi_handle_by_name","_vpi_printf","_vpi_put_value","_vpi_register_cb","_snprintf","_strcmp","_strncmp","_what_fst_snapshot"]'
 ( cd vvp && em++ -std=c++11 -O2 $VVP_OBJS $(printf '../vpi/%s ' $VPI_OBJS) \
   $W/zlib-prefix/lib/libz.a \

@@ -43,7 +43,7 @@ index 9257447e9..3333f292f 100644
 + * DBG_VPI_ABI_VERSION must match dbg_vpi.c; bump both together
 + * when the ring protocol, the main-module export list, or the
 + * startup contract changes incompatibly (see dbg_vpi.c). */
-+# define DBG_VPI_ABI_VERSION 2
++# define DBG_VPI_ABI_VERSION 3
 +static bool wasm_is_dbg_vpi(const char*name)
 +{
 +      const char*wbase = strrchr(name, '/');
@@ -116,3 +116,50 @@ index 9257447e9..3333f292f 100644
  	    ivl_dlclose(dll);
  	    return;
        }
+diff --git a/vpi_modules.cc b/vpi_modules.cc
+index 17a42c69f..e9eed2ec9 100644
+--- a/vpi_modules.cc
++++ b/vpi_modules.cc
+@@ -22,6 +22,7 @@
+ #include "vpi_user.h"
+ #include "sv_vpi_user.h"
+ #include "ivl_dlfcn.h"
++#include <string.h>
+ 
+ using namespace std;
+ 
+@@ -239,8 +240,34 @@ typedef PLI_UINT32 (*vpip_set_callback_t)(vpip_routines_s*, PLI_UINT32);
+ #endif
+ typedef void (*vlog_startup_routines_t)(void);
+ 
++extern "C" void (*vlog_startup_routines[])(void);
++
+ bool load_vpi_module(const char*path)
+ {
++    /* WHAT WASM: ivl is linked without dynamic linking, so dlopen
++       cannot load system.vpi -- and no such file exists in MEMFS.
++       The system module's objects are statically linked into
++       ivl.wasm instead (build_what.sh VPI_OBJS); run their startup
++       routines directly so vpi_register_systf above harvests the
++       system functions' return types for elaboration. Without
++       this, every system function elaborates with the 32-bit
++       unsigned default: $time silently truncates to 32 bits and
++       $realtime into a real aborts at runtime. Mirrors the
++       vvp-side static-system handling in vvp/vpi_modules.cc.
++       Other modules keep the upstream dlopen path (and its error). */
++    { const char*wbase = strrchr(path, '/');
++      wbase = wbase ? wbase + 1 : path;
++      if (strcmp(wbase, "system") == 0 ||
++          strcmp(wbase, "system.vpi") == 0) {
++          static bool wasm_done = false;
++          if (!wasm_done) {
++              wasm_done = true;
++              for (unsigned wi = 0; vlog_startup_routines[wi]; wi += 1)
++                  vlog_startup_routines[wi]();
++          }
++          return true;
++      } }
++
+     ivl_dll_t dll = ivl_dlopen(path, false);
+     if (dll == 0) {
+ 	cerr << "error: Failed to open '" << path << "' because:" << endl;

@@ -446,7 +446,7 @@ const translations: Translations = {
     watchpointPending: 'change queued — applies at the next pause/resume',
     watchpointHit: 'watchpoint hit: write to {address}, data {data}',
     fstSnapshot: 'Waveform snapshot on halt',
-    fstSnapshotNote: 'register the waveform at every pause except single-step; it ends at the last flushed section, which may be before the halt; toggling applies live at the next pause, no restart needed',
+    fstSnapshotNote: 'register the waveform at every pause except single-step; it ends at the last flushed section, which may be before the halt; enabling while paused snapshots the current pause immediately, no restart needed',
     fstSnapshotInfo: 'wave ends {end} ps, halt {halt} ps ({size} B)',
     fstSnapshotLag: 'last section unflushed',
     fstSnapshotUnavailable: 'no waveform snapshot: {note}',

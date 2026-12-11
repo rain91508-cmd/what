@@ -202,9 +202,45 @@ EM_JS(int, dbg_wait_js, (), {
   if (!sab) return 0;
   var c = new Int32Array(sab);
   var v = Atomics.load(c, 0);
+  /* Baseline the snapshot-request counter at wait entry so a
+   * request issued while running is not mistaken for one issued
+   * at this pause (the pause-entry snapshot already covered it). */
+  var opts0 = globalThis.__dbg_options;
+  if (typeof opts0 !== 'undefined' && opts0 &&
+      new Int32Array(opts0).length > 1) {
+    var req0 = Atomics.load(new Int32Array(opts0), 1);
+    if (typeof globalThis.__dbg_fstsnap_req_seen === 'undefined')
+      globalThis.__dbg_fstsnap_req_seen = req0;
+    else if (req0 !== globalThis.__dbg_fstsnap_req_seen) {
+      /* Request arrived while a poke was in flight (control 5)
+       * or while running: honor it at this pause entry. The
+       * transfer dedup makes a duplicate snapshot a no-op. */
+      globalThis.__dbg_fstsnap_req_seen = req0;
+      if (v === 2) return 6;
+    }
+  }
   while (v === 2) {
     Atomics.wait(c, 0, 2);
     v = Atomics.load(c, 0);
+    /* Immediate-snapshot request (options SAB [1] counter, host
+     * increments + notifies ring[0] when the waveform checkbox is
+     * enabled while paused): wake the C wait loop with cmd 6 so
+     * it snapshots THIS pause, not the next one. A request made
+     * while running is seen here at the next pause and deduped
+     * by the snapshot transfer's unchanged check. */
+    if (v === 2) {
+      var opts = globalThis.__dbg_options;
+      if (typeof opts !== 'undefined' && opts &&
+          new Int32Array(opts).length > 1) {
+        var req = Atomics.load(new Int32Array(opts), 1);
+        if (typeof globalThis.__dbg_fstsnap_req_seen === 'undefined')
+          globalThis.__dbg_fstsnap_req_seen = req;
+        else if (req !== globalThis.__dbg_fstsnap_req_seen) {
+          globalThis.__dbg_fstsnap_req_seen = req;
+          return 6;
+        }
+      }
+    }
   }
   return v;
 });
@@ -389,6 +425,10 @@ static int dbg_diag_enabled(void) { return dbg_diag_enabled_js() != 0; }
 
 static int dbg_mode = MODE_NONE;
 static int dbg_pause_count = 0;
+/* Current pause identity, for an immediate snapshot requested
+ * while paused (checkbox enabled mid-pause; cmd 6 wait wake). */
+static int dbg_last_pause_cause = 0;
+static unsigned long long dbg_last_pause_halt_ps = 0;
 static int dbg_abort_requested = 0;
 static int dbg_done_seen = 0;
 static int dbg_trap_seen = 0;
@@ -780,14 +820,17 @@ static void dbg_apply_poke(void)
  * main thread. Every pause cause except step-complete; the
  * checkbox flag is the host's opt-in. Failure is an honest note
  * event, never a blocked or failed pause. */
-static void dbg_fst_snapshot_on_pause(int cause, int seq, unsigned long long halt_time_ps)
+static void dbg_fst_snapshot_on_pause(int cause, int seq, unsigned long long halt_time_ps, int force)
 {
     unsigned long long end_time_ps = 0;
     char dump_path[256];
     int rc;
 
-    if (cause == CAUSE_STEP) return;
-    if (!dbg_fstsnap_enabled_js()) return;
+    /* force: explicit host request at the current pause (checkbox
+     * enabled while paused) — snapshot even a step-complete pause
+     * and regardless of the opt-in flag the host just set. */
+    if (!force && cause == CAUSE_STEP) return;
+    if (!force && !dbg_fstsnap_enabled_js()) return;
     dump_path[0] = '\0';
     rc = what_fst_snapshot("/dump.fst.geom", &end_time_ps,
                            dump_path, (int)sizeof(dump_path));
@@ -888,10 +931,13 @@ static int dbg_pause(int cause, int hitid, int pc_override, int entry_pause, int
         }
     }
     dbg_ring_write_js(4, dbg_pause_count);
+    dbg_last_pause_cause = cause;
+    dbg_last_pause_halt_ps =
+        ((unsigned long long)(unsigned)t.high << 32) | (unsigned)t.low;
     /* Waveform snapshot before the host observes the pause, so
      * the wave refresh and the pause land together. */
     dbg_fst_snapshot_on_pause(cause, dbg_pause_count,
-        ((unsigned long long)(unsigned)t.high << 32) | (unsigned)t.low);
+        dbg_last_pause_halt_ps, 0);
     dbg_ring_write_js(0, 2);
     dbg_ring_notify_js();
     DBG_PRINTF("DBG_VPI: paused cause=%d hit=%d time=%u pc=0x%08x seq=%d\n",
@@ -908,6 +954,15 @@ static int dbg_pause(int cause, int hitid, int pc_override, int entry_pause, int
 
         if (cmd == 5) {
             dbg_apply_poke();
+            continue;
+        }
+        if (cmd == 6) {
+            /* Immediate waveform snapshot for THIS pause (host
+             * enabled the checkbox while paused; options SAB
+             * request counter). Then re-block, still paused. */
+            dbg_fst_snapshot_on_pause(dbg_last_pause_cause,
+                                      dbg_pause_count,
+                                      dbg_last_pause_halt_ps, 1);
             continue;
         }
         break;
@@ -1797,7 +1852,11 @@ void dbg_startup(void)
  * loader refuses to simulate rather than run with a skewed module.
  * ABI 2 (2026-12-11): imports what_fst_snapshot (waveform
  * snapshot on halt); an ABI 1 module against this vvp, or this
- * module against an ABI 1 vvp, is refused at load. */
-#define DBG_VPI_ABI_VERSION 2
+ * module against an ABI 1 vvp, is refused at load.
+ * ABI 3 (2026-12-11): options SAB gains [1] immediate-snapshot
+ * request counter (checkbox enabled while paused snapshots the
+ * current pause via cmd 6 wait wake); an ABI 2 host/module pair
+ * would silently defer that snapshot to the next pause. */
+#define DBG_VPI_ABI_VERSION 3
 int dbg_vpi_abi_version(void) { return DBG_VPI_ABI_VERSION; }
 void (*vlog_startup_routines[])(void) = { dbg_startup, 0 };
