@@ -56,6 +56,12 @@ Remerciements particuliers à :
 - **Routage Manuel des Fils** : Routage orthogonal avec boutons de virage déplaçables, glissement de segments, sauts de croisement et accrochage magnétique
 - **Édition de Diagrammes** : Étendre les connexions d'un bloc depuis ses E/S, masquer/afficher les sous-arborescences de sous-blocs, et exporter le diagramme vers draw.io ou SVG
 
+### Débogueur RISC-V
+- **Débogage au niveau source dans le navigateur** : exécuter pas à pas le firmware de toute conception RISC-V implémentant le contrat de débogage (le SoC PicoRV32 est l'exemple de référence) — sans serveur ni GDB/OpenOCD externe ; Simulate en lot ne charge jamais le code de débogage
+- **Points d'arrêt et point de surveillance** : jusqu'à 32 points d'arrêt matériels activés (définition libre ; un 33e est refusé en nommant la limite), un point de surveillance en écriture, pas à pas et pas par-dessus (step-over)
+- **Inspecter et modifier** : registres, mémoire, désassemblage (suit le PC par défaut) et pile d'appels ; l'instantané de forme d'onde à l'arrêt est coché par défaut (les pauses en pas à pas ne créent pas d'instantané), et la sortie UART apparaît dans l'onglet de messages Simulate
+- **Contrat générique** : le débogueur n'est lié à aucun cœur CPU — une conception se connecte via des fils alias `soc_tb.dbg_*` au niveau supérieur du testbench (seule exception : le fichier de registres `soc_tb.cpu.cpuregs[0..31]`) ; un ELF avec DWARF donne le niveau source, les symboles seuls le niveau fonction, ni l'un ni l'autre les adresses seules. Voir le [contrat de débogage](docs/debug-contract.md) et le [guide d'adaptation](docs/adapt-a-riscv-core.md)
+
 ### Fonctionnalités d'Intégration
 - **Liaison Source-Formes d'Onde** : Double-cliquer sur un signal dans le code pour voir sa source de pilote
 - **Navigateur de Conception** : Ajout rapide de signaux à la fenêtre de formes d'onde depuis l'arborescence de la hiérarchie des modules
@@ -755,6 +761,19 @@ La barre d'outils regroupe ses boutons par tâche (toutes les icônes sont des S
 | Add Bookmark | Ajouter un signet à l'emplacement actuel |
 | Refresh Check / Auto Check | Revérifier ou vérifier automatiquement les fichiers mis à jour |
 | ← / → | Naviguer en arrière / en avant dans les emplacements de code |
+
+#### 4.3.14 Débogueur RISC-V
+
+Pour un projet implémentant le [contrat de débogage](docs/debug-contract.md) (par ex. l'exemple PicoRV32), cliquez d'abord sur **Compile**, puis démarrez **Debug** et choisissez le `.vvp` de la conception et l'ELF du firmware (valeurs par défaut issues des sorties de compilation du projet). La session s'arrête à l'entrée (`e_entry` de l'ELF, ou reset-halt sans ELF utilisable) ; l'onglet de débogage affiche source et désassemblage côte à côte, avec les onglets Registers / Call Stack / Breakpoints / Memory / Watchpoint en dessous, et des séparateurs réglables.
+
+- **Run / Halt / Resume / Step / Step Over** : exécuter, arrêter, reprendre, avancer d'une instruction, passer par-dessus un appel ; step-over exige un emplacement de point d'arrêt libre et est refusé honnêtement — sans déplacer aucun point d'arrêt utilisateur — quand les 32 emplacements contiennent des points d'arrêt activés
+- **Points d'arrêt** : définissables librement dans la source ou le désassemblage, mais 32 activés au maximum ; un 33e est refusé en nommant la limite. Le point d'arrêt d'entrée utilise un emplacement, sauf si un point d'arrêt utilisateur activé à `e_entry` le couvre ; avec 32 points d'arrêt activés hors entrée, l'entrée retombe sur reset-halt
+- **Point de surveillance** : un seul, écriture uniquement, écritures alignées sur mot en byte-lane-0 uniquement
+- **Registres / mémoire / pile d'appels** : inspecter et modifier registres et mémoire en pause ; les écritures du PC sont refusées, jamais ignorées silencieusement, et les écritures CSR renvoient `cmderr=2`
+- **Instantané de forme d'onde** : coché par défaut — chaque pause sauf le pas à pas crée un instantané jusqu'à l'arrêt ; l'interrupteur est actif en direct, et l'activer en pause crée immédiatement l'instantané de la pause courante
+- **Sortie UART** : apparaît dans l'onglet de messages Simulate, pas dans l'onglet de débogage
+
+Pour adapter votre propre cœur RISC-V, voir le [guide d'adaptation](docs/adapt-a-riscv-core.md) : déclarez les fils alias `soc_tb.dbg_*` au niveau supérieur du testbench et assignez-les depuis votre instance de cœur ; la seule exception est le fichier de registres, qui doit être `soc_tb.cpu.cpuregs[0..31]`. Les binaires du simulateur fournis (`vvp` et `dbg_vpi.wasm`) sont sous GPL-2.0 ; le client Web et les modules debug-host sont sous MIT.
 
 ## FAQ
 

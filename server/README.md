@@ -50,6 +50,15 @@ server/
 - 速率限制
 - 请求体大小限制
 
+### 4. RISC-V 调试器（与服务器无关）
+WHAT 的 RISC-V 调试器完全在浏览器客户端运行：Compile 后启动 Debug，
+会话在入口暂停，提供最多 32 个硬件断点、单步/单步跳过、1 个写观察点、
+寄存器/内存/反汇编/调用栈，以及默认勾选的暂停波形快照；UART 输出在
+Simulate 消息标签页。本服务器不参与调试，也没有调试相关 API——它只
+提供 KDB 与波形数据。调试契约与适配指南见
+[docs/debug-contract.md](../docs/debug-contract.md) 与
+[docs/adapt-a-riscv-core.md](../docs/adapt-a-riscv-core.md)。
+
 ## API 接口
 
 ### 健康检查

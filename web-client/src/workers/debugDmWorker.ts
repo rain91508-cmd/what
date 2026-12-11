@@ -290,7 +290,7 @@ function desiredUserAddrs(): Set<number> {
 
 /** Reconcile the DM-owned BP set with the desired user set plus
  *  the entry BP. A desired address that does not fit yet (entry
- *  BP still holding the 4th slot) stays pending and arms when
+ *  BP still holding the 32nd slot) stays pending and arms when
  *  the entry BP is released. Returns a detail string on failure. */
 function reconcileBreakpoints(): string {
   const desired = desiredUserAddrs();
@@ -312,7 +312,7 @@ function reconcileBreakpoints(): string {
     if (armedUserAddrs.has(addr)) continue;
     if (dm.dm_add_bp(addr | 0, BP_KIND_USER) === 1) {
       armedUserAddrs.add(addr);
-    } else if (!(entryArmed && armedUserAddrs.size >= 3)) {
+    } else if (!(entryArmed && armedUserAddrs.size >= 31)) {
       detail = `could not arm breakpoint at 0x${addr.toString(16)} (no free slot)`;
     }
   }
@@ -446,7 +446,7 @@ function sbaWriteCmdStep(): boolean {
 //   sp at the call is an inner frame — re-arm and continue; the
 //   step-over lands only when sp is back at the caller's frame.
 // - Slots: the temporary breakpoint is kind bit 4 in the DM set.
-//   If all 4 slots hold distinct enabled user breakpoints and the
+//   If all 32 slots hold distinct enabled user breakpoints and the
 //   target is not one of them, step-over refuses naming the
 //   limit; it never displaces or disables a user breakpoint.
 // - A user breakpoint hit, ebreak, halt, trap, or terminal state
@@ -1013,7 +1013,7 @@ function stepOver(): void {
         post({
           type: 'refused', command: 'step-over', rc: -7,
           detail: 'step-over needs a free breakpoint slot for the return address, ' +
-            'but all 4 slots hold enabled breakpoints; disable one first ' +
+            'but all 32 slots hold enabled breakpoints; disable one first ' +
             '(no breakpoint was displaced)',
           snapshot: snapshot(false),
         });
@@ -1130,6 +1130,7 @@ async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<vo
   // started only after this worker reports ready, and the
   // module reads ring[50] at cbStartOfSimulation.
   applyWatchpoint(req.watchpoint ?? null);
+  const bpTable = new Int32Array(req.bpSab);
   entryPc = req.entryPc >>> 0;
   entryMode = req.entryMode;
   const r = ring;
@@ -1137,6 +1138,9 @@ async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<vo
     env: {
       ring_load: (idx: number) => Atomics.load(r, idx),
       ring_store: (idx: number, val: number) => { Atomics.store(r, idx, val); },
+      // BP-table SAB transport for the DM-owned breakpoint set.
+      bp_load: (idx: number) => Atomics.load(bpTable, idx),
+      bp_store: (idx: number, val: number) => { Atomics.store(bpTable, idx, val); },
       ring_notify: (idx: number, count: number) =>
         Atomics.notify(r, idx, count === 2147483647 ? Infinity : count),
       ring_wait: (idx: number, expected: number, timeoutMs: number) => {
@@ -1207,14 +1211,14 @@ async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<vo
   // Resolve user breakpoints against the session ELF first: the
   // entry mode depends on how many slots they actually take
   // (unresolved breakpoints consume none; one at e_entry needs
-  // no extra slot). Four enabled non-entry breakpoints leave no
+  // no extra slot). 32 enabled non-entry breakpoints leave no
   // slot for the entry BP -> reset-halt fallback (grills 3+5).
   bpDefinitions = req.breakpoints ?? [];
   bpResolutions = resolveBreakpoints(bpDefinitions);
   let entryFallbackSlotsFull = false;
   if (entryMode === 'breakpoint') {
     const nonEntry = [...desiredUserAddrs()].filter((a) => a !== entryPc).length;
-    if (nonEntry >= 4) {
+    if (nonEntry >= 32) {
       entryMode = 'reset-halt';
       entryFallbackSlotsFull = true;
     }

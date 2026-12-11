@@ -56,6 +56,12 @@ Besonderer Dank an:
 - **Manuelles Verdrahtungs-Routing**: Orthogonales Routing mit ziehbaren Abbiege-Knöpfen, Segmentverschiebung, Kreuzungssprüngen und magnetischem Einrasten
 - **Diagramm-Bearbeitung**: Die Verbindungen eines Blocks von seinen IOs aus erweitern, Unterblock-Teilbäume ein-/ausblenden und das Diagramm nach draw.io oder SVG exportieren
 
+### RISC-V-Debugger
+- **Quellcode-Debugging im Browser**: Firmware auf jedem RISC-V-Design schrittweise ausführen, das den Debug-Vertrag implementiert (das PicoRV32-SoC ist das Referenzbeispiel) — kein Server, kein externes GDB/OpenOCD; Batch-Simulate lädt niemals Debug-Code
+- **Breakpoints und Watchpoint**: bis zu 32 aktivierte Hardware-Breakpoints (frei definierbar; ein 33. wird mit Nennung des Limits abgelehnt), ein Schreib-Watchpoint, Step und Step-Over
+- **Prüfen und ändern**: Register, Speicher, Disassembly (folgt standardmäßig dem PC) und Call Stack; der Wellenform-Snapshot beim Anhalten ist standardmäßig aktiviert (Single-Step-Pausen erstellen keinen Snapshot), UART-Ausgabe erscheint im Simulate-Nachrichten-Tab
+- **Generischer Vertrag**: Der Debugger ist an keinen CPU-Kern gebunden — ein Design wird über `soc_tb.dbg_*`-Aliasleitungen auf der obersten Testbench-Ebene angeschlossen (einzige Ausnahme: die Registerdatei `soc_tb.cpu.cpuregs[0..31]`); eine ELF mit DWARF ergibt Quellcode-Ebene, nur Symbole Funktionsebene, keines von beiden nur Adressen. Siehe [Debug-Vertrag](docs/debug-contract.md) und [Anpassungsanleitung](docs/adapt-a-riscv-core.md)
+
 ### Integrationsfunktionen
 - **Quellcode-Wellenform-Verknüpfung**: Doppelklick auf ein Signal im Code, um seine Driver-Quelle anzuzeigen
 - **Design-Browser**: Schnelles Hinzufügen von Signalen zum Wellenformfenster aus dem Modulhierarchie-Baum
@@ -755,6 +761,19 @@ Die Toolbar gruppiert ihre Buttons nach Aufgabe (alle Icons sind SVG im Strichst
 | Add Bookmark | Lesezeichen zur aktuellen Position hinzufügen |
 | Refresh Check / Auto Check | Erneut auf aktualisierte Dateien prüfen oder automatisch prüfen |
 | ← / → | Durch Code-Positionen rückwärts / vorwärts navigieren |
+
+#### 4.3.14 RISC-V-Debugger
+
+Bei einem Projekt, das den [Debug-Vertrag](docs/debug-contract.md) implementiert (z. B. das PicoRV32-Beispiel), zuerst **Compile** klicken, dann **Debug** starten und Design-`.vvp` sowie Firmware-ELF wählen (Standardwerte aus den Kompilierungsergebnissen des Projekts). Die Sitzung pausiert am Einsprung (`e_entry` der ELF, ohne brauchbare ELF per Reset-Halt); der Debug-Tab zeigt Quellcode und Disassembly nebeneinander, darunter die Tabs Registers / Call Stack / Breakpoints / Memory / Watchpoint, mit verstellbaren Trennlinien.
+
+- **Run / Halt / Resume / Step / Step Over**: ausführen, anhalten, fortsetzen, eine Instruktion schreiten, einen Aufruf überspringen; Step-Over braucht einen freien Breakpoint-Slot und wird ehrlich abgelehnt — ohne einen Benutzer-Breakpoint zu verdrängen — wenn alle 32 Slots aktivierte Breakpoints halten
+- **Breakpoints**: im Quellcode oder Disassembly frei definierbar, aber höchstens 32 aktiviert; ein 33. wird mit Nennung des Limits abgelehnt. Der Einsprung-Breakpoint nutzt einen Slot, sofern kein aktivierter Benutzer-Breakpoint bei `e_entry` ihn abdeckt; mit 32 aktivierten Breakpoints außerhalb des Einsprungs fällt der Einsprung auf Reset-Halt zurück
+- **Watchpoint**: einer, nur Schreiben, nur wortausgerichtete Byte-Lane-0-Schreibzugriffe
+- **Register / Speicher / Call Stack**: Register und Speicher in der Pause prüfen und ändern; PC-Schreibzugriffe werden abgelehnt, nie still ignoriert, CSR-Schreibzugriffe liefern `cmderr=2`
+- **Wellenform-Snapshot**: standardmäßig aktiviert — jede Pause außer Single-Step erstellt einen Snapshot bis zum Anhalten; der Schalter wirkt sofort, Aktivieren in der Pause erstellt sofort einen Snapshot der aktuellen Pause
+- **UART-Ausgabe**: erscheint im Simulate-Nachrichten-Tab, nicht im Debug-Tab
+
+Um einen eigenen RISC-V-Kern anzupassen, siehe die [Anpassungsanleitung](docs/adapt-a-riscv-core.md): `soc_tb.dbg_*`-Aliasleitungen auf der obersten Testbench-Ebene deklarieren und aus der Kerninstanz zuweisen; einzige Ausnahme ist die Registerdatei, die `soc_tb.cpu.cpuregs[0..31]` sein muss. Die mitgelieferten Simulator-Binärdateien (`vvp` und `dbg_vpi.wasm`) stehen unter GPL-2.0; Web-Client und Debug-Host-Module unter MIT.
 
 ## FAQ
 

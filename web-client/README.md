@@ -171,6 +171,40 @@ npm run lint
 - Driver/Load tracing queries
 - Value formatting (binary, octal, decimal, hex, ASCII)
 
+### RISC-V Debugger
+- Source-level firmware debugging in the browser for any RISC-V
+  design implementing the debug contract (reference: the
+  PicoRV32 example project); no server and no external
+  GDB/OpenOCD, and batch Simulate never loads debug code
+- Usage: Compile, then Debug — pick the design `.vvp` and
+  firmware ELF (defaults from the project's compile outputs);
+  the session pauses at entry (`e_entry`, or reset-halt without
+  a usable ELF)
+- Up to 32 enabled hardware breakpoints (define freely; a 33rd
+  enable is refused naming the limit; the entry breakpoint uses
+  one slot unless a user breakpoint at `e_entry` covers it, and
+  32 enabled non-entry breakpoints make entry fall back to
+  reset-halt), step, step-over (needs a free slot; refused
+  honestly, displacing nothing, when all 32 are taken), and one
+  write-only watchpoint (word-aligned byte-lane-0 writes only)
+- Registers, memory, disassembly (tracks the PC by default),
+  and call stack; source and disassembly side by side with
+  Registers / Call Stack / Breakpoints / Memory / Watchpoint
+  tabs below and adjustable dividers
+- Waveform snapshot on halt checked by default (every pause
+  except single-step; live toggle, enabling while paused
+  snapshots the current pause immediately); UART output in the
+  Simulate message tab
+- Generic by contract, not by core: designs connect through
+  `soc_tb.dbg_*` alias wires at the testbench top level, with
+  the register file the single exception
+  (`soc_tb.cpu.cpuregs[0..31]`); ELF DWARF = source-level,
+  `.symtab` = function-level, neither = address-only. See the
+  [debug contract](../docs/debug-contract.md) and
+  [adaptation guide](../docs/adapt-a-riscv-core.md). The debug
+  side module (`dbg_vpi.wasm`, GPL-2.0) is fetched only for a
+  debug session; the client and debug-host modules are MIT
+
 ## Technical Highlights
 
 ### Performance Optimizations

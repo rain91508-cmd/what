@@ -45,13 +45,25 @@ measured): side module `-fPIC`; main module non-PIC except
   the script and is deliberately not part of the fork.
 - **`dbg_vpi.c`** — the debug VPI side module (EM_JS
   SharedArrayBuffer ring, pause/resume/ABORT, breakpoints,
-  watchpoint, sim times in picoseconds). It defines its own
+  watchpoint, sim times in picoseconds). It observes the core
+  through the `soc_tb.dbg_*` alias wires at the testbench top
+  level (falling back to the legacy `soc_tb.cpu.*` paths when
+  an alias is absent; the register file is the single
+  exception, read/deposited as `soc_tb.cpu.cpuregs[0..31]`
+  because a deposit on an assign-driven alias cannot write the
+  core register file — see `../docs/debug-contract.md` and
+  `../docs/adapt-a-riscv-core.md`). Breakpoints are 32 PC-match
+  slots (hit ids 0..31) whose table travels over a dedicated
+  breakpoint-table SharedArrayBuffer, separate from the ring;
+  the watchpoint is one write-only, word-aligned byte-lane-0
+  address. It defines its own
   `vlog_startup_routines[]` table and exports
   `dbg_vpi_abi_version()`; there is no `dbg_vpi.patch` and no
   registration in `vpi/sys_table.c` (that was the pre-2.3 static
   shape). **ABI bump discipline:** bump `DBG_VPI_ABI_VERSION` in
   `dbg_vpi.c` and the expected value in `iverilog-wasm.patch`
-  together whenever the ring protocol, the `vvp` export list
+  together whenever the ring protocol, the breakpoint-table
+  SharedArrayBuffer layout, the `vvp` export list
   (`build_what.sh` `VVP_EXPORTS` = `dbg_vpi.o`'s undefined
   non-EM_JS symbols), or the startup contract changes
   incompatibly. The module evolves with the ring protocol, so it
@@ -199,5 +211,6 @@ VPI), and all 64 ring slots `[0..63]` are already assigned in the
 consolidated protocol. (Native builds keep `getenv("DBG_VPI_DIAG")`
 as the flag channel, since native libc has a real environment.) The
 one print that stays always-on is the
-`DBG_VPI: WARNING: no handle for soc_tb.cpu.reg_pc` line: it means
+`DBG_VPI: WARNING: no handle for soc_tb.dbg_pc` line (the alias,
+or its legacy `soc_tb.cpu.reg_pc` fallback): it means
 the pause mechanism itself is broken.

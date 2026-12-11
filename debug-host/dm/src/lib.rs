@@ -32,7 +32,7 @@
 //! [0] control: 0=idle 1=resume 2=paused 3=abort 4=finished 5=poke-request
 //! [1] cmd (mirror)  [2] sim time ps (low 32)  [3] reg_pc or dpc
 //! [4] seq  [5]/[6] wall lo/hi  [7..38] regs x0..x31  [39] cause
-//! [40] hit id  [41] halt_req  [42..45] BP PCs  [46] generation
+//! [40] hit id  [41] halt_req  [42..45] legacy BP mirror  [46] generation
 //! [47] halt-observed sim time ps  [48]/[49] halt-observed wall
 //! [50] watchpoint addr  [51] wp data  [52] wp addr
 //! [53] terminal flags  [54] pc-cb count  [55] count_instr
@@ -90,6 +90,10 @@ const NOTIFY_ALL: i32 = i32::MAX;
 extern "C" {
     fn ring_load(idx: i32) -> i32;
     fn ring_store(idx: i32, val: i32);
+    // BP-table SAB (32 PC slots [0..31], generation [32]); the
+    // ring has no free slots for 32 breakpoints (2026-12-11).
+    fn bp_load(idx: i32) -> i32;
+    fn bp_store(idx: i32, val: i32);
     fn ring_notify(idx: i32, count: i32) -> i32;
     fn ring_wait(idx: i32, expected: i32, timeout_ms: i32) -> i32;
     fn host_now_ms() -> i64;
@@ -140,6 +144,14 @@ pub(crate) fn load(idx: i32) -> i32 {
 
 pub(crate) fn store(idx: i32, val: i32) {
     unsafe { ring_store(idx, val) }
+}
+
+pub(crate) fn bp_load_at(idx: i32) -> i32 {
+    unsafe { bp_load(idx) }
+}
+
+pub(crate) fn bp_store_at(idx: i32, val: i32) {
+    unsafe { bp_store(idx, val) }
 }
 
 /// Blocking wait on a ring slot (Atomics.wait via the host import).

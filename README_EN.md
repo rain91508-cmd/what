@@ -56,6 +56,12 @@ Special thanks to:
 - **Manual Wire Routing**: Orthogonal routing with draggable turn knobs, segment sliding, crossing hops, and magnetic snap
 - **Diagram Editing**: Extend a block's connections from its IOs, hide/show sub-block subtrees, and export the diagram to draw.io or SVG
 
+### RISC-V Debugger
+- **Source-level debugging in the browser**: step firmware on any RISC-V design that implements the debug contract (the PicoRV32 SoC is the reference example) — no server, no external GDB/OpenOCD; batch Simulate never loads debug code
+- **Breakpoints and watchpoint**: up to 32 enabled hardware breakpoints (define freely; enabling a 33rd is refused naming the limit), one write watchpoint, step and step-over
+- **Inspect and modify**: registers, memory, disassembly (tracks the PC by default), and call stack; waveform snapshot on halt is checked by default (single-step pauses do not snapshot), and UART output appears in the Simulate message tab
+- **Generic contract**: the debugger is not tied to one CPU core — a design connects through `soc_tb.dbg_*` alias wires at the testbench top level (the register file is the one exception: `soc_tb.cpu.cpuregs[0..31]`); an ELF with DWARF gives source-level, symbols only function-level, neither address-only. See the [debug contract](docs/debug-contract.md) and the [adaptation guide](docs/adapt-a-riscv-core.md)
+
 ### Integration Features
 - **Source-Waveform Linkage**: Double-click a signal in the code to view its driver source
 - **Design Browser**: Quickly add signals to the waveform window from the module hierarchy tree
@@ -754,6 +760,19 @@ The toolbar groups its buttons by task (all icons are stroke-style SVG):
 | Add Bookmark | Add bookmark to current location |
 | Refresh Check / Auto Check | Re-check or automatically check for updated files |
 | ← / → | Navigate back / forward through code locations |
+
+#### 4.3.14 RISC-V Debugger
+
+For a project implementing the [debug contract](docs/debug-contract.md) (e.g. the PicoRV32 example), click **Compile** first, then start **Debug** and pick the design `.vvp` and firmware ELF (defaults come from the project's compile outputs). The session pauses at entry (the ELF `e_entry`, or reset-halt without a usable ELF); the debug tab shows source and disassembly side by side with Registers / Call Stack / Breakpoints / Memory / Watchpoint tabs below, and the dividers are adjustable.
+
+- **Run / Halt / Resume / Step / Step Over**: run, pause, continue, step one instruction, step over a call; step-over needs a free breakpoint slot and is refused honestly — displacing no user breakpoint — when all 32 slots hold enabled breakpoints
+- **Breakpoints**: define them in source or disassembly, freely, but at most 32 enabled; enabling a 33rd is refused naming the limit. The entry breakpoint uses one slot unless an enabled user breakpoint at `e_entry` covers it; with 32 enabled non-entry breakpoints, entry falls back to reset-halt
+- **Watchpoint**: one, write-only, word-aligned byte-lane-0 writes only
+- **Registers / memory / call stack**: inspect and edit registers and memory while paused; PC writes are refused, never silently ignored, and CSR writes return `cmderr=2`
+- **Waveform snapshot**: checked by default — every pause except single-step snapshots the waveform up to the halt; the toggle is live, and enabling it while paused snapshots the current pause immediately
+- **UART output**: appears in the Simulate message tab, not in the debug tab
+
+To adapt your own RISC-V core, see the [adaptation guide](docs/adapt-a-riscv-core.md): declare `soc_tb.dbg_*` alias wires at the testbench top level and assign them from your core instance; the single exception is the register file, which must be `soc_tb.cpu.cpuregs[0..31]`. The shipped simulator binaries (`vvp` and `dbg_vpi.wasm`) are GPL-2.0; the web client and debug-host modules are MIT.
 
 ## FAQ
 

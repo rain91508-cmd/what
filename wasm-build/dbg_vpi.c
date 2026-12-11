@@ -84,12 +84,15 @@
  *        7=aborted-by-host, 8=watchpoint. A shim cause=1 (ebreak)
  *        maps to 1; shim cause=5 (resethaltreq) maps to 2 (the host
  *        knows it requested a reset halt; dpc=0 confirms it).
- *   [40] hit id: breakpoint index (0..3), -1 if none
+ *   [40] hit id: breakpoint index (0..31), -1 if none
  *   [41] halt_req: host sets 1; module clears to 0 on first
  *        observation (watchdog / startup deposit). A stale 1 found
  *        on resume is consumed by the pause in progress.
- *   [42..45] breakpoint PCs (4 slots, 0 = empty)
- *   [46] bp generation: host bumps after changing [42..45]
+ *   [42..45] legacy breakpoint PCs (first 4 of the BP table,
+ *        mirrored by the host for old harnesses; the module reads
+ *        the dedicated BP-table SAB when present, see below)
+ *   [46] bp generation: host bumps after changing the BP table
+ *        (mirrors the BP-table SAB generation)
  *   [47] halt-observed sim time, ps
  *   [48] halt-observed wall ms, low 32 bits
  *   [49] halt-observed wall ms, high 32 bits
@@ -151,6 +154,36 @@
  * with no restart. The legacy __dbg_fstsnap global remains as a
  * fallback for harnesses that set it directly.
  *
+ * Observed-signal surface (2026-12-11): the module looks up
+ * explicit alias wires at the testbench top level (soc_tb.*),
+ * which the user assigns from their core instance
+ * (`assign dbg_debug_mode = dut.some_signal;`), so the core
+ * instance name and its internal signal names are the user's
+ * choice: dbg_debug_mode, dbg_dcsr_cause, dbg_dpc, dbg_dcsr,
+ * dbg_dscratch0, dbg_pc, dbg_count_instr, dbg_mem_addr,
+ * dbg_mem_valid, dbg_mem_wstrb, dbg_mem_wdata. The single
+ * exception is the register file, soc_tb.cpu.cpuregs[0..31]:
+ * snapshot reads and register pokes deposit into the core
+ * regfile, and a VPI deposit on an assign-driven alias wire
+ * cannot write the regfile (ROM-mediated write rejected: the
+ * 64-word ROM has no room for a 32-entry jump table, s0 is
+ * saved/restored via dscratch0 so an x8 poke would be clobbered
+ * at exit, and pokes are applied while the sim is frozen in the
+ * pause callback whereas ROM execution would require
+ * unfreezing). Backward compat: when an alias is absent the
+ * module falls back to the pre-alias soc_tb.cpu.* path, so old
+ * designs keep working; missing both is warned by alias name.
+ *
+ * Breakpoint table (2026-12-11, 4 -> 32 slots): the ring has no
+ * free slots, so the 32 PC-match slots live in a dedicated
+ * BP-table SAB (globalThis.__dbg_bp, Int32[0..31] PCs, 0 =
+ * empty, Int32[32] generation) shared host<->sim worker. The
+ * host DM writes the table and bumps the generation; the module
+ * re-reads it at simulation start and on every resume from a
+ * pause (same points as the old ring slots). Without __dbg_bp
+ * (old Node harnesses) the module falls back to the legacy ring
+ * slots [42..45] + generation [46] (4 slots).
+ *
  * Side-module linking (item 2.3, grill 1): this file is compiled
  * -fPIC and linked -sSIDE_MODULE=1 as dbg_vpi.wasm, loaded by the
  * main-module vvp at runtime via `-m /dbg_vpi.wasm` (dlopen) only
@@ -190,6 +223,23 @@ EM_JS(void, dbg_ring_notify_js, (), {
   var sab = globalThis.__dbg_sab;
   if (!sab) return;
   Atomics.notify(new Int32Array(sab), 0, Infinity);
+});
+
+/* BP-table SAB (32 PC slots + generation at [32]); see header. */
+EM_JS(int, dbg_bp_present_js, (), {
+  return (typeof globalThis.__dbg_bp !== 'undefined' &&
+          globalThis.__dbg_bp &&
+          new Int32Array(globalThis.__dbg_bp).length > 32) ? 1 : 0;
+});
+
+EM_JS(int, dbg_bp_gen_js, (), {
+  if (!globalThis.__dbg_bp) return 0;
+  return Atomics.load(new Int32Array(globalThis.__dbg_bp), 32);
+});
+
+EM_JS(int, dbg_bp_read_js, (int idx), {
+  if (!globalThis.__dbg_bp) return 0;
+  return Atomics.load(new Int32Array(globalThis.__dbg_bp), idx);
 });
 
 /* Block while control == 2 (paused); return the control value the host
@@ -360,6 +410,9 @@ static int dbg_sab_present_js(void) { return 0; }
 static void dbg_ring_write_js(int idx, int val) { (void)idx; (void)val; }
 static int dbg_ring_read_js(int idx) { (void)idx; return 0; }
 static void dbg_ring_notify_js(void) {}
+static int dbg_bp_present_js(void) { return 0; }
+static int dbg_bp_gen_js(void) { return 0; }
+static int dbg_bp_read_js(int idx) { (void)idx; return 0; }
 static int dbg_wait_js(void) { return 0; }
 static void dbg_wall_write_js(void) {}
 static void dbg_wall_write_halt_js(void) {}
@@ -434,7 +487,8 @@ static int dbg_done_seen = 0;
 static int dbg_trap_seen = 0;
 
 /* Breakpoint set cache (module holds only the current set). */
-static int dbg_bp[4] = {0, 0, 0, 0};
+#define DBG_BP_SLOTS 32
+static int dbg_bp[DBG_BP_SLOTS] = {0};
 static int dbg_bp_gen = 0;
 /* Watchpoint addr cache (-1 = never read yet; 0 = disabled). */
 static int dbg_wp_addr = -1;
@@ -485,27 +539,37 @@ static int dbg_bp_pending_pc = 0;
 static int dbg_suppress_pc = 0;
 static int dbg_romdep = 0;         /* +dbg_romdep: deposit the ROM image */
 
+/* Alias-first lookup: soc_tb.<alias> (user-assigned in the
+ * testbench), falling back to the pre-alias soc_tb.cpu.<legacy>
+ * path so old designs keep working. */
+static vpiHandle dbg_lookup_alias(const char *alias, const char *legacy)
+{
+    vpiHandle h = vpi_handle_by_name(alias, NULL);
+    if (!h && legacy) h = vpi_handle_by_name(legacy, NULL);
+    return h;
+}
+
 static void dbg_cache_handles(void)
 {
-    if (!h_reg_pc) h_reg_pc = vpi_handle_by_name("soc_tb.cpu.reg_pc", NULL);
+    if (!h_reg_pc) h_reg_pc = dbg_lookup_alias("soc_tb.dbg_pc", "soc_tb.cpu.reg_pc");
     if (!h_clk) h_clk = vpi_handle_by_name("soc_tb.clk", NULL);
     if (!h_trap) h_trap = vpi_handle_by_name("soc_tb.trap", NULL);
-    if (!h_mem_addr) h_mem_addr = vpi_handle_by_name("soc_tb.cpu.mem_addr", NULL);
-    if (!h_mem_valid) h_mem_valid = vpi_handle_by_name("soc_tb.cpu.mem_valid", NULL);
-    if (!h_mem_wstrb) h_mem_wstrb = vpi_handle_by_name("soc_tb.cpu.mem_wstrb", NULL);
-    if (!h_mem_wdata) h_mem_wdata = vpi_handle_by_name("soc_tb.cpu.mem_wdata", NULL);
+    if (!h_mem_addr) h_mem_addr = dbg_lookup_alias("soc_tb.dbg_mem_addr", "soc_tb.cpu.mem_addr");
+    if (!h_mem_valid) h_mem_valid = dbg_lookup_alias("soc_tb.dbg_mem_valid", "soc_tb.cpu.mem_valid");
+    if (!h_mem_wstrb) h_mem_wstrb = dbg_lookup_alias("soc_tb.dbg_mem_wstrb", "soc_tb.cpu.mem_wstrb");
+    if (!h_mem_wdata) h_mem_wdata = dbg_lookup_alias("soc_tb.dbg_mem_wdata", "soc_tb.cpu.mem_wdata");
     /* Phase 2 item 2.2: the halt force target is the testbench's
      * `dbg_vpi_halt_r` reg (OR'd into the core's dbg_halt_req input).
      * The O-06 scratch TB had a `reg dbg_halt_req`; the VPI test TB
      * (and the client's soc_tb.v) expose the VPI-drivable reg
      * separately, so the TB's own MMIO/trigger halt path is untouched. */
     if (!h_halt_req) h_halt_req = vpi_handle_by_name("soc_tb.dbg_vpi_halt_r", NULL);
-    if (!h_count_instr) h_count_instr = vpi_handle_by_name("soc_tb.cpu.count_instr", NULL);
-    /* Shim entry observation (Phase 1 core). */
-    if (!h_dbg_mode) h_dbg_mode = vpi_handle_by_name("soc_tb.cpu.dbg_debug_mode", NULL);
-    if (!h_dcsr_cause) h_dcsr_cause = vpi_handle_by_name("soc_tb.cpu.dbg_dcsr_cause", NULL);
-    if (!h_dpc) h_dpc = vpi_handle_by_name("soc_tb.cpu.dbg_dpc", NULL);
-    if (!h_dcsr) h_dcsr = vpi_handle_by_name("soc_tb.cpu.dbg_dcsr", NULL);
+    if (!h_count_instr) h_count_instr = dbg_lookup_alias("soc_tb.dbg_count_instr", "soc_tb.cpu.count_instr");
+    /* Shim entry observation (Phase 1 core), via TB aliases. */
+    if (!h_dbg_mode) h_dbg_mode = dbg_lookup_alias("soc_tb.dbg_debug_mode", "soc_tb.cpu.dbg_debug_mode");
+    if (!h_dcsr_cause) h_dcsr_cause = dbg_lookup_alias("soc_tb.dbg_dcsr_cause", "soc_tb.cpu.dbg_dcsr_cause");
+    if (!h_dpc) h_dpc = dbg_lookup_alias("soc_tb.dbg_dpc", "soc_tb.cpu.dbg_dpc");
+    if (!h_dcsr) h_dcsr = dbg_lookup_alias("soc_tb.dbg_dcsr", "soc_tb.cpu.dbg_dcsr");
     if (!h_vpi_resume) h_vpi_resume = vpi_handle_by_name("soc_tb.resume_flag", NULL);
     if (!h_resetn) h_resetn = vpi_handle_by_name("soc_tb.resetn", NULL);
 }
@@ -514,13 +578,25 @@ static int dbg_read_bp_set(void)
 {
     int i, gen;
     if (!dbg_sab_present_js()) return 0;
-    gen = dbg_ring_read_js(46);
-    if (gen != dbg_bp_gen) {
-        dbg_bp_gen = gen;
-        for (i = 0; i < 4; i++) dbg_bp[i] = dbg_ring_read_js(42 + i);
-        DBG_PRINTF("DBG_VPI: bp set gen=%d [%08x %08x %08x %08x]\n", gen,
-                   (unsigned)dbg_bp[0], (unsigned)dbg_bp[1],
-                   (unsigned)dbg_bp[2], (unsigned)dbg_bp[3]);
+    if (dbg_bp_present_js()) {
+        gen = dbg_bp_gen_js();
+        if (gen != dbg_bp_gen) {
+            dbg_bp_gen = gen;
+            for (i = 0; i < DBG_BP_SLOTS; i++) dbg_bp[i] = dbg_bp_read_js(i);
+            DBG_PRINTF("DBG_VPI: bp table gen=%d slot0=%08x slot31=%08x\n", gen,
+                       (unsigned)dbg_bp[0], (unsigned)dbg_bp[DBG_BP_SLOTS - 1]);
+        }
+    } else {
+        /* Legacy fallback (old harnesses): ring slots [42..45]. */
+        gen = dbg_ring_read_js(46);
+        if (gen != dbg_bp_gen) {
+            dbg_bp_gen = gen;
+            for (i = 0; i < DBG_BP_SLOTS; i++)
+                dbg_bp[i] = (i < 4) ? dbg_ring_read_js(42 + i) : 0;
+            DBG_PRINTF("DBG_VPI: bp set (ring fallback) gen=%d [%08x %08x %08x %08x]\n", gen,
+                       (unsigned)dbg_bp[0], (unsigned)dbg_bp[1],
+                       (unsigned)dbg_bp[2], (unsigned)dbg_bp[3]);
+        }
     }
     /* Watchpoint addr is cached too: reading the ring on every
      * mem_addr change would cost an EM_JS call per transaction. */
@@ -733,19 +809,19 @@ static int dbg_probe_csr(int csraddr, int *readback)
      * dbg_dcsr is a combinational wire (a deposit would not stick),
      * and dpc/dscratch0 are only meaningful as debug-mode state.
      * dscratch1 does not exist (omitted, O-07) -> status 2. */
-    const char *name = NULL;
+    const char *name = NULL, *legacy = NULL;
     vpiHandle h;
     s_vpi_value v;
     *readback = 0;
     switch (csraddr) {
-    case 0x7b0: name = "soc_tb.cpu.dbg_dcsr"; break;
-    case 0x7b1: name = "soc_tb.cpu.dbg_dpc"; break;
-    case 0x7b2: name = "soc_tb.cpu.dbg_dscratch0"; break;
+    case 0x7b0: name = "soc_tb.dbg_dcsr"; legacy = "soc_tb.cpu.dbg_dcsr"; break;
+    case 0x7b1: name = "soc_tb.dbg_dpc"; legacy = "soc_tb.cpu.dbg_dpc"; break;
+    case 0x7b2: name = "soc_tb.dbg_dscratch0"; legacy = "soc_tb.cpu.dbg_dscratch0"; break;
     default: name = NULL; break;
     }
     if (!name) return POKE_ST_NOTSUP; /* unknown CSR address */
     dbg_lookups++;
-    h = vpi_handle_by_name(name, NULL);
+    h = dbg_lookup_alias(name, legacy);
     dbg_ring_write_js(63, dbg_lookups);
     if (!h) return POKE_ST_NOTSUP; /* CSR does not exist: honest no */
     v.format = vpiIntVal;
@@ -988,7 +1064,7 @@ static int dbg_pause(int cause, int hitid, int pc_override, int entry_pause, int
      * would be wrongly suppressed once). */
     if (dbg_suppress_pc != 0) {
         int still_armed = 0;
-        for (i = 0; i < 4; i++) if (dbg_bp[i] == dbg_suppress_pc) still_armed = 1;
+        for (i = 0; i < DBG_BP_SLOTS; i++) if (dbg_bp[i] == dbg_suppress_pc) still_armed = 1;
         if (!still_armed) dbg_suppress_pc = 0;
     }
     /* Stale halt request: consumed by the pause in progress. */
@@ -1107,7 +1183,9 @@ static PLI_INT32 dbg_start_cb(p_cb_data cb)
 
 /* reg_pc value change: hist counting, or the run-until-PC breakpoint
  * watch. Fires on EVERY pc change (every instruction); the compare is
- * 4 integer compares against the cached set. Never an array-level
+ * up to 32 integer compares against the cached set (empty slots are
+ * 0 and pc is never 0 at a fetch boundary that matters -- a match
+ * requires dbg_bp[i] != 0). Never an array-level
  * callback on memory[] (VPI grill O-6). */
 static PLI_INT32 dbg_pc_cb(p_cb_data cb)
 {
@@ -1137,7 +1215,7 @@ static PLI_INT32 dbg_pc_cb(p_cb_data cb)
      * deferred entry-confirm path (see the statics above) — never a
      * direct pause here, which would read the snapshot before the
      * NBA updates land (3.4 §8 stale snapshot). */
-    for (i = 0; i < 4; i++) {
+    for (i = 0; i < DBG_BP_SLOTS; i++) {
         if (dbg_bp[i] != 0 && pc == dbg_bp[i]) {
             if (dbg_suppress_pc != 0 && pc == dbg_suppress_pc) {
                 /* The resumed instruction's fetch re-matches the BP
@@ -1739,14 +1817,14 @@ static void dbg_register_watchers(void)
      * 160-char stdout slice and broke the E2E assertion. So the
      * warnings fire only when a host is attached. */
     if (dbg_sab_present_js()) {
-        if (!h_reg_pc) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.cpu.reg_pc\n");
-        if (!h_mem_addr) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.cpu.mem_addr\n");
+        if (!h_reg_pc) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.dbg_pc\n");
+        if (!h_mem_addr) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.dbg_mem_addr\n");
         if (!h_trap) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.trap\n");
         if (dbg_mode == MODE_HALT_A && !h_clk) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.clk\n");
         if (!h_halt_req) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.dbg_vpi_halt_r\n");
-        if (!h_dbg_mode) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.cpu.dbg_debug_mode\n");
-        if (!h_dcsr_cause) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.cpu.dbg_dcsr_cause\n");
-        if (!h_dpc) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.cpu.dbg_dpc\n");
+        if (!h_dbg_mode) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.dbg_debug_mode\n");
+        if (!h_dcsr_cause) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.dbg_dcsr_cause\n");
+        if (!h_dpc) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.dbg_dpc\n");
         if (!h_vpi_resume) vpi_printf("DBG_VPI: WARNING: no handle for soc_tb.resume_flag\n");
     }
 
@@ -1856,7 +1934,13 @@ void dbg_startup(void)
  * ABI 3 (2026-12-11): options SAB gains [1] immediate-snapshot
  * request counter (checkbox enabled while paused snapshots the
  * current pause via cmd 6 wait wake); an ABI 2 host/module pair
- * would silently defer that snapshot to the next pause. */
-#define DBG_VPI_ABI_VERSION 3
+ * would silently defer that snapshot to the next pause.
+ * ABI 4 (2026-12-11): observed signals move to TB-top-level
+ * aliases soc_tb.dbg_* (legacy soc_tb.cpu.* fallback kept;
+ * cpuregs exception unchanged) and breakpoints grow 4 -> 32 via
+ * the dedicated BP-table SAB (__dbg_bp); an ABI 3 host would
+ * never write the BP table and breakpoints past slot 3 would
+ * silently not exist. */
+#define DBG_VPI_ABI_VERSION 4
 int dbg_vpi_abi_version(void) { return DBG_VPI_ABI_VERSION; }
 void (*vlog_startup_routines[])(void) = { dbg_startup, 0 };

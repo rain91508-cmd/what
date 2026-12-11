@@ -73,7 +73,7 @@ export interface DebugState {
   elfMode: ElfMode | null;
   entryPc: number | null;
   entryMode: EntryMode | null;
-  /** Entry fell back to reset-halt because 4 enabled user
+  /** Entry fell back to reset-halt because 32 enabled user
    *  breakpoints took every slot (grills 3+5). */
   entryFallbackSlotsFull: boolean;
   breakpointResolutions: BreakpointResolution[];
@@ -455,6 +455,9 @@ class DebugSessionManager {
     const optionsSab = new SharedArrayBuffer(8);
     this.options = new Int32Array(optionsSab);
     Atomics.store(this.options, 0, options.fstSnapshotOnHalt ? 1 : 0);
+    // BP-table SAB: 32 breakpoint PC slots + generation at [32],
+    // written by the host DM, read by the dbg_vpi module.
+    const bpSab = new SharedArrayBuffer(33 * 4);
 
     const dmWorker = new Worker(
       new URL('../../workers/debugDmWorker.ts', import.meta.url),
@@ -493,6 +496,7 @@ class DebugSessionManager {
       {
         type: 'init',
         ringSab,
+        bpSab,
         dmBytes,
         symBytes,
         elfBytes: elfBuf,
@@ -533,6 +537,7 @@ class DebugSessionManager {
         dbgVpiBytes,
         timeoutCycles: options.timeoutCycles ?? DEFAULT_TIMEOUT_CYCLES,
         optionsSab,
+        bpSab,
       },
       [designBuf, hexBuf, dbgVpiBytes],
     );
@@ -719,7 +724,8 @@ class DebugSessionManager {
                 status: 'error',
                 detail: `missing debug wiring in design ${this.state.designPath}: ` +
                   `no handle for ${missing} — the design does not implement ` +
-                  'the debug contract (see docs/debug-contract.md)',
+                  'the debug contract (see docs/adapt-a-riscv-core.md ' +
+                  'and docs/debug-contract.md in the WHAT repo)',
               });
             }, 400);
           }

@@ -107,8 +107,10 @@
 //!   is non-zero no new access is initiated (spec); sberror and
 //!   sbbusyerror are W1C.
 //! * The breakpoint set lives here (DM-owned); the 3.2 Target reads it
-//!   (see `bp_add` / `bp_remove` / `bp_kind_by_slot`). The ring BP slots
-//!   [42..45] + generation [46] remain the transport.
+//!   (see `bp_add` / `bp_remove` / `bp_kind_by_slot`). Transport is
+//!   the dedicated BP-table SAB (32 PC slots + generation; the ring
+//!   has no free slots), with ring [42..45] mirroring the first 4
+//!   PCs and [46] the generation for old harnesses.
 //! * Register cache: the DM keeps its own GPR/PC cache, refreshed from
 //!   the ring at each NEW pause (seq change) and updated by successful
 //!   GPR pokes. The ring snapshot is stale after a poke, so abstract
@@ -116,7 +118,7 @@
 //!   both re-sync from the ring at each new pause. Mixed GDB + abstract
 //!   sessions are out of scope.)
 
-use crate::{cause, control, issue_poke, load, poke, slot, store, wait_ring};
+use crate::{bp_load_at, bp_store_at, cause, control, issue_poke, load, poke, slot, store, wait_ring};
 
 // ---------------------------------------------------------------------------
 // DMI addresses.
@@ -196,8 +198,10 @@ const DM_PEND_ADDR: u32 = 0x3014;
 const ROM_BASE: u32 = 0x4000_0000;
 const ROM_END: u32 = 0x4000_00b8;
 
-/// BP PC slots [42..45] in the ring.
-const BP_SLOTS: [i32; 4] = [42, 43, 44, 45];
+/// Breakpoint PC-match slots (BP-table SAB [0..31], generation
+/// at [32]). Ring [42..45] mirror the first 4 for old harnesses.
+pub(crate) const BP_SLOT_COUNT: usize = 32;
+const BP_GEN_IDX: i32 = 32;
 
 /// Breakpoint kind mask bits.
 pub(crate) const BP_SW: u8 = 1;
@@ -242,7 +246,7 @@ pub(crate) struct DmState {
     sbbusyerror: bool,
     sb_busy: bool,
     // breakpoints (DM-owned)
-    bp: [Option<(u32, u8)>; 4],
+    bp: [Option<(u32, u8)>; BP_SLOT_COUNT],
     // register cache (refreshed at each new pause, updated by pokes)
     regs: [u32; 32],
     pc: u32,
@@ -281,7 +285,7 @@ impl DmState {
             sberror: sberr::NONE,
             sbbusyerror: false,
             sb_busy: false,
-            bp: [None; 4],
+            bp: [None; BP_SLOT_COUNT],
             regs: [0; 32],
             pc: 0,
             last_seq: -1,
@@ -380,15 +384,20 @@ pub(crate) fn sync_pause_internal() -> i32 {
 fn commit_bps() {
     let s = state();
     for (i, slot) in s.bp.iter().enumerate() {
-        store(BP_SLOTS[i], slot.map(|(pc, _)| pc as i32).unwrap_or(0));
+        let pc = slot.map(|(pc, _)| pc as i32).unwrap_or(0);
+        bp_store_at(i as i32, pc);
+        if i < 4 {
+            store(42 + i as i32, pc); // legacy ring mirror
+        }
     }
-    let gen = load(slot::BP_GEN);
-    store(slot::BP_GEN, gen + 1);
+    let gen = bp_load_at(BP_GEN_IDX) + 1;
+    bp_store_at(BP_GEN_IDX, gen);
+    store(slot::BP_GEN, gen);
 }
 
 /// Add a breakpoint (both kinds map to the same VPI PC-match slots).
 /// Returns false when the PC is not representable (addr 0) or no slot
-/// is free (<=4 PCs total).
+/// is free (<=32 PCs total).
 pub(crate) fn bp_add(addr: u32, kind: u8) -> bool {
     if addr == 0 {
         return false; // slot value 0 == empty; addr 0 is not representable
@@ -587,13 +596,9 @@ fn write_dmcontrol(val: u32) {
     let v = val as u32;
     // dmactive=0 resets the DM; the rest of the write is ignored.
     if v & 1 == 0 {
-        // Clear the breakpoint set in the ring too (it is DM state).
+        // Clear the breakpoint set in the BP table too (DM state).
         state().reset();
-        for slot in BP_SLOTS {
-            store(slot, 0);
-        }
-        let gen = load(slot::BP_GEN);
-        store(slot::BP_GEN, gen + 1);
+        commit_bps();
         return;
     }
     state().dmactive = true;
@@ -1192,10 +1197,10 @@ pub extern "C" fn dm_remove_bp(addr: i32, kind: i32) -> i32 {
     }
 }
 
-/// PC in breakpoint slot `idx` (0 if empty). -1 outside 0..4.
+/// PC in breakpoint slot `idx` (0 if empty). -1 outside 0..32.
 #[no_mangle]
 pub extern "C" fn dm_bp_slot(idx: i32) -> i32 {
-    if !(0..4).contains(&idx) {
+    if !(0..BP_SLOT_COUNT as i32).contains(&idx) {
         return -1;
     }
     bp_pc_by_slot(idx as usize) as i32

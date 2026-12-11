@@ -16,6 +16,24 @@ Both are raw-ABI cdylibs (no wasm-bindgen): host imports for the
 ring/GDB channel in `host_dm`, no imports at all in `host_sym`,
 JSON results through a Rust-owned output buffer in `host_sym`.
 
+The DM's breakpoint set is 32 PC-match slots (hit ids 0..31,
+table shared with `dbg_vpi` over a dedicated SharedArrayBuffer):
+breakpoints are defined freely in the UI but at most 32 can be
+enabled, the entry breakpoint uses one slot unless a user
+breakpoint at `e_entry` covers it (32 enabled non-entry
+breakpoints make entry fall back to reset-halt), and step-over's
+temporary return breakpoint needs a free slot — refused honestly,
+displacing nothing, when all 32 hold distinct enabled
+breakpoints. The watchpoint is one write-only, word-aligned
+byte-lane-0 address. What a design must implement to be
+debuggable — `soc_tb.dbg_*` alias wires at the testbench top
+level, with the register file the single exception
+(`soc_tb.cpu.cpuregs[0..31]`) — is the
+[debug contract](../docs/debug-contract.md); the user-facing
+path is the [adaptation guide](../docs/adapt-a-riscv-core.md).
+These modules and the web client are MIT; the simulator
+binaries (`vvp`, `dbg_vpi.wasm`) are GPL-2.0.
+
 ## Build
 
 ```sh

@@ -10,7 +10,7 @@
 //!   observed and updated by successful GPR pokes. A `g` issued right after a
 //!   `P` therefore returns the poked value, not the stale ring slot.
 //! * Breakpoints: BOTH Z0 (software) and Z1 (hardware) map to the same VPI
-//!   PC-match slots [42..45] (<=4 PCs total across both kinds). The VPI
+//!   PC-match slots (BP-table SAB, <=32 PCs total across both kinds). The VPI
 //!   mechanism is a PC comparator (`cbValueChange` on `reg_pc`); there is no
 //!   instruction-replacement path in the sim, so Z0 cannot be "software" in
 //!   the usual sense — the observable behaviour (pause when pc == addr) is

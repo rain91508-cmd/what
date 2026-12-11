@@ -162,6 +162,9 @@ export type DmWorkerRequest =
   | {
       type: 'init';
       ringSab: SharedArrayBuffer;
+      /** BP-table SAB: 32 PC slots + generation at [32], shared
+       *  host DM <-> sim worker (ring has no free slots). */
+      bpSab: SharedArrayBuffer;
       dmBytes: ArrayBuffer;
       symBytes: ArrayBuffer | null;
       elfBytes: ArrayBuffer | null;
@@ -199,7 +202,7 @@ export type DmWorkerEvent =
       symLoaded: boolean;
       elfMode: ElfMode;
       detail: string;
-      /** Actual entry mode after breakpoint resolution: 4 enabled
+      /** Actual entry mode after breakpoint resolution: 32 enabled
        *  non-entry breakpoints leave no slot for the entry BP, so
        *  entry falls back to reset-halt (grills 3+5). */
       entryMode: EntryMode;
@@ -235,6 +238,9 @@ export interface SimWorkerRequest {
    *  'fst-snapshot-note') event at every pause except
    *  step-complete while Int32[0] is set. */
   optionsSab: SharedArrayBuffer;
+  /** BP-table SAB (32 PC slots + generation), exposed to the
+   *  dbg_vpi module as globalThis.__dbg_bp. */
+  bpSab: SharedArrayBuffer;
 }
 
 // ---- sim worker -> main ----

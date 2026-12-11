@@ -198,6 +198,19 @@ Requires support for:
 - WebAssembly
 - IndexedDB
 
+## Note: not the debugger
+
+This package (`hwda_wasm`) is the waveform/KDB WebAssembly
+module. The RISC-V debugger is separate: its side module and
+host modules live in `web-client/public/debug/` (with the
+simulator in `web-client/public/icarus/`), are fetched only
+for a debug session, and are documented in the
+[debug contract](../../docs/debug-contract.md) and
+[adaptation guide](../../docs/adapt-a-riscv-core.md)
+(32 hardware breakpoints, one write watchpoint; designs
+connect through `soc_tb.dbg_*` alias wires, register file
+excepted as `soc_tb.cpu.cpuregs[0..31]`).
+
 ## License
 
 MIT

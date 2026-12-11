@@ -25,6 +25,9 @@ self.onmessage = async (ev: MessageEvent<SimWorkerRequest>) => {
     // 'fst-snapshot-note' events itself from EM_JS at each
     // qualifying pause, before blocking in Atomics.wait.
     (globalThis as any).__dbg_options = req.optionsSab;
+    // BP-table SAB: 32 breakpoint PC slots + generation, read by
+    // the dbg_vpi module at start and on every resume.
+    (globalThis as any).__dbg_bp = req.bpSab;
     const init = (await import(/* @vite-ignore */ `${req.baseUrl}icarus/vvp.js`)).default;
     const mod = await init({
       print: (s: string) => post({ type: 'stdout', text: s + '\n' }),

@@ -20,7 +20,7 @@
 // writes to the other lanes do not. Reads never fire. Any
 // address works, RAM or MMIO (UART 0x10000000 proven in
 // Phase 2), except the refused cases below. The watchpoint is
-// a separate mechanism from the 4 breakpoint slots and
+// a separate mechanism from the 32 breakpoint slots and
 // consumes none of them.
 //
 // Persistence: per project through the same workspace-state

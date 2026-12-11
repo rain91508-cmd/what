@@ -1,6 +1,6 @@
 // User breakpoints (Phase 5 item 5.2, grill 5): defined freely as
 // file:line, at most MAX_ENABLED_BREAKPOINTS enabled at once (the
-// 4 VPI PC-match slots). Definitions persist per project through
+// 32 VPI PC-match slots). Definitions persist per project through
 // the client's existing workspace-state mechanism (what-state.json
 // via App capture/restore); resolution against the session ELF
 // happens in the DM worker at session start and on live updates.
@@ -24,7 +24,7 @@ export interface BreakpointResolution {
   function: string | null;
 }
 
-export const MAX_ENABLED_BREAKPOINTS = 4;
+export const MAX_ENABLED_BREAKPOINTS = 32;
 
 /** Manifest files are flat names; explorer paths carry src/. One
  *  breakpoint identity regardless of which tab set it. */
