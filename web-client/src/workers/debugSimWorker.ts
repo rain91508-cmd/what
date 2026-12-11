@@ -18,11 +18,13 @@ self.onmessage = async (ev: MessageEvent<SimWorkerRequest>) => {
   if (req.type !== 'run') return;
   try {
     (globalThis as any).__dbg_sab = req.ringSab;
-    // Waveform snapshot on halt: the module reads this global
-    // (and __dbg_fs below) and posts 'fst-snapshot' /
+    // Waveform snapshot on halt: live options SAB shared with
+    // the host (Int32[0] = checkbox state, written by the host
+    // on toggle even while this worker is blocked). The module
+    // reads it (and __dbg_fs below) and posts 'fst-snapshot' /
     // 'fst-snapshot-note' events itself from EM_JS at each
     // qualifying pause, before blocking in Atomics.wait.
-    (globalThis as any).__dbg_fstsnap = req.fstSnapshotOnHalt ? 1 : 0;
+    (globalThis as any).__dbg_options = req.optionsSab;
     const init = (await import(/* @vite-ignore */ `${req.baseUrl}icarus/vvp.js`)).default;
     const mod = await init({
       print: (s: string) => post({ type: 'stdout', text: s + '\n' }),

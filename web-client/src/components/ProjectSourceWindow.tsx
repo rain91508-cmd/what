@@ -148,6 +148,10 @@ export interface ProjectSourceWindowProps {
   signalPrefix?: string;
   serverPrefix?: string;
   spaceBeforeBracket?: boolean;
+  /** Suppress the file-name/save header row (debug tab source
+   *  panel, whose header carries the paused-state info instead;
+   *  the plain source tab keeps its header). */
+  hideHeader?: boolean;
 }
 
 export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
@@ -912,7 +916,9 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }} className="project-source-window" data-file={props.fileName} data-language={props.language ?? 'verilog'}>
+      {!props.hideHeader && (
       <div
+        data-testid="project-source-header"
         style={{
           display: 'flex', alignItems: 'center', gap: '10px',
           padding: '3px 10px', borderBottom: '1px solid #e0e0e0',
@@ -941,6 +947,7 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
           </label>
         )}
       </div>
+      )}
       <div style={{ flex: 1 }}>
         <Editor
           path={`project://${props.modelScope}/${props.fileName}`}

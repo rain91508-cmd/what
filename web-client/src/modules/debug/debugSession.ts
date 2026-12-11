@@ -84,7 +84,6 @@ export interface DebugState {
    *  tab states it instead of pretending it is already armed. */
   watchpointPending: boolean;
   snapshot: DebugSnapshot | null;
-  consoleText: string;
   detail: string;
   /** Increments on every pause; drives source reveal/highlight. */
   pauseSeq: number;
@@ -145,17 +144,27 @@ export interface DebugSessionOptions {
   watchpoint?: DebugWatchpoint | null;
   /** Waveform snapshot on halt (auto-flush): register a
    *  waveform ending at the last flushed section at every pause
-   *  except step-complete. Read once at session start. */
+   *  except step-complete. Initial checkbox state; toggling
+   *  mid-session applies live via the options SAB
+   *  (updateFstSnapshotOnHalt). */
   fstSnapshotOnHalt?: boolean;
 }
 
 const LIVE: DebugStatus[] = ['starting', 'running', 'paused', 'stopping'];
 const RAM_SIZE = 131072;
 const DEFAULT_TIMEOUT_CYCLES = 1000000;
-const CONSOLE_CAP = 256 * 1024;
 
 type Listener = (s: DebugState) => void;
 type WaveformHandler = (fst: Uint8Array, fstName: string, projectName: string) => void;
+/** Debug UART/console output routing (layout reorganization,
+ *  2026-12-11): the session no longer keeps a console buffer for
+ *  the debug tab; App routes chunks into the Simulate message
+ *  tab. 'start' fires once per session start (clear the log);
+ *  'output' carries raw worker stdout/stderr chunks. */
+export type DebugConsoleEvent =
+  | { type: 'start'; projectName: string }
+  | { type: 'output'; projectName: string; stream: 'stdout' | 'stderr'; text: string };
+type ConsoleHandler = (e: DebugConsoleEvent) => void;
 
 function baseUrl(): string {
   const base = import.meta.env.BASE_URL || '/';
@@ -190,7 +199,6 @@ class DebugSessionManager {
     hitBreakpointIds: [],
     watchpointPending: false,
     snapshot: null,
-    consoleText: '',
     detail: '',
     pauseSeq: 0,
     memory: null,
@@ -200,10 +208,16 @@ class DebugSessionManager {
   };
   private listeners = new Set<Listener>();
   private waveformHandler: WaveformHandler | null = null;
+  private consoleHandler: ConsoleHandler | null = null;
   private generation = 0;
   private dmWorker: Worker | null = null;
   private simWorker: Worker | null = null;
   private ring: Int32Array | null = null;
+  /** Live debug options SAB shared with the sim worker;
+   *  Int32[0] = waveform-snapshot checkbox. The host writes it
+   *  on toggle (works while the sim worker is blocked in
+   *  Atomics.wait); dbg_vpi reads it at each pause. */
+  private options: Int32Array | null = null;
   private lastOptions: DebugSessionOptions | null = null;
   private stopReason: 'stopped' | 'project-closed' | 'dm-timeout' | null = null;
   private stopRequested = false;
@@ -225,9 +239,11 @@ class DebugSessionManager {
    *  sessions (bytes are cleared on start). */
   private memoryRequest: { address: number; size: number } | null = null;
   private memorySeq = 0;
-  /** Disassembly go-to address; null follows the pause PC.
-   *  Re-read at every pause. Kept across sessions (rows are
-   *  cleared on start). */
+  /** Disassembly go-to address; null follows the pause PC
+   *  (the default). Re-read at every pause; an explicit go-to
+   *  detaches and stays detached across pauses until the pc
+   *  button reattaches. Reset to following on every session
+   *  start/Restart, so a new session always tracks the PC. */
   private disasmAddress: number | null = null;
 
   getState(): DebugState {
@@ -247,15 +263,21 @@ class DebugSessionManager {
     this.waveformHandler = fn;
   }
 
+  setConsoleHandler(fn: ConsoleHandler | null): void {
+    this.consoleHandler = fn;
+  }
+
   private set(patch: Partial<DebugState>): void {
     this.state = { ...this.state, ...patch };
     for (const l of this.listeners) l(this.state);
   }
 
-  private appendConsole(text: string): void {
-    let next = this.state.consoleText + text;
-    if (next.length > CONSOLE_CAP) next = next.slice(-CONSOLE_CAP);
-    this.set({ consoleText: next });
+  private appendConsole(stream: 'stdout' | 'stderr', text: string): void {
+    if (this.state.projectName) {
+      this.consoleHandler?.({
+        type: 'output', projectName: this.state.projectName, stream, text,
+      });
+    }
   }
 
   private later(ms: number, fn: () => void): void {
@@ -276,6 +298,7 @@ class DebugSessionManager {
     this.dmWorker = null;
     this.simWorker = null;
     this.ring = null;
+    this.options = null;
   }
 
   async start(options: DebugSessionOptions): Promise<void> {
@@ -286,6 +309,7 @@ class DebugSessionManager {
     this.breakpointSyncPending = false;
     if (options.watchpoint !== undefined) this.watchpoint = options.watchpoint;
     this.watchpointSyncPending = false;
+    this.disasmAddress = null;
     this.stopReason = null;
     this.stopRequested = false;
     this.dmTerminal = false;
@@ -308,7 +332,6 @@ class DebugSessionManager {
       hitBreakpointIds: [],
       watchpointPending: false,
       snapshot: null,
-      consoleText: '',
       detail: '',
       pauseSeq: 0,
       memory: null,
@@ -316,6 +339,7 @@ class DebugSessionManager {
       disassembly: null,
       fstSnapshot: null,
     });
+    this.consoleHandler?.({ type: 'start', projectName: options.projectName });
     try {
       await this.runStart(gen, options);
     } catch (e: any) {
@@ -426,6 +450,9 @@ class DebugSessionManager {
 
     const ringSab = new SharedArrayBuffer(64 * 4);
     this.ring = new Int32Array(ringSab);
+    const optionsSab = new SharedArrayBuffer(4);
+    this.options = new Int32Array(optionsSab);
+    Atomics.store(this.options, 0, options.fstSnapshotOnHalt ? 1 : 0);
 
     const dmWorker = new Worker(
       new URL('../../workers/debugDmWorker.ts', import.meta.url),
@@ -503,7 +530,7 @@ class DebugSessionManager {
         firmwareHexBytes: hexBuf,
         dbgVpiBytes,
         timeoutCycles: options.timeoutCycles ?? DEFAULT_TIMEOUT_CYCLES,
-        fstSnapshotOnHalt: options.fstSnapshotOnHalt ?? false,
+        optionsSab,
       },
       [designBuf, hexBuf, dbgVpiBytes],
     );
@@ -662,7 +689,7 @@ class DebugSessionManager {
     switch (e.type) {
       case 'stdout':
       case 'stderr': {
-        this.appendConsole(e.text);
+        this.appendConsole(e.type, e.text);
         // Missing-wiring detection (item 5.3): the module warns
         // once per absent contract handle at cbStartOfSimulation.
         // Before the first pause that means the picked design does
@@ -842,12 +869,13 @@ class DebugSessionManager {
     }
   }
 
-  /** Record a waveform-snapshot toggle for the next start.
-   *  The flag becomes a sim-worker global before callMain, so a
-   *  live session keeps the setting it started with; updating
-   *  lastOptions makes a plain Restart (which reuses them) pick
-   *  the new value up. The tab states this when live. */
+  /** Live waveform-snapshot toggle: write the options SAB the
+   *  dbg_vpi hook reads at each pause, so the change applies at
+   *  the next qualifying pause with no restart (including
+   *  toggling on while paused at entry). lastOptions is updated
+   *  too so Restart reuses the current value. */
   updateFstSnapshotOnHalt(enabled: boolean): void {
+    if (this.options) Atomics.store(this.options, 0, enabled ? 1 : 0);
     if (this.lastOptions) {
       this.lastOptions = { ...this.lastOptions, fstSnapshotOnHalt: enabled };
     }
@@ -889,8 +917,10 @@ class DebugSessionManager {
     });
   }
 
-  /** Disassembly go-to-address; null returns to following the
-   *  pause PC. Reads now when paused, else at the next pause. */
+  /** Disassembly go-to-address; null (pc button) reattaches to
+   *  following the pause PC. An explicit address detaches and
+   *  stays detached across pauses/steps until pc is pressed.
+   *  Reads now when paused, else at the next pause. */
   readDisassembly(address: number | null): void {
     this.disasmAddress = address === null ? null : address >>> 0;
     this.refreshDisassembly();

@@ -220,6 +220,60 @@ async function persistLogs(): Promise<void> {
   await store.writeArtifact(current.name, 'simulate.log', fmt(current.simulateLog)).catch(() => undefined);
 }
 
+// ---------- debug-session output (Simulate message tab) ----------
+//
+// Debug UART output is routed into the Simulate log instead of a
+// console pane in the debug tab (layout reorganization,
+// 2026-12-11). A session start clears the log so one session's
+// output is one clean block; chunks are line-buffered per stream
+// because worker stdout arrives in arbitrary pieces. This never
+// touches lastOutcome, so the message tabs do not auto-switch.
+
+const DEBUG_LOG_LINE_CAP = 10000;
+let debugLogPartial: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' };
+
+export function beginDebugSimulateLog(name: string): void {
+  if (!current || current.name !== name) return;
+  debugLogPartial = { stdout: '', stderr: '' };
+  current.simulateLog = [{ stream: 'stdout', text: `— debug ${name} —` }];
+  notify();
+}
+
+export function appendDebugSimulateLog(
+  name: string,
+  stream: 'stdout' | 'stderr',
+  text: string,
+): void {
+  if (!current || current.name !== name || !text) return;
+  const parts = (debugLogPartial[stream] + text).split('\n');
+  debugLogPartial[stream] = parts.pop() ?? '';
+  let changed = false;
+  for (const part of parts) {
+    current.simulateLog.push({ stream, text: part.replace(/\r$/, '') });
+    changed = true;
+  }
+  if (current.simulateLog.length > DEBUG_LOG_LINE_CAP) {
+    current.simulateLog.splice(0, current.simulateLog.length - DEBUG_LOG_LINE_CAP);
+    changed = true;
+  }
+  if (changed) notify();
+}
+
+/** Flush a trailing partial line (session terminal state). */
+export function flushDebugSimulateLog(name: string): void {
+  if (!current || current.name !== name) return;
+  let changed = false;
+  for (const stream of ['stdout', 'stderr'] as const) {
+    const rest = debugLogPartial[stream];
+    if (rest) {
+      current.simulateLog.push({ stream, text: rest.replace(/\r$/, '') });
+      debugLogPartial[stream] = '';
+      changed = true;
+    }
+  }
+  if (changed) notify();
+}
+
 // ---------- file operations ----------
 
 function fileOf(name: string): ProjectFileState {

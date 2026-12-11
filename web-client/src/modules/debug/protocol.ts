@@ -225,12 +225,16 @@ export interface SimWorkerRequest {
   firmwareHexBytes: ArrayBuffer;
   dbgVpiBytes: ArrayBuffer;
   timeoutCycles: number;
-  /** Waveform snapshot on halt (auto-flush): when true, the
-   *  dbg_vpi module posts an 'fst-snapshot' (or
+  /** Waveform snapshot on halt (auto-flush), live: dedicated
+   *  options SAB shared host<->sim worker; Int32[0] is the
+   *  checkbox state. The host writes it immediately on toggle
+   *  (even while the sim worker is blocked in Atomics.wait) and
+   *  the dbg_vpi EM_JS hook reads it at each pause, so toggling
+   *  mid-session applies at the next qualifying pause — no
+   *  restart. The dbg_vpi module posts an 'fst-snapshot' (or
    *  'fst-snapshot-note') event at every pause except
-   *  step-complete. Read once at session start; toggling it
-   *  mid-session applies on restart. */
-  fstSnapshotOnHalt: boolean;
+   *  step-complete while Int32[0] is set. */
+  optionsSab: SharedArrayBuffer;
 }
 
 // ---- sim worker -> main ----
@@ -239,7 +243,8 @@ export type SimWorkerEvent =
   | { type: 'stderr'; text: string }
   // Posted by the dbg_vpi module itself (EM_JS) from the sim
   // worker at a pause, before it blocks in Atomics.wait, only
-  // when fstSnapshotOnHalt was set and the pause cause is not
+  // when the live options SAB checkbox state was set and the
+  // pause cause is not
   // step-complete (3). `dump` is the raw MEMFS dump.fst prefix
   // (ends with an in-progress SKIP block or a partial block);
   // `sidecar` is the geometry+blackout+hierarchy finalization

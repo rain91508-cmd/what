@@ -469,6 +469,8 @@ export interface Translations {
     disassemblyOnlyRv32: string;
     disassemblyUnreadable: string;
     disassemblySubstituted: string;
+    disassemblyNotFollowing: string;
+    disassemblyFollowPc: string;
     watchpoint: string;
     watchpointNote: string;
     watchpointNone: string;
@@ -480,10 +482,10 @@ export interface Translations {
     watchpointHit: string;
     fstSnapshot: string;
     fstSnapshotNote: string;
-    fstSnapshotRestart: string;
     fstSnapshotInfo: string;
     fstSnapshotLag: string;
     fstSnapshotUnavailable: string;
+    dividerHint: string;
     watchpointRefused: {
       zero: string;
       unaligned: string;

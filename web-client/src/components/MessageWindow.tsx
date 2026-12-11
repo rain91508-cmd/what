@@ -138,11 +138,30 @@ function SimLogPane({
   onLineClick?: (kind: 'compile' | 'simulate', text: string, index: number) => void;
 }) {
   const selRef = useRef<HTMLDivElement | null>(null);
+  const paneRef = useRef<HTMLDivElement | null>(null);
+  const stickToBottomRef = useRef(true);
   useEffect(() => {
     selRef.current?.scrollIntoView({ block: 'nearest' });
   }, [selectedLine]);
+  // Live append (debug UART output): follow the tail only when
+  // the reader is already at the bottom; never yank the view
+  // away from someone reading earlier output.
+  useEffect(() => {
+    const el = paneRef.current;
+    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [lines.length]);
   return (
-    <div className={`sim-log-pane sim-log-${kind}`} style={{ flex: 1, overflow: 'auto', fontFamily: 'monospace', fontSize: '11px', padding: '4px 0' }}>
+    <div
+      ref={paneRef}
+      data-testid={`sim-log-${kind}`}
+      onScroll={() => {
+        const el = paneRef.current;
+        if (el) {
+          stickToBottomRef.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+        }
+      }}
+      className={`sim-log-pane sim-log-${kind}`} style={{ flex: 1, overflow: 'auto', fontFamily: 'monospace', fontSize: '11px', padding: '4px 0' }}>
       {lines.map((l, i) => (
         <div
           key={i}

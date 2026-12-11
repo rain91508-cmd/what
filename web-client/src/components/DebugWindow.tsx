@@ -13,13 +13,27 @@ import {
   type DebugWatchpoint,
 } from '../modules/debug/watchpoint';
 import type { DebugFrame } from '../modules/debug/protocol';
+import {
+  DEBUG_BOTTOM_TABS,
+  DEFAULT_PROPORTIONS,
+  type DebugBottomTab,
+  type DebugLayoutProportions,
+} from '../modules/debug/layout';
 
-// Debug tab (Phase 5 items 5.1-5.3 + step-over + call stack +
-// memory view + disassembly): design/ELF picker at the top,
-// verb controls, the tab's own source view (shared Monaco model
-// with the plain source tab, supplied by App), registers, s0/ra
-// call stack, breakpoint list, memory view, disassembly
-// (vendored rv-isa decode in host_sym), and the UART console.
+// Debug tab layout (reorganized 2026-12-11): header row 1
+// design/ELF picker + ELF mode + waveform-snapshot checkbox and
+// snapshot label right after the ELF info (explanation as hint
+// tooltip; toggle applies live via the options SAB); header
+// row 2 all verb buttons on one row; top row C source |
+// disassembly side by side (~60/40, stacked below 700px tab
+// width; disassembly follows PC by default, go-to detaches
+// until the pc button), source panel header carries the
+// paused/state info replacing the editor file-name/save row;
+// bottom row tabs (~35% height) Registers / Call Stack /
+// Breakpoints / Memory / Watchpoint. No console pane: UART
+// output goes to the Simulate message tab (App routes
+// debugSession console events into projectService's simulate
+// log).
 
 export interface DebugPickerOption {
   /** Selection identity, e.g. project:build/sim.vvp, upload:name. */
@@ -50,9 +64,9 @@ export interface DebugWindowProps {
   watchpoint: DebugWatchpoint | null;
   onWatchpointChange: (wp: DebugWatchpoint | null) => void;
   /** Waveform snapshot on halt (auto-flush), persisted per
-   *  project. Read at session start, so toggling while live
-   *  applies on restart — the tab states that. The last
-   *  snapshot outcome arrives via state.fstSnapshot. */
+   *  project. Toggling applies live at the next qualifying
+   *  pause (options SAB). The last snapshot outcome arrives
+   *  via state.fstSnapshot. */
   fstSnapshotOnHalt: boolean;
   onFstSnapshotChange: (enabled: boolean) => void;
   /** Frame click: navigate the source view to that frame's line
@@ -75,6 +89,13 @@ export interface DebugWindowProps {
   onStepOver: () => void;
   onStop: () => void;
   onRestart: () => void;
+  /** Bottom-row tab selection, persisted per project. */
+  bottomTab: DebugBottomTab;
+  onBottomTabChange: (tab: DebugBottomTab) => void;
+  /** Adjustable divider proportions, persisted per project.
+   *  commit=false during drag moves, true on release/reset. */
+  proportions: DebugLayoutProportions;
+  onProportionsChange: (p: DebugLayoutProportions, commit: boolean) => void;
 }
 
 const hex = (v: number) => `0x${(v >>> 0).toString(16).padStart(8, '0')}`;
@@ -92,7 +113,10 @@ export function DebugWindow(props: DebugWindowProps) {
   const { t } = useT();
   const s = props.state;
   const snap = s.snapshot;
-  const consoleRef = useRef<HTMLPreElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const [tabWidth, setTabWidth] = useState(0);
+  const [bpBadge, setBpBadge] = useState(false);
+  const [wpBadge, setWpBadge] = useState(false);
   const designUploadRef = useRef<HTMLInputElement | null>(null);
   const elfUploadRef = useRef<HTMLInputElement | null>(null);
   const [bpNotice, setBpNotice] = useState('');
@@ -113,10 +137,120 @@ export function DebugWindow(props: DebugWindowProps) {
     disasmCurrentRef.current?.scrollIntoView({ block: 'nearest' });
   }, [s.disassembly]);
 
+  // Narrow tab: source/disassembly stack vertically.
   useEffect(() => {
-    const el = consoleRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [s.consoleText]);
+    const el = rootRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => setTabWidth(el.clientWidth));
+    ro.observe(el);
+    setTabWidth(el.clientWidth);
+    return () => ro.disconnect();
+  }, []);
+
+  // Hit badges: a breakpoint/watchpoint hit while its bottom
+  // tab is not selected badges that tab; the badge persists
+  // until the tab is opened (selecting clears it below).
+  useEffect(() => {
+    if (s.hitBreakpointIds.length > 0 && props.bottomTab !== 'breakpoints') {
+      setBpBadge(true);
+    }
+    if (snap?.cause === 8 && snap.watchpointHit && props.bottomTab !== 'watchpoint') {
+      setWpBadge(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [s.pauseSeq]);
+
+  const selectBottomTab = (tab: DebugBottomTab) => {
+    if (tab === 'breakpoints') setBpBadge(false);
+    if (tab === 'watchpoint') setWpBadge(false);
+    props.onBottomTabChange(tab);
+  };
+  const narrow = tabWidth > 0 && tabWidth < 700;
+  const topRowRef = useRef<HTMLDivElement | null>(null);
+  const mainRef = useRef<HTMLDivElement | null>(null);
+  const proportionsRef = useRef(props.proportions);
+  proportionsRef.current = props.proportions;
+
+  // Adjustable dividers (pointer events: mouse + touch).
+  // Min sizes keep panes usable: source 240px, disassembly
+  // 200px, top row 160px, bottom row 120px. Double-click
+  // resets that divider to its default proportion.
+  const startDividerDrag = (kind: 'source' | 'top') =>
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const el = e.currentTarget;
+      el.setPointerCapture(e.pointerId);
+      let last = proportionsRef.current;
+      const move = (ev: PointerEvent) => {
+        if (kind === 'source') {
+          const rect = topRowRef.current?.getBoundingClientRect();
+          if (!rect || rect.width === 0) return;
+          const ratio = Math.min(
+            1 - 200 / rect.width,
+            Math.max(240 / rect.width, (ev.clientX - rect.left) / rect.width),
+          );
+          last = { ...proportionsRef.current, sourceRatio: ratio };
+        } else {
+          const rect = mainRef.current?.getBoundingClientRect();
+          if (!rect || rect.height === 0) return;
+          const ratio = Math.min(
+            1 - 120 / rect.height,
+            Math.max(160 / rect.height, (ev.clientY - rect.top) / rect.height),
+          );
+          last = { ...proportionsRef.current, topRatio: ratio };
+        }
+        props.onProportionsChange(last, false);
+      };
+      const up = () => {
+        el.removeEventListener('pointermove', move);
+        el.removeEventListener('pointerup', up);
+        el.removeEventListener('pointercancel', up);
+        props.onProportionsChange(last, true);
+      };
+      el.addEventListener('pointermove', move);
+      el.addEventListener('pointerup', up);
+      el.addEventListener('pointercancel', up);
+    };
+  const resetDivider = (kind: 'source' | 'top') => () => {
+    props.onProportionsChange(
+      kind === 'source'
+        ? { ...proportionsRef.current, sourceRatio: DEFAULT_PROPORTIONS.sourceRatio }
+        : { ...proportionsRef.current, topRatio: DEFAULT_PROPORTIONS.topRatio },
+      true,
+    );
+  };
+  const divider = (kind: 'source' | 'top') => (
+    <div
+      data-testid={`debug-divider-${kind}`}
+      role="separator"
+      aria-orientation={kind === 'source' ? 'vertical' : 'horizontal'}
+      title={t('debug.dividerHint') as string}
+      onPointerDown={startDividerDrag(kind)}
+      onDoubleClick={resetDivider(kind)}
+      style={{
+        flexShrink: 0,
+        width: kind === 'source' ? '8px' : undefined,
+        height: kind === 'top' ? '8px' : undefined,
+        cursor: kind === 'source' ? 'col-resize' : 'row-resize',
+        touchAction: 'none',
+        background: '#e8e8e8',
+        borderLeft: kind === 'source' ? '1px solid #c0c0c0' : undefined,
+        borderRight: kind === 'source' ? '1px solid #c0c0c0' : undefined,
+        borderTop: kind === 'top' ? '1px solid #c0c0c0' : undefined,
+        borderBottom: kind === 'top' ? '1px solid #c0c0c0' : undefined,
+        display: 'flex', alignItems: 'center', justifyContent: 'center',
+        zIndex: 5,
+      }}
+    >
+      <div
+        style={{
+          width: kind === 'source' ? '3px' : '30px',
+          height: kind === 'source' ? '30px' : '3px',
+          backgroundColor: '#909090', borderRadius: 1.5,
+        }}
+      />
+    </div>
+  );
 
   const statusLabel = t(`debug.state.${s.status}`) as string;
   const causeLabel = snap ? (t(`debug.cause.${snap.cause}`) as string) : '';
@@ -140,24 +274,124 @@ export function DebugWindow(props: DebugWindowProps) {
       data-testid={testId}
       onClick={onClick}
       disabled={disabled}
-      style={{ padding: '2px 10px', fontSize: '12px', cursor: disabled ? 'default' : 'pointer' }}
+      style={{ padding: '1px 8px', fontSize: '12px', cursor: disabled ? 'default' : 'pointer' }}
     >
       {label}
     </button>
   );
 
+  // Waveform auto-dump checkbox + snapshot label: first header
+  // row, immediately after the ELF info. Explanation hint-only;
+  // toggle applies live (options SAB).
+  const fstCheckbox = (
+    <label
+      data-testid="debug-fst-snapshot-label"
+      title={t('debug.fstSnapshotNote') as string}
+      style={{
+        display: 'flex', alignItems: 'center', gap: '4px',
+        cursor: 'pointer', whiteSpace: 'nowrap', flexShrink: 0,
+      }}
+    >
+      <input
+        type="checkbox"
+        data-testid="debug-fst-snapshot"
+        aria-label={t('debug.fstSnapshotNote') as string}
+        checked={props.fstSnapshotOnHalt}
+        onChange={(e) => props.onFstSnapshotChange(e.target.checked)}
+      />
+      <span>{t('debug.fstSnapshot')}</span>
+      <span
+        data-testid="debug-fst-snapshot-hint"
+        title={t('debug.fstSnapshotNote') as string}
+        aria-label={t('debug.fstSnapshotNote') as string}
+        style={{ color: '#888', border: '1px solid #ccc', borderRadius: '50%', width: '14px', height: '14px', lineHeight: '14px', textAlign: 'center', fontSize: '10px' }}
+      >
+        ?
+      </span>
+    </label>
+  );
+  const fstSnapshotInfo = s.fstSnapshot && (
+    <span
+      data-testid="debug-fst-snapshot-info"
+      data-end-time-ps={s.fstSnapshot.endTimePs}
+      data-halt-time-ps={s.fstSnapshot.haltTimePs}
+      data-seq={s.fstSnapshot.seq}
+      data-size-bytes={s.fstSnapshot.sizeBytes}
+      data-note={s.fstSnapshot.note ?? ''}
+      style={{
+        color: s.fstSnapshot.note ? '#b71c1c' : '#555',
+        whiteSpace: 'nowrap', overflow: 'hidden',
+        textOverflow: 'ellipsis', minWidth: 0, flexShrink: 1,
+      }}
+    >
+      {s.fstSnapshot.sizeBytes > 0 && (
+        <>
+          {(t('debug.fstSnapshotInfo') as string)
+            .replace('{end}', String(s.fstSnapshot.endTimePs))
+            .replace('{halt}', String(s.fstSnapshot.haltTimePs))
+            .replace('{size}', String(s.fstSnapshot.sizeBytes))}
+          {s.fstSnapshot.endTimePs < s.fstSnapshot.haltTimePs && (
+            <> — {t('debug.fstSnapshotLag')}</>
+          )}
+        </>
+      )}
+      {s.fstSnapshot.note && (
+        <span>
+          {s.fstSnapshot.sizeBytes > 0
+            ? ` ${s.fstSnapshot.note}`
+            : (t('debug.fstSnapshotUnavailable') as string)
+                .replace('{note}', s.fstSnapshot.note)}
+        </span>
+      )}
+    </span>
+  );
+
+  // Paused/state info lives in the source panel header (replacing
+  // the editor's file-name/save row there): state, location,
+  // entry mode, slots-full fallback. Shown for every status so
+  // running/terminal states stay named (grill 7).
+  const sourceHeader = (
+    <div
+      data-testid="debug-source-header"
+      style={{
+        display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap',
+        padding: '3px 8px', borderBottom: '1px solid #e0e0e0',
+        fontSize: '12px', background: '#fafafa', flexShrink: 0,
+      }}
+    >
+      <span data-testid="debug-state" style={{ fontWeight: 600 }}>{statusLabel}</span>
+      <span data-testid="debug-location" style={{ color: '#555' }}>{locationText}</span>
+      {s.entryMode && (
+        <span style={{ color: '#888' }}>
+          {s.entryMode === 'breakpoint'
+            ? `${t('debug.entryBreakpoint')} ${s.entryPc !== null ? hex(s.entryPc) : ''}`
+            : (t('debug.resetHalt') as string)}
+        </span>
+      )}
+      {s.entryFallbackSlotsFull && (
+        <span data-testid="debug-entry-fallback" style={{ color: '#b71c1c' }}>
+          {(t('debug.entryFallbackSlotsFull') as string)
+            .replace('{max}', String(MAX_ENABLED_BREAKPOINTS))}
+        </span>
+      )}
+    </div>
+  );
+
   return (
     <div
+      ref={rootRef}
       className="debug-window"
       data-testid="debug-window"
       data-status={s.status}
+      data-narrow={narrow ? 'true' : 'false'}
       style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}
     >
       <div
         data-testid="debug-picker"
+        title={t('debug.pickerHint') as string}
         style={{
-          display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap',
-          padding: '4px 10px', borderBottom: '1px solid #e0e0e0',
+          display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap',
+          padding: '3px 8px', borderBottom: '1px solid #e0e0e0',
           fontSize: '12px', background: '#f5f5f5',
         }}
       >
@@ -168,7 +402,7 @@ export function DebugWindow(props: DebugWindowProps) {
             value={props.designKey}
             disabled={live}
             onChange={(e) => props.onPickDesign(e.target.value)}
-            style={{ fontSize: '12px', maxWidth: '260px' }}
+            style={{ fontSize: '12px', maxWidth: '150px' }}
           >
             {props.designOptions.map((o) => (
               <option key={o.key} value={o.key}>{o.label}</option>
@@ -202,7 +436,7 @@ export function DebugWindow(props: DebugWindowProps) {
             value={props.elfKey}
             disabled={live}
             onChange={(e) => props.onPickElf(e.target.value)}
-            style={{ fontSize: '12px', maxWidth: '260px' }}
+            style={{ fontSize: '12px', maxWidth: '150px' }}
           >
             {props.elfOptions.map((o) => (
               <option key={o.key} value={o.key}>{o.label}</option>
@@ -234,13 +468,14 @@ export function DebugWindow(props: DebugWindowProps) {
             {t(`debug.elfMode.${s.elfMode}`)}
           </span>
         )}
-        <span style={{ color: '#888' }}>{t('debug.pickerHint')}</span>
+        {fstCheckbox}
       </div>
       <div
+        data-testid="debug-toolbar-buttons"
         style={{
-          display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap',
-          padding: '4px 10px', borderBottom: '1px solid #e0e0e0',
-          fontSize: '12px', background: '#fafafa',
+          display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap',
+          padding: '3px 8px', borderBottom: '1px solid #e0e0e0',
+          fontSize: '12px', background: '#f5f5f5',
         }}
       >
         {btn(t('debug.run') as string, 'debug-run', props.onRun, !paused)}
@@ -250,21 +485,8 @@ export function DebugWindow(props: DebugWindowProps) {
         {btn(t('debug.stepOver') as string, 'debug-step-over', props.onStepOver, !paused)}
         {btn(t('debug.stop') as string, 'debug-stop', props.onStop, !live)}
         {btn(t('debug.restart') as string, 'debug-restart', props.onRestart, s.status === 'idle')}
-        <span data-testid="debug-state" style={{ fontWeight: 600 }}>{statusLabel}</span>
-        <span data-testid="debug-location" style={{ color: '#555' }}>{locationText}</span>
-        {s.entryMode && (
-          <span style={{ color: '#888' }}>
-            {s.entryMode === 'breakpoint'
-              ? `${t('debug.entryBreakpoint')} ${s.entryPc !== null ? hex(s.entryPc) : ''}`
-              : (t('debug.resetHalt') as string)}
-          </span>
-        )}
-        {s.entryFallbackSlotsFull && (
-          <span data-testid="debug-entry-fallback" style={{ color: '#b71c1c' }}>
-            {(t('debug.entryFallbackSlotsFull') as string)
-              .replace('{max}', String(MAX_ENABLED_BREAKPOINTS))}
-          </span>
-        )}
+        <span style={{ flex: 1 }} />
+        {fstSnapshotInfo}
       </div>
       {s.detail && (
         <div
@@ -278,8 +500,20 @@ export function DebugWindow(props: DebugWindowProps) {
           {s.detail}
         </div>
       )}
-      <div style={{ display: 'flex', flex: 1, minHeight: 0 }}>
-        <div style={{ flex: 2, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+      <div
+        ref={mainRef}
+        style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}
+      >
+      <div
+        ref={topRowRef}
+        data-testid="debug-top-row"
+        style={{
+          display: 'flex', flexDirection: narrow ? 'column' : 'row', overflow: 'hidden',
+          flex: `${props.proportions.topRatio} 1 0`, minHeight: 0,
+        }}
+      >
+        <div data-testid="debug-source-pane" style={{ flex: narrow ? '1 1 0' : `${props.proportions.sourceRatio} 1 0`, minWidth: 0, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' }}>
+          {sourceHeader}
           {props.sourceView ?? (
             <div style={{ padding: '16px', color: '#888', fontSize: '12px' }}>
               {t('debug.noSource')}
@@ -287,13 +521,244 @@ export function DebugWindow(props: DebugWindowProps) {
             </div>
           )}
         </div>
+        {!narrow && divider('source')}
         <div
+          data-testid="debug-disasm-pane"
           style={{
-            width: '340px', borderLeft: '1px solid #e0e0e0', overflowY: 'auto',
-            padding: '8px 10px', fontSize: '12px',
+            flex: narrow ? '1 1 0' : `${1 - props.proportions.sourceRatio} 1 0`, minWidth: 0, minHeight: 0,
+            borderLeft: narrow ? undefined : '1px solid #e0e0e0',
+            borderTop: narrow ? '1px solid #e0e0e0' : undefined,
+            overflowY: 'auto', padding: '4px 8px', fontSize: '12px',
           }}
         >
+          <div
+            title={t('debug.disassemblyNote') as string}
+            style={{ fontWeight: 600, marginBottom: '3px' }}
+          >
+            {t('debug.disassembly')}{' '}
+            <span data-testid="debug-disasm-base" style={{ color: '#888', fontWeight: 400 }}>
+              {s.disassembly ? hex(s.disassembly.base) : '—'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginBottom: '3px' }}>
+            <input
+              data-testid="debug-disasm-address"
+              value={disasmAddr}
+              onChange={(e) => setDisasmAddr(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter') return;
+                const a = parseHex(disasmAddr);
+                if (a === null) setDisasmInputError(t('debug.memoryInvalidAddress') as string);
+                else { setDisasmInputError(''); props.onReadDisassembly(a); }
+              }}
+              placeholder="0x112f8"
+              style={{ width: '92px', fontSize: '12px', fontFamily: 'Consolas, Monaco, monospace' }}
+            />
+            <button
+              data-testid="debug-disasm-go"
+              onClick={() => {
+                const a = parseHex(disasmAddr);
+                if (a === null) setDisasmInputError(t('debug.memoryInvalidAddress') as string);
+                else { setDisasmInputError(''); props.onReadDisassembly(a); }
+              }}
+              style={{ padding: '2px 8px', fontSize: '12px', cursor: 'pointer' }}
+            >
+              {t('debug.memoryGo')}
+            </button>
+            <button
+              data-testid="debug-disasm-pc"
+              title={t('debug.disassemblyFollowPc') as string}
+              onClick={() => { setDisasmAddr(''); setDisasmInputError(''); props.onReadDisassembly(null); }}
+              style={{
+                padding: '2px 8px', fontSize: '12px', cursor: 'pointer',
+                fontWeight: s.disassembly && !s.disassembly.followPc ? 700 : 400,
+                border: s.disassembly && !s.disassembly.followPc
+                  ? '1px solid #b71c1c' : undefined,
+              }}
+            >
+              pc
+            </button>
+            {s.disassembly && !s.disassembly.followPc && (
+              <span
+                data-testid="debug-disasm-not-following"
+                style={{ color: '#b71c1c', alignSelf: 'center' }}
+              >
+                {t('debug.disassemblyNotFollowing')}
+              </span>
+            )}
+          </div>
+          {disasmInputError && (
+            <div
+              data-testid="debug-disasm-input-error"
+              style={{ padding: '4px 8px', marginBottom: '6px', color: '#b71c1c', background: '#fff3e0', border: '1px solid #ffe0b2' }}
+            >
+              {disasmInputError}
+            </div>
+          )}
+          {!s.disassembly ? (
+            <div data-testid="debug-disasm-unavailable" style={{ color: '#888' }}>
+              {t('debug.disassemblyPausedOnly')}
+            </div>
+          ) : (
+            <>
+              {(s.disassembly.stale || !paused) && (
+                <div data-testid="debug-disasm-stale" style={{ color: '#b71c1c', marginBottom: '4px' }}>
+                  {(t('debug.disassemblyStale') as string).replace('{seq}', String(s.disassembly.pauseSeq))}
+                </div>
+              )}
+              {s.disassembly.error && (
+                <div
+                  data-testid="debug-disasm-error"
+                  data-sberror={s.disassembly.sberror ?? ''}
+                  style={{ padding: '4px 8px', marginBottom: '6px', color: '#b71c1c', background: '#fff3e0', border: '1px solid #ffe0b2', wordBreak: 'break-word' }}
+                >
+                  {s.disassembly.error}
+                </div>
+              )}
+              <div
+                data-testid="debug-disasm-list"
+                data-base={hex(s.disassembly.base)}
+                data-pc={hex(s.disassembly.pc)}
+                data-stale={s.disassembly.stale || !paused ? 'true' : 'false'}
+                data-follow-pc={s.disassembly.followPc ? 'true' : 'false'}
+                style={{
+                  maxHeight: '320px', overflowY: 'auto',
+                  fontFamily: 'Consolas, Monaco, monospace', fontSize: '11px',
+                  lineHeight: 1.6, whiteSpace: 'nowrap',
+                }}
+              >
+                {s.disassembly.rows.map((row) => {
+                  const raw = row.word === null
+                    ? '--------'
+                    : row.word.toString(16).padStart(row.len === 2 ? 4 : 8, '0');
+                  const text = row.text
+                    ?? (row.error === 'unreadable'
+                      ? (t('debug.disassemblyUnreadable') as string)
+                      : `${row.len === 2 ? '.half' : '.word'} 0x${raw}`);
+                  const errNote = row.error === 'illegal'
+                    ? (t('debug.disassemblyIllegal') as string)
+                    : row.error === 'needs-rv64'
+                      ? (t('debug.disassemblyNeedsRv64') as string)
+                      : row.error === 'only-rv32'
+                        ? (t('debug.disassemblyOnlyRv32') as string)
+                        : '';
+                  const loc = row.location;
+                  return (
+                    <div key={row.address}>
+                      {row.label && (
+                        <div
+                          data-testid="debug-disasm-label"
+                          data-addr={hex(row.address)}
+                          style={{ color: '#1565c0', fontWeight: 700 }}
+                        >
+                          {row.label}:
+                        </div>
+                      )}
+                      <div
+                        ref={row.current ? disasmCurrentRef : undefined}
+                        data-testid="debug-disasm-row"
+                        data-addr={hex(row.address)}
+                        data-word={row.word === null ? '' : `0x${raw}`}
+                        data-len={row.len}
+                        data-mnemonic={row.mnemonic ?? ''}
+                        data-text={row.text ?? ''}
+                        data-error={row.error ?? ''}
+                        data-current={row.current ? 'true' : 'false'}
+                        data-substituted={row.substituted ? 'true' : 'false'}
+                        data-label={row.label ?? ''}
+                        data-file={loc?.file ?? ''}
+                        data-line={loc?.line ?? ''}
+                        style={{
+                          padding: '0 4px',
+                          background: row.current ? '#fff8e1' : undefined,
+                          fontWeight: row.current ? 700 : 400,
+                          color: row.error === 'unreadable' ? '#bbb' : undefined,
+                        }}
+                      >
+                        <span style={{ color: '#b71c1c' }}>{row.current ? '▶ ' : '  '}</span>
+                        <span style={{ color: '#888' }}>{hex(row.address)}</span>{'  '}
+                        <span style={{ color: '#888' }}>{raw}</span>{'  '}
+                        <span>{text}</span>
+                        {errNote && <span style={{ color: '#b71c1c' }}> ({errNote})</span>}
+                        {row.substituted && (
+                          <span data-testid="debug-disasm-substituted" style={{ color: '#6a1b9a' }}>
+                            {' '}({t('debug.disassemblySubstituted')})
+                          </span>
+                        )}
+                        {loc?.file && loc.line !== null && (
+                          <span style={{ color: '#888' }}> ; {loc.file}:{loc.line}</span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+      {divider('top')}
+      <div
+        data-testid="debug-bottom-row"
+        style={{
+          flex: `${1 - props.proportions.topRatio} 1 0`, minHeight: 0, display: 'flex',
+          flexDirection: 'column', borderTop: '1px solid #e0e0e0', overflow: 'hidden',
+        }}
+      >
+        <div
+          data-testid="debug-bottom-tabs"
+          style={{
+            display: 'flex', gap: '2px', flexWrap: 'wrap', flexShrink: 0,
+            padding: '3px 8px 0', borderBottom: '1px solid #e0e0e0',
+            background: '#f5f5f5', fontSize: '12px',
+          }}
+        >
+          {DEBUG_BOTTOM_TABS.map((tab) => {
+            const label = tab === 'registers' ? t('debug.registers')
+              : tab === 'call-stack' ? t('debug.callStack')
+              : tab === 'breakpoints' ? t('debug.breakpoints')
+              : tab === 'memory' ? t('debug.memory')
+              : t('debug.watchpoint');
+            const badge = (tab === 'breakpoints' && bpBadge)
+              || (tab === 'watchpoint' && wpBadge);
+            const active = props.bottomTab === tab;
+            return (
+              <button
+                key={tab}
+                data-testid={`debug-bottom-tab-${tab}`}
+                data-active={active ? 'true' : 'false'}
+                data-badge={badge ? 'true' : 'false'}
+                onClick={() => selectBottomTab(tab)}
+                style={{
+                  padding: '3px 10px', fontSize: '12px', cursor: 'pointer',
+                  border: '1px solid #e0e0e0', borderBottom: active ? '1px solid #fff' : undefined,
+                  background: active ? '#fff' : '#eeeeee',
+                  fontWeight: active ? 700 : 400,
+                }}
+              >
+                {label}
+                {badge && (
+                  <span
+                    data-testid={`debug-bottom-tab-${tab}-badge`}
+                    style={{ color: '#b71c1c', fontWeight: 700, marginLeft: '6px' }}
+                  >
+                    ●
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        <div
+          style={{
+            flex: 1, minHeight: 0, overflowY: 'auto',
+            padding: '5px 8px', fontSize: '12px',
+          }}
+        >
+        {props.bottomTab === 'registers' && (
+          <div data-testid="debug-bottom-pane-registers">
           <div style={{ fontWeight: 600, marginBottom: '6px' }}>{t('debug.registers')}</div>
+          <div data-testid="debug-registers-location" style={{ color: '#555', marginBottom: '6px' }}>{locationText}</div>
           <div style={{ fontFamily: 'Consolas, Monaco, monospace', lineHeight: 1.7 }}>
             <div>
               pc{' '}
@@ -311,7 +776,7 @@ export function DebugWindow(props: DebugWindowProps) {
             </div>
             <div
               style={{
-                display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)',
+                display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))',
                 columnGap: '12px', marginTop: '6px',
               }}
             >
@@ -322,7 +787,11 @@ export function DebugWindow(props: DebugWindowProps) {
               ))}
             </div>
           </div>
-          <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>
+          </div>
+        )}
+        {props.bottomTab === 'call-stack' && (
+          <div data-testid="debug-bottom-pane-call-stack">
+          <div style={{ fontWeight: 600, marginBottom: '6px' }}>
             {t('debug.callStack')}{' '}
             <span data-testid="debug-stack-count" style={{ color: '#888', fontWeight: 400 }}>
               {paused && snap?.callStack ? snap.callStack.frames.length : '—'}
@@ -402,7 +871,11 @@ export function DebugWindow(props: DebugWindowProps) {
               </div>
             </>
           )}
-          <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>
+          </div>
+        )}
+        {props.bottomTab === 'breakpoints' && (
+          <div data-testid="debug-bottom-pane-breakpoints">
+          <div style={{ fontWeight: 600, marginBottom: '6px' }}>
             {t('debug.breakpoints')}{' '}
             <span data-testid="debug-breakpoint-count" style={{ color: '#888', fontWeight: 400 }}>
               {props.breakpoints.filter((b) => b.enabled).length}/{MAX_ENABLED_BREAKPOINTS}
@@ -483,157 +956,11 @@ export function DebugWindow(props: DebugWindowProps) {
               );
             })}
           </div>
-          <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>
-            {t('debug.watchpoint')}{' '}
-            <span data-testid="debug-watchpoint-state" style={{ color: '#888', fontWeight: 400 }}>
-              {props.watchpoint
-                ? `${hex(props.watchpoint.address)}${props.watchpoint.enabled ? '' : ` (${t('debug.watchpointDisabled')})`}`
-                : (t('debug.watchpointNone') as string)}
-            </span>
           </div>
-          <div style={{ color: '#888', marginBottom: '6px' }}>
-            {t('debug.watchpointNote')}
-          </div>
-          {snap?.cause === 8 && snap.watchpointHit && (
-            <div
-              data-testid="debug-watchpoint-hit"
-              data-address={hex(snap.watchpointHit.address)}
-              data-data={hex(snap.watchpointHit.data)}
-              style={{
-                padding: '4px 8px', marginBottom: '6px', color: '#b71c1c',
-                background: '#fff8e1', border: '1px solid #ffe082',
-                fontFamily: 'Consolas, Monaco, monospace',
-              }}
-            >
-              {(t('debug.watchpointHit') as string)
-                .replace('{address}', hex(snap.watchpointHit.address))
-                .replace('{data}', hex(snap.watchpointHit.data))}
-            </div>
-          )}
-          {s.watchpointPending && (
-            <div data-testid="debug-watchpoint-pending" style={{ color: '#b71c1c', marginBottom: '6px' }}>
-              {t('debug.watchpointPending')}
-            </div>
-          )}
-          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
-            <input
-              data-testid="debug-watchpoint-address"
-              value={wpAddr}
-              onChange={(e) => setWpAddr(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key !== 'Enter') return;
-                const a = parseHex(wpAddr);
-                if (a === null) { setWpError(t('debug.memoryInvalidAddress') as string); return; }
-                const refusal = watchpointRefusal(a);
-                if (refusal) { setWpError(t(`debug.watchpointRefused.${refusal}`) as string); return; }
-                setWpError('');
-                props.onWatchpointChange({ address: a, enabled: true });
-              }}
-              placeholder="0x10000000"
-              style={{ width: '92px', fontSize: '12px', fontFamily: 'Consolas, Monaco, monospace' }}
-            />
-            <button
-              data-testid="debug-watchpoint-set"
-              onClick={() => {
-                const a = parseHex(wpAddr);
-                if (a === null) { setWpError(t('debug.memoryInvalidAddress') as string); return; }
-                const refusal = watchpointRefusal(a);
-                if (refusal) { setWpError(t(`debug.watchpointRefused.${refusal}`) as string); return; }
-                setWpError('');
-                props.onWatchpointChange({ address: a, enabled: true });
-              }}
-              style={{ padding: '2px 8px', fontSize: '12px', cursor: 'pointer' }}
-            >
-              {t('debug.watchpointSet')}
-            </button>
-            {props.watchpoint && (
-              <>
-                <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                  <input
-                    type="checkbox"
-                    data-testid="debug-watchpoint-enabled"
-                    checked={props.watchpoint.enabled}
-                    onChange={(e) => props.onWatchpointChange({
-                      address: props.watchpoint!.address,
-                      enabled: e.target.checked,
-                    })}
-                  />
-                  {t('debug.watchpointEnabled')}
-                </label>
-                <button
-                  data-testid="debug-watchpoint-clear"
-                  onClick={() => { setWpError(''); props.onWatchpointChange(null); }}
-                  style={{ padding: '2px 8px', fontSize: '12px', cursor: 'pointer' }}
-                >
-                  {t('debug.watchpointClear')}
-                </button>
-              </>
-            )}
-          </div>
-          {wpError && (
-            <div
-              data-testid="debug-watchpoint-error"
-              style={{ padding: '4px 8px', marginTop: '6px', color: '#b71c1c', background: '#fff3e0', border: '1px solid #ffe0b2' }}
-            >
-              {wpError}
-            </div>
-          )}
-          <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>
-            {t('debug.fstSnapshot')}
-          </div>
-          <label style={{ display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
-            <input
-              type="checkbox"
-              data-testid="debug-fst-snapshot"
-              checked={props.fstSnapshotOnHalt}
-              onChange={(e) => props.onFstSnapshotChange(e.target.checked)}
-              style={{ marginTop: '2px' }}
-            />
-            <span>{t('debug.fstSnapshotNote')}</span>
-          </label>
-          {live && (
-            <div data-testid="debug-fst-snapshot-restart" style={{ color: '#888', marginTop: '4px' }}>
-              {t('debug.fstSnapshotRestart')}
-            </div>
-          )}
-          {s.fstSnapshot && (
-            <div
-              data-testid="debug-fst-snapshot-info"
-              data-end-time-ps={s.fstSnapshot.endTimePs}
-              data-halt-time-ps={s.fstSnapshot.haltTimePs}
-              data-seq={s.fstSnapshot.seq}
-              data-size-bytes={s.fstSnapshot.sizeBytes}
-              data-note={s.fstSnapshot.note ?? ''}
-              style={{
-                padding: '4px 8px', marginTop: '6px',
-                color: s.fstSnapshot.note ? '#b71c1c' : '#555',
-                background: s.fstSnapshot.note ? '#fff3e0' : '#f5f5f5',
-                border: `1px solid ${s.fstSnapshot.note ? '#ffe0b2' : '#e0e0e0'}`,
-                wordBreak: 'break-word',
-              }}
-            >
-              {s.fstSnapshot.sizeBytes > 0 && (
-                <div>
-                  {(t('debug.fstSnapshotInfo') as string)
-                    .replace('{end}', String(s.fstSnapshot.endTimePs))
-                    .replace('{halt}', String(s.fstSnapshot.haltTimePs))
-                    .replace('{size}', String(s.fstSnapshot.sizeBytes))}
-                  {s.fstSnapshot.endTimePs < s.fstSnapshot.haltTimePs && (
-                    <> — {t('debug.fstSnapshotLag')}</>
-                  )}
-                </div>
-              )}
-              {s.fstSnapshot.note && (
-                <div>
-                  {s.fstSnapshot.sizeBytes > 0
-                    ? s.fstSnapshot.note
-                    : (t('debug.fstSnapshotUnavailable') as string)
-                        .replace('{note}', s.fstSnapshot.note)}
-                </div>
-              )}
-            </div>
-          )}
-          <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>
+        )}
+        {props.bottomTab === 'memory' && (
+          <div data-testid="debug-bottom-pane-memory">
+          <div style={{ fontWeight: 600, marginBottom: '6px' }}>
             {t('debug.memory')}{' '}
             <span data-testid="debug-memory-base" style={{ color: '#888', fontWeight: 400 }}>
               {s.memory ? `${hex(s.memory.base)} +${s.memory.size}` : '—'}
@@ -845,183 +1172,114 @@ export function DebugWindow(props: DebugWindowProps) {
                     .replace('{error}', s.memoryWrite.error ?? '')}
             </div>
           )}
-          <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>
-            {t('debug.disassembly')}{' '}
-            <span data-testid="debug-disasm-base" style={{ color: '#888', fontWeight: 400 }}>
-              {s.disassembly ? hex(s.disassembly.base) : '—'}
+          </div>
+        )}
+        {props.bottomTab === 'watchpoint' && (
+          <div data-testid="debug-bottom-pane-watchpoint">
+          <div style={{ fontWeight: 600, marginBottom: '6px' }}>
+            {t('debug.watchpoint')}{' '}
+            <span data-testid="debug-watchpoint-state" style={{ color: '#888', fontWeight: 400 }}>
+              {props.watchpoint
+                ? `${hex(props.watchpoint.address)}${props.watchpoint.enabled ? '' : ` (${t('debug.watchpointDisabled')})`}`
+                : (t('debug.watchpointNone') as string)}
             </span>
           </div>
           <div style={{ color: '#888', marginBottom: '6px' }}>
-            {t('debug.disassemblyNote')}
+            {t('debug.watchpointNote')}
           </div>
-          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginBottom: '6px' }}>
+          {snap?.cause === 8 && snap.watchpointHit && (
+            <div
+              data-testid="debug-watchpoint-hit"
+              data-address={hex(snap.watchpointHit.address)}
+              data-data={hex(snap.watchpointHit.data)}
+              style={{
+                padding: '4px 8px', marginBottom: '6px', color: '#b71c1c',
+                background: '#fff8e1', border: '1px solid #ffe082',
+                fontFamily: 'Consolas, Monaco, monospace',
+              }}
+            >
+              {(t('debug.watchpointHit') as string)
+                .replace('{address}', hex(snap.watchpointHit.address))
+                .replace('{data}', hex(snap.watchpointHit.data))}
+            </div>
+          )}
+          {s.watchpointPending && (
+            <div data-testid="debug-watchpoint-pending" style={{ color: '#b71c1c', marginBottom: '6px' }}>
+              {t('debug.watchpointPending')}
+            </div>
+          )}
+          <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', alignItems: 'center' }}>
             <input
-              data-testid="debug-disasm-address"
-              value={disasmAddr}
-              onChange={(e) => setDisasmAddr(e.target.value)}
+              data-testid="debug-watchpoint-address"
+              value={wpAddr}
+              onChange={(e) => setWpAddr(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key !== 'Enter') return;
-                const a = parseHex(disasmAddr);
-                if (a === null) setDisasmInputError(t('debug.memoryInvalidAddress') as string);
-                else { setDisasmInputError(''); props.onReadDisassembly(a); }
+                const a = parseHex(wpAddr);
+                if (a === null) { setWpError(t('debug.memoryInvalidAddress') as string); return; }
+                const refusal = watchpointRefusal(a);
+                if (refusal) { setWpError(t(`debug.watchpointRefused.${refusal}`) as string); return; }
+                setWpError('');
+                props.onWatchpointChange({ address: a, enabled: true });
               }}
-              placeholder="0x112f8"
+              placeholder="0x10000000"
               style={{ width: '92px', fontSize: '12px', fontFamily: 'Consolas, Monaco, monospace' }}
             />
             <button
-              data-testid="debug-disasm-go"
+              data-testid="debug-watchpoint-set"
               onClick={() => {
-                const a = parseHex(disasmAddr);
-                if (a === null) setDisasmInputError(t('debug.memoryInvalidAddress') as string);
-                else { setDisasmInputError(''); props.onReadDisassembly(a); }
+                const a = parseHex(wpAddr);
+                if (a === null) { setWpError(t('debug.memoryInvalidAddress') as string); return; }
+                const refusal = watchpointRefusal(a);
+                if (refusal) { setWpError(t(`debug.watchpointRefused.${refusal}`) as string); return; }
+                setWpError('');
+                props.onWatchpointChange({ address: a, enabled: true });
               }}
               style={{ padding: '2px 8px', fontSize: '12px', cursor: 'pointer' }}
             >
-              {t('debug.memoryGo')}
+              {t('debug.watchpointSet')}
             </button>
-            <button
-              data-testid="debug-disasm-pc"
-              onClick={() => { setDisasmAddr(''); setDisasmInputError(''); props.onReadDisassembly(null); }}
-              style={{ padding: '2px 8px', fontSize: '12px', cursor: 'pointer' }}
-            >
-              pc
-            </button>
-          </div>
-          {disasmInputError && (
-            <div
-              data-testid="debug-disasm-input-error"
-              style={{ padding: '4px 8px', marginBottom: '6px', color: '#b71c1c', background: '#fff3e0', border: '1px solid #ffe0b2' }}
-            >
-              {disasmInputError}
-            </div>
-          )}
-          {!s.disassembly ? (
-            <div data-testid="debug-disasm-unavailable" style={{ color: '#888' }}>
-              {t('debug.disassemblyPausedOnly')}
-            </div>
-          ) : (
-            <>
-              {(s.disassembly.stale || !paused) && (
-                <div data-testid="debug-disasm-stale" style={{ color: '#b71c1c', marginBottom: '4px' }}>
-                  {(t('debug.disassemblyStale') as string).replace('{seq}', String(s.disassembly.pauseSeq))}
-                </div>
-              )}
-              {s.disassembly.error && (
-                <div
-                  data-testid="debug-disasm-error"
-                  data-sberror={s.disassembly.sberror ?? ''}
-                  style={{ padding: '4px 8px', marginBottom: '6px', color: '#b71c1c', background: '#fff3e0', border: '1px solid #ffe0b2', wordBreak: 'break-word' }}
+            {props.watchpoint && (
+              <>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                  <input
+                    type="checkbox"
+                    data-testid="debug-watchpoint-enabled"
+                    checked={props.watchpoint.enabled}
+                    onChange={(e) => props.onWatchpointChange({
+                      address: props.watchpoint!.address,
+                      enabled: e.target.checked,
+                    })}
+                  />
+                  {t('debug.watchpointEnabled')}
+                </label>
+                <button
+                  data-testid="debug-watchpoint-clear"
+                  onClick={() => { setWpError(''); props.onWatchpointChange(null); }}
+                  style={{ padding: '2px 8px', fontSize: '12px', cursor: 'pointer' }}
                 >
-                  {s.disassembly.error}
-                </div>
-              )}
-              <div
-                data-testid="debug-disasm-list"
-                data-base={hex(s.disassembly.base)}
-                data-pc={hex(s.disassembly.pc)}
-                data-stale={s.disassembly.stale || !paused ? 'true' : 'false'}
-                data-follow-pc={s.disassembly.followPc ? 'true' : 'false'}
-                style={{
-                  maxHeight: '320px', overflowY: 'auto',
-                  fontFamily: 'Consolas, Monaco, monospace', fontSize: '11px',
-                  lineHeight: 1.6, whiteSpace: 'nowrap',
-                }}
-              >
-                {s.disassembly.rows.map((row) => {
-                  const raw = row.word === null
-                    ? '--------'
-                    : row.word.toString(16).padStart(row.len === 2 ? 4 : 8, '0');
-                  const text = row.text
-                    ?? (row.error === 'unreadable'
-                      ? (t('debug.disassemblyUnreadable') as string)
-                      : `${row.len === 2 ? '.half' : '.word'} 0x${raw}`);
-                  const errNote = row.error === 'illegal'
-                    ? (t('debug.disassemblyIllegal') as string)
-                    : row.error === 'needs-rv64'
-                      ? (t('debug.disassemblyNeedsRv64') as string)
-                      : row.error === 'only-rv32'
-                        ? (t('debug.disassemblyOnlyRv32') as string)
-                        : '';
-                  const loc = row.location;
-                  return (
-                    <div key={row.address}>
-                      {row.label && (
-                        <div
-                          data-testid="debug-disasm-label"
-                          data-addr={hex(row.address)}
-                          style={{ color: '#1565c0', fontWeight: 700 }}
-                        >
-                          {row.label}:
-                        </div>
-                      )}
-                      <div
-                        ref={row.current ? disasmCurrentRef : undefined}
-                        data-testid="debug-disasm-row"
-                        data-addr={hex(row.address)}
-                        data-word={row.word === null ? '' : `0x${raw}`}
-                        data-len={row.len}
-                        data-mnemonic={row.mnemonic ?? ''}
-                        data-text={row.text ?? ''}
-                        data-error={row.error ?? ''}
-                        data-current={row.current ? 'true' : 'false'}
-                        data-substituted={row.substituted ? 'true' : 'false'}
-                        data-label={row.label ?? ''}
-                        data-file={loc?.file ?? ''}
-                        data-line={loc?.line ?? ''}
-                        style={{
-                          padding: '0 4px',
-                          background: row.current ? '#fff8e1' : undefined,
-                          fontWeight: row.current ? 700 : 400,
-                          color: row.error === 'unreadable' ? '#bbb' : undefined,
-                        }}
-                      >
-                        <span style={{ color: '#b71c1c' }}>{row.current ? '▶ ' : '  '}</span>
-                        <span style={{ color: '#888' }}>{hex(row.address)}</span>{'  '}
-                        <span style={{ color: '#888' }}>{raw}</span>{'  '}
-                        <span>{text}</span>
-                        {errNote && <span style={{ color: '#b71c1c' }}> ({errNote})</span>}
-                        {row.substituted && (
-                          <span data-testid="debug-disasm-substituted" style={{ color: '#6a1b9a' }}>
-                            {' '}({t('debug.disassemblySubstituted')})
-                          </span>
-                        )}
-                        {loc?.file && loc.line !== null && (
-                          <span style={{ color: '#888' }}> ; {loc.file}:{loc.line}</span>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
+                  {t('debug.watchpointClear')}
+                </button>
+              </>
+            )}
+          </div>
+          {wpError && (
+            <div
+              data-testid="debug-watchpoint-error"
+              style={{ padding: '4px 8px', marginTop: '6px', color: '#b71c1c', background: '#fff3e0', border: '1px solid #ffe0b2' }}
+            >
+              {wpError}
+            </div>
           )}
           <div style={{ color: '#888', marginTop: '8px' }}>
             {t('debug.design')}: {s.designPath}
             <br />
             {t('debug.elf')}: {s.elfPath}
           </div>
+          </div>
+        )}
         </div>
       </div>
-      <div
-        style={{
-          height: '150px', borderTop: '1px solid #e0e0e0',
-          display: 'flex', flexDirection: 'column',
-        }}
-      >
-        <div style={{ padding: '3px 10px', fontSize: '12px', fontWeight: 600, background: '#fafafa' }}>
-          {t('debug.console')}
-        </div>
-        <pre
-          ref={consoleRef}
-          data-testid="debug-console"
-          style={{
-            flex: 1, margin: 0, padding: '6px 10px', overflowY: 'auto',
-            fontFamily: 'Consolas, Monaco, monospace', fontSize: '12px',
-            whiteSpace: 'pre-wrap', wordBreak: 'break-word',
-          }}
-        >
-          {s.consoleText}
-        </pre>
       </div>
     </div>
   );

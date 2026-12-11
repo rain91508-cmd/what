@@ -72,6 +72,7 @@ import {
 import { breakpointManager, normalizeBreakpointFile, MAX_ENABLED_BREAKPOINTS } from './modules/debug/breakpoints'
 import { watchpointManager, type DebugWatchpoint } from './modules/debug/watchpoint'
 import { fstSnapshotManager } from './modules/debug/fstSnapshot'
+import { debugLayoutManager, type DebugBottomTab, type DebugLayoutProportions } from './modules/debug/layout'
 import { monacoLanguageFor } from './components/sourceLanguage'
 import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
 import { NewProjectDialog, OpenProjectDialog, ProjectSettingsDialog, DumpBlockDialog, RestoreConflictDialog, UnsavedChangesDialog } from './components/ProjectDialogs'
@@ -262,6 +263,7 @@ function App() {
   useEffect(() => breakpointManager.subscribe(() => setBreakpointVersion(v => v + 1)), [])
   useEffect(() => watchpointManager.subscribe(() => setBreakpointVersion(v => v + 1)), [])
   useEffect(() => fstSnapshotManager.subscribe(() => setBreakpointVersion(v => v + 1)), [])
+  useEffect(() => debugLayoutManager.subscribe(() => setBreakpointVersion(v => v + 1)), [])
   // Cache session resolutions for gutter display after the session
   // ends; cleared when the source is edited (re-resolved at the
   // next session start).
@@ -279,6 +281,24 @@ function App() {
     })
     return () => debugSession.setWaveformHandler(null)
   }, [])
+  // Debug UART output -> Simulate message tab (layout
+  // reorganization): cleared at session start, appended live,
+  // no message-tab focus stealing (lastOutcome untouched).
+  useEffect(() => {
+    debugSession.setConsoleHandler((e) => {
+      if (e.type === 'start') projectService.beginDebugSimulateLog(e.projectName)
+      else projectService.appendDebugSimulateLog(e.projectName, e.stream, e.text)
+    })
+    return () => debugSession.setConsoleHandler(null)
+  }, [])
+  // Flush a trailing partial output line at terminal states so
+  // the Simulate tab holds the complete session output.
+  useEffect(() => {
+    if (debugState.projectName &&
+        !['idle', 'starting', 'running', 'paused', 'stopping'].includes(debugState.status)) {
+      projectService.flushDebugSimulateLog(debugState.projectName)
+    }
+  }, [debugState.projectName, debugState.status])
   // Project switch/close ends a live debug session (grill 7); the
   // debug tab stays and names the terminal state.
   useEffect(() => {
@@ -2479,6 +2499,8 @@ function App() {
       debugBreakpoints: breakpointManager.get(proj.name),
       debugWatchpoint: watchpointManager.get(proj.name),
       debugFstSnapshotOnHalt: fstSnapshotManager.get(proj.name),
+      debugBottomTab: debugLayoutManager.get(proj.name),
+      debugLayoutProportions: debugLayoutManager.getProportions(proj.name),
       sourceTabs,
       activeTabId: activeTab,
       nextWaveformSignalId: nextWaveformSignalIdRef.current,
@@ -2529,6 +2551,8 @@ function App() {
     breakpointManager.setProject(name, state.debugBreakpoints ?? [])
     watchpointManager.setProject(name, state.debugWatchpoint ?? null)
     fstSnapshotManager.setProject(name, state.debugFstSnapshotOnHalt ?? false)
+    debugLayoutManager.setProject(name, state.debugBottomTab)
+    debugLayoutManager.setProportionsProject(name, state.debugLayoutProportions)
     try {
       const restoredTabs: Tab[] = []
       for (const st of state.sourceTabs ?? []) {
@@ -2844,9 +2868,8 @@ function App() {
   }, [])
 
   // Waveform snapshot on halt (auto-flush): persisted per
-  // project; read at session start, so a toggle while live is
-  // recorded for the next start/restart, not applied mid-session
-  // (the tab states this).
+  // project; applied live via the options SAB, so a toggle
+  // while live (even paused) applies at the next pause.
   const handleFstSnapshotChange = useCallback((enabled: boolean) => {
     const projNow = projectService.getCurrent()
     if (!projNow) return
@@ -2854,6 +2877,23 @@ function App() {
     debugSession.updateFstSnapshotOnHalt(enabled)
     void projectService.persistState()
   }, [])
+
+  const handleDebugBottomTabChange = useCallback((tab: DebugBottomTab) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    debugLayoutManager.set(projNow.name, tab)
+    void projectService.persistState()
+  }, [])
+
+  const handleDebugProportionsChange = useCallback(
+    (p: DebugLayoutProportions, commit: boolean) => {
+      const projNow = projectService.getCurrent()
+      if (!projNow) return
+      debugLayoutManager.setProportions(projNow.name, p)
+      // Persist on drag end / double-click reset only; live drag
+      // moves update the manager (and layout) without OPFS writes.
+      if (commit) void projectService.persistState()
+    }, [])
 
   const breakpointMarkersFor = useCallback((projectName: string, file: string) => {
     const normFile = normalizeBreakpointFile(file)
@@ -6742,6 +6782,11 @@ function App() {
                 onWatchpointChange={handleWatchpointChange}
                 fstSnapshotOnHalt={proj ? fstSnapshotManager.get(proj.name) : false}
                 onFstSnapshotChange={handleFstSnapshotChange}
+                bottomTab={proj ? debugLayoutManager.get(proj.name) : 'registers'}
+                onBottomTabChange={handleDebugBottomTabChange}
+                proportions={proj ? debugLayoutManager.getProportions(proj.name)
+                  : { sourceRatio: 0.6, topRatio: 0.65 }}
+                onProportionsChange={handleDebugProportionsChange}
                 selectedFrameIndex={
                   debugFrameSel && debugFrameSel.pauseSeq === debugState.pauseSeq
                     ? debugFrameSel.index : null
@@ -6797,6 +6842,7 @@ function App() {
                         content={fileState?.content ?? explorerState?.content ?? ''}
                         savedContent={fileState?.savedContent ?? explorerState?.savedContent ?? ''}
                         readOnly
+                        hideHeader
                         language={monacoLanguageFor(path)}
                         jumpLine={loc.line}
                         jumpSeq={debugState.pauseSeq * 1000 + (sel ? sel.index + 1 : 0)}

@@ -143,8 +143,13 @@
  * pause as breakpoint/halt causes and do. Transfer is capped
  * (32 MiB, honest note event when exceeded) and skipped when the
  * dump bytes are unchanged since the last snapshot. The gating
- * flag is read at session start (the worker is blocked while
- * paused, so a mid-session toggle applies on restart).
+ * flag is live: the host owns a dedicated options SAB
+ * (globalThis.__dbg_options, Int32[0]) shared with the sim
+ * worker and writes the checkbox state there immediately; the
+ * EM_JS hook reads it at each pause, so toggling mid-session
+ * (including while paused) applies at the next qualifying pause
+ * with no restart. The legacy __dbg_fstsnap global remains as a
+ * fallback for harnesses that set it directly.
  *
  * Side-module linking (item 2.3, grill 1): this file is compiled
  * -fPIC and linked -sSIDE_MODULE=1 as dbg_vpi.wasm, loaded by the
@@ -235,9 +240,17 @@ EM_JS(int, dbg_diag_enabled_js, (), {
           globalThis.__dbg_diag) ? 1 : 0;
 });
 
-/* Waveform snapshot on halt: host opt-in flag, set by the sim
- * worker before callMain from the debug-tab checkbox. */
+/* Waveform snapshot on halt: live host opt-in. The host writes
+ * the checkbox state into a dedicated options SAB shared with
+ * the sim worker (globalThis.__dbg_options, Int32[0]); read it
+ * fresh at every pause so a mid-session toggle applies at the
+ * next qualifying pause. Legacy __dbg_fstsnap global is the
+ * fallback when no options SAB was supplied (Node harnesses). */
 EM_JS(int, dbg_fstsnap_enabled_js, (), {
+  var opts = globalThis.__dbg_options;
+  if (typeof opts !== 'undefined' && opts) {
+    return Atomics.load(new Int32Array(opts), 0) ? 1 : 0;
+  }
   return (typeof globalThis.__dbg_fstsnap !== 'undefined' &&
           globalThis.__dbg_fstsnap) ? 1 : 0;
 });
