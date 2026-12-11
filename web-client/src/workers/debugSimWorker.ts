@@ -18,12 +18,18 @@ self.onmessage = async (ev: MessageEvent<SimWorkerRequest>) => {
   if (req.type !== 'run') return;
   try {
     (globalThis as any).__dbg_sab = req.ringSab;
+    // Waveform snapshot on halt: the module reads this global
+    // (and __dbg_fs below) and posts 'fst-snapshot' /
+    // 'fst-snapshot-note' events itself from EM_JS at each
+    // qualifying pause, before blocking in Atomics.wait.
+    (globalThis as any).__dbg_fstsnap = req.fstSnapshotOnHalt ? 1 : 0;
     const init = (await import(/* @vite-ignore */ `${req.baseUrl}icarus/vvp.js`)).default;
     const mod = await init({
       print: (s: string) => post({ type: 'stdout', text: s + '\n' }),
       printErr: (s: string) => post({ type: 'stderr', text: s + '\n' }),
       locateFile: (path: string) => `${req.baseUrl}icarus/${path}`,
     });
+    (globalThis as any).__dbg_fs = mod.FS;
     mod.FS.writeFile('/sim.vvp', new Uint8Array(req.designBytes));
     try { mod.FS.mkdir('/build'); } catch { /* exists */ }
     mod.FS.writeFile('/build/firmware.hex', new Uint8Array(req.firmwareHexBytes));

@@ -128,6 +128,24 @@
  *   halt_a is the O-06 (a) carrier (clk value-change deposits into
  *   dbg_vpi_halt_r); the pause is the debug-mode entry in all modes.
  *
+ * Waveform snapshot on halt (auto-flush, 2026-12-11): when the
+ * host sets globalThis.__dbg_fstsnap before callMain (debug-tab
+ * checkbox, default off), every pause except step-complete
+ * (cause 3) first calls the main module's what_fst_snapshot()
+ * export (fst-snapshot.patch: flush the current FST section +
+ * geometry/hierarchy sidecar to /dump.fst.geom), then an EM_JS
+ * hook reads the dump prefix + sidecar from MEMFS via the
+ * worker-supplied globalThis.__dbg_fs and postMessages them to
+ * the main thread, which truncates the in-progress block,
+ * appends the sidecar, and re-registers dump.fst so wave tabs
+ * refresh in place. Single-step pauses do not snapshot (they are
+ * frequent and each flush segments the dump); step-over landings
+ * pause as breakpoint/halt causes and do. Transfer is capped
+ * (32 MiB, honest note event when exceeded) and skipped when the
+ * dump bytes are unchanged since the last snapshot. The gating
+ * flag is read at session start (the worker is blocked while
+ * paused, so a mid-session toggle applies on restart).
+ *
  * Side-module linking (item 2.3, grill 1): this file is compiled
  * -fPIC and linked -sSIDE_MODULE=1 as dbg_vpi.wasm, loaded by the
  * main-module vvp at runtime via `-m /dbg_vpi.wasm` (dlopen) only
@@ -216,6 +234,78 @@ EM_JS(int, dbg_diag_enabled_js, (), {
   return (typeof globalThis.__dbg_diag !== 'undefined' &&
           globalThis.__dbg_diag) ? 1 : 0;
 });
+
+/* Waveform snapshot on halt: host opt-in flag, set by the sim
+ * worker before callMain from the debug-tab checkbox. */
+EM_JS(int, dbg_fstsnap_enabled_js, (), {
+  return (typeof globalThis.__dbg_fstsnap !== 'undefined' &&
+          globalThis.__dbg_fstsnap) ? 1 : 0;
+});
+
+/* Transfer dump prefix + geometry/hierarchy sidecar to the main
+ * thread. Runs in the sim worker at pause, before Atomics.wait
+ * blocks it. dumpPathPtr/sidecarPathPtr are C strings in wasm
+ * memory. Cap: 32 MiB dump prefix; larger dumps post an honest
+ * too-large note instead of transferring. Skip when the dump
+ * bytes are unchanged since the last snapshot (size + FNV-1a). */
+EM_JS(void, dbg_fst_snapshot_js, (int cause, int seq,
+                                  double haltTimePs, double endTimePs,
+                                  int dumpPathPtr, int sidecarPathPtr), {
+  var CAP = 32 * 1024 * 1024;
+  function cstr(ptr, fallback) {
+    try {
+      if (typeof UTF8ToString === 'function') return UTF8ToString(ptr);
+    } catch (e) { /* fall through */ }
+    return fallback;
+  }
+  function note(kind, detail, size) {
+    globalThis.postMessage({ type: 'fst-snapshot-note', kind: kind,
+                             detail: detail, size: size });
+  }
+  var fs = globalThis.__dbg_fs;
+  if (!fs) { note('unavailable', 'sim filesystem not exposed to debug module'); return; }
+  var dumpPath = cstr(dumpPathPtr, '/dump.fst');
+  var sidecarPath = cstr(sidecarPathPtr, '/dump.fst.geom');
+  var dump, sidecar;
+  try {
+    dump = fs.readFile(dumpPath);
+    sidecar = fs.readFile(sidecarPath);
+  } catch (e) {
+    note('unavailable', 'snapshot files unreadable: ' + String(e && e.message || e));
+    return;
+  }
+  if (dump.length > CAP) {
+    note('too-large',
+         'waveform dump is ' + dump.length + ' bytes, over the ' + CAP +
+         '-byte snapshot cap; waveform stays post-run for this pause',
+         dump.length);
+    return;
+  }
+  var h = 2166136261 >>> 0;
+  for (var i = 0; i < dump.length; i++) {
+    h ^= dump[i];
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  var last = globalThis.__dbg_fstsnap_last;
+  if (last && last.size === dump.length && last.hash === h) return;
+  globalThis.__dbg_fstsnap_last = { size: dump.length, hash: h };
+  var dumpBuf = dump.buffer.slice(dump.byteOffset, dump.byteOffset + dump.byteLength);
+  var sideBuf = sidecar.buffer.slice(sidecar.byteOffset, sidecar.byteOffset + sidecar.byteLength);
+  globalThis.postMessage(
+    { type: 'fst-snapshot', cause: cause, seq: seq,
+      haltTimePs: haltTimePs, endTimePs: endTimePs,
+      dump: dumpBuf, sidecar: sideBuf },
+    [dumpBuf, sideBuf]);
+});
+
+EM_JS(void, dbg_fst_note_js, (int rc), {
+  globalThis.postMessage({
+    type: 'fst-snapshot-note', kind: 'unavailable',
+    detail: rc === -2
+      ? 'waveform snapshot sidecar could not be written'
+      : 'no waveform data yet at this halt (dump not started or no finalized section)'
+  });
+});
 #else
 static int dbg_sab_present_js(void) { return 0; }
 static void dbg_ring_write_js(int idx, int val) { (void)idx; (void)val; }
@@ -229,6 +319,29 @@ static void dbg_wall_write_halt_js(void) {}
 static int dbg_diag_enabled_js(void) {
     const char *d = getenv("DBG_VPI_DIAG");
     return (d != NULL && d[0] != '\0' && d[0] != '0') ? 1 : 0;
+}
+static int dbg_fstsnap_enabled_js(void) { return 0; }
+static void dbg_fst_snapshot_js(int cause, int seq, double halt, double end,
+                                int dump_path, int sidecar_path) {
+    (void)cause; (void)seq; (void)halt; (void)end;
+    (void)dump_path; (void)sidecar_path;
+}
+static void dbg_fst_note_js(int rc) { (void)rc; }
+#endif
+
+/* Main-module export (fst-snapshot.patch, ABI 2): flush the
+ * current FST section and write the geometry/hierarchy sidecar.
+ * Native builds have no such export; snapshots are wasm-only. */
+#ifdef __EMSCRIPTEN__
+extern int what_fst_snapshot(const char *sidecar_path,
+                             unsigned long long *end_time,
+                             char *dump_path, int dump_path_len);
+#else
+static int what_fst_snapshot(const char *sidecar_path,
+                             unsigned long long *end_time,
+                             char *dump_path, int dump_path_len) {
+    (void)sidecar_path; (void)end_time; (void)dump_path; (void)dump_path_len;
+    return -1;
 }
 #endif
 
@@ -649,6 +762,46 @@ static void dbg_apply_poke(void)
                (unsigned)readback, dbg_poke_count, dbg_lookups);
 }
 
+/* Waveform snapshot on halt (see header): flush + sidecar via
+ * the main-module export, then transfer prefix+sidecar to the
+ * main thread. Every pause cause except step-complete; the
+ * checkbox flag is the host's opt-in. Failure is an honest note
+ * event, never a blocked or failed pause. */
+static void dbg_fst_snapshot_on_pause(int cause, int seq, unsigned long long halt_time_ps)
+{
+    unsigned long long end_time_ps = 0;
+    char dump_path[256];
+    int rc;
+
+    if (cause == CAUSE_STEP) return;
+    if (!dbg_fstsnap_enabled_js()) return;
+    dump_path[0] = '\0';
+    rc = what_fst_snapshot("/dump.fst.geom", &end_time_ps,
+                           dump_path, (int)sizeof(dump_path));
+    if (rc != 0) {
+        dbg_fst_note_js(rc);
+        DBG_PRINTF("DBG_VPI: fst snapshot unavailable rc=%d cause=%d seq=%d\n",
+                   rc, cause, seq);
+        return;
+    }
+    if (dump_path[0] == '\0') strcpy(dump_path, "/dump.fst");
+    /* MEMFS paths are absolute in the worker; the writer was
+     * given the $dumpfile name as-is, usually relative. */
+    {
+        char abs_path[264];
+        const char *use_path = dump_path;
+        if (dump_path[0] != '/') {
+            snprintf(abs_path, sizeof(abs_path), "/%s", dump_path);
+            use_path = abs_path;
+        }
+        dbg_fst_snapshot_js(cause, seq, (double)halt_time_ps,
+                            (double)end_time_ps,
+                            (int)(long)use_path, (int)(long)"/dump.fst.geom");
+    }
+    DBG_PRINTF("DBG_VPI: fst snapshot cause=%d seq=%d halt=%llu end=%llu path=%s\n",
+               cause, seq, halt_time_ps, end_time_ps, dump_path);
+}
+
 /* Pause the sim with a cause. Writes the full snapshot (O-07 slots
  * [2..38] + [55] count_instr), then control=2 last, notifies, and
  * blocks until the host sets control to 1 (resume) or 3 (abort).
@@ -722,6 +875,10 @@ static int dbg_pause(int cause, int hitid, int pc_override, int entry_pause, int
         }
     }
     dbg_ring_write_js(4, dbg_pause_count);
+    /* Waveform snapshot before the host observes the pause, so
+     * the wave refresh and the pause land together. */
+    dbg_fst_snapshot_on_pause(cause, dbg_pause_count,
+        ((unsigned long long)(unsigned)t.high << 32) | (unsigned)t.low);
     dbg_ring_write_js(0, 2);
     dbg_ring_notify_js();
     DBG_PRINTF("DBG_VPI: paused cause=%d hit=%d time=%u pc=0x%08x seq=%d\n",
@@ -1624,7 +1781,10 @@ void dbg_startup(void)
  * semantics), the set of main-module symbols this module imports
  * (the vvp EXPORTED_FUNCTIONS list in build_what.sh), or the
  * startup/plusarg contract. A mismatch is fatal at load: the
- * loader refuses to simulate rather than run with a skewed module. */
-#define DBG_VPI_ABI_VERSION 1
+ * loader refuses to simulate rather than run with a skewed module.
+ * ABI 2 (2026-12-11): imports what_fst_snapshot (waveform
+ * snapshot on halt); an ABI 1 module against this vvp, or this
+ * module against an ABI 1 vvp, is refused at load. */
+#define DBG_VPI_ABI_VERSION 2
 int dbg_vpi_abi_version(void) { return DBG_VPI_ABI_VERSION; }
 void (*vlog_startup_routines[])(void) = { dbg_startup, 0 };

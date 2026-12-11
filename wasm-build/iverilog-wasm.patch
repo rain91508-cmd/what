@@ -43,7 +43,7 @@ index 9257447e9..3333f292f 100644
 + * DBG_VPI_ABI_VERSION must match dbg_vpi.c; bump both together
 + * when the ring protocol, the main-module export list, or the
 + * startup contract changes incompatibly (see dbg_vpi.c). */
-+# define DBG_VPI_ABI_VERSION 1
++# define DBG_VPI_ABI_VERSION 2
 +static bool wasm_is_dbg_vpi(const char*name)
 +{
 +      const char*wbase = strrchr(name, '/');

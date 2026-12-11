@@ -1,0 +1,609 @@
+diff --git a/vpi/fstapi.c b/vpi/fstapi.c
+index 1b71a5eba..59b4252c2 100644
+--- a/vpi/fstapi.c
++++ b/vpi/fstapi.c
+@@ -717,6 +717,10 @@ struct fstWriterContext
+     uint32_t tchn_cnt, tchn_idx;
+     uint64_t curtime;
+     uint64_t firsttime;
++    /* WHAT snapshot: end time of the last finalized value-change
++     * section, and whether any section has been finalized. */
++    uint64_t last_section_end_time;
++    unsigned has_section : 1;
+     uint32_t vchg_siz;
+     uint32_t vchg_alloc_siz;
+ 
+@@ -1839,6 +1843,312 @@ void fstWriterFlushContext(fstWriterContext *xc)
+     }
+ }
+ 
++static void fstWriterEmitGeomBlackoutHier(fstWriterContext *xc, FILE *out, int destructive);
++
++const char *fstWriterGetFilename(fstWriterContext *xc)
++{
++    return xc ? xc->filename : NULL;
++}
++
++/*
++ * WHAT fst-snapshot: make the dump readable mid-run, at a debug
++ * halt, without closing it.
++ *
++ * The writer buffers value changes until a section is finalized
++ * (flush at the next time change, break size, or close), and the
++ * geometry/hierarchy blocks are written only at close, so the
++ * live file at a halt is a header plus complete sections plus an
++ * in-progress SKIP placeholder -- unreadable as-is
++ * (MissingGeometry). This function:
++ *   1. finalizes the current value-change section synchronously
++ *      (the flush half of the next fstWriterEmitTimeChange, done
++ *      early: FlushContextPrivate plus seeding the new time
++ *      chain with curtime, exactly as EmitTimeChange does after
++ *      a flush, so the resumed run produces the same sections
++ *      and time chain as if the flush had waited);
++ *   2. writes geometry/blackout/hierarchy blocks to the sidecar
++ *      file at `sidecar_path` (non-destructively);
++ *   3. fflushes the dump so the host can read the prefix.
++ * The host truncates the prefix at the last complete block and
++ * appends the sidecar to synthesize a readable snapshot whose
++ * end time is *end_time (the last finalized section end, which
++ * may lag the halt if no value changes were pending).
++ *
++ * Returns 0 on success, -1 when there is nothing readable yet
++ * (no dump, initial time, no finalized section, size limit
++ * locked), -2 on sidecar open failure.
++ */
++int fstWriterSnapshot(fstWriterContext *xc, const char *sidecar_path, uint64_t *end_time)
++{
++    FILE *side;
++
++    if (!xc || xc->already_in_close || xc->already_in_flush ||
++        xc->is_initial_time || xc->maxhandle == 0 || xc->size_limit_locked)
++        return -1;
++
++    if (xc->vchg_siz > 1) {
++        xc->flush_context_pending = 0;
++        fstWriterFlushContextPrivate(xc);
++        /* Seed the new time chain exactly as the flush path in
++         * fstWriterEmitTimeChange does; the next time change
++         * appends its delta after this seed. */
++        xc->tchn_cnt++;
++        fstWriterVarint(xc->tchn_handle, xc->curtime);
++        xc->last_section_end_time = xc->curtime;
++        xc->has_section = 1;
++    }
++    if (!xc->has_section)
++        return -1;
++
++    fflush(xc->handle);
++    side = fopen(sidecar_path, "wb");
++    if (!side)
++        return -2;
++    fstWriterEmitGeomBlackoutHier(xc, side, 0);
++    fclose(side);
++    if (end_time)
++        *end_time = xc->last_section_end_time;
++    return 0;
++}
++
++
++/*
++ * Emit the geometry, blackout, and hierarchy blocks to `out`.
++ * Extracted from fstWriterClose (WHAT fst-snapshot patch) so a
++ * mid-run snapshot can write the same blocks to a sidecar file
++ * without disturbing the live dump: with destructive=0 the
++ * blackout chain is traversed read-only, the hierarchy temp file
++ * is not unlinked, and temp file positions are restored, so
++ * dumping continues exactly as if the snapshot never happened.
++ * Geometry/hierarchy are static after $dumpvars registration, so
++ * a sidecar emitted at any halt is valid for every snapshot of
++ * the run. The host truncates the dump prefix at the last
++ * complete block and appends the sidecar; emitting these blocks
++ * into the live file mid-run is NOT done (duplicate/mid-file
++ * blocks crash readers).
++ */
++static void fstWriterEmitGeomBlackoutHier(fstWriterContext *xc, FILE *out, int destructive)
++{
++    unsigned char *tmem = NULL;
++    fst_off_t fixup_offs, tlen, hlen;
++
++    /* write out geom section */
++    fflush(xc->geom_handle);
++    tlen = ftello(xc->geom_handle);
++    errno = 0;
++    if (tlen) {
++        fstWriterMmapSanity(tmem = (unsigned char *)fstMmap(NULL,
++                                                            tlen,
++                                                            PROT_READ | PROT_WRITE,
++                                                            MAP_SHARED,
++                                                            fileno(xc->geom_handle),
++                                                            0),
++                            __FILE__,
++                            __LINE__,
++                            "tmem");
++    }
++
++    if (tmem) {
++        unsigned long destlen = tlen;
++        unsigned char *dmem = (unsigned char *)malloc(compressBound(destlen));
++        int rc = compress2(dmem, &destlen, tmem, tlen, 9);
++
++        if ((rc != Z_OK) || (((fst_off_t)destlen) > tlen)) {
++            destlen = tlen;
++        }
++
++        fixup_offs = ftello(out);
++        fputc(FST_BL_SKIP, out); /* temporary tag */
++        fstWriterUint64(out, destlen + 24); /* section length */
++        fstWriterUint64(out, tlen); /* uncompressed */
++        /* compressed len is section length - 24 */
++        fstWriterUint64(out, xc->maxhandle); /* maxhandle */
++        fstFwrite((((fst_off_t)destlen) != tlen) ? dmem : tmem, destlen, 1, out);
++        fflush(out);
++
++        fstWriterFseeko(xc, out, fixup_offs, SEEK_SET);
++        fputc(FST_BL_GEOM, out); /* actual tag */
++
++        fstWriterFseeko(xc,
++                        out,
++                        0,
++                        SEEK_END); /* move file pointer to end for any section adds */
++        fflush(out);
++
++        free(dmem);
++        fstMunmap(tmem, tlen);
++    }
++
++    if (xc->num_blackouts) {
++        uint64_t cur_bl = 0;
++        fst_off_t bpos, eos;
++        uint32_t i;
++
++        fixup_offs = ftello(out);
++        fputc(FST_BL_SKIP, out); /* temporary tag */
++        bpos = fixup_offs + 1;
++        fstWriterUint64(out, 0); /* section length */
++        fstWriterVarint(out, xc->num_blackouts);
++
++        {
++            struct fstBlackoutChain *bl = xc->blackout_head;
++            for (i = 0; i < xc->num_blackouts && bl; i++) {
++                fputc(bl->active, out);
++                fstWriterVarint(out, bl->tim - cur_bl);
++                cur_bl = bl->tim;
++                bl = bl->next;
++            }
++            if (destructive) {
++                while (xc->blackout_head) {
++                    xc->blackout_curr = xc->blackout_head->next;
++                    free(xc->blackout_head);
++                    xc->blackout_head = xc->blackout_curr;
++                }
++            }
++        }
++
++        eos = ftello(out);
++        fstWriterFseeko(xc, out, bpos, SEEK_SET);
++        fstWriterUint64(out, eos - bpos);
++        fflush(out);
++
++        fstWriterFseeko(xc, out, fixup_offs, SEEK_SET);
++        fputc(FST_BL_BLACKOUT, out); /* actual tag */
++
++        fstWriterFseeko(xc,
++                        out,
++                        0,
++                        SEEK_END); /* move file pointer to end for any section adds */
++        fflush(out);
++    }
++
++    if (xc->compress_hier) {
++        fst_off_t hl, eos;
++        gzFile zhandle;
++        int zfd;
++        int fourpack_duo = 0;
++#ifndef __MINGW32__
++        int fnam_len = strlen(xc->filename) + 5 + 1;
++        char *fnam = (char *)malloc(fnam_len);
++#endif
++
++        fixup_offs = ftello(out);
++        fputc(FST_BL_SKIP, out); /* temporary tag */
++        hlen = ftello(out);
++        fstWriterUint64(out, 0); /* section length */
++        fstWriterUint64(out, xc->hier_file_len); /* uncompressed length */
++
++        if (!xc->fourpack) {
++            unsigned char *mem = (unsigned char *)malloc(FST_GZIO_LEN);
++            zfd = dup(fileno(out));
++            fflush(out);
++            zhandle = gzdopen(zfd, "wb4");
++            if (zhandle) {
++                fstWriterFseeko(xc, xc->hier_handle, 0, SEEK_SET);
++                for (hl = 0; hl < xc->hier_file_len; hl += FST_GZIO_LEN) {
++                    unsigned len = ((xc->hier_file_len - hl) > FST_GZIO_LEN)
++                                       ? FST_GZIO_LEN
++                                       : (xc->hier_file_len - hl);
++                    fstFread(mem, len, 1, xc->hier_handle);
++                    gzwrite(zhandle, mem, len);
++                }
++                gzclose(zhandle);
++            } else {
++                close(zfd);
++            }
++            free(mem);
++        } else {
++            int lz4_maxlen;
++            unsigned char *mem;
++            unsigned char *hmem = NULL;
++            int packed_len;
++
++            fflush(out);
++
++            lz4_maxlen = LZ4_compressBound(xc->hier_file_len);
++            mem = (unsigned char *)malloc(lz4_maxlen);
++            errno = 0;
++            if (xc->hier_file_len) {
++                fstWriterMmapSanity(hmem = (unsigned char *)fstMmap(NULL,
++                                                                    xc->hier_file_len,
++                                                                    PROT_READ | PROT_WRITE,
++                                                                    MAP_SHARED,
++                                                                    fileno(xc->hier_handle),
++                                                                    0),
++                                    __FILE__,
++                                    __LINE__,
++                                    "hmem");
++            }
++            packed_len =
++                LZ4_compress_default((char *)hmem, (char *)mem, xc->hier_file_len, lz4_maxlen);
++            fstMunmap(hmem, xc->hier_file_len);
++
++            fourpack_duo =
++                (!xc->repack_on_close) &&
++                (xc->hier_file_len >
++                 FST_HDR_FOURPACK_DUO_SIZE); /* double pack when hierarchy is large */
++
++            if (fourpack_duo) /* double packing with LZ4 is faster than gzip */
++            {
++                unsigned char *mem_duo;
++                int lz4_maxlen_duo;
++                int packed_len_duo;
++
++                lz4_maxlen_duo = LZ4_compressBound(packed_len);
++                mem_duo = (unsigned char *)malloc(lz4_maxlen_duo);
++                packed_len_duo = LZ4_compress_default((char *)mem,
++                                                      (char *)mem_duo,
++                                                      packed_len,
++                                                      lz4_maxlen_duo);
++
++                fstWriterVarint(out, packed_len); /* 1st round compressed length */
++                fstFwrite(mem_duo, packed_len_duo, 1, out);
++                free(mem_duo);
++            } else {
++                fstFwrite(mem, packed_len, 1, out);
++            }
++
++            free(mem);
++        }
++
++        fstWriterFseeko(xc, out, 0, SEEK_END);
++        eos = ftello(out);
++        fstWriterFseeko(xc, out, hlen, SEEK_SET);
++        fstWriterUint64(out, eos - hlen);
++        fflush(out);
++
++        fstWriterFseeko(xc, out, fixup_offs, SEEK_SET);
++        fputc(xc->fourpack ? (fourpack_duo ? FST_BL_HIER_LZ4DUO : FST_BL_HIER_LZ4)
++                           : FST_BL_HIER,
++              out); /* actual tag now also == compression type */
++
++        fstWriterFseeko(xc,
++                        out,
++                        0,
++                        SEEK_END); /* move file pointer to end for any section adds */
++        fflush(out);
++
++#ifndef __MINGW32__
++        if (destructive) {
++            snprintf(fnam, fnam_len, "%s.hier", xc->filename);
++            unlink(fnam);
++        }
++        free(fnam);
++#endif
++    }
++
++    if (!destructive) {
++        /* Restore temp positions the emission moved: hierarchy was
++         * read from offset 0; further $dumpvars appends go at
++         * hier_file_len. Geometry was only mmap-read. */
++        if (xc->hier_handle)
++            fstWriterFseeko(xc, xc->hier_handle, xc->hier_file_len, SEEK_SET);
++        if (xc->geom_handle)
++            fstWriterFseeko(xc, xc->geom_handle, 0, SEEK_END);
++        fflush(out);
++    }
++}
++
+ /*
+  * close out FST file
+  */
+@@ -1852,8 +2162,6 @@ void fstWriterClose(fstWriterContext *xc)
+ #endif
+ 
+     if (xc && !xc->already_in_close && !xc->already_in_flush) {
+-        unsigned char *tmem = NULL;
+-        fst_off_t fixup_offs, tlen, hlen;
+ 
+         xc->already_in_close = 1; /* never need to zero this out as it is freed at bottom */
+ 
+@@ -1898,200 +2206,7 @@ void fstWriterClose(fstWriterContext *xc)
+             xc->outval_alloc_siz = 0;
+         }
+ 
+-        /* write out geom section */
+-        fflush(xc->geom_handle);
+-        tlen = ftello(xc->geom_handle);
+-        errno = 0;
+-        if (tlen) {
+-            fstWriterMmapSanity(tmem = (unsigned char *)fstMmap(NULL,
+-                                                                tlen,
+-                                                                PROT_READ | PROT_WRITE,
+-                                                                MAP_SHARED,
+-                                                                fileno(xc->geom_handle),
+-                                                                0),
+-                                __FILE__,
+-                                __LINE__,
+-                                "tmem");
+-        }
+-
+-        if (tmem) {
+-            unsigned long destlen = tlen;
+-            unsigned char *dmem = (unsigned char *)malloc(compressBound(destlen));
+-            int rc = compress2(dmem, &destlen, tmem, tlen, 9);
+-
+-            if ((rc != Z_OK) || (((fst_off_t)destlen) > tlen)) {
+-                destlen = tlen;
+-            }
+-
+-            fixup_offs = ftello(xc->handle);
+-            fputc(FST_BL_SKIP, xc->handle); /* temporary tag */
+-            fstWriterUint64(xc->handle, destlen + 24); /* section length */
+-            fstWriterUint64(xc->handle, tlen); /* uncompressed */
+-            /* compressed len is section length - 24 */
+-            fstWriterUint64(xc->handle, xc->maxhandle); /* maxhandle */
+-            fstFwrite((((fst_off_t)destlen) != tlen) ? dmem : tmem, destlen, 1, xc->handle);
+-            fflush(xc->handle);
+-
+-            fstWriterFseeko(xc, xc->handle, fixup_offs, SEEK_SET);
+-            fputc(FST_BL_GEOM, xc->handle); /* actual tag */
+-
+-            fstWriterFseeko(xc,
+-                            xc->handle,
+-                            0,
+-                            SEEK_END); /* move file pointer to end for any section adds */
+-            fflush(xc->handle);
+-
+-            free(dmem);
+-            fstMunmap(tmem, tlen);
+-        }
+-
+-        if (xc->num_blackouts) {
+-            uint64_t cur_bl = 0;
+-            fst_off_t bpos, eos;
+-            uint32_t i;
+-
+-            fixup_offs = ftello(xc->handle);
+-            fputc(FST_BL_SKIP, xc->handle); /* temporary tag */
+-            bpos = fixup_offs + 1;
+-            fstWriterUint64(xc->handle, 0); /* section length */
+-            fstWriterVarint(xc->handle, xc->num_blackouts);
+-
+-            for (i = 0; i < xc->num_blackouts; i++) {
+-                fputc(xc->blackout_head->active, xc->handle);
+-                fstWriterVarint(xc->handle, xc->blackout_head->tim - cur_bl);
+-                cur_bl = xc->blackout_head->tim;
+-                xc->blackout_curr = xc->blackout_head->next;
+-                free(xc->blackout_head);
+-                xc->blackout_head = xc->blackout_curr;
+-            }
+-
+-            eos = ftello(xc->handle);
+-            fstWriterFseeko(xc, xc->handle, bpos, SEEK_SET);
+-            fstWriterUint64(xc->handle, eos - bpos);
+-            fflush(xc->handle);
+-
+-            fstWriterFseeko(xc, xc->handle, fixup_offs, SEEK_SET);
+-            fputc(FST_BL_BLACKOUT, xc->handle); /* actual tag */
+-
+-            fstWriterFseeko(xc,
+-                            xc->handle,
+-                            0,
+-                            SEEK_END); /* move file pointer to end for any section adds */
+-            fflush(xc->handle);
+-        }
+-
+-        if (xc->compress_hier) {
+-            fst_off_t hl, eos;
+-            gzFile zhandle;
+-            int zfd;
+-            int fourpack_duo = 0;
+-#ifndef __MINGW32__
+-            int fnam_len = strlen(xc->filename) + 5 + 1;
+-            char *fnam = (char *)malloc(fnam_len);
+-#endif
+-
+-            fixup_offs = ftello(xc->handle);
+-            fputc(FST_BL_SKIP, xc->handle); /* temporary tag */
+-            hlen = ftello(xc->handle);
+-            fstWriterUint64(xc->handle, 0); /* section length */
+-            fstWriterUint64(xc->handle, xc->hier_file_len); /* uncompressed length */
+-
+-            if (!xc->fourpack) {
+-                unsigned char *mem = (unsigned char *)malloc(FST_GZIO_LEN);
+-                zfd = dup(fileno(xc->handle));
+-                fflush(xc->handle);
+-                zhandle = gzdopen(zfd, "wb4");
+-                if (zhandle) {
+-                    fstWriterFseeko(xc, xc->hier_handle, 0, SEEK_SET);
+-                    for (hl = 0; hl < xc->hier_file_len; hl += FST_GZIO_LEN) {
+-                        unsigned len = ((xc->hier_file_len - hl) > FST_GZIO_LEN)
+-                                           ? FST_GZIO_LEN
+-                                           : (xc->hier_file_len - hl);
+-                        fstFread(mem, len, 1, xc->hier_handle);
+-                        gzwrite(zhandle, mem, len);
+-                    }
+-                    gzclose(zhandle);
+-                } else {
+-                    close(zfd);
+-                }
+-                free(mem);
+-            } else {
+-                int lz4_maxlen;
+-                unsigned char *mem;
+-                unsigned char *hmem = NULL;
+-                int packed_len;
+-
+-                fflush(xc->handle);
+-
+-                lz4_maxlen = LZ4_compressBound(xc->hier_file_len);
+-                mem = (unsigned char *)malloc(lz4_maxlen);
+-                errno = 0;
+-                if (xc->hier_file_len) {
+-                    fstWriterMmapSanity(hmem = (unsigned char *)fstMmap(NULL,
+-                                                                        xc->hier_file_len,
+-                                                                        PROT_READ | PROT_WRITE,
+-                                                                        MAP_SHARED,
+-                                                                        fileno(xc->hier_handle),
+-                                                                        0),
+-                                        __FILE__,
+-                                        __LINE__,
+-                                        "hmem");
+-                }
+-                packed_len =
+-                    LZ4_compress_default((char *)hmem, (char *)mem, xc->hier_file_len, lz4_maxlen);
+-                fstMunmap(hmem, xc->hier_file_len);
+-
+-                fourpack_duo =
+-                    (!xc->repack_on_close) &&
+-                    (xc->hier_file_len >
+-                     FST_HDR_FOURPACK_DUO_SIZE); /* double pack when hierarchy is large */
+-
+-                if (fourpack_duo) /* double packing with LZ4 is faster than gzip */
+-                {
+-                    unsigned char *mem_duo;
+-                    int lz4_maxlen_duo;
+-                    int packed_len_duo;
+-
+-                    lz4_maxlen_duo = LZ4_compressBound(packed_len);
+-                    mem_duo = (unsigned char *)malloc(lz4_maxlen_duo);
+-                    packed_len_duo = LZ4_compress_default((char *)mem,
+-                                                          (char *)mem_duo,
+-                                                          packed_len,
+-                                                          lz4_maxlen_duo);
+-
+-                    fstWriterVarint(xc->handle, packed_len); /* 1st round compressed length */
+-                    fstFwrite(mem_duo, packed_len_duo, 1, xc->handle);
+-                    free(mem_duo);
+-                } else {
+-                    fstFwrite(mem, packed_len, 1, xc->handle);
+-                }
+-
+-                free(mem);
+-            }
+-
+-            fstWriterFseeko(xc, xc->handle, 0, SEEK_END);
+-            eos = ftello(xc->handle);
+-            fstWriterFseeko(xc, xc->handle, hlen, SEEK_SET);
+-            fstWriterUint64(xc->handle, eos - hlen);
+-            fflush(xc->handle);
+-
+-            fstWriterFseeko(xc, xc->handle, fixup_offs, SEEK_SET);
+-            fputc(xc->fourpack ? (fourpack_duo ? FST_BL_HIER_LZ4DUO : FST_BL_HIER_LZ4)
+-                               : FST_BL_HIER,
+-                  xc->handle); /* actual tag now also == compression type */
+-
+-            fstWriterFseeko(xc,
+-                            xc->handle,
+-                            0,
+-                            SEEK_END); /* move file pointer to end for any section adds */
+-            fflush(xc->handle);
+-
+-#ifndef __MINGW32__
+-            snprintf(fnam, fnam_len, "%s.hier", xc->filename);
+-            unlink(fnam);
+-            free(fnam);
+-#endif
+-        }
++        fstWriterEmitGeomBlackoutHier(xc, xc->handle, 1);
+ 
+         /* finalize out header */
+         fstWriterFseeko(xc, xc->handle, FST_HDR_OFFS_START_TIME, SEEK_SET);
+@@ -3133,6 +3248,8 @@ void fstWriterEmitTimeChange(fstWriterContext *xc, uint64_t tim)
+             if (fstWriterGetFlushContextPendingInternal(xc)) {
+                 xc->flush_context_pending = 0;
+                 fstWriterFlushContextPrivate(xc);
++                xc->last_section_end_time = xc->curtime;
++                xc->has_section = 1;
+                 xc->tchn_cnt++;
+                 fstWriterVarint(xc->tchn_handle, xc->curtime);
+             }
+diff --git a/vpi/fstapi.h b/vpi/fstapi.h
+index 00c63154c..1f36d8f7a 100644
+--- a/vpi/fstapi.h
++++ b/vpi/fstapi.h
+@@ -426,6 +426,13 @@ void fstWriterEmitVariableLengthValueChange(fstWriterContext *ctx,
+                                             uint32_t len);
+ void fstWriterEmitTimeChange(fstWriterContext *ctx, uint64_t tim);
+ void fstWriterFlushContext(fstWriterContext *ctx);
++/* WHAT fst-snapshot: finalize the current section and write
++ * geometry/blackout/hierarchy blocks to a sidecar file so the
++ * host can synthesize a readable mid-run snapshot. See
++ * fstWriterSnapshot in fstapi.c. Returns 0, -1 (nothing readable
++ * yet), or -2 (sidecar open failure). */
++int fstWriterSnapshot(fstWriterContext *ctx, const char *sidecar_path, uint64_t *end_time);
++const char *fstWriterGetFilename(fstWriterContext *ctx);
+ int fstWriterGetDumpSizeLimitReached(fstWriterContext *ctx);
+ int fstWriterGetFseekFailed(fstWriterContext *ctx);
+ int fstWriterGetFlushContextPending(fstWriterContext *ctx);
+diff --git a/vpi/sys_fst.c b/vpi/sys_fst.c
+index 6119e7036..1aad4d407 100644
+--- a/vpi/sys_fst.c
++++ b/vpi/sys_fst.c
+@@ -411,6 +411,38 @@ static PLI_INT32 sys_dumpflush_calltf(ICARUS_VPI_CONST PLI_BYTE8*name)
+       return 0;
+ }
+ 
++/*
++ * WHAT fst-snapshot export (main-module VVP_EXPORTS): called by
++ * the dbg_vpi side module at a debug halt when the user enabled
++ * waveform snapshots. Flushes the current FST section and writes
++ * the geometry/hierarchy sidecar; the host synthesizes a readable
++ * snapshot from dump prefix + sidecar. Returns fstWriterSnapshot's
++ * code (-1 also when no FST dump is open). The dump path is
++ * copied to dump_path so the caller knows which MEMFS file to
++ * transfer (the design chooses it via $dumpfile).
++ */
++int what_fst_snapshot(const char *sidecar_path, unsigned long long *end_time,
++                      char *dump_path, int dump_path_len)
++{
++      uint64_t end = 0;
++      int rc;
++      const char *path;
++
++      if (!dump_file) return -1;
++      rc = fstWriterSnapshot(dump_file, sidecar_path, &end);
++      if (end_time) *end_time = (unsigned long long)end;
++      path = fstWriterGetFilename(dump_file);
++      if (dump_path && dump_path_len > 0) {
++            if (path) {
++                  strncpy(dump_path, path, dump_path_len - 1);
++                  dump_path[dump_path_len - 1] = '\0';
++            } else {
++                  dump_path[0] = '\0';
++            }
++      }
++      return rc;
++}
++
+ static PLI_INT32 sys_dumplimit_calltf(ICARUS_VPI_CONST PLI_BYTE8 *name)
+ {
+       vpiHandle callh = vpi_handle(vpiSysTfCall, 0);

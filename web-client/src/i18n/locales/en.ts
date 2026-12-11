@@ -443,6 +443,12 @@ const translations: Translations = {
     watchpointEnabled: 'enabled',
     watchpointPending: 'change queued — applies at the next pause/resume',
     watchpointHit: 'watchpoint hit: write to {address}, data {data}',
+    fstSnapshot: 'Waveform snapshot on halt',
+    fstSnapshotNote: 'register the waveform at every pause except single-step; it ends at the last flushed section, which may be before the halt',
+    fstSnapshotRestart: 'change applies on restart — this session keeps the setting it started with',
+    fstSnapshotInfo: 'waveform snapshot: ends at {end} ps, halt at {halt} ps ({size} bytes)',
+    fstSnapshotLag: 'the waveform ends before the halt: the last section had not flushed yet',
+    fstSnapshotUnavailable: 'no waveform snapshot: {note}',
     watchpointRefused: {
       zero: 'address 0 cannot be watched (it is the disabled encoding)',
       unaligned: 'watchpoint address must be word-aligned (the core drives a word-aligned address; byte/half writes to other lanes do not fire)',

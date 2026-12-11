@@ -49,6 +49,12 @@ export interface DebugWindowProps {
    *  the next pause (state.watchpointPending). */
   watchpoint: DebugWatchpoint | null;
   onWatchpointChange: (wp: DebugWatchpoint | null) => void;
+  /** Waveform snapshot on halt (auto-flush), persisted per
+   *  project. Read at session start, so toggling while live
+   *  applies on restart — the tab states that. The last
+   *  snapshot outcome arrives via state.fstSnapshot. */
+  fstSnapshotOnHalt: boolean;
+  onFstSnapshotChange: (enabled: boolean) => void;
   /** Frame click: navigate the source view to that frame's line
    *  (source mode). Selection changes navigation only — the
    *  execution highlight and registers stay with the current
@@ -570,6 +576,61 @@ export function DebugWindow(props: DebugWindowProps) {
               style={{ padding: '4px 8px', marginTop: '6px', color: '#b71c1c', background: '#fff3e0', border: '1px solid #ffe0b2' }}
             >
               {wpError}
+            </div>
+          )}
+          <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>
+            {t('debug.fstSnapshot')}
+          </div>
+          <label style={{ display: 'flex', alignItems: 'flex-start', gap: '6px' }}>
+            <input
+              type="checkbox"
+              data-testid="debug-fst-snapshot"
+              checked={props.fstSnapshotOnHalt}
+              onChange={(e) => props.onFstSnapshotChange(e.target.checked)}
+              style={{ marginTop: '2px' }}
+            />
+            <span>{t('debug.fstSnapshotNote')}</span>
+          </label>
+          {live && (
+            <div data-testid="debug-fst-snapshot-restart" style={{ color: '#888', marginTop: '4px' }}>
+              {t('debug.fstSnapshotRestart')}
+            </div>
+          )}
+          {s.fstSnapshot && (
+            <div
+              data-testid="debug-fst-snapshot-info"
+              data-end-time-ps={s.fstSnapshot.endTimePs}
+              data-halt-time-ps={s.fstSnapshot.haltTimePs}
+              data-seq={s.fstSnapshot.seq}
+              data-size-bytes={s.fstSnapshot.sizeBytes}
+              data-note={s.fstSnapshot.note ?? ''}
+              style={{
+                padding: '4px 8px', marginTop: '6px',
+                color: s.fstSnapshot.note ? '#b71c1c' : '#555',
+                background: s.fstSnapshot.note ? '#fff3e0' : '#f5f5f5',
+                border: `1px solid ${s.fstSnapshot.note ? '#ffe0b2' : '#e0e0e0'}`,
+                wordBreak: 'break-word',
+              }}
+            >
+              {s.fstSnapshot.sizeBytes > 0 && (
+                <div>
+                  {(t('debug.fstSnapshotInfo') as string)
+                    .replace('{end}', String(s.fstSnapshot.endTimePs))
+                    .replace('{halt}', String(s.fstSnapshot.haltTimePs))
+                    .replace('{size}', String(s.fstSnapshot.sizeBytes))}
+                  {s.fstSnapshot.endTimePs < s.fstSnapshot.haltTimePs && (
+                    <> — {t('debug.fstSnapshotLag')}</>
+                  )}
+                </div>
+              )}
+              {s.fstSnapshot.note && (
+                <div>
+                  {s.fstSnapshot.sizeBytes > 0
+                    ? s.fstSnapshot.note
+                    : (t('debug.fstSnapshotUnavailable') as string)
+                        .replace('{note}', s.fstSnapshot.note)}
+                </div>
+              )}
             </div>
           )}
           <div style={{ fontWeight: 600, margin: '14px 0 6px' }}>

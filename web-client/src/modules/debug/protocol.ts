@@ -225,11 +225,44 @@ export interface SimWorkerRequest {
   firmwareHexBytes: ArrayBuffer;
   dbgVpiBytes: ArrayBuffer;
   timeoutCycles: number;
+  /** Waveform snapshot on halt (auto-flush): when true, the
+   *  dbg_vpi module posts an 'fst-snapshot' (or
+   *  'fst-snapshot-note') event at every pause except
+   *  step-complete. Read once at session start; toggling it
+   *  mid-session applies on restart. */
+  fstSnapshotOnHalt: boolean;
 }
 
 // ---- sim worker -> main ----
 export type SimWorkerEvent =
   | { type: 'stdout'; text: string }
   | { type: 'stderr'; text: string }
+  // Posted by the dbg_vpi module itself (EM_JS) from the sim
+  // worker at a pause, before it blocks in Atomics.wait, only
+  // when fstSnapshotOnHalt was set and the pause cause is not
+  // step-complete (3). `dump` is the raw MEMFS dump.fst prefix
+  // (ends with an in-progress SKIP block or a partial block);
+  // `sidecar` is the geometry+blackout+hierarchy finalization
+  // blocks. `endTimePs` is the last flushed section end and may
+  // lag `haltTimePs` — the synthesized waveform ends at
+  // endTimePs, never claim otherwise.
+  | {
+      type: 'fst-snapshot';
+      cause: number;
+      seq: number;
+      haltTimePs: number;
+      endTimePs: number;
+      dump: ArrayBuffer;
+      sidecar: ArrayBuffer;
+    }
+  // The module declined to snapshot this pause (dump too large
+  // to post, or snapshot unavailable); `detail` states why and
+  // `size` carries the dump size for 'too-large' when known.
+  | {
+      type: 'fst-snapshot-note';
+      kind: 'too-large' | 'unavailable';
+      detail: string;
+      size?: number;
+    }
   | { type: 'done'; rc: number; fst: ArrayBuffer | null }
   | { type: 'error'; message: string };

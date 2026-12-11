@@ -443,6 +443,12 @@ const translations: Translations = {
     watchpointEnabled: '启用',
     watchpointPending: '更改已排队——将在下次暂停/恢复时生效',
     watchpointHit: '观察点命中：写入 {address}，数据 {data}',
+    fstSnapshot: '暂停时波形快照',
+    fstSnapshotNote: '除单步外，每次暂停时注册波形；波形结束于最后一个已刷新的段，可能早于暂停时刻',
+    fstSnapshotRestart: '更改将在重启时生效 — 本次会话保持启动时的设置',
+    fstSnapshotInfo: '波形快照：结束于 {end} ps，暂停于 {halt} ps（{size} 字节）',
+    fstSnapshotLag: '波形在暂停之前结束：最后一个段尚未刷新',
+    fstSnapshotUnavailable: '无波形快照：{note}',
     watchpointRefused: {
       zero: '地址 0 无法观察（它是禁用编码）',
       unaligned: '观察点地址必须字对齐（核心驱动字对齐地址；写入其他通道的字节/半字不触发）',

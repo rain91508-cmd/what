@@ -441,6 +441,12 @@ const translations: Translations = {
     watchpointEnabled: 'activé',
     watchpointPending: 'changement en file — appliqué à la prochaine pause/reprise',
     watchpointHit: 'point de surveillance atteint : écriture à {address}, données {data}',
+    fstSnapshot: 'Instantané de forme d\'onde à l\'arrêt',
+    fstSnapshotNote: 'enregistrer la forme d\'onde à chaque pause sauf pas à pas ; elle se termine à la dernière section écrite, qui peut précéder l\'arrêt',
+    fstSnapshotRestart: 'le changement s\'applique au redémarrage — cette session conserve le réglage de son démarrage',
+    fstSnapshotInfo: 'instantané de forme d\'onde : se termine à {end} ps, arrêt à {halt} ps ({size} octets)',
+    fstSnapshotLag: 'la forme d\'onde se termine avant l\'arrêt : la dernière section n\'était pas encore écrite',
+    fstSnapshotUnavailable: 'aucun instantané de forme d\'onde : {note}',
     watchpointRefused: {
       zero: 'l\'adresse 0 ne peut pas être surveillée (codage désactivé)',
       unaligned: 'l\'adresse doit être alignée sur un mot (le cœur pilote une adresse alignée ; les écritures octet/demi-mot sur les autres octets ne déclenchent pas)',

@@ -26,6 +26,7 @@
 import * as projectService from '../sim/projectService';
 import * as projectStore from '../sim/projectStore';
 import { elfToHex, parseElfEntry } from '../sim/elfToHex';
+import { synthesizeSnapshot } from './fstSnapshot';
 import type {
   BreakpointResolution,
   DebugBreakpoint,
@@ -109,6 +110,22 @@ export interface DebugState {
     stale: boolean;
     followPc: boolean;
   }) | null;
+  /** Waveform snapshot on halt (auto-flush): the last snapshot
+   *  outcome this session. `endTimePs` is where the registered
+   *  waveform actually ends (last flushed section) and may lag
+   *  `haltTimePs`; `note` is non-null when the last pause
+   *  produced no snapshot (too large / unavailable / synthesis
+   *  failed) — the previous snapshot's times are then preserved
+   *  so the tab can say what the waveform still shows. Null
+   *  until the first snapshot event (feature off, or no
+   *  qualifying pause yet). Reset on start. */
+  fstSnapshot: {
+    endTimePs: number;
+    haltTimePs: number;
+    seq: number;
+    sizeBytes: number;
+    note: string | null;
+  } | null;
 }
 
 export interface DebugSessionOptions {
@@ -126,6 +143,10 @@ export interface DebugSessionOptions {
   /** The one write watchpoint armed at entry (Phase 5 final
    *  item); separate mechanism, consumes no breakpoint slot. */
   watchpoint?: DebugWatchpoint | null;
+  /** Waveform snapshot on halt (auto-flush): register a
+   *  waveform ending at the last flushed section at every pause
+   *  except step-complete. Read once at session start. */
+  fstSnapshotOnHalt?: boolean;
 }
 
 const LIVE: DebugStatus[] = ['starting', 'running', 'paused', 'stopping'];
@@ -175,6 +196,7 @@ class DebugSessionManager {
     memory: null,
     memoryWrite: null,
     disassembly: null,
+    fstSnapshot: null,
   };
   private listeners = new Set<Listener>();
   private waveformHandler: WaveformHandler | null = null;
@@ -191,6 +213,9 @@ class DebugSessionManager {
   private breakpointSyncPending = false;
   private watchpoint: DebugWatchpoint | null = null;
   private watchpointSyncPending = false;
+  /** Final-'done' waveform registered. Snapshots never set
+   *  this: the final FST must always register and replace any
+   *  snapshot, however many snapshots preceded it. */
   private waveformSent = false;
   private missingWiring = new Set<string>();
   private missingWiringTimer: ReturnType<typeof setTimeout> | null = null;
@@ -289,6 +314,7 @@ class DebugSessionManager {
       memory: null,
       memoryWrite: null,
       disassembly: null,
+      fstSnapshot: null,
     });
     try {
       await this.runStart(gen, options);
@@ -477,6 +503,7 @@ class DebugSessionManager {
         firmwareHexBytes: hexBuf,
         dbgVpiBytes,
         timeoutCycles: options.timeoutCycles ?? DEFAULT_TIMEOUT_CYCLES,
+        fstSnapshotOnHalt: options.fstSnapshotOnHalt ?? false,
       },
       [designBuf, hexBuf, dbgVpiBytes],
     );
@@ -670,6 +697,56 @@ class DebugSessionManager {
         }
         return;
       }
+      case 'fst-snapshot': {
+        const bytes = synthesizeSnapshot(
+          new Uint8Array(e.dump), new Uint8Array(e.sidecar));
+        if (bytes && this.state.projectName) {
+          // Registering replaces the project's waveform with
+          // the snapshot; the final 'done' FST still registers
+          // afterwards (waveformSent gates only that one).
+          this.waveformHandler?.(bytes, 'dump.fst', this.state.projectName);
+          this.set({
+            fstSnapshot: {
+              endTimePs: e.endTimePs,
+              haltTimePs: e.haltTimePs,
+              seq: e.seq,
+              sizeBytes: bytes.length,
+              note: null,
+            },
+          });
+        } else {
+          const prev = this.state.fstSnapshot;
+          this.set({
+            fstSnapshot: {
+              endTimePs: prev?.endTimePs ?? e.endTimePs,
+              haltTimePs: prev?.haltTimePs ?? e.haltTimePs,
+              seq: prev?.seq ?? e.seq,
+              sizeBytes: prev?.sizeBytes ?? 0,
+              note: bytes
+                ? 'waveform snapshot not registered: no project for this session'
+                : 'waveform snapshot could not be assembled from the ' +
+                  'dump prefix (no complete value-change section yet, ' +
+                  'or malformed sidecar); waveform unchanged',
+            },
+          });
+        }
+        return;
+      }
+      case 'fst-snapshot-note': {
+        const prev = this.state.fstSnapshot;
+        this.set({
+          fstSnapshot: {
+            endTimePs: prev?.endTimePs ?? 0,
+            haltTimePs: prev?.haltTimePs ?? 0,
+            seq: prev?.seq ?? 0,
+            sizeBytes: prev?.sizeBytes ?? 0,
+            note: e.size !== undefined
+              ? `${e.detail} (${e.size} bytes)`
+              : e.detail,
+          },
+        });
+        return;
+      }
       case 'done': {
         this.simDone = true;
         if (e.fst && !this.waveformSent && this.state.projectName) {
@@ -762,6 +839,17 @@ class DebugSessionManager {
     } else {
       this.watchpointSyncPending = true;
       this.set({ watchpointPending: true });
+    }
+  }
+
+  /** Record a waveform-snapshot toggle for the next start.
+   *  The flag becomes a sim-worker global before callMain, so a
+   *  live session keeps the setting it started with; updating
+   *  lastOptions makes a plain Restart (which reuses them) pick
+   *  the new value up. The tab states this when live. */
+  updateFstSnapshotOnHalt(enabled: boolean): void {
+    if (this.lastOptions) {
+      this.lastOptions = { ...this.lastOptions, fstSnapshotOnHalt: enabled };
     }
   }
 

@@ -441,6 +441,12 @@ const translations: Translations = {
     watchpointEnabled: '有効',
     watchpointPending: '変更はキュー済み — 次のポーズ/再開で適用されます',
     watchpointHit: 'ウォッチポイントヒット: {address} への書き込み、データ {data}',
+    fstSnapshot: '停止時の波形スナップショット',
+    fstSnapshotNote: 'シングルステップを除くすべての停止時に波形を登録します。波形は最後に書き出されたセクションで終わり、停止時刻より前の場合があります',
+    fstSnapshotRestart: '変更は再起動時に適用されます — このセッションは開始時の設定のままです',
+    fstSnapshotInfo: '波形スナップショット: {end} ps で終了、停止は {halt} ps ({size} バイト)',
+    fstSnapshotLag: '波形は停止より前に終わっています: 最後のセクションがまだ書き出されていませんでした',
+    fstSnapshotUnavailable: '波形スナップショットなし: {note}',
     watchpointRefused: {
       zero: 'アドレス0は監視できません（無効のエンコーディングです）',
       unaligned: 'ウォッチポイントアドレスはワード境界でなければなりません（コアはワード境界アドレスを駆動します。他のレーンへのバイト/ハーフ書き込みでは発火しません）',

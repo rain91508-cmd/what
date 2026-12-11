@@ -441,6 +441,12 @@ const translations: Translations = {
     watchpointEnabled: '啟用',
     watchpointPending: '變更已排隊——將在下次暫停/恢復時生效',
     watchpointHit: '觀察點命中：寫入 {address}，資料 {data}',
+    fstSnapshot: '暫停時波形快照',
+    fstSnapshotNote: '除單步外，每次暫停時註冊波形；波形結束於最後一個已寫入的區段，可能早於暫停時刻',
+    fstSnapshotRestart: '變更將在重新啟動時生效 — 本次工作階段保持啟動時的設定',
+    fstSnapshotInfo: '波形快照：結束於 {end} ps，暫停於 {halt} ps（{size} 位元組）',
+    fstSnapshotLag: '波形在暫停之前結束：最後一個區段尚未寫入',
+    fstSnapshotUnavailable: '無波形快照：{note}',
     watchpointRefused: {
       zero: '位址 0 無法觀察（它是停用編碼）',
       unaligned: '觀察點位址必須字對齊（核心驅動字對齊位址；寫入其他通道的位元組/半字不觸發）',

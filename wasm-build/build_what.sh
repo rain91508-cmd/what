@@ -57,10 +57,17 @@ git apply $PATCHDIR/iverilog-wasm.patch || { echo VERISIM_PATCH_FAILED; exit 1; 
 echo VERISIM_PATCH_OK
 git apply $PATCHDIR/dispatch.patch || { echo DISPATCH_PATCH_FAILED; exit 1; }
 echo DISPATCH_PATCH_OK
+# fst-snapshot.patch (auto-flush waveform on halt): exports
+# what_fst_snapshot from vpi/sys_fst.c (flush current FST section +
+# geometry/hierarchy sidecar) for the dbg_vpi side module. Applied
+# last; it touches only vpi/fstapi.{c,h} + vpi/sys_fst.c.
+git apply $PATCHDIR/fst-snapshot.patch || { echo FST_SNAPSHOT_PATCH_FAILED; exit 1; }
+echo FST_SNAPSHOT_PATCH_OK
 # Verify the patched tree contains what the build needs.
 grep -q 'WASM: static target' t-dll.cc || { echo VERISIM_PATCH_VERIFY_FAILED; exit 1; }
 grep -q 'kdb_target_design' t-dll.cc || { echo DISPATCH_PATCH_VERIFY_FAILED; exit 1; }
 grep -q 'dbg_vpi ABI version mismatch' vvp/vpi_modules.cc || { echo DBG_ABI_CHECK_VERIFY_FAILED; exit 1; }
+grep -q 'int what_fst_snapshot(' vpi/sys_fst.c || { echo FST_SNAPSHOT_VERIFY_FAILED; exit 1; }
 if grep -q 'dbg_startup' vpi/sys_table.c; then echo DBG_STATIC_REGISTRATION_PRESENT; exit 1; fi
 echo DBG_SIDE_MODULE_SHAPE_OK
 
@@ -191,8 +198,9 @@ VPI_OBJS="sys_table.o sys_convert.o sys_countdrivers.o sys_darray.o
 # vvp main module: MAIN_MODULE=2 (not =1, which pulls in all system
 # libraries) + explicit exports = _main + dbg_vpi.o's undefined
 # non-EM_JS symbols (re-derived item 2.3: 8 VPI functions +
-# snprintf/strcmp/strncmp; malloc/free no longer imported).
-VVP_EXPORTS='["_main","_vpi_control","_vpi_get_time","_vpi_get_value","_vpi_get_vlog_info","_vpi_handle_by_name","_vpi_printf","_vpi_put_value","_vpi_register_cb","_snprintf","_strcmp","_strncmp"]'
+# snprintf/strcmp/strncmp; malloc/free no longer imported;
+# +what_fst_snapshot for waveform-on-halt, ABI 2).
+VVP_EXPORTS='["_main","_vpi_control","_vpi_get_time","_vpi_get_value","_vpi_get_vlog_info","_vpi_handle_by_name","_vpi_printf","_vpi_put_value","_vpi_register_cb","_snprintf","_strcmp","_strncmp","_what_fst_snapshot"]'
 ( cd vvp && em++ -std=c++11 -O2 $VVP_OBJS $(printf '../vpi/%s ' $VPI_OBJS) \
   $W/zlib-prefix/lib/libz.a \
   -o "$OUT/vvp.js" "${LINK_FLAGS[@]}" \

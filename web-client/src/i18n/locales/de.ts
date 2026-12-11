@@ -441,6 +441,12 @@ const translations: Translations = {
     watchpointEnabled: 'aktiviert',
     watchpointPending: 'Änderung vorgemerkt — gilt ab der nächsten Pause/Fortsetzung',
     watchpointHit: 'Watchpoint getroffen: Schreibzugriff auf {address}, Daten {data}',
+    fstSnapshot: 'Wellenform-Snapshot beim Anhalten',
+    fstSnapshotNote: 'Wellenform bei jeder Pause außer Einzelschritt registrieren; sie endet am letzten geschriebenen Abschnitt, der vor dem Anhalten liegen kann',
+    fstSnapshotRestart: 'Änderung gilt ab Neustart — diese Sitzung behält die Einstellung, mit der sie gestartet wurde',
+    fstSnapshotInfo: 'Wellenform-Snapshot: endet bei {end} ps, Anhalten bei {halt} ps ({size} Bytes)',
+    fstSnapshotLag: 'die Wellenform endet vor dem Anhalten: der letzte Abschnitt war noch nicht geschrieben',
+    fstSnapshotUnavailable: 'kein Wellenform-Snapshot: {note}',
     watchpointRefused: {
       zero: 'Adresse 0 kann nicht überwacht werden (Kodierung für deaktiviert)',
       unaligned: 'Watchpoint-Adresse muss wortausgerichtet sein (der Kern treibt eine wortausgerichtete Adresse; Byte-/Halbwort-Schreibzugriffe auf andere Lanes lösen nicht aus)',

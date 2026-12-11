@@ -71,6 +71,7 @@ import {
 } from './modules/debug/debugSession'
 import { breakpointManager, normalizeBreakpointFile, MAX_ENABLED_BREAKPOINTS } from './modules/debug/breakpoints'
 import { watchpointManager, type DebugWatchpoint } from './modules/debug/watchpoint'
+import { fstSnapshotManager } from './modules/debug/fstSnapshot'
 import { monacoLanguageFor } from './components/sourceLanguage'
 import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
 import { NewProjectDialog, OpenProjectDialog, ProjectSettingsDialog, DumpBlockDialog, RestoreConflictDialog, UnsavedChangesDialog } from './components/ProjectDialogs'
@@ -260,6 +261,7 @@ function App() {
   const [, setBreakpointVersion] = useState(0)
   useEffect(() => breakpointManager.subscribe(() => setBreakpointVersion(v => v + 1)), [])
   useEffect(() => watchpointManager.subscribe(() => setBreakpointVersion(v => v + 1)), [])
+  useEffect(() => fstSnapshotManager.subscribe(() => setBreakpointVersion(v => v + 1)), [])
   // Cache session resolutions for gutter display after the session
   // ends; cleared when the source is edited (re-resolved at the
   // next session start).
@@ -2476,6 +2478,7 @@ function App() {
       version: 1,
       debugBreakpoints: breakpointManager.get(proj.name),
       debugWatchpoint: watchpointManager.get(proj.name),
+      debugFstSnapshotOnHalt: fstSnapshotManager.get(proj.name),
       sourceTabs,
       activeTabId: activeTab,
       nextWaveformSignalId: nextWaveformSignalIdRef.current,
@@ -2525,6 +2528,7 @@ function App() {
     if (!proj) return
     breakpointManager.setProject(name, state.debugBreakpoints ?? [])
     watchpointManager.setProject(name, state.debugWatchpoint ?? null)
+    fstSnapshotManager.setProject(name, state.debugFstSnapshotOnHalt ?? false)
     try {
       const restoredTabs: Tab[] = []
       for (const st of state.sourceTabs ?? []) {
@@ -2839,6 +2843,18 @@ function App() {
     void projectService.persistState()
   }, [])
 
+  // Waveform snapshot on halt (auto-flush): persisted per
+  // project; read at session start, so a toggle while live is
+  // recorded for the next start/restart, not applied mid-session
+  // (the tab states this).
+  const handleFstSnapshotChange = useCallback((enabled: boolean) => {
+    const projNow = projectService.getCurrent()
+    if (!projNow) return
+    fstSnapshotManager.set(projNow.name, enabled)
+    debugSession.updateFstSnapshotOnHalt(enabled)
+    void projectService.persistState()
+  }, [])
+
   const breakpointMarkersFor = useCallback((projectName: string, file: string) => {
     const normFile = normalizeBreakpointFile(file)
     const resolutions = breakpointManager.getResolutions(projectName)
@@ -2948,6 +2964,7 @@ function App() {
       ...debugSelection(),
       breakpoints: breakpointManager.get(projNow.name),
       watchpoint: watchpointManager.get(projNow.name),
+      fstSnapshotOnHalt: fstSnapshotManager.get(projNow.name),
     })
   }, [debugSelection, openDebugTab])
 
@@ -2965,6 +2982,7 @@ function App() {
         ...sel,
         breakpoints: breakpointManager.get(projNow.name),
         watchpoint: watchpointManager.get(projNow.name),
+        fstSnapshotOnHalt: fstSnapshotManager.get(projNow.name),
       })
     }
   }, [debugSelection])
@@ -6722,6 +6740,8 @@ function App() {
                 onRemoveBreakpoint={handleRemoveBreakpoint}
                 watchpoint={proj ? watchpointManager.get(proj.name) : null}
                 onWatchpointChange={handleWatchpointChange}
+                fstSnapshotOnHalt={proj ? fstSnapshotManager.get(proj.name) : false}
+                onFstSnapshotChange={handleFstSnapshotChange}
                 selectedFrameIndex={
                   debugFrameSel && debugFrameSel.pauseSeq === debugState.pauseSeq
                     ? debugFrameSel.index : null

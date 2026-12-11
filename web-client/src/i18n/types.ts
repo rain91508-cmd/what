@@ -478,6 +478,12 @@ export interface Translations {
     watchpointEnabled: string;
     watchpointPending: string;
     watchpointHit: string;
+    fstSnapshot: string;
+    fstSnapshotNote: string;
+    fstSnapshotRestart: string;
+    fstSnapshotInfo: string;
+    fstSnapshotLag: string;
+    fstSnapshotUnavailable: string;
     watchpointRefused: {
       zero: string;
       unaligned: string;
