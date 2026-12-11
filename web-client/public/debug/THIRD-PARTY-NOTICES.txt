@@ -1,6 +1,9 @@
 Third-party notices for the WHAT debugger artifacts in this
 directory (fetched only when a debug session starts).
 
+Note: dbg_vpi.wasm in this directory is NOT covered below. It is
+GPL-2.0; see ../icarus/GPL-2.0-NOTICE.txt and ../icarus/GPL-2.0.txt.
+
 The host modules are built from the Rust sources in debug-host/
 of the WHAT repository (see debug-host/README.md). The crates
 below are the third-party code actually linked into each shipped

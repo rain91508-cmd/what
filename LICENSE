@@ -19,3 +19,9 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Exception: the shipped Icarus Verilog simulator binaries
+(web-client/public/icarus/vvp.*, ivl.*, ivlpp.* and
+web-client/public/debug/dbg_vpi.wasm) and the GPL-2.0 files in
+wasm-build/ are licensed under GPL-2.0, not MIT. See
+wasm-build/GPL-2.0-NOTICE.txt.

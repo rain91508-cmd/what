@@ -1,25 +1,47 @@
-GPL-2.0 NOTICE — wasm-build/ kit
-=================================
+GPL-2.0 NOTICE — shipped simulator binaries
+============================================
 
-The shipped simulator binaries' sources are published under the GNU
-General Public License, version 2, alongside the shipped binaries
-(user ruling, UI-11 + W-3, 2026-12-10). This covers both shipped
-GPL artifacts: `vvp.wasm` (the Icarus simulator, main module) and
-`dbg_vpi.wasm` (the debug VPI side module, loaded by vvp at runtime
-for debug sessions). The corresponding source is the public Icarus
-fork branch `what-sim` (https://github.com/rain91508-cmd/iverilog)
-plus the kit files listed below.
+The shipped simulator binaries are published under the GNU General
+Public License, version 2 (user ruling, UI-11 + W-3, 2026-12-10).
+The full license text is in GPL-2.0.txt beside this notice in
+web-client/public/icarus/.
 
-GPL-2.0 files in this directory:
-- iverilog-wasm.patch (VeriSim-derived; touches GPL Icarus sources,
-  including the dbg_vpi loader/ABI check in vvp/vpi_modules.cc)
-- dispatch.patch (a modification to GPL Icarus sources)
-- dbg_vpi.c (new code using the VPI API; shipped as the
-  dbg_vpi.wasm side module)
+GPL-2.0 artifacts shipped with WHAT:
+- web-client/public/icarus/vvp.wasm + vvp.js — the Icarus Verilog
+  simulator (main module), including the dbg_vpi loader/ABI check.
+- web-client/public/icarus/ivl.wasm + ivl.js — the Icarus Verilog
+  compiler, including the custom tgt-kdb target.
+- web-client/public/icarus/ivlpp.wasm + ivlpp.js — the Icarus
+  Verilog preprocessor.
+- web-client/public/debug/dbg_vpi.wasm — the debug VPI side module,
+  loaded by vvp at runtime for debug sessions.
 
-NOT GPL in this directory:
-- zstd.c / zstd.h (BSD, zstd 1.5.6 single-file amalgamation)
+Corresponding source:
+- Icarus Verilog fork, branch `what-sim`:
+  https://github.com/rain91508-cmd/iverilog
+- Build kit and modifications, in this repository under wasm-build/:
+  - iverilog-wasm.patch (VeriSim-derived; touches GPL Icarus sources,
+    including the dbg_vpi loader/ABI check in vvp/vpi_modules.cc)
+  - dispatch.patch (a modification to GPL Icarus sources)
+  - dbg_vpi.c (new code using the VPI API; shipped as the
+    dbg_vpi.wasm side module)
+  - build_what.sh (build recipe)
+
+Third-party code linked into the GPL binaries:
+- zlib 1.3.1, statically linked into vvp.wasm (FST dumper).
+  zlib license (permissive; see https://zlib.net/zlib_license.html).
+- zstd 1.5.6 single-file amalgamation (zstd.c/zstd.h in wasm-build/),
+  linked into ivl.wasm. BSD-3-Clause OR GPL-2.0.
+- Emscripten runtime glue in vvp.js/ivl.js/ivlpp.js.
+  MIT License (Emscripten project).
+
+NOT GPL:
 - build_what.sh, run_stage.mjs, test_what_e2e.mjs, README.md,
-  fixtures/ (kit orchestration)
+  fixtures/ (kit orchestration in wasm-build/)
+- The WHAT web client, debug host modules (debug-host/), and the
+  rest of this repository: MIT License (see root LICENSE), with
+  third-party Rust crates and rv-isa noticed in
+  web-client/public/debug/THIRD-PARTY-NOTICES.txt.
 
-The WHAT repo's MIT claim does not cover the GPL-2.0 files above.
+The WHAT repo's MIT claim does not cover the GPL-2.0 artifacts and
+files listed above.

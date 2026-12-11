@@ -807,4 +807,4 @@ Server 提供以下主要 API：
 
 ## 许可证
 
-MIT License
+MIT License。例外：随附的 Icarus Verilog 仿真器二进制（`web-client/public/icarus/` 与 `web-client/public/debug/dbg_vpi.wasm`）及 `wasm-build/` 中的 GPL-2.0 文件按 GPL-2.0 授权，见 `wasm-build/GPL-2.0-NOTICE.txt`。
