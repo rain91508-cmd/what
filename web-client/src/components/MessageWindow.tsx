@@ -36,6 +36,10 @@ interface MessageWindowProps {
   onSearchResultDelete?: (searchId: string) => void;
   // Local simulation output tabs (phase2-spec §3.7)
   simLogs?: { compile: SimLogLine[]; simulate: SimLogLine[] } | null;
+  /** Identity of the log owner (project name): switching projects
+   * re-baselines unread counts instead of counting the other
+   * project's existing lines as new. */
+  simLogsKey?: string;
   simRaise?: { kind: 'compile' | 'simulate'; ok: boolean; nonce: number } | null;
   onSimLineClick?: (kind: 'compile' | 'simulate', text: string, index: number) => void;
 }
@@ -208,7 +212,7 @@ const DEFAULT_WAVEMARK_COL_WIDTHS = {
   action: 40,
 };
 
-export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavemarks = [], onWavemarkClick, onWavemarkDelete, onWavemarkRename, onWavemarkColorChange, onWavemarkGroupsChange, availableGroups = [], searchResults = [], onSearchResultClick, onSearchResultDelete, simLogs, simRaise, onSimLineClick }: MessageWindowProps) {
+export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavemarks = [], onWavemarkClick, onWavemarkDelete, onWavemarkRename, onWavemarkColorChange, onWavemarkGroupsChange, availableGroups = [], searchResults = [], onSearchResultClick, onSearchResultDelete, simLogs, simLogsKey, simRaise, onSimLineClick }: MessageWindowProps) {
   const { t } = useT();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [activeTab, setActiveTab] = useState<TabType>('messages');
@@ -223,6 +227,72 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     return () => document.removeEventListener('mousedown', onDown);
   }, [tabMenuOpen]);
   const [simSelected, setSimSelected] = useState<{ compile: number; simulate: number }>({ compile: -1, simulate: -1 });
+  // Unread-lines indicator for the Compile/Simulate tabs: lines
+  // appended while the tab is not active count; viewing the tab
+  // clears. Counting lives here because this component owns the
+  // active tab. A log reset replaces the array (compile/simulate/
+  // debug-session start), so a new array identity while inactive
+  // counts its lines from zero; appends mutate the same array.
+  // The debug log's 10k-line cap splices the front, so a same-size
+  // array with a new tail still counts the appended lines.
+  const [simUnread, setSimUnread] = useState<{ compile: number; simulate: number }>({ compile: 0, simulate: 0 });
+  const simSeenRef = useRef<{
+    key: string | undefined;
+    compile: { lines: SimLogLine[]; len: number; last: SimLogLine | undefined } | null;
+    simulate: { lines: SimLogLine[]; len: number; last: SimLogLine | undefined } | null;
+  }>({ key: undefined, compile: null, simulate: null });
+  useEffect(() => {
+    const seen = simSeenRef.current;
+    if (!simLogs) {
+      seen.compile = null;
+      seen.simulate = null;
+      seen.key = simLogsKey;
+      return;
+    }
+    const rebaseline = seen.key !== simLogsKey;
+    seen.key = simLogsKey;
+    let next: { compile: number; simulate: number } | null = null;
+    for (const kind of ['compile', 'simulate'] as const) {
+      const lines = simLogs[kind];
+      const len = lines.length;
+      const last = len > 0 ? lines[len - 1] : undefined;
+      const prev = seen[kind];
+      seen[kind] = { lines, len, last };
+      if (activeTab === kind) {
+        if (simUnread[kind] !== 0) {
+          next = next ?? { ...simUnread };
+          next[kind] = 0;
+        }
+        continue;
+      }
+      if (!prev || rebaseline) {
+        // First sight / project switch: baseline, not unread.
+        if (rebaseline && simUnread[kind] !== 0) {
+          next = next ?? { ...simUnread };
+          next[kind] = 0;
+        }
+        continue;
+      }
+      let added = 0;
+      if (lines !== prev.lines) {
+        // Reset (new run/session): count the new log's lines from 0.
+        next = next ?? { ...simUnread };
+        next[kind] = len;
+        continue;
+      }
+      if (len > prev.len) added = len - prev.len;
+      else if (last !== prev.last && prev.last) {
+        const idx = lines.lastIndexOf(prev.last);
+        added = idx >= 0 ? len - idx - 1 : 1;
+      }
+      if (added > 0) {
+        next = next ?? { ...simUnread };
+        next[kind] = (next[kind] ?? simUnread[kind]) + added;
+      }
+    }
+    if (next) setSimUnread(next);
+  });
+  const unreadSuffix = (n: number) => (n > 0 ? ` (${n > 999 ? '999+' : n})` : '');
   const lastSimRaiseNonce = useRef(0);
   useEffect(() => {
     if (!simRaise || simRaise.nonce === lastSimRaiseNonce.current) return;
@@ -323,7 +393,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     if (stripRef.current) ro.observe(stripRef.current);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orderedIds.join(','), messages.length, bookmarks.length, wavemarks.length, searchResults.length, driverGroups.length, loadGroups.length, traceGroups.length, simLogs?.compile.length, simLogs?.simulate.length]);
+  }, [orderedIds.join(','), messages.length, bookmarks.length, wavemarks.length, searchResults.length, driverGroups.length, loadGroups.length, traceGroups.length, simLogs?.compile.length, simLogs?.simulate.length, simUnread.compile, simUnread.simulate]);
   const [traceFrom, setTraceFrom] = useState('');
   const [traceTo, setTraceTo] = useState('');
   const [traceStages, setTraceStages] = useState(1);
@@ -662,7 +732,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
       <span style={{ color: errs > 0 ? '#c62828' : '#fb8c00' }}> ({errs > 0 ? `E${errs}` : ''}{errs > 0 && warns > 0 ? '/' : ''}{warns > 0 ? `W${warns}` : ''})</span>
     ) : null;
   })();
-  const tabDefs: { id: TabType; label: ReactNode; title?: string; className?: string }[] = [
+  const tabDefs: { id: TabType; label: ReactNode; title?: string; className?: string; unread?: number }[] = [
     { id: 'messages', label: `${t('panel.message.title')} (${messages.length})` },
     { id: 'bookmarks', label: `${t('messageTabs.bookmarks')} (${bookmarks.length})` },
     { id: 'wavemarks', label: `${t('messageTabs.wavemarks')} (${wavemarks.length})` },
@@ -672,8 +742,8 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     { id: 'trace', label: `${t('messageTabs.trace')} (${traceGroups.length})`, title: 'Trace a signal path (stops at flop boundaries, detects combinational loops)' },
     { id: 'shell', label: t('messageTabs.shell') },
     ...(simLogs ? [
-      { id: 'compile' as TabType, label: <>{t('project.compile')}{compileBadge}</>, className: 'sim-tab-compile' },
-      { id: 'simulate' as TabType, label: t('project.simulate') as string, className: 'sim-tab-simulate' },
+      { id: 'compile' as TabType, label: <>{t('project.compile')}{unreadSuffix(simUnread.compile)}{compileBadge}</>, className: 'sim-tab-compile', unread: simUnread.compile },
+      { id: 'simulate' as TabType, label: `${t('project.simulate')}${unreadSuffix(simUnread.simulate)}`, className: 'sim-tab-simulate', unread: simUnread.simulate },
     ] : []),
   ];
   const tabBtnStyle = (active: boolean): CSSProperties => ({
@@ -712,6 +782,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
             key={d.id}
             className={`message-tab-btn ${d.className ?? ''}`}
             data-tab={d.id}
+            data-unread={d.unread ?? 0}
             title={d.title}
             draggable
             onDragStart={(e) => {
@@ -766,6 +837,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
                   key={d.id}
                   className={`message-tab-menu-item ${d.className ?? ''}`}
                   data-tab={d.id}
+                  data-unread={d.unread ?? 0}
                   title={d.title}
                   onClick={() => { bringToFront(d.id); setActiveTab(d.id); setTabMenuOpen(false); }}
                   style={{

@@ -507,7 +507,7 @@ static long hist_mem_calls = 0;
 
 static vpiHandle h_reg_pc = NULL, h_clk = NULL, h_trap = NULL,
                  h_mem_addr = NULL, h_mem_valid = NULL, h_mem_wstrb = NULL,
-                 h_mem_wdata = NULL, h_halt_req = NULL, h_count_instr = NULL,
+                 h_mem_wdata = NULL, h_mem_instr = NULL, h_halt_req = NULL, h_count_instr = NULL,
                  h_dbg_mode = NULL, h_dcsr_cause = NULL, h_dpc = NULL,
                  h_dcsr = NULL, h_vpi_resume = NULL, h_resetn = NULL;
 
@@ -536,7 +536,14 @@ static int dbg_halt_release_pending = 0; /* cause-5 entry: release the
  * while paused (see dbg_pause's resume path). */
 static int dbg_bp_pending_slot = -1;
 static int dbg_bp_pending_pc = 0;
+static int dbg_bp_pending_fetch = 0; /* pending came from a fetch
+ * match (speculative: a wrong-path prefetch can fetch the BP
+ * address without executing it -- entry confirm auto-resumes
+ * when dpc != pending pc instead of reporting a spurious halt) */
 static int dbg_suppress_pc = 0;
+static int dbg_suppress_fetch_pc = 0; /* fetch-match twin of
+ * dbg_suppress_pc: each is consumed once by its own match path
+ * after a BP-pause resume, so a loop back to the BP still hits */
 static int dbg_romdep = 0;         /* +dbg_romdep: deposit the ROM image */
 
 /* Alias-first lookup: soc_tb.<alias> (user-assigned in the
@@ -558,6 +565,9 @@ static void dbg_cache_handles(void)
     if (!h_mem_valid) h_mem_valid = dbg_lookup_alias("soc_tb.dbg_mem_valid", "soc_tb.cpu.mem_valid");
     if (!h_mem_wstrb) h_mem_wstrb = dbg_lookup_alias("soc_tb.dbg_mem_wstrb", "soc_tb.cpu.mem_wstrb");
     if (!h_mem_wdata) h_mem_wdata = dbg_lookup_alias("soc_tb.dbg_mem_wdata", "soc_tb.cpu.mem_wdata");
+    /* Optional: fetch-match breakpoint deposit (see dbg_mem_cb).
+     * Absent on pre-alias designs; the reg_pc match remains. */
+    if (!h_mem_instr) h_mem_instr = dbg_lookup_alias("soc_tb.dbg_mem_instr", "soc_tb.cpu.mem_instr");
     /* Phase 2 item 2.2: the halt force target is the testbench's
      * `dbg_vpi_halt_r` reg (OR'd into the core's dbg_halt_req input).
      * The O-06 scratch TB had a `reg dbg_halt_req`; the VPI test TB
@@ -1062,10 +1072,11 @@ static int dbg_pause(int cause, int hitid, int pc_override, int entry_pause, int
      * was removed while paused, the resumed fetch cannot match, so
      * clear the suppression (otherwise a later hit at the same PC
      * would be wrongly suppressed once). */
-    if (dbg_suppress_pc != 0) {
+    if (dbg_suppress_pc != 0 || dbg_suppress_fetch_pc != 0) {
         int still_armed = 0;
-        for (i = 0; i < DBG_BP_SLOTS; i++) if (dbg_bp[i] == dbg_suppress_pc) still_armed = 1;
-        if (!still_armed) dbg_suppress_pc = 0;
+        int sup = dbg_suppress_pc ? dbg_suppress_pc : dbg_suppress_fetch_pc;
+        for (i = 0; i < DBG_BP_SLOTS; i++) if (dbg_bp[i] == sup) still_armed = 1;
+        if (!still_armed) { dbg_suppress_pc = 0; dbg_suppress_fetch_pc = 0; }
     }
     /* Stale halt request: consumed by the pause in progress. */
     if (dbg_ring_read_js(41) == 1) {
@@ -1226,6 +1237,8 @@ static PLI_INT32 dbg_pc_cb(p_cb_data cb)
                 DBG_PRINTF("DBG_VPI: pc match 0x%08x suppressed (first fetch after a BP-pause resume)\n", (unsigned)pc);
                 return 0;
             }
+            if (!(dbg_bp_pending_slot >= 0 && dbg_bp_pending_pc == pc))
+                dbg_bp_pending_fetch = 0;
             dbg_bp_pending_slot = i;
             dbg_bp_pending_pc = pc;
             if (h_halt_req == NULL) dbg_cache_handles();
@@ -1347,6 +1360,81 @@ static void dbg_arm_confirm(void)
     confirm_pending = 1;
 }
 
+/* Fetch-match breakpoint deposit (multi-file test, 2026-12-11).
+ * The reg_pc match alone is too late for a sequential instruction:
+ * reg_pc changes to the BP address as the instruction starts, the
+ * halt level is deposited during its execution, and the shim's
+ * DEFER entry completes it -- dpc = BP+4, cause halt, the BP
+ * instruction already executed and the hit unclassified (measured:
+ * compute.c:11 / extra.c:6 pauses at BP+4 cause 2; call-target BPs
+ * like fib masked it because the fetch boundary is longer).
+ * Matching the instruction FETCH (mem_addr == BP with mem_instr)
+ * deposits the halt while the previous instruction completes, so
+ * entry dpc = BP address exactly. Fetch is speculative (wrong-path
+ * prefetch of a taken branch's fall-through), so the pending hit
+ * is marked fetch-sourced and entry confirm auto-resumes when
+ * dpc != pending pc. Requires the dbg_mem_instr alias (optional);
+ * without it the reg_pc match remains as before. */
+static int fetch_confirm_pending = 0;
+static int fetch_confirm_addr = 0;
+static int fetch_confirm_slot = -1;
+
+static PLI_INT32 dbg_fetch_confirm_cb(p_cb_data cb)
+{
+    int valid = 0, instr = 0, addr = fetch_confirm_addr, slot = fetch_confirm_slot;
+    fetch_confirm_pending = 0;
+    fetch_confirm_slot = -1;
+    if (h_mem_valid) {
+        s_vpi_value v; v.format = vpiIntVal;
+        vpi_get_value(h_mem_valid, &v);
+        valid = (int)v.value.integer;
+    }
+    if (h_mem_instr) {
+        s_vpi_value v; v.format = vpiIntVal;
+        vpi_get_value(h_mem_instr, &v);
+        instr = (int)v.value.integer;
+    }
+    if (!valid || !instr) return 0; /* data access to the BP address */
+    if (dbg_suppress_fetch_pc != 0 && addr == dbg_suppress_fetch_pc) {
+        dbg_suppress_fetch_pc = 0;
+        DBG_PRINTF("DBG_VPI: fetch match 0x%08x suppressed (first fetch after a BP-pause resume)\n",
+                   (unsigned)addr);
+        return 0;
+    }
+    if (dbg_bp_pending_slot >= 0 && dbg_bp_pending_pc == addr) return 0;
+    dbg_bp_pending_slot = slot;
+    dbg_bp_pending_pc = addr;
+    dbg_bp_pending_fetch = 1;
+    if (h_halt_req == NULL) dbg_cache_handles();
+    if (h_halt_req && !dbg_halt_deposited) {
+        s_vpi_value v; v.format = vpiIntVal; v.value.integer = 1;
+        vpi_put_value(h_halt_req, &v, NULL, vpiForceFlag);
+        dbg_halt_deposited = 1;
+        DBG_PRINTF("DBG_VPI: fetch match 0x%08x (slot %d): halt deposited, entry will pause\n",
+                   (unsigned)addr, slot);
+    }
+    return 0;
+}
+
+static void dbg_arm_fetch_confirm(int addr, int slot)
+{
+    s_cb_data cb;
+    static s_vpi_time delay;
+    delay.type = vpiSimTime;
+    delay.low = 1000; /* 1 ns after the candidate: mid-cycle */
+    delay.high = 0;
+    cb.reason = cbAfterDelay;
+    cb.cb_rtn = dbg_fetch_confirm_cb;
+    cb.obj = NULL;
+    cb.time = &delay;
+    cb.value = NULL;
+    cb.user_data = NULL;
+    vpi_register_cb(&cb);
+    fetch_confirm_pending = 1;
+    fetch_confirm_addr = addr;
+    fetch_confirm_slot = slot;
+}
+
 static PLI_INT32 dbg_mem_cb(p_cb_data cb)
 {
     int addr = 0;
@@ -1361,6 +1449,16 @@ static PLI_INT32 dbg_mem_cb(p_cb_data cb)
     if (dbg_mode == MODE_HIST) {
         hist_mem_calls++;
         return 0;
+    }
+
+    if (h_mem_instr && !fetch_confirm_pending) {
+        int i;
+        for (i = 0; i < DBG_BP_SLOTS; i++) {
+            if (dbg_bp[i] != 0 && addr == dbg_bp[i]) {
+                dbg_arm_fetch_confirm(addr, i);
+                break;
+            }
+        }
     }
 
     if (addr == 0x20000000 || (dbg_wp_addr > 0 && addr == dbg_wp_addr)) {
@@ -1624,9 +1722,38 @@ static PLI_INT32 dbg_entry_confirm_cb(p_cb_data cb)
         cause = CAUSE_BP;
         hitid = dbg_bp_pending_slot;
     }
+    /* Wrong-path fetch match: the BP address was prefetched but
+     * not executed (taken branch fall-through). The entry is ours
+     * alone (no watchpoint, no host halt request), so do not
+     * report a pause: release the halt level and wake the ROM
+     * park loop; the core dret-resumes at dpc and runs on. The
+     * BP stays armed and hits when actually executed. */
+    if (cause != CAUSE_BP && dbg_bp_pending_fetch &&
+        dbg_bp_pending_slot >= 0 && dpc != dbg_bp_pending_pc &&
+        cause_code == 3 && !dbg_wp_pending &&
+        !(dbg_sab_present_js() && dbg_ring_read_js(41) == 1)) {
+        DBG_PRINTF("DBG_VPI: fetch match 0x%08x wrong-path (dpc=0x%08x): auto-resume, no pause\n",
+                   (unsigned)dbg_bp_pending_pc, (unsigned)dpc);
+        dbg_wp_pending = 0;
+        dbg_bp_pending_slot = -1;
+        dbg_bp_pending_pc = 0;
+        dbg_bp_pending_fetch = 0;
+        if (dbg_halt_deposited && h_halt_req) {
+            s_vpi_value v; v.format = vpiIntVal; v.value.integer = 0;
+            vpi_put_value(h_halt_req, &v, NULL, vpiForceFlag);
+            vpi_put_value(h_halt_req, &v, NULL, vpiReleaseFlag);
+            dbg_halt_deposited = 0;
+        }
+        if (h_vpi_resume) {
+            s_vpi_value v; v.format = vpiIntVal; v.value.integer = 1;
+            vpi_put_value(h_vpi_resume, &v, NULL, vpiForceFlag);
+        }
+        return 0;
+    }
     dbg_wp_pending = 0;
     dbg_bp_pending_slot = -1;
     dbg_bp_pending_pc = 0;
+    dbg_bp_pending_fetch = 0;
     /* Reset-block glitch guard: if a 1 -> 0 fall was observed within
      * 2 ns of now, this rise is the intermediate-0 artefact of the
      * reset branch (fall and rise at the same edge), not a genuine
@@ -1639,7 +1766,7 @@ static PLI_INT32 dbg_entry_confirm_cb(p_cb_data cb)
     }
     /* Arm the one-shot suppression for the resumed fetch (only when
      * the pause is actually reported). */
-    if (hitid >= 0) dbg_suppress_pc = dpc;
+    if (hitid >= 0) { dbg_suppress_pc = dpc; dbg_suppress_fetch_pc = dpc; }
     DBG_PRINTF("DBG_VPI: debug-mode entry confirmed cause=%d (shim %d) dpc=0x%08x time=%u hit=%d\n",
                cause, cause_code, (unsigned)dpc, (unsigned)t.low, hitid);
     dbg_pause(cause, hitid, dpc, 1, cause_code);

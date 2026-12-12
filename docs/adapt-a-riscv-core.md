@@ -86,6 +86,7 @@ wire [31:0] dbg_mem_addr;      // memory bus (watchpoint)
 wire        dbg_mem_valid;
 wire [3:0]  dbg_mem_wstrb;
 wire [31:0] dbg_mem_wdata;
+wire        dbg_mem_instr;     // fetch transaction (exact BP pause; optional)
 
 assign dbg_debug_mode  = dut.debug_mode;
 assign dbg_dcsr_cause  = dut.dcsr_cause;
@@ -98,6 +99,7 @@ assign dbg_mem_addr    = dut.mem_addr;
 assign dbg_mem_valid   = dut.mem_valid;
 assign dbg_mem_wstrb   = dut.mem_wstrb;
 assign dbg_mem_wdata   = dut.mem_wdata;
+assign dbg_mem_instr   = dut.mem_instr;
 ```
 
 ### The register-file exception

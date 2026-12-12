@@ -70,6 +70,11 @@ are your choice — only the alias names are exact:
 - `soc_tb.dbg_mem_addr[31:0]`, `soc_tb.dbg_mem_valid`,
   `soc_tb.dbg_mem_wstrb[3:0]`, `soc_tb.dbg_mem_wdata[31:0]` —
   memory bus (watchpoint; see Limits for its exact semantics).
+- `soc_tb.dbg_mem_instr` — high during an instruction-fetch
+  transaction (optional but recommended: breakpoint hits are
+  deposited at fetch so the pause lands exactly on the BP
+  instruction before it executes; without it the PC-match
+  backstop can pause one instruction late on sequential code).
 
 For example, with a core instance named `dut`:
 
@@ -81,6 +86,7 @@ wire [63:0] dbg_count_instr;
 wire [31:0] dbg_mem_addr, dbg_mem_wdata;
 wire        dbg_mem_valid;
 wire [3:0]  dbg_mem_wstrb;
+wire        dbg_mem_instr;
 
 assign dbg_debug_mode  = dut.<debug-mode signal>;
 assign dbg_dcsr_cause  = dut.<dcsr.cause>;
@@ -93,6 +99,7 @@ assign dbg_mem_addr    = dut.<memory address>;
 assign dbg_mem_valid   = dut.<memory valid>;
 assign dbg_mem_wstrb   = dut.<memory write strobes>;
 assign dbg_mem_wdata   = dut.<memory write data>;
+assign dbg_mem_instr   = dut.<instruction-fetch indication>;
 ```
 
 ### The one exception: the register file

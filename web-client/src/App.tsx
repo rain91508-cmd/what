@@ -6763,6 +6763,7 @@ function App() {
                 compile: proj?.compileLog ?? sessionSimLogsRef.current?.compile ?? [],
                 simulate: proj?.simulateLog ?? sessionSimLogsRef.current?.simulate ?? [],
               } : null}
+              simLogsKey={proj?.name}
               simRaise={proj?.lastOutcome ?? null}
               onSimLineClick={(kind, text) => {
                 const m = text.match(/^\/src\/([^\s:]+):(\d+):/)
