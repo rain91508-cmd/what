@@ -444,7 +444,7 @@ const translations: Translations = {
     watchpointPending: 'changement en file — appliqué à la prochaine pause/reprise',
     watchpointHit: 'point de surveillance atteint : écriture à {address}, données {data}',
     fstSnapshot: 'Instantané de forme d\'onde à l\'arrêt',
-    fstSnapshotNote: 'enregistrer la forme d\'onde à chaque pause sauf pas à pas ; elle se termine à la dernière section écrite, qui peut précéder l\'arrêt ; l\'activation pendant une pause capture immédiatement cette pause, sans redémarrage',
+    fstSnapshotNote: 'enregistrer la forme d\'onde à chaque pause (les pas à pas sont brièvement regroupés) ; elle se termine à la dernière section écrite, qui peut précéder l\'arrêt ; l\'activation pendant une pause capture immédiatement cette pause, sans redémarrage',
     fstSnapshotInfo: 'onde finit {end} ps, arrêt {halt} ps ({size} o)',
     fstSnapshotLag: 'dernière section non écrite',
     fstSnapshotUnavailable: 'aucun instantané de forme d\'onde : {note}',

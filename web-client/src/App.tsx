@@ -88,6 +88,7 @@ import { SessionLoadingOverlay } from './components/SessionLoadingOverlay'
 // Lazy load Monaco editor to reduce initial bundle size
 const MonacoSourceCodeWindow = lazy(() => import('./components/MonacoSourceCodeWindow'))
 const ProjectSourceWindow = lazy(() => import('./components/ProjectSourceWindow').then(m => ({ default: m.ProjectSourceWindow })))
+import { getSourceViewState, seedSourceViewState } from './components/sourceViewState'
 
 // Contexts
 import { WaveformProviderProvider, useWaveformProvider } from './contexts/WaveformProviderContext'
@@ -2253,6 +2254,40 @@ function App() {
       // name only, so drop them before the new provider reads.
       void opfsDeleteWaveCache(waveName)
     }
+    if (isRefresh && !customRange) {
+      // The refreshed data may end earlier or later than the
+      // version the open wave tabs were created against (debug
+      // halt snapshot vs final dump). Their saved range must
+      // follow the actual data end, or full-range view draws
+      // the last value extended past the data. A viewport that
+      // showed the full old range follows to the full new
+      // range; a zoomed viewport keeps its span, clamped into
+      // the new range; the cursor clamps likewise.
+      setTabs(prev => prev.map(tab => {
+        if (tab.type !== 'waveform' || !tab.waveformRange) return tab
+        const oldRange = tab.waveformRange
+        const newRange = { start: oldRange.start, end: waveEndTime }
+        if (newRange.end === oldRange.end) return tab
+        let viewport = tab.viewport
+        if (viewport) {
+          const span = viewport.timeEnd - viewport.timeStart
+          const wasFull = viewport.timeStart <= oldRange.start + 1 &&
+            viewport.timeEnd >= oldRange.end - 1
+          if (wasFull) {
+            viewport = { timeStart: newRange.start, timeEnd: newRange.end }
+          } else if (viewport.timeEnd > newRange.end) {
+            const timeEnd = newRange.end
+            viewport = { timeStart: Math.max(newRange.start, timeEnd - span), timeEnd }
+          } else if (viewport.timeStart < newRange.start) {
+            viewport = { timeStart: newRange.start, timeEnd: Math.min(newRange.end, newRange.start + span) }
+          }
+        }
+        const cursorPosition = tab.cursorPosition !== undefined
+          ? Math.max(newRange.start, Math.min(newRange.end, tab.cursorPosition))
+          : tab.cursorPosition
+        return { ...tab, waveformRange: newRange, viewport, cursorPosition }
+      }))
+    }
 
     setCurrentWaveName(waveName)
     setCurrentWaveChecksum(waveChecksum)
@@ -2488,7 +2523,7 @@ function App() {
     const sourceTabs = tabs.filter(tab => tab.type === 'source').map(tab => {
       if (tab.projectFile) {
         const cur = projectCursorRef.current.get(tab.id)
-        return { kind: 'project' as const, id: tab.id, path: tab.projectFile.path, line: cur?.line ?? tab.projectLine ?? 1, scrollTop: cur?.scrollTop ?? 0 }
+        return { kind: 'project' as const, id: tab.id, path: tab.projectFile.path, line: cur?.line ?? tab.projectLine ?? 1, scrollTop: cur?.scrollTop ?? 0, viewState: getSourceViewState(tab.id)?.viewState ?? null }
       }
       const hist = tab.navigationHistory
       const line = (hist && tab.navigationPointer ? hist[tab.navigationPointer - 1]?.line : undefined) ?? tab.signalDeclarationLine ?? 1
@@ -2572,6 +2607,10 @@ function App() {
             projectLine: st.line ?? 1, projectJumpSeq: 1,
           })
           projectCursorRef.current.set(st.id, { line: st.line ?? 1, scrollTop: st.scrollTop ?? 0 })
+          // Restored tab mounts with projectJumpSeq 1; seed the
+          // saved range under that seq so it restores instead of
+          // revealing the cursor line from scratch.
+          seedSourceViewState(st.id, st.viewState, 1)
         } else if (st.kind === 'snapshot' && st.displayModuleIndex) {
           const module = kdbManager.getModuleById(st.displayModuleIndex)
           if (module) {

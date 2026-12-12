@@ -444,7 +444,7 @@ const translations: Translations = {
     watchpointPending: 'Änderung vorgemerkt — gilt ab der nächsten Pause/Fortsetzung',
     watchpointHit: 'Watchpoint getroffen: Schreibzugriff auf {address}, Daten {data}',
     fstSnapshot: 'Wellenform-Snapshot beim Anhalten',
-    fstSnapshotNote: 'Wellenform bei jeder Pause außer Einzelschritt registrieren; sie endet am letzten geschriebenen Abschnitt, der vor dem Anhalten liegen kann; Aktivieren während einer Pause erstellt sofort einen Schnappschuss dieser Pause, kein Neustart nötig',
+    fstSnapshotNote: 'Wellenform bei jeder Pause registrieren (Einzelschritte werden kurz gebündelt); sie endet am letzten geschriebenen Abschnitt, der vor dem Anhalten liegen kann; Aktivieren während einer Pause erstellt sofort einen Schnappschuss dieser Pause, kein Neustart nötig',
     fstSnapshotInfo: 'Welle endet {end} ps, Halt {halt} ps ({size} B)',
     fstSnapshotLag: 'letzter Abschnitt ungeschrieben',
     fstSnapshotUnavailable: 'kein Wellenform-Snapshot: {note}',

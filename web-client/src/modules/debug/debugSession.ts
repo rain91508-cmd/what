@@ -144,7 +144,8 @@ export interface DebugSessionOptions {
   watchpoint?: DebugWatchpoint | null;
   /** Waveform snapshot on halt (auto-flush): register a
    *  waveform ending at the last flushed section at every pause
-   *  except step-complete. Initial checkbox state; toggling
+   *  (step-complete via host-debounced request). Initial
+   *  checkbox state; toggling
    *  mid-session applies live via the options SAB
    *  (updateFstSnapshotOnHalt). */
   fstSnapshotOnHalt?: boolean;
@@ -231,6 +232,12 @@ class DebugSessionManager {
    *  this: the final FST must always register and replace any
    *  snapshot, however many snapshots preceded it. */
   private waveformSent = false;
+  /** Trailing-edge timer (350 ms) for step-complete waveform
+   *  snapshots: rapid/hold-to-step coalesces to one snapshot of
+   *  the latest pause instead of a flush+transfer per step; a
+   *  deliberate single step updates the wave ~350 ms after the
+   *  pause. */
+  private stepSnapshotTimer: ReturnType<typeof setTimeout> | null = null;
   private missingWiring = new Set<string>();
   private missingWiringTimer: ReturnType<typeof setTimeout> | null = null;
   private timers: ReturnType<typeof setTimeout>[] = [];
@@ -290,6 +297,7 @@ class DebugSessionManager {
   }
 
   private cleanupWorkers(): void {
+    this.cancelStepSnapshot();
     this.clearTimers();
     if (this.missingWiringTimer) clearTimeout(this.missingWiringTimer);
     this.missingWiringTimer = null;
@@ -585,10 +593,18 @@ class DebugSessionManager {
           this.set({ status: 'paused' });
           this.refreshMemory();
           this.refreshDisassembly();
+          // Step-complete pauses do not snapshot in the module
+          // (frequent; each flush segments the dump). The host
+          // requests one after a short quiet period instead, so
+          // a deliberate step updates the wave promptly while
+          // rapid stepping coalesces to the latest pause.
+          if (e.snapshot.cause === 3) this.scheduleStepSnapshot(gen);
+          else this.cancelStepSnapshot();
         }
         return;
       }
       case 'terminal': {
+        this.cancelStepSnapshot();
         this.dmTerminal = true;
         const cause = e.snapshot.cause;
         let status: DebugStatus;
@@ -886,15 +902,41 @@ class DebugSessionManager {
    *  lastOptions is updated too so Restart reuses the value. */
   updateFstSnapshotOnHalt(enabled: boolean): void {
     if (this.options) Atomics.store(this.options, 0, enabled ? 1 : 0);
-    if (enabled && this.options && this.ring &&
-        this.state.status === 'paused' &&
-        (Atomics.load(this.ring, 0) === 2 ||
-         Atomics.load(this.ring, 0) === 5)) {
-      Atomics.add(this.options, 1, 1);
-      Atomics.notify(this.ring, 0);
-    }
+    if (!enabled) this.cancelStepSnapshot();
+    if (enabled) this.requestImmediateSnapshot();
     if (this.lastOptions) {
       this.lastOptions = { ...this.lastOptions, fstSnapshotOnHalt: enabled };
+    }
+  }
+
+  /** Request a snapshot of the current pause (options[1] counter
+   *  + ring notify wakes the module's wait loop with cmd 6; the
+   *  module snapshots forced, step-complete included). No-op
+   *  unless paused with the checkbox on. */
+  private requestImmediateSnapshot(): void {
+    if (!this.options || !this.ring) return;
+    if (Atomics.load(this.options, 0) !== 1) return;
+    if (this.state.status !== 'paused') return;
+    const control = Atomics.load(this.ring, 0);
+    if (control !== 2 && control !== 5) return;
+    Atomics.add(this.options, 1, 1);
+    Atomics.notify(this.ring, 0);
+  }
+
+  private scheduleStepSnapshot(gen: number): void {
+    this.cancelStepSnapshot();
+    if (!this.options || Atomics.load(this.options, 0) !== 1) return;
+    this.stepSnapshotTimer = setTimeout(() => {
+      this.stepSnapshotTimer = null;
+      if (gen !== this.generation) return;
+      this.requestImmediateSnapshot();
+    }, 350);
+  }
+
+  private cancelStepSnapshot(): void {
+    if (this.stepSnapshotTimer) {
+      clearTimeout(this.stepSnapshotTimer);
+      this.stepSnapshotTimer = null;
     }
   }
 
@@ -991,6 +1033,7 @@ class DebugSessionManager {
 
   resume(): void {
     if (this.state.status !== 'paused' || !this.dmWorker) return;
+    this.cancelStepSnapshot();
     this.flushBreakpointSync();
     this.flushWatchpointSync();
     this.markMemoryStale();
@@ -1000,6 +1043,7 @@ class DebugSessionManager {
 
   step(): void {
     if (this.state.status !== 'paused' || !this.dmWorker) return;
+    this.cancelStepSnapshot();
     this.flushBreakpointSync();
     this.flushWatchpointSync();
     this.markMemoryStale();
@@ -1009,6 +1053,7 @@ class DebugSessionManager {
 
   stepOver(): void {
     if (this.state.status !== 'paused' || !this.dmWorker) return;
+    this.cancelStepSnapshot();
     this.flushBreakpointSync();
     this.flushWatchpointSync();
     this.markMemoryStale();

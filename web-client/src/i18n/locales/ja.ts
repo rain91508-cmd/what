@@ -444,7 +444,7 @@ const translations: Translations = {
     watchpointPending: '変更はキュー済み — 次のポーズ/再開で適用されます',
     watchpointHit: 'ウォッチポイントヒット: {address} への書き込み、データ {data}',
     fstSnapshot: '停止時の波形スナップショット',
-    fstSnapshotNote: 'シングルステップを除くすべての停止時に波形を登録します。波形は最後に書き出されたセクションで終わり、停止時刻より前の場合があります。停止中に有効化すると現在の停止時点を即座に登録し、再起動は不要です',
+    fstSnapshotNote: 'すべての停止時に波形を登録します（シングルステップは短時間まとめられます）。波形は最後に書き出されたセクションで終わり、停止時刻より前の場合があります。停止中に有効化すると現在の停止時点を即座に登録し、再起動は不要です',
     fstSnapshotInfo: '波形終了 {end} ps、停止 {halt} ps（{size} B）',
     fstSnapshotLag: '最終セクション未書き出し',
     fstSnapshotUnavailable: '波形スナップショットなし: {note}',

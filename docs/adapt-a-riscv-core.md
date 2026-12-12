@@ -196,8 +196,9 @@ side by side with Registers / Call Stack / Breakpoints /
 Memory / Watchpoint tabs below; dividers are adjustable.
 UART output goes to the Simulate message tab. The
 waveform-snapshot-on-halt checkbox is checked by default:
-each pause except single-step snapshots the waveform up to
-the halt, the toggle is live, and enabling it while paused
+each pause snapshots the waveform up to the halt
+(single-steps briefly coalesced), the toggle is live, and
+enabling it while paused
 snapshots the current pause immediately.
 
 ## 5. Verify the adaptation

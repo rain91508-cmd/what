@@ -10,6 +10,7 @@ import { buildWasmSignals } from '../wasm/waveformProvider';
 import { formatEnumValue } from '../core/waveform/signalExpansion';
 import type { WasmSignalInfo, DisplayFormat } from '../core/waveformProviderInterface';
 import type { EnumLiteral } from '../types/kdb';
+import { getSourceViewState, saveSourceViewState } from './sourceViewState';
 
 // ============================================
 // Live project source editor (phase2-spec §3.5)
@@ -164,6 +165,30 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
   const bpDecorationsRef = useRef<editor.IEditorDecorationsCollection | null>(null);
   const bpPropsRef = useRef({ markers: props.breakpointMarkers, onToggle: props.onToggleBreakpoint, language: props.language });
   bpPropsRef.current = { markers: props.breakpointMarkers, onToggle: props.onToggleBreakpoint, language: props.language };
+  // View-state persistence across unmounts (tab switches mount only
+  // the active tab): save scroll/cursor/selection/folding keyed by
+  // tabId, restore on remount unless an explicit jump (jumpSeq
+  // bump) happened meanwhile. See sourceViewState.ts.
+  const viewPropsRef = useRef({ tabId: props.tabId, jumpSeq: props.jumpSeq });
+  viewPropsRef.current = { tabId: props.tabId, jumpSeq: props.jumpSeq };
+  const saveViewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveViewStateNow = () => {
+    const ed = editorRef.current;
+    if (!ed) return;
+    saveSourceViewState(viewPropsRef.current.tabId, ed.saveViewState(), viewPropsRef.current.jumpSeq);
+  };
+  const saveViewStateSoon = () => {
+    if (saveViewTimerRef.current) return;
+    saveViewTimerRef.current = setTimeout(() => {
+      saveViewTimerRef.current = null;
+      saveViewStateNow();
+    }, 150);
+  };
+  useEffect(() => () => {
+    if (saveViewTimerRef.current) clearTimeout(saveViewTimerRef.current);
+    saveViewStateNow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showChanged, setShowChanged] = useState(true);
   const [snapshotText, setSnapshotText] = useState<string | null>(null);
@@ -827,7 +852,13 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
   }, [props.content]);
 
   // Reveal on explicit jumps, with the current-line highlight.
+  // Only a jumpSeq change after mount counts: the mount-time jump
+  // is handled in handleMount (reveal, or view-state restore when
+  // returning to the tab with no new jump requested).
+  const jumpSeqSeenRef = useRef(props.jumpSeq);
   useEffect(() => {
+    if (jumpSeqSeenRef.current === props.jumpSeq) return;
+    jumpSeqSeenRef.current = props.jumpSeq;
     const ed = editorRef.current;
     if (!ed || !props.jumpLine) return;
     ed.revealLineInCenter(props.jumpLine);
@@ -880,7 +911,8 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
       if (!expandableLiveLines().has(lineNumber)) return;
       void toggleLineExpansion(lineNumber);
     });
-    ed.onDidChangeCursorPosition((e) => props.onCursor(e.position.lineNumber, ed.getScrollTop()));
+    ed.onDidChangeCursorPosition((e) => { props.onCursor(e.position.lineNumber, ed.getScrollTop()); saveViewStateSoon(); });
+    ed.onDidChangeCursorSelection(() => saveViewStateSoon());
     ed.onMouseDown((e) => {
       if (!props.onWordClick) return;
       if (e.target.type !== m.editor.MouseTargetType.CONTENT_TEXT) return;
@@ -895,6 +927,7 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
     ed.onDidScrollChange(() => {
       const pos = ed.getPosition();
       if (pos) props.onCursor(pos.lineNumber, ed.getScrollTop());
+      saveViewStateSoon();
     });
     if (ed.getValue() !== props.content) {
       // The kept model (keepCurrentModel) can hold text that changed
@@ -903,7 +936,20 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
       ed.setValue(props.content);
     }
     ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => props.onSave());
-    if (props.jumpLine) {
+    // Returning to this tab with no new explicit jump: restore the
+    // saved range/cursor/selection. A bumped jumpSeq (open-at-line,
+    // new debug pause, frame select) reveals the jump line instead.
+    const savedView = getSourceViewState(props.tabId);
+    if (savedView && savedView.jumpSeq === props.jumpSeq) {
+      // Deferred a frame: restoring synchronously during mount
+      // cancels Monaco's pending folding computation and surfaces
+      // as an unhandled "Canceled" rejection.
+      const viewState = savedView.viewState;
+      requestAnimationFrame(() => {
+        if (editorRef.current === ed) ed.restoreViewState(viewState);
+      });
+      if (props.jumpLine) applyJumpHighlight();
+    } else if (props.jumpLine) {
       ed.revealLineInCenter(props.jumpLine);
       ed.setPosition({ lineNumber: props.jumpLine, column: 1 });
       applyJumpHighlight();
@@ -952,6 +998,11 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
         <Editor
           path={`project://${props.modelScope}/${props.fileName}`}
           keepCurrentModel
+          // View state is managed per tab in sourceViewState.ts;
+          // the wrapper's own save/restore (keyed by model path,
+          // folding included) double-restores and surfaces Monaco
+          // "Canceled" rejections on tab switch.
+          saveViewState={false}
           defaultValue={props.content}
           language={props.language ?? 'verilog'}
           onMount={handleMount}

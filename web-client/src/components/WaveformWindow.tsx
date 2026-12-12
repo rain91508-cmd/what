@@ -4162,6 +4162,11 @@ export function WaveformWindow({
       {waveformRange && (
         <div
           className="waveform-scrollbar"
+          data-testid="waveform-range"
+          data-range-start={waveformRange.start}
+          data-range-end={waveformRange.end}
+          data-viewport-start={Math.round(viewport.timeStart)}
+          data-viewport-end={Math.round(viewport.timeEnd)}
           style={{
             height: '14px',
             background: '#f0f0f0',

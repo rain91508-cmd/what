@@ -1,7 +1,7 @@
 // Waveform snapshot on halt (auto-flush): client side.
 //
 // The dbg_vpi module (parent-implemented) postMessages, at every
-// pause except step-complete and only when the session opted in,
+// pause (step-complete via host-debounced request) when opted in,
 // the raw MEMFS dump.fst prefix plus a sidecar holding the
 // finalization blocks (geometry + blackout + hierarchy) that a
 // finished FST would carry at its tail. The dump prefix is a

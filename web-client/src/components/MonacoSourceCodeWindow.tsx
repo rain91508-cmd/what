@@ -10,6 +10,7 @@ import { buildWasmSignals, getSignalManager } from '../wasm/waveformProvider';
 import { formatEnumValue } from '../core/waveform/signalExpansion';
 import type { EnumLiteral } from '../types/kdb';
 import { useT } from '../i18n';
+import { withoutFolding } from './sourceViewState';
 
 // Configure monaco loader to use local files
 // Local files are copied to public/monaco-editor during build
@@ -37,6 +38,7 @@ loader.init().catch((err) => {
 // Global cache for editor state (key: moduleIndex_fileId)
 interface EditorStateCache {
   viewState: editor.ICodeEditorViewState;
+  jumpSeq?: number;  // explicit-jump counter at save time; a bumped seq wins over restore
   expandedLines: number[];
   topLineNumber: number;
   cursorLineNumber: number | null;  // Mouse click line position
@@ -926,6 +928,7 @@ function MonacoSourceCodeWindow({
         
         editorStateCache.set(cacheKey, {
           viewState: viewState!,
+          jumpSeq,
           expandedLines: expandedLinesCopy,
           topLineNumber,
           cursorLineNumber,
@@ -985,7 +988,7 @@ function MonacoSourceCodeWindow({
         updateExpandDecorations(editor, moduleStartLine, moduleEndLine);
       }
     }
-  }, [currentTime, displayModuleIndex, moduleStartLine, moduleEndLine, expandLine, removeViewZone, updateExpandDecorations, provider, tabId]);
+  }, [currentTime, displayModuleIndex, moduleStartLine, moduleEndLine, expandLine, removeViewZone, updateExpandDecorations, provider, tabId, jumpSeq]);
 
   // Handle drag start for resizing module info width
   const handleDragStart = (e: React.MouseEvent) => {
@@ -1025,7 +1028,8 @@ function MonacoSourceCodeWindow({
 
     // Restore state if available (use tabId as cache key for stable identity)
     const cacheKey = tabId;
-    const savedState = editorStateCache.get(cacheKey);
+    const savedStateRaw = editorStateCache.get(cacheKey);
+    const savedState = savedStateRaw && savedStateRaw.jumpSeq === jumpSeq ? savedStateRaw : undefined;
     if (savedState) {
       console.log('[State] Found saved state for tabId:', cacheKey, {
         expandedLinesCount: savedState.expandedLines.length,
@@ -1034,7 +1038,7 @@ function MonacoSourceCodeWindow({
       });
 
       // Restore view state (includes scroll position and cursor position)
-      editor.restoreViewState(savedState.viewState);
+      editor.restoreViewState(withoutFolding(savedState.viewState));
 
       // Restore expanded lines after a short delay to ensure editor is ready
       setTimeout(async () => {
@@ -1067,12 +1071,8 @@ function MonacoSourceCodeWindow({
           console.log('[State] Restored top line position to:', savedState.topLineNumber);
         }
 
-        // After restoration is complete, clear the cache
-        // This ensures that subsequent double-clicks will scroll to the target
-        setTimeout(() => {
-          editorStateCache.delete(cacheKey);
-          console.log('[State] Cleared cache after restoration for tabId:', cacheKey);
-        }, 200);
+        // Cache kept: repeated tab switches restore the range
+        // again; an explicit jump bumps jumpSeq and wins instead.
       }, 100);
     } else {
       console.log('[State] No saved state found for tabId:', tabId);
@@ -1215,7 +1215,8 @@ function MonacoSourceCodeWindow({
 
     // Check if there's a pending highlight to apply
     // Only reveal in center if no cached state (preserve scroll position when restoring)
-    const hasCachedState = editorStateCache.has(tabId);
+    const cachedForMount = editorStateCache.get(tabId);
+    const hasCachedState = !!cachedForMount && cachedForMount.jumpSeq === jumpSeq;
     setTimeout(() => {
       if (pendingHighlightRef.current) {
         applyHighlight(editor, pendingHighlightRef.current, !hasCachedState);
@@ -1253,6 +1254,7 @@ function MonacoSourceCodeWindow({
       if (viewState) {
         editorStateCache.set(cacheKey, {
           viewState,
+          jumpSeq,
           expandedLines: expandedLinesArray,
           topLineNumber,
           cursorLineNumber,
@@ -1271,7 +1273,7 @@ function MonacoSourceCodeWindow({
       disposable4.dispose();
       disposable5.dispose();
     };
-  }, [highlightLine, applyHighlight, content, applyGrayOutDecoration, windowStartLine, toggleLineExpansion, displayModuleIndex, fileId, tabId]);
+  }, [highlightLine, applyHighlight, content, applyGrayOutDecoration, windowStartLine, toggleLineExpansion, displayModuleIndex, fileId, tabId, jumpSeq]);
 
   // Save editor state when component unmounts
   // Note: We don't rely on this for expandedLines since the ref may be reset on remount
@@ -1297,6 +1299,7 @@ function MonacoSourceCodeWindow({
       if (viewState) {
         editorStateCache.set(cacheKey, {
           viewState,
+          jumpSeq,
           expandedLines: expandedLinesArray,
           topLineNumber,
           cursorLineNumber,
@@ -1310,7 +1313,7 @@ function MonacoSourceCodeWindow({
         console.log('[State] Failed to save state on unmount (no viewState) for tabId:', cacheKey);
       }
     };
-  }, [tabId]);
+  }, [tabId, jumpSeq]);
 
   // Update cache when expandedLines changes
   // Note: This effect won't work because expandedLines is a Set (mutable reference)
@@ -1460,7 +1463,8 @@ function MonacoSourceCodeWindow({
     }
 
     const cacheKey = tabId;
-    const hasCachedState = editorStateCache.has(cacheKey);
+    const cachedState = editorStateCache.get(cacheKey);
+    const hasCachedState = !!cachedState && cachedState.jumpSeq === jumpSeq;
 
     // Only reveal in center if no cached state (first time or after cache cleared)
     const shouldRevealInCenter = !hasCachedState;
@@ -1482,7 +1486,7 @@ function MonacoSourceCodeWindow({
     } else {
       applyHighlight(editor, highlightLine, shouldRevealInCenter);
     }
-  }, [highlightLine, applyHighlight, applyGrayOutDecoration, moduleStartLine, moduleEndLine, tabId]);
+  }, [highlightLine, applyHighlight, applyGrayOutDecoration, moduleStartLine, moduleEndLine, tabId, jumpSeq]);
 
   // Handle signalDeclarationLine change (when jumping to different signal in same file)
   // Always reveal in center when user explicitly jumps to a signal (double-click)
@@ -1492,8 +1496,19 @@ function MonacoSourceCodeWindow({
       // line (e.g. `) u_inst (`). That is the exact line the user wants highlighted,
       // and it is identical regardless of hierarchy depth.
       setHighlightLine(signalDeclarationLine);
-      // Always reveal in center for explicit jumps (double-click from hierarchy/signal panel)
-      applyHighlight(editorRef.current, signalDeclarationLine, true);
+      const cached = editorStateCache.get(tabId);
+      if (cached && cached.jumpSeq === jumpSeq) {
+        // Tab switch back (content just loaded): restore the saved
+        // range instead of revealing the declaration line anew.
+        editorRef.current.restoreViewState(withoutFolding(cached.viewState));
+        if (cached.topLineNumber) {
+          editorRef.current.setScrollTop(editorRef.current.getTopForLineNumber(cached.topLineNumber));
+        }
+        applyHighlight(editorRef.current, signalDeclarationLine, false);
+      } else {
+        // Reveal in center for explicit jumps (double-click from hierarchy/signal panel)
+        applyHighlight(editorRef.current, signalDeclarationLine, true);
+      }
     }
   }, [signalDeclarationLine, jumpSeq, content, applyHighlight, tabId]);
 

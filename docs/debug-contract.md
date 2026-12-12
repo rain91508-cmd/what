@@ -220,8 +220,8 @@ missing `soc_tb.dbg_*` handles.
 ## Debug tab defaults
 
 - Waveform snapshot on halt is **checked by default**: each
-  pause (except single-step pauses, which never snapshot)
-  snapshots the waveform up to the halt. The toggle is live —
+  pause snapshots the waveform up to the halt (single-steps
+  briefly coalesced). The toggle is live —
   enabling it while paused snapshots the current pause
   immediately, no restart needed.
 - Disassembly tracks the PC by default at every session start
