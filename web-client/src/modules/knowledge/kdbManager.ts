@@ -12,6 +12,7 @@
 import { apiService } from '../../services/api';
 import { indexedDBManager } from '../../core/storage/indexedDB';
 import { get_source_file_content, get_signals_buffer, get_drivers_by_range, get_module_skeletons, get_module_signal_defs, store_loads_opfs, store_loads_index_opfs, get_loads_index_buffer, get_drivers_buffer, get_loads_buffer, get_loads_by_range } from '../../core/storage/kdbStorage';
+import { invalidateKdbReadCaches } from '../../core/storage/kdbStorage';
 import { kdbDownloadManager, type KDBDownloadProgress } from '../../services/kdbDownloadManager';
 import { guardKdbLoad } from '../sim/projectGuard';
 import { wasmManager } from '../../wasm';
@@ -91,6 +92,7 @@ class KdbManager {
   // the renderer on large KDBs (e.g. n900: 125k modules / 2M signals). Only the
   // module currently being viewed pulls its defs into memory.
   private signalDefsCache: Map<number, SignalDef[]> = new Map();
+  private moduleGeneration = 0;
   // Signal instances are stored as one flat binary buffer (signals.bin) kept
   // resident here (~18 bytes/signal, tens of MB) and indexed with a DataView for
   // O(1) synchronous field access — no per-signal JS objects. Drivers are NOT
@@ -346,7 +348,12 @@ class KdbManager {
     // (the navigation tree only needs name/parent/children/etc.), avoiding the
     // OOM that previously crashed the renderer on large designs
     // (e.g. n900: 125k modules / 2M signals).
-    this.modules = await get_module_skeletons(this.currentKdbId);
+    const modules = await get_module_skeletons(this.currentKdbId);
+    this.modules = modules;
+    this.moduleGeneration++;
+    this.signalDefsCache.clear();
+    invalidateKdbReadCaches(this.currentKdbId);
+    indexedDBManager.invalidateKdbReadCaches(this.currentKdbId);
 
     // Load design hierarchies so the tree can root at the intended top
     // module(s) (e.g. the one passed via `-top` at build time) instead of
@@ -526,6 +533,7 @@ class KdbManager {
     const cached = this.signalDefsCache.get(targetId);
     if (cached) return cached;
 
+    const generation = this.moduleGeneration;
     const defs = await get_module_signal_defs(targetId, this.currentKdbId);
     // Attach the resolved type-definition site (looked up by type name) so the
     // UI can jump straight to a struct/union/enum definition.
@@ -535,7 +543,7 @@ class KdbManager {
         if (td) d.typeLocation = { fileId: td.fileId, line: td.startLine };
       }
     }
-    this.signalDefsCache.set(targetId, defs);
+    if (generation === this.moduleGeneration) this.signalDefsCache.set(targetId, defs);
     return defs;
   }
 
@@ -1541,6 +1549,10 @@ class KdbManager {
     return this.currentKdbId;
   }
 
+  getModuleGeneration(): number {
+    return this.moduleGeneration;
+  }
+
   /**
    * Check if KDB is loaded
    */
@@ -1743,6 +1755,7 @@ class KdbManager {
     this.currentKdbId = null;
     this.modules = [];
     this.hierarchies = [];
+    this.moduleGeneration++;
     this.signalDefsCache.clear();
     this.signalsView = null;
     this.signalCount = 0;

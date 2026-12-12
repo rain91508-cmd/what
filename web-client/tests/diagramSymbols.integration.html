@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WHAT CMOS diagram symbol integration tests</title>
+    <style>
+      body { font: 14px/1.5 ui-monospace, monospace; margin: 2rem; white-space: pre-wrap; }
+      h1 { font: 600 1.1rem system-ui, sans-serif; }
+      #results { padding: 1rem; background: #f3f4f6; }
+      #diagram { width: 1200px; height: 640px; }
+      [data-status="passed"] #results { color: #14532d; }
+      [data-status="failed"] #results { color: #991b1b; }
+    </style>
+  </head>
+  <body>
+    <h1>WHAT CMOS diagram symbol integration tests</h1>
+    <pre id="results">Running browser integration tests…</pre>
+    <div id="diagram"></div>
+    <script type="module" src="/src/tests/diagramSymbols.integration.tsx"></script>
+  </body>
+</html>

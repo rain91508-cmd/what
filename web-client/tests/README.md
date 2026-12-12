@@ -3,3 +3,7 @@
 The Yosys suite exercises the real async worker and browser OPFS project store. Start the Vite development server from `web-client` with `npm run dev`, then open `/tests/yosysGates.integration.html`. A green `passed` status means the checks completed; failures include the failing assertion and shell/Yosys output.
 
 Coverage includes flow option/source ordering, combinational and sequential Liberty mapping, persisted `build/synth-gates.v`, Make ordering and exit status, cancellation from shell interrupt and Compile/Simulate buttons, missing-library diagnostics, and an unsupported-cell failure.
+
+For the diagram symbols suite, start Vite in the same way and open `/tests/diagramSymbols.integration.html`. It covers all six CMOS cell contracts, definition/source identity and collision rejection, rebuilt-KDB cache invalidation, fixed named endpoints (including merged saved pins), reload/move stability, routing, SVG/draw.io exports, and browser selection and fixed-port interactions.
+
+For the slower real-demo regression, open `/tests/diagramSymbols.pico.integration.html`. It imports the checked-in PicoRV32 demo into a temporary project, runs its original `make synth-gates` and `make compile-gates` targets, checks real KDB instance recognition and port mappings, validates source-file boundaries and KDB reload cache invalidation, and removes its test project and KDB afterward.

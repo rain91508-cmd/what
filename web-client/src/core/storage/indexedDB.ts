@@ -518,7 +518,13 @@ class IndexedDBManager {
   // ============================================
   // Cleanup Operations
   // ============================================
-  
+
+  invalidateKdbReadCaches(kdbId: string): void {
+    this._infoListCache.delete(kdbId);
+    this._infoMapCache.delete(kdbId);
+    this._lineIdxCache.delete(kdbId);
+  }
+
   async clearKdbData(kdbId: string): Promise<void> {
     const db = this.getDB();
 
@@ -538,9 +544,7 @@ class IndexedDBManager {
     // it wholesale — it is not used by the active (OPFS-backed) read paths.
     await db.clear('source-file-line-index');
     // Drop cached source-file bundles for this KDB so the next load re-reads.
-    this._infoListCache.delete(kdbId);
-    this._infoMapCache.delete(kdbId);
-    this._lineIdxCache.delete(kdbId);
+    this.invalidateKdbReadCaches(kdbId);
     // Note: signals/drivers live in OPFS (cleared separately); source-file-content also in OPFS
 
     console.log(`[IndexedDB] Cleared data for KDB: ${kdbId}`);

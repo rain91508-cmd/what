@@ -22,6 +22,7 @@ import {
   PinSpot, pinDirections, pinSpot, pinLabelSpot, pinDisplayName,
   type DiagramLinePattern,
 } from './diagramTypes';
+import { diagramSymbolForModule, resolveDiagramSymbols } from './diagramSymbols';
 
 export const BLOCK_W = 236;
 export const HEADER_H = 42;
@@ -298,6 +299,7 @@ export async function buildBlock(
 ): Promise<DiagramBlock> {
   const module = kdbManager.getModuleById(moduleId);
   if (!module) throw new Error(`module ${moduleId} not found`);
+  await resolveDiagramSymbols([moduleId]);
   const defs = await defsOf(moduleId);
   const ports: PortInfo[] = [];
   defs.forEach((d, li) => {
@@ -412,6 +414,8 @@ export function blockDepth(blocks: DiagramBlock[], moduleId: number): number {
 
 /** Size a block needs for its own pins alone. */
 export function contentSize(b: DiagramBlock): { w: number; h: number } {
+  const symbol = diagramSymbolForModule(b.moduleId);
+  if (symbol) return { w: symbol.width, h: symbol.height };
   const counts: Record<DiagramEdge, number> = { left: 0, right: 0, top: 0, bottom: 0 };
   for (const p of b.pins) {
     for (const dir of pinDirections(p)) counts[pinSpot(p, dir).edge]++;
@@ -450,8 +454,9 @@ export function computeRects(blocks: DiagramBlock[]): Map<number, Rect> {
     }
     visiting.add(b.moduleId);
     const c = contentSize(b);
-    let w = b.w ?? c.w;
-    let h = b.h ?? c.h;
+    const symbol = diagramSymbolForModule(b.moduleId);
+    let w = symbol ? c.w : (b.w ?? c.w);
+    let h = symbol ? c.h : (b.h ?? c.h);
     // Thread B ruling (a): children are inset 118 px from the left
     // edge for the left IO names; a block with right-edge IOs needs
     // the same room on the right, or a grown child covers them.
@@ -1252,7 +1257,9 @@ export function computeWires(
   const groups = new Map<string, DiagramWire[]>();
   for (const w of wires) {
     const gk = [w.fromBlock, w.fromPin, w.fromDir,
-                w.toBlock, w.toPin ?? '', w.toDir].join('|');
+                w.toBlock, w.toPin ?? '', w.toDir,
+                diagramSymbolForModule(w.fromBlock) ? w.fromGid : '',
+                diagramSymbolForModule(w.toBlock) ? w.toGid : ''].join('|');
     const arr = groups.get(gk) ?? [];
     arr.push(w);
     groups.set(gk, arr);
@@ -1320,15 +1327,23 @@ export function wireEndpointsFor(
   if (!fr || !tr) return null;
   const fp = fb.pins.find(p => p.id === w.fromPin);
   if (!fp) return null;
-  const a = pinPoint(fr, fp, w.fromDir);
-  const aEdge = pinSpot(fp, w.fromDir).edge;
+  const fromMember = fp.members.find(m => m.gid === w.fromGid);
+  const fromPort = diagramSymbolForModule(fb.moduleId)?.ports[fromMember?.name ?? ''];
+  const a = fromPort
+    ? { x: fr.x + fromPort.x, y: fr.y + fromPort.y }
+    : pinPoint(fr, fp, w.fromDir);
+  const aEdge = fromPort?.edge ?? pinSpot(fp, w.fromDir).edge;
   let b: Pt;
   let bEdge: string;
   if (w.toPin) {
     const tp = tb.pins.find(p => p.id === w.toPin);
     if (!tp) return null;
-    b = pinPoint(tr, tp, w.toDir);
-    bEdge = pinSpot(tp, w.toDir).edge;
+    const toMember = tp.members.find(m => m.gid === w.toGid);
+    const toPort = diagramSymbolForModule(tb.moduleId)?.ports[toMember?.name ?? ''];
+    b = toPort
+      ? { x: tr.x + toPort.x, y: tr.y + toPort.y }
+      : pinPoint(tr, tp, w.toDir);
+    bEdge = toPort?.edge ?? pinSpot(tp, w.toDir).edge;
   } else if (w.terminateInside) {
     b = terminateDotPoint(a, fr, tr);
     const dx = (b.x - (tr.x + tr.w / 2)) / (tr.w / 2);
@@ -1457,6 +1472,7 @@ export function arrangeBlockPins(
 ): DiagramBlock[] {
   const target = blocks.find(b => b.moduleId === targetId);
   if (!target) return blocks;
+  if (diagramSymbolForModule(targetId)) return blocks;
   const wires = computeWires(blocks, cache, shown);
   const touching = wires.filter(w => w.fromBlock === targetId || w.toBlock === targetId);
   if (touching.length === 0) return blocks;

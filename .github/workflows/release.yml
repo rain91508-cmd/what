@@ -23,6 +23,11 @@ on:
         description: 'Release version tag, e.g. v1.0.0 (manual runs only; ignored on tag push)'
         required: false
         default: ''
+      draft:
+        description: 'Create a draft release for review instead of publishing'
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write   # needed to create the GitHub Release + upload assets
@@ -588,6 +593,9 @@ jobs:
     needs: [build-interpreter, build-interpreter-linux-arm64, build-interpreter-windows, build-server, build-server-linux-arm64, build-server-windows]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout release source and example package
+        uses: actions/checkout@v4
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -603,6 +611,12 @@ jobs:
           else
             VERSION="nightly-${GITHUB_SHA::7}"
           fi
+          NOTES_FILE="RELEASE_NOTES_${VERSION}.md"
+          if [ -f "$NOTES_FILE" ]; then
+            echo "notes_path=${NOTES_FILE}" >> "$GITHUB_OUTPUT"
+          else
+            echo "notes_path=" >> "$GITHUB_OUTPUT"
+          fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Release version: ${VERSION}"
 
@@ -611,13 +625,16 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.version }}
           name: WHAT ${{ steps.version.outputs.version }}
+          body_path: ${{ steps.version.outputs.notes_path }}
+          generate_release_notes: ${{ steps.version.outputs.notes_path == '' }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
           files: |
+            examples/examples_kdb_waves.tar.xz
             artifacts/what-interpreter-linux/what-interpreter-linux-x86_64.tar.gz
             artifacts/what-interpreter-linux-arm64/what-interpreter-linux-arm64.tar.gz
             artifacts/what-interpreter-windows/what-interpreter-windows-x86_64.zip
             artifacts/what-server-linux/what-server-linux-x86_64.tar.gz
             artifacts/what-server-linux-arm64/what-server-linux-arm64.tar.gz
             artifacts/what-server-windows/what-server-windows-x86_64.zip
-          generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

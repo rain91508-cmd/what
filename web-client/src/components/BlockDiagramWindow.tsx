@@ -37,6 +37,9 @@ import {
   type ConnCache, type Rect, type Pt, type DiagramWire,
 } from '../modules/diagram/diagramModel';
 import { exportDiagramDrawio, exportDiagramSvg } from '../modules/diagram/diagramExport';
+import {
+  diagramSymbolForModule, resolveDiagramSymbols,
+} from '../modules/diagram/diagramSymbols';
 
 const KNOB_COLORS: Record<number, string> = {
   [PortDirection.INPUT]: '#58a6ff',
@@ -280,6 +283,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const [canUndo, setCanUndo] = useState(() => undoStore.stack.length > 0);
   const [exportOpen, setExportOpen] = useState(false);
   const [connVersion, setConnVersion] = useState(0);
+  const [symbolVersion, setSymbolVersion] = useState(0);
   const [, setDwellTick] = useState(0);
   const svgRef = useRef<SVGSVGElement>(null);
   const dragRef = useRef<Drag>(null);
@@ -327,9 +331,21 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     if (n !== state) onChange(n);
   }, [state, onChange]);
 
+  const symbolModuleIdsKey = state.blocks.map(b => b.moduleId).sort((a, b) => a - b).join(',');
+  const kdbId = kdbManager.getCurrentKdbId();
+  const kdbGeneration = kdbManager.getModuleGeneration();
+  useEffect(() => {
+    let cancelled = false;
+    const ids = symbolModuleIdsKey ? symbolModuleIdsKey.split(',').map(Number) : [];
+    void resolveDiagramSymbols(ids).then(changed => {
+      if (!cancelled && changed) setSymbolVersion(v => v + 1);
+    });
+    return () => { cancelled = true; };
+  }, [symbolModuleIdsKey, kdbId, kdbGeneration]);
+
   const blocksById = useMemo(
     () => new Map(state.blocks.map(b => [b.moduleId, b])), [state.blocks]);
-  const rects = useMemo(() => computeRects(state.blocks), [state.blocks]);
+  const rects = useMemo(() => computeRects(state.blocks), [state.blocks, symbolVersion]);
   // Round 23, Thread B: hidden sub-blocks. Rects above are computed
   // from the FULL block set, so hiding a child never shrinks its
   // parent (ruled (a)); rendering and wires use effective
@@ -390,7 +406,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const wires = useMemo(
     () => computeWires(state.blocks, connCacheRef.current,
       state.shownConns ? new Set(state.shownConns) : null),
-    [state.blocks, connVersion, state.shownConns]); // eslint-disable-line react-hooks/exhaustive-deps
+    [state.blocks, connVersion, state.shownConns, symbolVersion]); // eslint-disable-line react-hooks/exhaustive-deps
   const hiddenWireSet = useMemo(() => new Set(state.hiddenWires), [state.hiddenWires]);
   const visibleWires = useMemo(
     () => wires.filter(w => !hiddenWireSet.has(w.id)
@@ -1737,6 +1753,57 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     return any ? routes : null;
   };
 
+  const blockDoubleClick = (e: React.MouseEvent, b: DiagramBlock) => {
+    e.stopPropagation();
+    setSelBlock(b.moduleId);
+    setSelPin(null);
+    setSelWire(null);
+    setRouteSel(null);
+    onBlockDoubleClick(b.moduleId);
+  };
+  const blockContextMenu = (e: React.MouseEvent, b: DiagramBlock) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelBlock(b.moduleId);
+    setSelWire(null);
+    const r = svgRef.current!.getBoundingClientRect();
+    setStyleMenu({ kind: 'block', id: b.moduleId, x: e.clientX - r.left, y: e.clientY - r.top, scope: 'net' });
+  };
+  const startBlockDrag = (e: React.PointerEvent, b: DiagramBlock) => {
+    e.stopPropagation();
+    const pt = toCanvas(e.clientX, e.clientY);
+    const sub = subtreeIds(state.blocks, b.moduleId);
+    const startPos = new Map<number, { x: number; y: number }>();
+    for (const bb of state.blocks) {
+      if (sub.has(bb.moduleId)) startPos.set(bb.moduleId, { x: bb.x, y: bb.y });
+    }
+    const parentRect = b.parentId != null ? rects.get(b.parentId) ?? null : null;
+    const anc = new Set<number>();
+    {
+      let p = b.parentId;
+      while (p != null && !anc.has(p)) {
+        anc.add(p);
+        p = blocksById.get(p)?.parentId ?? null;
+      }
+    }
+    const inScope = (mid: number) => sub.has(mid) || anc.has(mid);
+    const startInternal = new Map<string, { x: number; y: number }[]>();
+    for (const w of wires) {
+      if (!sub.has(w.fromBlock) || !sub.has(w.toBlock)) continue;
+      const pts = state.wireRoutes?.[w.id];
+      if (pts && pts.length) startInternal.set(w.id, pts.map(q => ({ ...q })));
+    }
+    const startAdapt = snapshotAdapt(w =>
+      (inScope(w.fromBlock) || inScope(w.toBlock)) && !startInternal.has(w.id));
+    dragRef.current = {
+      kind: 'block', moduleId: b.moduleId,
+      dx: pt.x - b.x, dy: pt.y - b.y, moved: false,
+      startPos, startAdapt, startInternal,
+      parentRect, selfRect: rects.get(b.moduleId) ?? { x: b.x, y: b.y, w: 0, h: 0 },
+    };
+    (e.target as Element).setPointerCapture(e.pointerId);
+  };
+
   const wireLabel = (w: (typeof wires)[number]): string => {
     const custom = state.wireNames[w.id];
     if (custom) return custom;
@@ -2038,81 +2105,56 @@ export const BlockDiagramWindow: React.FC<Props> = ({
             if (!rect) return null;
             const isSel = selBlock === b.moduleId;
             const isHi = selectedModuleId === b.moduleId && !isSel;
+            const symbol = diagramSymbolForModule(b.moduleId);
+            const blockStroke = isSel ? '#58a6ff'
+              : (blockStyles[b.moduleId]?.color ?? (isHi ? '#d29922' : '#c8cdd4'));
             return (
               <g key={`rect-${b.moduleId}`}>
                 <rect
                   x={rect.x} y={rect.y} width={rect.w} height={rect.h} rx={6}
-                  fill="#1f232a" stroke={isSel ? '#58a6ff' : (blockStyles[b.moduleId]?.color ?? (isHi ? '#d29922' : '#4a5058'))}
-                  strokeWidth={isSel ? 2.2 : 1.2}
-                  strokeDasharray={patternDashArray(blockStyles[b.moduleId]?.pattern)}
-                  onDoubleClick={e => {
-                    e.stopPropagation();
-                    setSelBlock(b.moduleId);
-                    setSelPin(null);
-                    setSelWire(null);
-                    setRouteSel(null);
-                    onBlockDoubleClick(b.moduleId);
-                  }}
-                  onContextMenu={e => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setSelBlock(b.moduleId);
-                    setSelWire(null);
-                    const r = svgRef.current!.getBoundingClientRect();
-                    setStyleMenu({ kind: 'block', id: b.moduleId, x: e.clientX - r.left, y: e.clientY - r.top, scope: 'net' });
-                  }}
+                  fill={symbol ? 'transparent' : '#1f232a'}
+                  stroke={symbol ? (isSel ? '#58a6ff' : 'transparent')
+                    : (isSel ? '#58a6ff' : (blockStyles[b.moduleId]?.color ?? (isHi ? '#d29922' : '#4a5058')))}
+                  strokeWidth={symbol ? (isSel ? 1.5 : 0) : (isSel ? 2.2 : 1.2)}
+                  strokeDasharray={symbol ? undefined : patternDashArray(blockStyles[b.moduleId]?.pattern)}
+                  onDoubleClick={e => blockDoubleClick(e, b)}
+                  onContextMenu={e => blockContextMenu(e, b)}
                   style={{ cursor: 'move' }}
-                  onPointerDown={e => {
-                    e.stopPropagation();
-                    const pt = toCanvas(e.clientX, e.clientY);
-                    const sub = subtreeIds(state.blocks, b.moduleId);
-                    const startPos = new Map<number, { x: number; y: number }>();
-                    for (const bb of state.blocks) {
-                      if (sub.has(bb.moduleId)) startPos.set(bb.moduleId, { x: bb.x, y: bb.y });
-                    }
-                    const parentRect = b.parentId != null ? rects.get(b.parentId) ?? null : null;
-                    // Stored routes adapt by the knob slide
-                    // (round 17, ruling a — replaces the round-9
-                    // translation bookkeeping and the round-14
-                    // follow): snapshot every routed wire touching
-                    // the dragged subtree or an ancestor of the
-                    // dragged block (a growing container can move
-                    // its own pins).
-                    const anc = new Set<number>();
-                    {
-                      let p = b.parentId;
-                      while (p != null && !anc.has(p)) {
-                        anc.add(p);
-                        p = blocksById.get(p)?.parentId ?? null;
-                      }
-                    }
-                    const inScope = (mid: number) =>
-                      sub.has(mid) || anc.has(mid);
-                    // Round 21 (ruling a): wires with BOTH ends
-                    // inside the dragged subtree are internal —
-                    // they translate by the drag delta exactly and
-                    // never go through the IO-anchor slide.
-                    const startInternal = new Map<string, { x: number; y: number }[]>();
-                    for (const w of wires) {
-                      if (!sub.has(w.fromBlock) || !sub.has(w.toBlock)) continue;
-                      const pts = state.wireRoutes?.[w.id];
-                      if (pts && pts.length) {
-                        startInternal.set(w.id, pts.map(q => ({ ...q })));
-                      }
-                    }
-                    const startAdapt = snapshotAdapt(w =>
-                      (inScope(w.fromBlock) || inScope(w.toBlock))
-                      && !startInternal.has(w.id));
-                    dragRef.current = {
-                      kind: 'block', moduleId: b.moduleId,
-                      dx: pt.x - b.x, dy: pt.y - b.y, moved: false,
-                      startPos, startAdapt, startInternal,
-                      parentRect, selfRect: rect,
-                    };
-                    (e.target as Element).setPointerCapture(e.pointerId);
-                  }}
+                  onPointerDown={e => startBlockDrag(e, b)}
                 />
-                <line x1={rect.x} y1={rect.y + HEADER_H} x2={rect.x + rect.w} y2={rect.y + HEADER_H} stroke="#33383f" />
+                {symbol ? (
+                  <g transform={`translate(${rect.x},${rect.y})`} pointerEvents="none">
+                    {symbol.primitives.map((primitive, index) => {
+                      const stroke = blockStroke;
+                      const dash = patternDashArray(blockStyles[b.moduleId]?.pattern);
+                      if (primitive.kind === 'path') return (
+                        <path key={index} d={primitive.d} fill={primitive.fill ?? 'none'}
+                          stroke={stroke} strokeWidth={primitive.strokeWidth ?? 2} strokeDasharray={dash} />
+                      );
+                      if (primitive.kind === 'rect') return (
+                        <rect key={index} x={primitive.x} y={primitive.y} width={primitive.width} height={primitive.height}
+                          rx={primitive.rx} fill={primitive.fill ?? 'none'} stroke={stroke}
+                          strokeWidth={primitive.strokeWidth ?? 2} strokeDasharray={dash} />
+                      );
+                      if (primitive.kind === 'circle') return (
+                        <circle key={index} cx={primitive.cx} cy={primitive.cy} r={primitive.r}
+                          fill={primitive.fill ?? 'none'} stroke={stroke}
+                          strokeWidth={primitive.strokeWidth ?? 2} strokeDasharray={dash} />
+                      );
+                      if (primitive.kind === 'line') return (
+                        <line key={index} x1={primitive.x1} y1={primitive.y1} x2={primitive.x2} y2={primitive.y2}
+                          stroke={stroke} strokeWidth={primitive.strokeWidth ?? 2} strokeDasharray={dash} />
+                      );
+                      return (
+                        <text key={index} x={primitive.x} y={primitive.y} fontSize={primitive.fontSize}
+                          textAnchor={primitive.anchor ?? 'middle'} fontWeight={primitive.weight ?? 400}
+                          fill={primitive.fill ?? '#e6e9ee'}>{primitive.text}</text>
+                      );
+                    })}
+                  </g>
+                ) : (
+                  <line x1={rect.x} y1={rect.y + HEADER_H} x2={rect.x + rect.w} y2={rect.y + HEADER_H} stroke="#33383f" />
+                )}
               </g>
             );
           })}
@@ -2229,8 +2271,9 @@ export const BlockDiagramWindow: React.FC<Props> = ({
             const module = kdbManager.getModuleById(b.moduleId);
             const defModule = module && module.isInstance && module.defModuleId > 0
               ? kdbManager.getModuleById(module.defModuleId) : null;
+            const symbol = diagramSymbolForModule(b.moduleId);
             const title = b.customName ?? module?.name ?? `module ${b.moduleId}`;
-            const subtitle = defModule ? defModule.name : '';
+            const subtitle = symbol ? '' : (defModule ? defModule.name : '');
             return (
               <g key={`pins-${b.moduleId}`}>
                 {/* name label (movable, Grill 11) */}
@@ -2257,6 +2300,51 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                 </g>
                 {/* pins */}
                 {b.pins.map(pin => {
+                  if (symbol) {
+                    const isPinSel = selPin?.moduleId === b.moduleId && selPin?.pinId === pin.id;
+                    return (
+                      <g key={pin.id}>
+                        {pin.members.map(member => {
+                          const port = symbol.ports[member.name];
+                          if (!port) return null;
+                          const anchor = { x: rect.x + port.x, y: rect.y + port.y };
+                          const label = pin.members.length === 1 ? pinDisplayName(pin) : member.name;
+                          return (
+                            <g key={member.gid} data-symbol-port={member.name}>
+                              <text
+                                x={rect.x + port.labelX} y={rect.y + port.labelY}
+                                fontSize={10.5} textAnchor={port.labelAnchor}
+                                fill={isPinSel ? '#58a6ff' : '#c8cdd4'}
+                                style={{ cursor: 'pointer' }}
+                                onPointerDown={e => e.stopPropagation()}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setSelPin({ moduleId: b.moduleId, pinId: pin.id });
+                                  setSelBlock(b.moduleId);
+                                  setSelWire(null);
+                                }}
+                              >{label}</text>
+                              <circle
+                                cx={anchor.x} cy={anchor.y} r={4.6}
+                                fill={KNOB_COLORS[member.direction]} stroke="#101216" strokeWidth={1}
+                                style={{ cursor: 'pointer' }}
+                                onPointerDown={e => e.stopPropagation()}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setSelBlock(b.moduleId);
+                                  setSelPin({ moduleId: b.moduleId, pinId: pin.id });
+                                  setSelWire(null);
+                                  void openExtendMenu(b, pin, member.direction, e.clientX, e.clientY);
+                                }}
+                              >
+                                <title>{`${member.name} (${DIR_NAMES[member.direction]}) — fixed CMOS symbol port`}</title>
+                              </circle>
+                            </g>
+                          );
+                        })}
+                      </g>
+                    );
+                  }
                   const labelSpot = pinLabelSpot(pin);
                   // Round 15, ruling (a): the label sits at the
                   // middle of the pin's knob span, not on the
@@ -2402,7 +2490,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
           )}
 
           {/* resize handles on the selected block (Issue-3) */}
-          {selBlock != null && rects.get(selBlock) && (() => {
+          {selBlock != null && rects.get(selBlock) && !diagramSymbolForModule(selBlock) && (() => {
             const rect = rects.get(selBlock)!;
             return (
               <g>

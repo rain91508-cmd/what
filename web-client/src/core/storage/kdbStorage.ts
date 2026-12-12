@@ -379,6 +379,14 @@ async function readOpfsRange(kdbId: string, fileName: string, startByte: number,
 // ------------------------------------------------------------------
 const _sourceIndexCache: Map<string, Map<number, { start: number; len: number }>> = new Map();
 
+/** Drop read caches after a KDB is replaced under an existing identifier. */
+export function invalidateKdbReadCaches(kdbId: string): void {
+  _sourceIndexCache.delete(kdbId);
+  _lineIndexTocCache.delete(kdbId);
+  _lineIndexBufferCache.delete(kdbId);
+  _lineIndexMemoryCache.delete(kdbId);
+}
+
 async function getSourceContentIndex(
   kdbId: string,
 ): Promise<Map<number, { start: number; len: number }> | null> {
@@ -425,7 +433,7 @@ async function readSourceFileBytes(
   const entry = index?.get(fileId);
   if (entry) {
     const absStart = entry.start + startByte;
-    const absEnd = entry.start + Math.min(endByte, entry.start + entry.len);
+    const absEnd = entry.start + Math.min(endByte, entry.len);
     if (absEnd <= absStart) return new Uint8Array(0);
     const root = await navigator.storage.getDirectory();
     const kdbDir = await getKdbDir(root, kdbId, false);

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # gen_kdbs.sh — regenerate all example KDBs (with driver tracing) and package
-# them together with the waveform (.fst) files into examples_kdb_waves.tar.xz
+# them with waveform (.fst) files and demo project ZIPs into examples_kdb_waves.tar.xz
 #
 # KDBs produced:
 #   c910.kdb       top openC910        flist C910_asic_rtl.fl            (CODE_BASE_PATH env)
@@ -94,8 +94,10 @@ for k in c910.kdb cv32e40p.kdb cva6.kdb ibex.kdb veer_eh2.kdb xiangshan.kdb; do
 done
 
 # ------------------------------ packaging ---------------------------------
-step "packaging kdb/ + waves/ into examples_kdb_waves.tar.xz"
-( cd "$HWDA" && tar -cJf examples/examples_kdb_waves.tar.xz -C server/examples kdb waves )
+step "packaging kdb/ + waves/ + projects/ into examples_kdb_waves.tar.xz"
+( cd "$HWDA" && tar -cJf examples/examples_kdb_waves.tar.xz \
+  -C server/examples kdb waves \
+  -C examples projects )
 
 step "done"
 ls -la "$OUT"
