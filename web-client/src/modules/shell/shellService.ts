@@ -7,6 +7,7 @@
 import { run } from 'wasi-sh';
 import * as projectService from '../sim/projectService';
 import * as store from '../sim/projectStore';
+import { runYosysGateWorker, YOSYS_VERSION, type YosysGateSettings } from '../sim/yosysGates';
 
 const BUSYBOX_URL = `${import.meta.env.BASE_URL}shell/busybox.wasm`;
 const SCROLLBACK_CAP = 512 * 1024;
@@ -34,7 +35,12 @@ let cwd = '/';
 let env: Record<string, string> = {};
 let scrollback = '';
 let history: string[] = [];
-let running: { worker: Worker } | null = null;
+interface ActiveRun {
+  worker?: Worker;
+  cancelCurrent?: () => void;
+  cancelled: boolean;
+}
+let running: ActiveRun | null = null;
 let projectKey: string | null | undefined = undefined;
 // Relative paths in the current root (files and dirs), for completion.
 let pathCache: string[] = [];
@@ -97,13 +103,45 @@ interface ArtifactSig {
   mtime: number;
 }
 
+async function readArtifactSignature(
+  root: FileSystemDirectoryHandle,
+  rel: string,
+): Promise<ArtifactSig | null> {
+  try {
+    const parts = rel.split('/');
+    let dir = root;
+    for (const part of parts.slice(0, -1)) {
+      dir = await dir.getDirectoryHandle(part);
+    }
+    const handle = await dir.getFileHandle(parts[parts.length - 1]);
+    const file = await handle.getFile();
+    return { size: file.size, mtime: file.lastModified };
+  } catch {
+    return null;
+  }
+}
+
 // Signatures of the project's *.kdb / *.fst files as last seen; the
 // first walk after a project opens only sets the baseline, so a
 // shell build is detected by the change it makes, not by artifacts
 // that were already there.
 let artifactBaseline: Map<string, ArtifactSig> | null = null;
+let pathCacheRefresh: Promise<void> = Promise.resolve();
+let suppressKdbAdoption = false;
 
 async function refreshPathCache(): Promise<void> {
+  const previousRefresh = pathCacheRefresh;
+  let releaseRefresh!: () => void;
+  pathCacheRefresh = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+  await previousRefresh;
+  try {
+    await refreshPathCacheNow();
+  } finally {
+    releaseRefresh();
+  }
+}
+
+async function refreshPathCacheNow(): Promise<void> {
   try {
     const root = await rootHandle();
     const out: string[] = [];
@@ -125,7 +163,7 @@ async function refreshPathCache(): Promise<void> {
     };
     await walk(root, '', 0);
     pathCache = out;
-    await noteArtifacts(artifacts);
+    await noteArtifacts(artifacts, root);
   } catch {
     pathCache = [];
   }
@@ -136,6 +174,7 @@ async function refreshPathCache(): Promise<void> {
 // the same events the Compile/Simulate buttons use.
 async function noteArtifacts(
   found: Map<string, { sig: ArtifactSig; handle: FileSystemFileHandle }>,
+  root: FileSystemDirectoryHandle,
 ): Promise<void> {
   if (!projectService.getCurrent()) {
     artifactBaseline = null;
@@ -158,7 +197,7 @@ async function noteArtifacts(
   const read = async (rel: string) =>
     new Uint8Array(await (await found.get(rel)!.handle.getFile()).arrayBuffer());
   let kdb: Uint8Array | undefined;
-  if (changedKdb.length) {
+  if (changedKdb.length && !suppressKdbAdoption) {
     const rel = changedKdb.includes('build/design.kdb')
       ? 'build/design.kdb'
       : changedKdb[changedKdb.length - 1];
@@ -176,6 +215,14 @@ async function noteArtifacts(
     simVvpPresent: pathCache.includes('build/sim.vvp'),
     fst,
   });
+  // noteShellArtifacts mirrors an imported KDB to build/design.kdb. If
+  // that file was not part of this scan (e.g. the shell produced
+  // build/gates.kdb), mark the mirrored copy as already observed so the
+  // next command's scan does not register the same KDB a second time.
+  if (kdb && artifactBaseline) {
+    const canonicalSig = await readArtifactSignature(root, 'build/design.kdb');
+    if (canonicalSig) artifactBaseline.set('build/design.kdb', canonicalSig);
+  }
 }
 
 function checkProjectSwitch() {
@@ -198,6 +245,11 @@ function checkProjectSwitch() {
 }
 
 projectService.subscribe(checkProjectSwitch);
+
+export async function refreshProjectArtifacts(): Promise<void> {
+  checkProjectSwitch();
+  await refreshPathCache();
+}
 
 export function completions(prefix: string, isCommand: boolean): string[] {
   if (isCommand) {
@@ -373,36 +425,47 @@ async function toolsNeededFor(line: string): Promise<Set<string>> {
   return needed;
 }
 
-let captureSink: ((text: string) => void) | null = null;
+function report(text: string, capture?: (text: string) => void): void {
+  emitText(text);
+  capture?.(text);
+}
 
-export async function runLine(
-  line: string,
-  capture?: (text: string) => void,
-): Promise<number> {
-  if (running) return -1;
-  checkProjectSwitch();
-  if (line.trim()) {
-    history.push(line);
-    if (history.length > 200) history.shift();
+function isMakeCommand(line: string): boolean {
+  return /^make(?:\s+[^;&|<>]+)?$/.test(line.trim());
+}
+
+function shellWords(text: string): string[] {
+  const words: string[] = [];
+  const re = /"((?:\\.|[^"\\])*)"|'([^']*)'|(\S+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text))) {
+    words.push((match[1] ?? match[2] ?? match[3]).replace(/\\(["\\])/g, '$1'));
   }
-  // Block until the tools this line needs have downloaded (they
-  // fetch in the background from app start; this only waits when
-  // the user outruns the downloads).
+  return words;
+}
+
+async function runWorkerLine(
+  line: string,
+  active: ActiveRun,
+  capture?: (text: string) => void,
+  signal?: AbortSignal,
+): Promise<number> {
+  if (active.cancelled || signal?.aborted) return 130;
   const needed = await toolsNeededFor(line);
+  if (active.cancelled || signal?.aborted) return 130;
   const pending = [...needed].filter((id) => toolStates.get(id)!.status !== 'ready');
   if (pending.length) {
-    emitText(
-      `[shell] waiting for tool download: ${pending.map((id) => toolStates.get(id)!.label).join(', ')}…\n`,
-    );
+    report(`[shell] waiting for tool download: ${pending.map((id) => toolStates.get(id)!.label).join(', ')}…\n`, capture);
   }
   await Promise.all([...needed].map((id) => ensureTool(id)));
+  if (active.cancelled || signal?.aborted) return 130;
   const handle = await rootHandle();
+  if (active.cancelled || signal?.aborted) return 130;
   const worker = new Worker(
     new URL('../../workers/shellWorker.ts', import.meta.url),
     { type: 'module' },
   );
-  running = { worker };
-  notify();
+  active.worker = worker;
   let stateResolve: () => void = () => {};
   const statePromise = new Promise<void>((r) => { stateResolve = r; });
   let flushResolve: (r: { ok: boolean; error?: string }) => void = () => {};
@@ -418,7 +481,7 @@ export async function runLine(
     } else if (d?.type === 'shell-flushed') {
       flushResolve({ ok: !!d.ok, error: d.error });
     } else if (d?.type === 'shell-fs-error') {
-      emitText(`\n[shell] filesystem error: ${d.error}\n`);
+      report(`\n[shell] filesystem error: ${d.error}\n`, capture);
     }
   });
   worker.postMessage({ type: 'shell-dir', handle });
@@ -434,54 +497,223 @@ export async function runLine(
   const escapedCwd = cwd.replace(/(["$`\\])/g, '\\$1');
   const wrapped = `${MAKE_FUNCTION}cd "${escapedCwd}" 2>/dev/null; ${line}\n__rc=$?; __sync; exit $__rc`;
   const dec = new TextDecoder();
-  captureSink = capture ?? null;
+  let abortReject: (reason: unknown) => void = () => {};
+  const aborted = new Promise<never>((_, reject) => { abortReject = reject; });
+  let workerCancelled = false;
+  const cancelWorker = () => {
+    if (workerCancelled) return;
+    workerCancelled = true;
+    active.cancelled = true;
+    worker.terminate();
+    abortReject(new DOMException('cancelled', 'AbortError'));
+  };
+  active.cancelCurrent = cancelWorker;
+  const onAbort = () => cancelWorker();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
   try {
-    const res = await run({
-      worker,
-      command: wrapped,
-      env,
-      wasm: BUSYBOX_URL,
-      onOutput: (bytes: Uint8Array) => {
-        const text = dec.decode(bytes, { stream: true });
-        emitText(text);
-        captureSink?.(text);
-      },
-    });
+    let res: { exitCode: number };
+    try {
+      res = await Promise.race([run({
+        worker,
+        command: wrapped,
+        env,
+        wasm: BUSYBOX_URL,
+        onOutput: (bytes: Uint8Array) => {
+          const text = dec.decode(bytes, { stream: true });
+          report(text, capture);
+        },
+      }), aborted]);
+    } catch (error) {
+      if (active.cancelled || signal?.aborted) return 130;
+      throw error;
+    }
     // If the line itself called exit, __sync never ran; don't hang.
     await Promise.race([statePromise, delay(500)]);
     worker.postMessage({ type: 'shell-flush' });
-    // 30 s, not 10: a line that renames a directory decomposes
-    // into dozens of backing ops (see renameViaPrimitives in the
-    // worker), and the queue drains them serially — on a loaded
-    // machine that legitimately takes longer than 10 s, and a
-    // false 'did not confirm' warning trains users to ignore
-    // the real one. The data lands either way; this wait is
-    // what makes 'confirmed' mean confirmed.
-    const flushed = await Promise.race([
-      flushPromise,
-      delay(30000).then(() => ({ ok: false, error: 'timed out' })),
-    ]);
-    if (!flushed.ok) {
-      emitText(`\n[shell] warning: filesystem flush did not confirm${flushed.error ? `: ${flushed.error}` : ''}\n`);
+    // Confirm that shell writes reached OPFS before advancing to the next recipe.
+    let flushed: { ok: boolean; error?: string };
+    try {
+      flushed = await Promise.race([
+        flushPromise,
+        delay(30000).then(() => ({ ok: false, error: 'timed out' })),
+        aborted,
+      ]);
+    } catch {
+      return 130;
     }
-    // Files the shell changed are now on OPFS; pull them into the
-    // project model (files being edited in the UI are left alone).
+    if (!flushed.ok) {
+      report(`\n[shell] warning: filesystem flush did not confirm${flushed.error ? `: ${flushed.error}` : ''}\n`, capture);
+    }
     void projectService.refreshCleanFilesFromDisk();
     void projectService.refreshTree();
-    void refreshPathCache();
+    await refreshPathCache();
     return res.exitCode;
   } finally {
-    captureSink = null;
-    running = null;
+    signal?.removeEventListener('abort', onAbort);
+    if (active.worker === worker) active.worker = undefined;
+    if (active.cancelCurrent === cancelWorker) active.cancelCurrent = undefined;
     worker.terminate();
+    notify();
+  }
+}
+
+async function runYosysSynthesis(
+  args: string[],
+  active: ActiveRun,
+  capture?: (text: string) => void,
+  signal?: AbortSignal,
+): Promise<number> {
+  const fail = (message: string) => {
+    report(`[synth-gates] ${message}\n`, capture);
+    return 1;
+  };
+  const project = projectService.getCurrent();
+  if (!project) return fail('open a project before running synthesis');
+  if (args.length > 2) return fail('usage: __what_yosys_synth_gates [liberty-file [cell-models.v]]');
+  const liberty = args[0] || 'cmos_cells.lib';
+  const cellModels = args[1] || 'cmos_cells.v';
+  if (signal?.aborted || active.cancelled) return 130;
+  try {
+    await projectService.saveAllFiles();
+    if (signal?.aborted || active.cancelled) return 130;
+    const files: Record<string, Uint8Array> = {};
+    const sourcePaths: string[] = [];
+    for (const name of project.manifest.files) {
+      const content = await store.readProjectFile(project.name, store.srcRelPath(name));
+      if (content === null) return fail(`missing project source src/${name}`);
+      const path = store.srcRelPath(name);
+      files[path] = new TextEncoder().encode(content);
+      sourcePaths.push(path);
+    }
+    if (!sourcePaths.length) return fail('project has no source files');
+    for (const include of project.manifest.includeFiles) {
+      const path = store.includeRelPath(include.dir, include.name);
+      const content = await store.readProjectFile(project.name, path);
+      if (content === null) return fail(`missing include file ${path}`);
+      files[path] = new TextEncoder().encode(content);
+    }
+    const libertyText = await store.readProjectFile(project.name, liberty);
+    if (libertyText === null) return fail(`missing Liberty library file ${liberty}`);
+    files[liberty] = new TextEncoder().encode(libertyText);
+    const modelsText = await store.readProjectFile(project.name, cellModels);
+    if (modelsText === null) return fail(`missing Verilog cell models file ${cellModels}`);
+    files[cellModels] = new TextEncoder().encode(modelsText);
+    if (project.manifest.top && !/^[A-Za-z_][A-Za-z0-9_$]*$/.test(project.manifest.top)) {
+      return fail(`invalid top module name: ${project.manifest.top}`);
+    }
+    const settings: YosysGateSettings = {
+      top: project.manifest.top,
+      generation: project.manifest.generation,
+      defines: [...project.manifest.defines],
+      includeDirs: project.manifest.includeDirs.map((dir) => `include/${dir.replace(/^\/+/, '')}`),
+      sources: sourcePaths,
+      liberty,
+      cellModels,
+      output: 'build/synth-gates.v',
+    };
+    if (signal?.aborted || active.cancelled) return 130;
+    report(`[synth-gates] Yosys ${YOSYS_VERSION} — mapping ${sourcePaths.join(', ')}\n`, capture);
+    const result = await runYosysGateWorker(
+      { files, settings },
+      (_stream, text) => report(text, capture),
+      signal,
+      (cancel) => { active.cancelCurrent = cancel; },
+    );
+    if (active.cancelled || signal?.aborted) return 130;
+    await store.writeArtifact(project.name, 'synth-gates.v', result.output);
+    report(`[synth-gates] wrote build/synth-gates.v (${result.output.byteLength} bytes)\n`, capture);
+    void projectService.refreshTree();
+    await refreshPathCache();
+    return 0;
+  } catch (error) {
+    if ((error as Error)?.name === 'AbortError' || active.cancelled || signal?.aborted) return 130;
+    return fail((error as Error)?.message || String(error));
+  } finally {
+    active.cancelCurrent = undefined;
+  }
+}
+
+async function runMakeCommand(
+  line: string,
+  active: ActiveRun,
+  capture?: (text: string) => void,
+  signal?: AbortSignal,
+): Promise<number> {
+  const args = line.trim().replace(/^make\s*/, '');
+  const planCode = await runWorkerLine(`__make_plan${args ? ` ${args}` : ''}`, active, capture, signal);
+  if (planCode !== 0) return planCode;
+  const project = projectService.getCurrent();
+  if (!project) return runWorkerLine(line, active, capture, signal);
+  const planText = await store.readProjectFile(project.name, '.make-plan');
+  await store.deleteProjectFile(project.name, '.make-plan').catch(() => undefined);
+  if (!planText) return 0;
+  for (const raw of planText.split('\n')) {
+    if (!raw) continue;
+    const separator = raw.indexOf('\t');
+    const flags = separator < 0 ? '-' : raw.slice(0, separator);
+    const command = separator < 0 ? raw : raw.slice(separator + 1);
+    if (!command) continue;
+    if (active.cancelled || signal?.aborted) return 130;
+    if (!flags.includes('s')) report(`${command}\n`, capture);
+    const asyncSynthesis = command.match(/^__what_yosys_synth_gates(?:\s+(.*))?$/);
+    const nestedMake = isMakeCommand(command);
+    const code = asyncSynthesis
+      ? await runYosysSynthesis(shellWords(asyncSynthesis[1] ?? ''), active, capture, signal)
+      : nestedMake
+        ? await runMakeCommand(command, active, capture, signal)
+        : await runWorkerLine(command, active, capture, signal);
+    if (code !== 0 && !flags.includes('i')) return code;
+  }
+  return 0;
+}
+
+export async function runLine(
+  line: string,
+  capture?: (text: string) => void,
+  signal?: AbortSignal,
+  options?: { adoptKdbArtifacts?: boolean },
+): Promise<number> {
+  if (running) return -1;
+  checkProjectSwitch();
+  if (line.trim()) {
+    history.push(line);
+    if (history.length > 200) history.shift();
+  }
+  const active: ActiveRun = { cancelled: false };
+  running = active;
+  suppressKdbAdoption = options?.adoptKdbArtifacts === false;
+  notify();
+  const onAbort = () => {
+    active.cancelled = true;
+    active.cancelCurrent?.();
+    notify();
+  };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+  try {
+    if (active.cancelled) return 130;
+    if (projectService.getCurrent() && isMakeCommand(line)) {
+      return await runMakeCommand(line, active, capture, signal);
+    }
+    const asyncSynthesis = line.trim().match(/^__what_yosys_synth_gates(?:\s+(.*))?$/);
+    if (asyncSynthesis && projectService.getCurrent()) {
+      return await runYosysSynthesis(shellWords(asyncSynthesis[1] ?? ''), active, capture, signal);
+    }
+    return await runWorkerLine(line, active, capture, signal);
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    suppressKdbAdoption = false;
+    if (running === active) running = null;
     notify();
   }
 }
 
 export function interrupt() {
   if (!running) return;
-  running.worker.terminate();
-  running = null;
+  running.cancelled = true;
+  running.cancelCurrent?.();
+  running.worker?.terminate();
   emitText('^C\n');
   notify();
 }
@@ -498,7 +730,8 @@ export function interrupt() {
 async function runMakeForButton(
   kind: 'compile' | 'simulate',
   onLine?: (l: { stream: 'stdout' | 'stderr'; text: string }) => void,
-): Promise<{ handled: boolean; ok: boolean; lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> }> {
+  signal?: AbortSignal,
+): Promise<{ handled: boolean; ok: boolean; cancelled?: boolean; lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> }> {
   const cur = projectService.getCurrent();
   if (!cur) return { handled: false, ok: false, lines: [] };
   let makefile = await store.readProjectFile(cur.name, 'Makefile');
@@ -519,9 +752,10 @@ async function runMakeForButton(
   else if (targets.has('simulate')) goal = 'simulate';
   if (!goal) return { handled: false, ok: false, lines: [] };
   // Wait for any interactive shell command to finish first.
-  for (let i = 0; i < 120 && running; i++) {
+  for (let i = 0; i < 120 && running && !signal?.aborted; i++) {
     await new Promise((r) => setTimeout(r, 500));
   }
+  if (signal?.aborted) return { handled: true, ok: false, cancelled: true, lines: [] };
   if (running) return { handled: false, ok: false, lines: [] };
   emitText(`\n--- ${kind} via make: make ${goal} ---\n`);
   const chunks: string[] = [];
@@ -541,13 +775,13 @@ async function runMakeForButton(
       }
     }
   };
-  const code = await runLine(`make ${goal}`, feed);
+  const code = await runLine(`make ${goal}`, feed, signal);
   if (carry) {
     const line = { stream: 'stdout' as const, text: carry };
     lines.push(line);
     onLine?.(line);
   }
-  return { handled: true, ok: code === 0, lines };
+  return { handled: true, ok: code === 0, cancelled: code === 130, lines };
 }
 
 projectService.setMakeRunner(runMakeForButton);

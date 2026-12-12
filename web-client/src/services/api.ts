@@ -705,7 +705,11 @@ class ApiService {
       date: string;
     }
   }>> {
-    return this.request(`/api/wave/${encodeURIComponent(waveformName)}/info`);
+    // The server can replace an FST without changing this URL. Always
+    // revalidate waveform timing metadata instead of reusing a prior response.
+    return this.request(`/api/wave/${encodeURIComponent(waveformName)}/info`, {
+      cache: 'no-store',
+    });
   }
 
   async downloadWaveformChunk(

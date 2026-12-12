@@ -81,9 +81,11 @@ let abort: AbortController | null = null;
 let makeRunner: ((
   kind: 'compile' | 'simulate',
   onLine?: (l: { stream: 'stdout' | 'stderr'; text: string }) => void,
+  signal?: AbortSignal,
 ) => Promise<{
   handled: boolean;
   ok: boolean;
+  cancelled?: boolean;
   lines: Array<{ stream: 'stdout' | 'stderr'; text: string }>;
 }>) | null = null;
 export function setMakeRunner(
@@ -705,8 +707,18 @@ export async function compile(): Promise<RunResult> {
         streamed++;
         proj.compileLog.push(l);
         notify();
-      }).catch(() => null);
+      }, abort.signal).catch((error) => {
+        if ((error as Error)?.name === 'AbortError') throw error;
+        return null;
+      });
       if (viaMake?.handled) {
+        if (viaMake.cancelled || abort.signal.aborted) {
+          proj.compileLog.push({ stream: 'stderr', text: '— compile stopped —' });
+          proj.lastOutcome = { kind: 'compile', ok: false, nonce: ++runNonce };
+          await persistLogs();
+          notify();
+          return { ok: false, error: 'stopped' };
+        }
         if (!streamed) for (const l of viaMake.lines) proj.compileLog.push(l);
         proj.compileLog.push({
           stream: viaMake.ok ? 'stdout' : 'stderr',
@@ -790,21 +802,49 @@ export async function simulate(): Promise<RunResult> {
   proj.simulateLog = [{ stream: 'stdout', text: `— simulate ${proj.name} —` }];
   notify();
   if (makeRunner) {
+    const makeAbort = new AbortController();
+    abort = makeAbort;
     // The recipes read the files from disk, so unsaved editor
     // changes must be flushed before delegating.
-    await persistState();
-    await saveAllFiles();
     let streamed = 0;
-    const viaMake = await makeRunner('simulate', (l) => {
-      if (!streamed) {
-        proj.simulateLog[0] = { stream: 'stdout', text: `— simulate ${proj.name} (make) —` };
+    let viaMake: Awaited<ReturnType<NonNullable<typeof makeRunner>>> | null = null;
+    try {
+      await persistState();
+      await saveAllFiles();
+      viaMake = await makeRunner('simulate', (l) => {
+        if (!streamed) {
+          proj.simulateLog[0] = { stream: 'stdout', text: `— simulate ${proj.name} (make) —` };
+        }
+        streamed++;
+        proj.simulateLog.push(l);
+        notify();
+      }, makeAbort.signal);
+    } catch (e: any) {
+      if (e?.name === 'AbortError' || makeAbort.signal.aborted) {
+        proj.simulateLog.push({ stream: 'stderr', text: '— simulate stopped —' });
+        proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+        await persistLogs();
+        proj.simulating = false;
+        notify();
+        return { ok: false, error: 'stopped' };
       }
-      streamed++;
-      proj.simulateLog.push(l);
+      proj.simulateLog.push({ stream: 'stderr', text: `— simulate failed: ${e?.message ?? e} —` });
+      proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+      await persistLogs();
+      proj.simulating = false;
       notify();
-    }).catch(() => null);
+      return { ok: false, error: String(e?.message ?? e) };
+    } finally {
+      if (abort === makeAbort) abort = null;
+    }
     if (viaMake?.handled) {
       try {
+        if (viaMake.cancelled || makeAbort.signal.aborted) {
+          proj.simulateLog.push({ stream: 'stderr', text: '— simulate stopped —' });
+          proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+          await persistLogs();
+          return { ok: false, error: 'stopped' };
+        }
         if (!streamed) {
           proj.simulateLog[0] = { stream: 'stdout', text: `— simulate ${proj.name} (make) —` };
           for (const l of viaMake.lines) proj.simulateLog.push(l);
@@ -821,6 +861,14 @@ export async function simulate(): Promise<RunResult> {
         proj.simulating = false;
         notify();
       }
+    }
+    if (makeAbort.signal.aborted) {
+      proj.simulateLog.push({ stream: 'stderr', text: '— simulate stopped —' });
+      proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+      await persistLogs();
+      proj.simulating = false;
+      notify();
+      return { ok: false, error: 'stopped' };
     }
   }
   if (await isStale()) {

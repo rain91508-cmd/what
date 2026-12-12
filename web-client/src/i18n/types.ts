@@ -373,6 +373,9 @@ export interface Translations {
     saveAll: string;
     discardChanges: string;
     compile: string;
+    synthesize: string;
+    compileGates: string;
+    simulateGates: string;
     simulate: string;
     stop: string;
     settings: string;

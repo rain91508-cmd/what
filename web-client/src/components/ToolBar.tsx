@@ -62,6 +62,7 @@ const TbWrench = () => (<svg {...tbIconProps}><path d="M14.7 6.3a1 1 0 0 0 0 1.4
 const TbPlayCircle = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M10 8.2v7.6L16.5 12Z" fill="currentColor" stroke="none" /></svg>);
 const TbFwd = () => (<svg {...tbIconProps}><path d="M5 12h14" /><polyline points="12 5 19 12 12 19" /></svg>);
 const TbBug = () => (<svg {...tbIconProps}><path d="M8 2v4M16 2v4M9 6h6M5 10H2M22 10h-3M5 16H2M22 16h-3" /><rect x="7" y="6" width="10" height="14" rx="5" /><path d="M12 6v14" /></svg>);
+const TbCpu = () => (<svg {...tbIconProps}><rect x="7" y="7" width="10" height="10" rx="2" /><path d="M9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4" /><path d="M10 10h4v4h-4z" /></svg>);
 
 interface ToolBarProps {
   onZoomIn: () => void;
@@ -135,6 +136,9 @@ interface ToolBarProps {
   onProjectOpen?: () => void;
   onProjectClose?: () => void;
   onProjectCompile?: () => void;
+  onProjectSynthesize?: () => void;
+  onProjectCompileGates?: () => void;
+  onProjectSimulateGates?: () => void;
   onProjectSimulate?: () => void;
   onProjectDebug?: () => void;
   projectDebugLive?: boolean;
@@ -212,6 +216,9 @@ export function ToolBar({
   onProjectOpen,
   onProjectClose,
   onProjectCompile,
+  onProjectSynthesize,
+  onProjectCompileGates,
+  onProjectSimulateGates,
   onProjectSimulate,
   onProjectDebug,
   projectDebugLive,
@@ -733,6 +740,32 @@ export function ToolBar({
           <TbStop />
         </button>
       )}
+
+      <div className="tool-bar-separator"></div>
+      <button
+        className="tool-bar-button toolbar-synthesize-btn"
+        title={t('project.synthesize')}
+        onClick={onProjectSynthesize}
+        disabled={!projectMode || projectRunning || projectReadOnly}
+      >
+        <TbCpu />
+      </button>
+      <button
+        className="tool-bar-button toolbar-compile-gates-btn"
+        title={t('project.compileGates')}
+        onClick={onProjectCompileGates}
+        disabled={!projectMode || projectRunning || projectReadOnly}
+      >
+        <TbWrench />
+      </button>
+      <button
+        className="tool-bar-button toolbar-simulate-gates-btn"
+        title={t('project.simulateGates')}
+        onClick={onProjectSimulateGates}
+        disabled={!projectMode || projectRunning || projectReadOnly}
+      >
+        <TbPlayCircle />
+      </button>
 
       <div className="tool-bar-separator"></div>
       <button className="tool-bar-button" title={t('toolbar.zoomIn')} onClick={onZoomIn}>

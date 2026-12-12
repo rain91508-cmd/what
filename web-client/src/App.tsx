@@ -62,6 +62,7 @@ import { setWaveFallbackListener, getWaveGeneration } from './modules/wSignal/lo
 import { opfsDeleteWaveCache } from './core/cache/opfsAccess'
 import * as projectService from './modules/sim/projectService'
 import * as projectStore from './modules/sim/projectStore'
+import * as shellService from './modules/shell/shellService'
 import { HexWindow } from './components/HexWindow'
 import { DebugWindow, type DebugPickerOption } from './components/DebugWindow'
 import {
@@ -243,6 +244,8 @@ function App() {
   const [showProjectSettings, setShowProjectSettings] = useState(false)
   const [showDumpBlockDialog, setShowDumpBlockDialog] = useState(false)
   const [showRestoreConflict, setShowRestoreConflict] = useState(false)
+  const [projectMakeActionRunning, setProjectMakeActionRunning] = useState(false)
+  const projectMakeActionAbortRef = useRef<AbortController | null>(null)
   const [projectStale, setProjectStale] = useState(false)
   const [debugState, setDebugState] = useState<DebugState>(() => debugSession.getState())
   useEffect(() => debugSession.subscribe(setDebugState), [])
@@ -311,14 +314,22 @@ function App() {
   const projectImportInputRef = useRef<HTMLInputElement>(null)
   const pendingRestoreNameRef = useRef<string | null>(null)
   const projectWaveBypassRef = useRef(false)
-  const projectHandlersRef = useRef<{ registerKdb: (kdb: Uint8Array) => Promise<void>; registerWave: (fst: Uint8Array, fstName: string) => Promise<void> } | null>(null)
+  const projectHandlersRef = useRef<{ registerKdb: (kdb: Uint8Array) => Promise<boolean>; registerWave: (fst: Uint8Array, fstName: string) => Promise<void> } | null>(null)
+  const projectKdbRegistrationRef = useRef<Promise<boolean> | null>(null)
+  const projectGateCompileActiveRef = useRef(false)
   const sessionSimLogsRef = useRef<{ compile: projectService.LogLine[]; simulate: projectService.LogLine[] } | null>(null)
   useEffect(() => projectService.subscribe(() => {
     setProjectVersion(v => v + 1)
     void projectService.isStale().then(setProjectStale)
   }), [])
   useEffect(() => projectService.onEvent(e => {
-    if (e.type === 'kdbReady') void projectHandlersRef.current?.registerKdb(e.kdb)
+    if (e.type === 'kdbReady') {
+      // Gate Compile owns registration after Make finishes. Suppress watcher
+      // events from intermediate artifacts while that action is active.
+      if (projectGateCompileActiveRef.current) return
+      const registration = projectHandlersRef.current?.registerKdb(e.kdb)
+      if (registration) projectKdbRegistrationRef.current = registration
+    }
     if (e.type === 'waveReady') void projectHandlersRef.current?.registerWave(e.fst, e.fstName)
   }), [])
   // Project-mode drag & drop (§3.9): data files are refused; source
@@ -1847,8 +1858,29 @@ function App() {
     const waves = await waveManager.fetchWaveformList()
     setWaveforms(waves)
     if (waves.length > 0) {
-      waveManager.setCurrentWaveform(waves[0].name)
-      setCurrentWaveform(waves[0].name)
+      const firstWaveName = waves[0].name
+      // The waveform list does not include the FST timescale or end time.
+      // Auto-selection must query the FST server for the newly selected file,
+      // just like the explicit waveform-load path does.
+      try {
+        const infoResponse = await apiService.getWaveformInfo(firstWaveName)
+        const waveInfo = infoResponse.status === 'success'
+          ? infoResponse.data?.wave_info
+          : undefined
+        if (waveInfo && Number.isFinite(waveInfo.end_time)) {
+          const parsed = parseTimeUnitStr(waveInfo.time_unit)
+          setCurrentWaveTimeUnit(parsed.unitEnum)
+          setCurrentWaveEndTime(waveInfo.end_time)
+          setCurrentWaveDisplayUnitPerLoD0(1)
+          console.log(`[App] Auto-selected waveform timing from server: ${waveInfo.time_unit}, end=${waveInfo.end_time}`)
+        } else {
+          console.warn(`[App] No timing metadata returned for auto-selected waveform "${firstWaveName}"`)
+        }
+      } catch (error) {
+        console.error(`[App] Failed to fetch timing metadata for auto-selected waveform "${firstWaveName}":`, error)
+      }
+      waveManager.setCurrentWaveform(firstWaveName)
+      setCurrentWaveform(firstWaveName)
       addMessage(`Loaded ${waves.length} waveform(s)`)
     }
   }
@@ -2491,7 +2523,7 @@ function App() {
 
   const registerProjectKdb = useCallback(async (kdbBytes: Uint8Array) => {
     const proj = projectService.getCurrent()
-    if (!proj) return
+    if (!proj) return false
     const fileName = projectKdbIdOf() ?? `local-${proj.name}.kdb`
     const file = new File([kdbBytes as unknown as BlobPart], fileName, { type: 'application/octet-stream' })
     if (kdbLoaded || currentKdbName) {
@@ -2506,7 +2538,7 @@ function App() {
     const success = await kdbManager.loadKdbFromLocalFile(file, undefined, { projectOriginated: true })
     if (!success) {
       addMessage('Project KDB failed to load')
-      return
+      return false
     }
     setKdbLoaded(true)
     const kdbId = kdbManager.getCurrentKdbId() ?? fileName
@@ -2515,6 +2547,7 @@ function App() {
     setCurrentKdbChecksum(null)
     localStorage.setItem('currentKdbId', kdbId)
     await buildProjectKdbFileMap()
+    return true
   }, [kdbLoaded, currentKdbName, buildProjectKdbFileMap, setMessages])
 
   const registerProjectWave = useCallback(async (fst: Uint8Array, fstName: string) => {
@@ -2765,6 +2798,10 @@ function App() {
   const pendingExitRef = useRef<((proceed: boolean) => void) | null>(null)
   const [unsavedFiles, setUnsavedFiles] = useState<string[] | null>(null)
   const requestExitProject = useCallback(async (): Promise<boolean> => {
+    if (projectMakeActionAbortRef.current) {
+      addMessage('Stop the active project action before closing or switching projects')
+      return false
+    }
     const cur = projectService.getCurrent()
     if (!cur) {
       await exitProjectFlow()
@@ -2782,7 +2819,7 @@ function App() {
     if (!proceed) return false
     await exitProjectFlow()
     return true
-  }, [exitProjectFlow])
+  }, [addMessage, exitProjectFlow])
 
   const handleUnsavedChoice = useCallback(async (choice: 'save' | 'discard' | 'cancel') => {
     const resolve = pendingExitRef.current
@@ -2836,6 +2873,86 @@ function App() {
   const handleProjectCompile = useCallback(() => {
     void projectService.compile()
   }, [])
+
+  const runProjectMakeTarget = useCallback(async (
+    target: string,
+    actionName: string,
+    successMessage: string,
+    beforeStart?: () => Promise<void>,
+    afterSuccess?: () => Promise<void>,
+  ) => {
+    const current = projectService.getCurrent()
+    if (!current || current.readOnly || current.building || current.simulating || projectMakeActionAbortRef.current) return
+    if (shellService.isRunning()) {
+      addMessage('The project shell is busy; finish its current command before running another project action')
+      return
+    }
+    const controller = new AbortController()
+    projectMakeActionAbortRef.current = controller
+    setProjectMakeActionRunning(true)
+    try {
+      await projectService.persistState()
+      await projectService.saveAllFiles()
+      if (projectService.getCurrent()?.name !== current.name) {
+        throw new Error('the open project changed before the action started')
+      }
+      await shellService.refreshProjectArtifacts()
+      await beforeStart?.()
+      const exitCode = await shellService.runLine(`make ${target}`, undefined, controller.signal, {
+        adoptKdbArtifacts: target !== 'compile-gates',
+      })
+      if (exitCode === 0) {
+        await afterSuccess?.()
+        addMessage(successMessage)
+      }
+      else if (exitCode === 130 || controller.signal.aborted) addMessage(`${actionName} stopped`)
+      else addMessage(`${actionName} failed (exit code ${exitCode}); see Shell output for details`)
+    } catch (error) {
+      if (controller.signal.aborted) addMessage(`${actionName} stopped`)
+      else addMessage(`${actionName} failed: ${(error as Error)?.message ?? String(error)}`)
+    } finally {
+      if (projectMakeActionAbortRef.current === controller) projectMakeActionAbortRef.current = null
+      setProjectMakeActionRunning(false)
+    }
+  }, [addMessage])
+
+  const handleProjectSynthesize = useCallback(() => {
+    void runProjectMakeTarget('synth-gates', 'Synthesis', 'Synthesis complete: build/synth-gates.v')
+  }, [runProjectMakeTarget])
+
+  const handleProjectCompileGates = useCallback(() => {
+    if (projectGateCompileActiveRef.current) return
+    projectGateCompileActiveRef.current = true
+    void runProjectMakeTarget(
+      'compile-gates',
+      'Gate-level testbench compilation',
+      'Gate-level testbench compilation complete',
+      async () => {
+        await projectKdbRegistrationRef.current?.catch(() => undefined)
+        if (kdbLoaded || currentKdbName || kdbManager.getCurrentKdbId()) {
+          await kdbManager.clear()
+          setKdbLoaded(false)
+          setCurrentKdbName(null)
+          setCurrentKdbChecksum(null)
+          setSelectedModuleIndex(null)
+        }
+        projectKdbRegistrationRef.current = null
+      },
+      async () => {
+        const current = projectService.getCurrent()
+        const gateKdb = current ? await projectStore.readArtifact(current.name, 'gates.kdb') : null
+        if (!gateKdb) throw new Error('build/gates.kdb was not produced by compile-gates')
+        if (!await registerProjectKdb(gateKdb)) throw new Error('the generated gate-level KDB failed to load')
+      },
+    ).finally(() => {
+      projectGateCompileActiveRef.current = false
+      projectKdbRegistrationRef.current = null
+    })
+  }, [currentKdbName, kdbLoaded, registerProjectKdb, runProjectMakeTarget])
+
+  const handleProjectSimulateGates = useCallback(() => {
+    void runProjectMakeTarget('sim-gates', 'Gate-level simulation', 'Gate-level simulation complete')
+  }, [runProjectMakeTarget])
 
   const handleProjectSimulate = useCallback(() => {
     const proj = projectService.getCurrent()
@@ -3080,6 +3197,7 @@ function App() {
 
   const handleProjectStop = useCallback(() => {
     if (debugSession.isLive()) void debugSession.stop()
+    else if (projectMakeActionAbortRef.current) projectMakeActionAbortRef.current.abort()
     else projectService.stopCurrent()
   }, [])
 
@@ -6500,7 +6618,7 @@ function App() {
   }
 
   const debugLive = ['starting', 'running', 'paused', 'stopping'].includes(debugState.status)
-  const projectRunning = !!proj && (proj.building || proj.simulating || debugLive)
+  const projectRunning = !!proj && (proj.building || proj.simulating || debugLive || projectMakeActionRunning)
 
   return (
     <WaveformProviderProvider
@@ -6627,6 +6745,9 @@ function App() {
         onProjectOpen={() => setShowOpenProjectDialog(true)}
         onProjectClose={() => void requestExitProject()}
         onProjectCompile={handleProjectCompile}
+        onProjectSynthesize={handleProjectSynthesize}
+        onProjectCompileGates={handleProjectCompileGates}
+        onProjectSimulateGates={handleProjectSimulateGates}
         onProjectSimulate={handleProjectSimulate}
         onProjectDebug={handleProjectDebug}
         projectDebugLive={debugLive}
