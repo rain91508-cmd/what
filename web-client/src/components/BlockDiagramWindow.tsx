@@ -58,6 +58,7 @@ interface Props {
   selectedModuleId: number | null;
   onReseed: () => void;
   onMessage: (msg: string) => void;
+  onBlockDoubleClick: (moduleId: number) => void;
 }
 
 type AdaptSnap = Map<string, {
@@ -256,7 +257,7 @@ const routeRestrictedField = (
 };
 
 export const BlockDiagramWindow: React.FC<Props> = ({
-  storeKey, state, onChange, selectedModuleId, onReseed, onMessage,
+  storeKey, state, onChange, selectedModuleId, onReseed, onMessage, onBlockDoubleClick,
 }) => {
   const viewStore = viewStoreFor(storeKey);
   const undoStore = undoStoreFor(storeKey);
@@ -1923,7 +1924,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         </div>
         <span style={{ color: '#8a8f98', fontSize: 11 }}>
           Drag an IO to move it, hold it on another IO for 2s to merge · Right-click a knob
-          to extend inside or outside · Double-click a wire to add a turn point
+          to extend inside or outside · Double-click a block to open its instance source · Double-click a wire to add a turn point
         </span>
       </div>
 
@@ -2044,6 +2045,14 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                   fill="#1f232a" stroke={isSel ? '#58a6ff' : (blockStyles[b.moduleId]?.color ?? (isHi ? '#d29922' : '#4a5058'))}
                   strokeWidth={isSel ? 2.2 : 1.2}
                   strokeDasharray={patternDashArray(blockStyles[b.moduleId]?.pattern)}
+                  onDoubleClick={e => {
+                    e.stopPropagation();
+                    setSelBlock(b.moduleId);
+                    setSelPin(null);
+                    setSelWire(null);
+                    setRouteSel(null);
+                    onBlockDoubleClick(b.moduleId);
+                  }}
                   onContextMenu={e => {
                     e.preventDefault();
                     e.stopPropagation();

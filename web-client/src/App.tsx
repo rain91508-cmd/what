@@ -995,12 +995,16 @@ function App() {
     startFromLine?: number;      // Line to highlight/jump to
     fileId?: number;             // File ID (fallback if displayModuleId invalid)
     addToHistory?: boolean;      // Whether to add to navigation history
+    forceNewTab?: boolean;       // Always create a new source tab instead of reusing one
+    displayRangeOverride?: { fileId: number; startLine: number; endLine: number };
   }
   
   // Re-calibrated jump from a compile-time (snapshot) location in a
   // project file to the live file (phase2-spec §3.5). Returns true when
   // the live jump landed; false when it must fall back to the snapshot.
-  const tryLiveJump = useCallback(async (fileId: number, snapshotLine: number): Promise<boolean> => {
+  const tryLiveJump = useCallback(async (
+    fileId: number, snapshotLine: number, forceNewTab = false,
+  ): Promise<boolean> => {
     const projNow = projectService.getCurrent()
     if (!projNow?.kdbFileMap) return false
     const projFile = projNow.kdbFileMap.get(fileId)
@@ -1012,7 +1016,7 @@ function App() {
     const diff = getLineDiff(projFile, snapshot, live.content)
     const liveLine = diff.mapSnapshotLine(snapshotLine)
     if (liveLine === null) return false
-    openProjectFileTab(projFile, liveLine)
+    openProjectFileTab(projFile, liveLine, forceNewTab)
     return true
   }, [])
 
@@ -1023,12 +1027,14 @@ function App() {
     // When the target line was edited or deleted, the jump falls through
     // to the snapshot tab below and a note is shown — never a guessed line.
     if (isProjectModeGuard()) {
-      let fid = options.fileId
-      if (options.displayModuleId) {
+      let fid = options.displayRangeOverride?.fileId ?? options.fileId
+      if (!options.displayRangeOverride && options.displayModuleId) {
         fid = kdbManager.getDisplayRange(options.displayModuleId)?.fileId ?? fid
       }
       if (fid) {
-        const landed = await tryLiveJump(fid, options.startFromLine ?? 1)
+        const landed = await tryLiveJump(
+          fid, options.startFromLine ?? 1, options.forceNewTab,
+        )
         if (landed) return
         const projNow = projectService.getCurrent()
         if (projNow?.kdbFileMap?.has(fid)) {
@@ -1045,10 +1051,10 @@ function App() {
     } = options;
     
     // Try to get display range from displayModuleId
-    let displayRange = null;
-    let effectiveFileId = fallbackFileId;
+    let displayRange = options.displayRangeOverride ?? null;
+    let effectiveFileId = options.displayRangeOverride?.fileId ?? fallbackFileId;
     
-    if (displayModuleId) {
+    if (displayModuleId && !options.displayRangeOverride) {
       displayRange = kdbManager.getDisplayRange(displayModuleId);
       if (displayRange) {
         effectiveFileId = displayRange.fileId;
@@ -1078,12 +1084,13 @@ function App() {
     // THAT tab; otherwise the active source tab is reused — unless it is
     // a freshly created empty tab (no file/module yet), which a jump
     // must not hijack; only then is a new tab created.
-    const existingSourceTab =
+    const existingSourceTab = options.forceNewTab ? undefined : (
       (effectiveFileId
         ? tabs.find(t => t.type === 'source' && !t.projectFile && t.fileId === effectiveFileId)
         : undefined) ||
       tabs.find(t => t.type === 'source' && !t.projectFile && t.id === activeTab && (t.fileId != null || t.displayModuleIndex != null)) ||
-      tabs.find(t => t.type === 'source' && !t.projectFile && t.fileId != null);
+      tabs.find(t => t.type === 'source' && !t.projectFile && t.fileId != null)
+    );
     
     if (existingSourceTab) {
       // Update existing tab
@@ -3182,11 +3189,41 @@ function App() {
     addMessage(`Open source for: ${fullName}`)
   }
 
+  const handleDiagramBlockDoubleClick = async (moduleId: number) => {
+    const module = kdbManager.getModuleById(moduleId)
+    if (!module) return
+    const location = module.definition
+    const fullName = kdbManager.calculateModuleFullName(moduleId)
+    if (!location?.fileId || !location.startLine) {
+      addMessage(`No source location recorded for: ${fullName}`)
+      return
+    }
+
+    const totalLines = await kdbManager.getSourceFileTotalLines(location.fileId)
+    setSelectedModuleIndex(moduleId)
+    await setSourceDisplay({
+      displayModuleId: moduleId,
+      selectedModuleId: moduleId,
+      fileId: location.fileId,
+      startFromLine: location.startLine,
+      displayRangeOverride: {
+        fileId: location.fileId,
+        startLine: 1,
+        endLine: totalLines || location.endLine || location.startLine,
+      },
+      forceNewTab: true,
+    })
+    addMessage(`Open instance source for: ${fullName}`)
+  }
+
   // Open (or focus) the live editor tab for a project file (§3.5).
-  const openProjectFileTab = useCallback((name: string, line?: number) => {
+  const openProjectFileTab = useCallback((
+    name: string, line?: number, forceNewTab = false,
+  ) => {
     const projNow = projectService.getCurrent()
     if (!projNow) return
-    const existing = tabsRef.current.find(tb => tb.type === 'source' && tb.projectFile?.path === name)
+    const existing = forceNewTab ? undefined
+      : tabsRef.current.find(tb => tb.type === 'source' && tb.projectFile?.path === name)
     if (existing) {
       setActiveTab(existing.id)
       if (line !== undefined) {
@@ -3199,7 +3236,7 @@ function App() {
     const sourceCounter = tabCounters.current.source++
     const newTab: Tab = {
       id: `source-${sourceCounter}`,
-      label: name,
+      label: forceNewTab ? `${name} (${sourceCounter})` : name,
       type: 'source',
       projectFile: { project: projNow.name, path: name },
       projectLine: line ?? 1,
@@ -7089,6 +7126,7 @@ function App() {
                 selectedModuleId={selectedModuleIndex}
                 onReseed={() => void seedDiagramTab(activeTabData.id)}
                 onMessage={addMessage}
+                onBlockDoubleClick={(moduleId) => { void handleDiagramBlockDoubleClick(moduleId) }}
               />
             ) : activeTabData ? (
               <WaveformWindow
