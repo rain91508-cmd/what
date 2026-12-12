@@ -727,16 +727,7 @@ export function interrupt() {
 // the usual signature watch, so registration needs no extra wiring.
 // ------------------------------------------------------------------
 
-async function runMakeForButton(
-  kind: 'compile' | 'simulate',
-  onLine?: (l: { stream: 'stdout' | 'stderr'; text: string }) => void,
-  signal?: AbortSignal,
-): Promise<{ handled: boolean; ok: boolean; cancelled?: boolean; lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> }> {
-  const cur = projectService.getCurrent();
-  if (!cur) return { handled: false, ok: false, lines: [] };
-  let makefile = await store.readProjectFile(cur.name, 'Makefile');
-  if (makefile === null) makefile = await store.readProjectFile(cur.name, 'makefile');
-  if (makefile === null) return { handled: false, ok: false, lines: [] };
+function makeGoalForButton(makefile: string, kind: 'compile' | 'simulate'): string | null {
   const targets = new Set<string>();
   let defaultGoal: string | null = null;
   for (const raw of makefile.split('\n')) {
@@ -746,10 +737,39 @@ async function runMakeForButton(
     targets.add(m[1]);
     if (!defaultGoal && !m[1].startsWith('.')) defaultGoal = m[1];
   }
-  let goal: string | null = null;
-  if (kind === 'compile') goal = targets.has('compile') ? 'compile' : defaultGoal;
-  else if (targets.has('sim')) goal = 'sim';
-  else if (targets.has('simulate')) goal = 'simulate';
+  if (kind === 'compile') return targets.has('compile') ? 'compile' : defaultGoal;
+  if (targets.has('sim')) return 'sim';
+  if (targets.has('simulate')) return 'simulate';
+  return null;
+}
+
+async function readCurrentMakefile(): Promise<string | null> {
+  const cur = projectService.getCurrent();
+  if (!cur) return null;
+  for (const path of ['Makefile', 'makefile']) {
+    const open = cur.explorerFiles.find((f) => f.path === path);
+    const content = open?.content ?? await store.readProjectFile(cur.name, path);
+    if (content !== null) return content;
+  }
+  return null;
+}
+
+/** True only when the project Makefile has a target used by the Simulate button. */
+export async function hasMakeSimulationTarget(): Promise<boolean> {
+  const makefile = await readCurrentMakefile();
+  return makefile !== null && makeGoalForButton(makefile, 'simulate') !== null;
+}
+
+async function runMakeForButton(
+  kind: 'compile' | 'simulate',
+  onLine?: (l: { stream: 'stdout' | 'stderr'; text: string }) => void,
+  signal?: AbortSignal,
+): Promise<{ handled: boolean; ok: boolean; cancelled?: boolean; lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> }> {
+  const cur = projectService.getCurrent();
+  if (!cur) return { handled: false, ok: false, lines: [] };
+  const makefile = await readCurrentMakefile();
+  if (makefile === null) return { handled: false, ok: false, lines: [] };
+  const goal = makeGoalForButton(makefile, kind);
   if (!goal) return { handled: false, ok: false, lines: [] };
   // Wait for any interactive shell command to finish first.
   for (let i = 0; i < 120 && running && !signal?.aborted; i++) {

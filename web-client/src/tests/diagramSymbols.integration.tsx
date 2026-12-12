@@ -29,7 +29,7 @@ function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
 }
 function samePoint(a: { x: number; y: number }, b: { x: number; y: number }): boolean {
-  return a.x === b.x && a.y === b.y;
+  return Math.abs(a.x - b.x) < 1e-8 && Math.abs(a.y - b.y) < 1e-8;
 }
 function portsFor(name: string): { name: string; direction: PortDirection }[] {
   const inputs = name === 'NAND' || name === 'NOR' ? ['A', 'B']
@@ -55,12 +55,34 @@ async function run(): Promise<void> {
     BUF: ['A', 'Y'], NOT: ['A', 'Y'], NAND: ['A', 'B', 'Y'],
     NOR: ['A', 'B', 'Y'], DFF: ['C', 'D', 'Q'], DFFSR: ['C', 'D', 'Q', 'S', 'R'],
   };
+  const expectedAnchors: Record<string, Record<string, { x: number; y: number }>> = {
+    BUF: { A: { x: 12, y: 22 }, Y: { x: 32, y: 22 } },
+    NOT: { A: { x: 12, y: 22 }, Y: { x: 33.2, y: 22 } },
+    NAND: { A: { x: 12, y: 17 }, B: { x: 12, y: 27 }, Y: { x: 33.4, y: 22 } },
+    NOR: {
+      A: { x: 14.25, y: 17 }, B: { x: 14.25, y: 27 },
+      Y: { x: 35.2, y: 22 },
+    },
+    DFF: { D: { x: 12, y: 18 }, C: { x: 12, y: 26 }, Q: { x: 32, y: 18 } },
+    DFFSR: {
+      D: { x: 12, y: 18 }, C: { x: 12, y: 26 }, Q: { x: 32, y: 18 },
+      S: { x: 22, y: 12 }, R: { x: 22, y: 32 },
+    },
+  };
   assert(CMOS_SYMBOLS.length === 6, `expected six descriptors, got ${CMOS_SYMBOLS.length}`);
   for (const [cellName, expectedNames] of Object.entries(expectedPortNames)) {
     const descriptor = diagramSymbolForDefinitionName(cellName);
     assert(!!descriptor, `missing descriptor for ${cellName}`);
+    assert(descriptor.width === 40 && descriptor.height === 40,
+      `${cellName} is not at the compact 40×40 default size`);
+    assert(!descriptor.primitives.some(primitive => primitive.kind === 'line'),
+      `${cellName} contains an external connector-stub primitive`);
     assert(JSON.stringify(Object.keys(descriptor.ports).sort()) === JSON.stringify([...expectedNames].sort()),
       `${cellName} port names do not match the example cell`);
+    for (const [portName, point] of Object.entries(expectedAnchors[cellName])) {
+      assert(samePoint(descriptor.ports[portName], point),
+        `${cellName}.${portName} is not anchored directly on the symbol outline`);
+    }
     const actual = portsFor(cellName);
     assert(diagramSymbolPortsMatch(descriptor, actual, PortDirection.INPUT, PortDirection.OUTPUT),
       `${cellName} exact port contract was rejected`);
@@ -371,6 +393,9 @@ async function run(): Promise<void> {
     passed.push('PASS SVG and draw.io export preserve symbols, names, fixed points, and per-wire named entry anchors');
 
     const uiWire = wires[0];
+    // Isolate the component's module-level wire cache from the earlier model
+    // checks, which deliberately queried the original empty KDB connection API.
+    kdbManager.getCurrentKdbId = () => `${kdbId}-ui`;
     kdbManager.getSignalConnections = async gid => {
       if (gid === uiWire.fromGid) {
         return { drivers: [], loads: [connection(uiWire.toGid, uiWire.toBlock)] };

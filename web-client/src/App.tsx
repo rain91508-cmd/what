@@ -74,6 +74,7 @@ import { breakpointManager, normalizeBreakpointFile, MAX_ENABLED_BREAKPOINTS } f
 import { watchpointManager, type DebugWatchpoint } from './modules/debug/watchpoint'
 import { fstSnapshotManager } from './modules/debug/fstSnapshot'
 import { debugLayoutManager, type DebugBottomTab, type DebugLayoutProportions } from './modules/debug/layout'
+import { normalizeDebugSourcePath, resolveDebugSourcePath } from './modules/debug/sourcePaths'
 import { monacoLanguageFor } from './components/sourceLanguage'
 import { setProjectMode as setProjectGuardMode, isProjectMode as isProjectModeGuard, projectKdbId as projectKdbIdOf, guardWaveLoad } from './modules/sim/projectGuard'
 import { NewProjectDialog, OpenProjectDialog, ProjectSettingsDialog, DumpBlockDialog, RestoreConflictDialog, UnsavedChangesDialog } from './components/ProjectDialogs'
@@ -116,6 +117,26 @@ import type { DisplayFormat } from './core/waveformProviderInterface'
 
 // i18n
 import { useT } from './i18n'
+
+function debugProjectSourcePath(location: string, proj: projectService.OpenProject): string | null {
+  return resolveDebugSourcePath(location, [
+    ...proj.tree.filter(entry => entry.kind === 'file').map(entry => entry.path),
+    ...proj.files.map(file => projectStore.srcRelPath(file.name)),
+    ...proj.explorerFiles.map(file => file.path),
+  ])
+}
+
+function debugLoadedSourceMatch(
+  location: string,
+  proj: projectService.OpenProject,
+): { fileState?: projectService.ProjectFileState; explorerState?: projectService.ExplorerFileState } | null {
+  const path = debugProjectSourcePath(location, proj)
+  if (!path) return null
+  const fileState = proj.files.find(file => normalizeDebugSourcePath(projectStore.srcRelPath(file.name)) === path)
+  if (fileState) return { fileState }
+  const explorerState = proj.explorerFiles.find(file => normalizeDebugSourcePath(file.path) === path)
+  return explorerState ? { explorerState } : null
+}
 
 // 默认时间配置
 // DisplayUnitPerLoD0Unit = 1 表示 1 DisplayUnit = 1 LoD0Unit
@@ -238,7 +259,7 @@ function App() {
   }
   const localWaveInputRef = useRef<HTMLInputElement>(null)
   // ---- Local project mode (phase2-spec §3.9) ----
-  const [, setProjectVersion] = useState(0)
+  const [projectVersion, setProjectVersion] = useState(0)
   const [showNewProjectDialog, setShowNewProjectDialog] = useState(false)
   const [showOpenProjectDialog, setShowOpenProjectDialog] = useState(false)
   const [showProjectSettings, setShowProjectSettings] = useState(false)
@@ -322,6 +343,29 @@ function App() {
     setProjectVersion(v => v + 1)
     void projectService.isStale().then(setProjectStale)
   }), [])
+  const debugSourceLoadsRef = useRef(new WeakMap<projectService.OpenProject, Set<string>>())
+  useEffect(() => {
+    const selectedFrame = debugFrameSel && debugFrameSel.pauseSeq === debugState.pauseSeq
+      ? debugFrameSel : null
+    const location = selectedFrame
+      ? { file: selectedFrame.file, line: selectedFrame.line }
+      : debugState.snapshot?.location
+    if (!proj || !location?.file) return
+    const locationFile = location.file
+
+    if (debugLoadedSourceMatch(locationFile, proj)) return
+    const path = debugProjectSourcePath(locationFile, proj)
+    if (!path) return
+    let loading = debugSourceLoadsRef.current.get(proj)
+    if (!loading) {
+      loading = new Set()
+      debugSourceLoadsRef.current.set(proj, loading)
+    }
+    if (loading.has(path)) return
+    loading.add(path)
+    void projectService.openExplorerFile(path).catch(() => undefined).finally(() => loading!.delete(path))
+  }, [debugFrameSel, debugState.pauseSeq, debugState.snapshot?.location?.file,
+    debugState.snapshot?.location?.line, proj, projectVersion])
   useEffect(() => projectService.onEvent(e => {
     if (e.type === 'kdbReady') {
       // Gate Compile owns registration after Make finishes. Suppress watcher
@@ -2954,10 +2998,12 @@ function App() {
     void runProjectMakeTarget('sim-gates', 'Gate-level simulation', 'Gate-level simulation complete')
   }, [runProjectMakeTarget])
 
-  const handleProjectSimulate = useCallback(() => {
+  const handleProjectSimulate = useCallback(async () => {
     const proj = projectService.getCurrent()
     if (!proj) return
-    if (!projectService.hasDumpfile()) {
+    const makefileDriven = await shellService.hasMakeSimulationTarget()
+    if (projectService.getCurrent() !== proj) return
+    if (!makefileDriven && !projectService.hasDumpfile()) {
       setShowDumpBlockDialog(true)
       return
     }
@@ -3293,12 +3339,21 @@ function App() {
       }
     }
 
-    
+    // Resolve and pass the definition's KDB file/range explicitly. In the
+    // synthesized gate hierarchy this is build/synth-gates.v; carrying the
+    // file ID avoids deriving the source from the selected instance context.
+    const displayRange = kdbManager.getDisplayRange(displayModuleId);
+    const displayFileId = displayRange?.fileId
+      ?? kdbManager.getModuleById(displayModuleId)?.definition?.fileId;
+    if (displayRange?.startLine) highlightLine = displayRange.startLine;
+
     // Use unified function to set source display
     await setSourceDisplay({
       displayModuleId: displayModuleId,
       selectedModuleId: moduleIndex,
+      fileId: displayFileId,
       startFromLine: highlightLine,
+      displayRangeOverride: displayRange ?? undefined,
       addToHistory: true
     });
     
@@ -7012,13 +7067,15 @@ function App() {
                     ? { file: sel.file, line: sel.line }
                     : execLoc
                   if (!proj || !loc?.file || !loc.line) return null
-                  const base = loc.file.split('/').pop() ?? loc.file
-                  const fileState = proj.files.find(f => f.name === loc.file || f.name === base)
-                  const explorerState = fileState
-                    ? undefined
-                    : proj.explorerFiles.find(f => f.path === loc.file || f.path.split('/').pop() === base)
+                  const loadedSource = debugLoadedSourceMatch(loc.file, proj)
+                  if (!loadedSource) return null
+                  const fileState = loadedSource.fileState
+                  const explorerState = loadedSource.explorerState
                   if (!fileState && !explorerState) return null
                   const path = fileState?.name ?? explorerState!.path
+                  const selectedSourcePath = debugProjectSourcePath(loc.file, proj)
+                  const executionSourcePath = execLoc?.file ? debugProjectSourcePath(execLoc.file, proj) : null
+                  const isExecutionSource = !!selectedSourcePath && selectedSourcePath === executionSourcePath
                   const snapshotFid = explorerState ? null : (proj.kdbFileMap
                     ? (Array.from(proj.kdbFileMap.entries()).find(([, n]) => n === path)?.[0] ?? null)
                     : null)
@@ -7029,8 +7086,7 @@ function App() {
                       data-line={loc.line}
                       data-exec-line={
                         execLoc?.file && execLoc.line !== null &&
-                        (execLoc.file === loc.file ||
-                          execLoc.file.split('/').pop() === loc.file.split('/').pop())
+                        isExecutionSource
                           ? execLoc.line : ''
                       }
                       data-selected-frame={sel ? sel.index : ''}
@@ -7051,8 +7107,7 @@ function App() {
                         jumpSeq={debugState.pauseSeq * 1000 + (sel ? sel.index + 1 : 0)}
                         executionLine={
                           execLoc?.file && execLoc.line !== null &&
-                          (execLoc.file === loc.file ||
-                            execLoc.file.split('/').pop() === loc.file.split('/').pop())
+                          isExecutionSource
                             ? execLoc.line : undefined
                         }
                         snapshotFileId={snapshotFid}

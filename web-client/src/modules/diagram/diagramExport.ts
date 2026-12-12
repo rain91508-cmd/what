@@ -147,8 +147,8 @@ export async function buildDiagramSvg(state: DiagramState, wires: DiagramWire[])
         const port = symbol.ports[portName];
         const member = b.pins.flatMap(pin => pin.members).find(m => m.name === portName);
         if (!member) continue;
-        parts.push(`<text x="${rect.x + port.labelX}" y="${rect.y + port.labelY}" font-size="10.5" fill="#222" text-anchor="${port.labelAnchor}">${esc(label)}</text>`);
-        parts.push(`<circle cx="${rect.x + port.x}" cy="${rect.y + port.y}" r="4.6" fill="${KNOB_COLORS[member.direction] ?? '#888'}" stroke="#101216"/>`);
+        parts.push(`<text x="${rect.x + port.labelX}" y="${rect.y + port.labelY}" font-size="8.5" fill="#222" text-anchor="${port.labelAnchor}">${esc(label)}</text>`);
+        parts.push(`<circle cx="${rect.x + port.x}" cy="${rect.y + port.y}" r="2.8" fill="${KNOB_COLORS[member.direction] ?? '#888'}" stroke="#101216" stroke-width="0.7"/>`);
       }
       continue;
     }

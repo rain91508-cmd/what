@@ -415,20 +415,24 @@ function explorerFileOf(path: string): ExplorerFileState {
 }
 
 export async function openExplorerFile(path: string): Promise<ExplorerFileState> {
-  if (!current) throw new Error('no project open');
-  const existing = current.explorerFiles.find((f) => f.path === path);
+  const project = current;
+  if (!project) throw new Error('no project open');
+  const existing = project.explorerFiles.find((f) => f.path === path);
   if (existing) return existing;
-  const text = await store.readProjectFile(current.name, path);
+  const text = await store.readProjectFile(project.name, path);
   if (text === null) throw new Error(`cannot read ${path}`);
+  if (current !== project) throw new Error('project changed while opening a file');
+  const openedDuringRead = project.explorerFiles.find((file) => file.path === path);
+  if (openedDuringRead) return openedDuringRead;
   const f: ExplorerFileState = {
     path,
     content: text,
     savedContent: text,
     // what-project.json is the app's own live state: Settings is
     // its editor, so the explorer opens it read-only.
-    readOnly: current.readOnly || path === 'what-project.json',
+    readOnly: project.readOnly || path === 'what-project.json',
   };
-  current.explorerFiles.push(f);
+  project.explorerFiles.push(f);
   notify();
   return f;
 }

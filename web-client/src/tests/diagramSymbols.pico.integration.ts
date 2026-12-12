@@ -53,6 +53,27 @@ async function run(): Promise<void> {
       'Could not load the generated gate KDB');
     storedKdb = true;
 
+    const sourceFiles = await kdbManager.getAllSourceFileInfo();
+    log(`Generated gate KDB source files: ${sourceFiles.map(file => file.path).join(', ')}`);
+    let cpuGateSourceFound = false;
+    for (let id = 1;; ++id) {
+      const module = kdbManager.getModuleById(id);
+      if (!module) break;
+      const definition = module.isInstance ? kdbManager.getModuleById(module.defModuleId) : module;
+      if (module.name === 'cpu' || definition?.name === 'picorv32') {
+        const range = kdbManager.getDisplayRange(id);
+        const source = range && sourceFiles.find(file => file.id === range.fileId);
+        log(`CPU hierarchy source: instance=${module.name}, definition=${definition?.name ?? '(missing)'}, file=${source?.path ?? '(unmapped)'}, line=${range?.startLine ?? '(missing)'}`);
+        if (module.name === 'cpu' && definition?.name.includes('picorv32')) {
+          assert(source?.path === '/build/synth-gates.v',
+            `CPU definition did not resolve to gate-level source: ${source?.path ?? '(unmapped)'}`);
+          cpuGateSourceFound = true;
+        }
+      }
+    }
+    assert(cpuGateSourceFound, 'No CPU hierarchy instance resolved to build/synth-gates.v');
+    log('PASS CPU hierarchy definitions resolve to the generated gate-level Verilog source');
+
     const instances: Array<{ id: number; defId: number }> = [];
     for (let id = 1;; ++id) {
       const module = kdbManager.getModuleById(id);

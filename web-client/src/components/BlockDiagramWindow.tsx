@@ -2288,7 +2288,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                   onDoubleClick={e => { e.stopPropagation(); setEditingBlock(b.moduleId); }}
                 >
                   <text
-                    x={rect.x + rect.w / 2 + b.labelDx} y={rect.y + 17 + b.labelDy}
+                    x={rect.x + rect.w / 2 + b.labelDx} y={rect.y + (symbol ? 8 : 17) + b.labelDy}
                     fontSize={12.5} fontWeight={600} fill="#e6e9ee" textAnchor="middle"
                   >{title}</text>
                   {subtitle && (
@@ -2313,7 +2313,7 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                             <g key={member.gid} data-symbol-port={member.name}>
                               <text
                                 x={rect.x + port.labelX} y={rect.y + port.labelY}
-                                fontSize={10.5} textAnchor={port.labelAnchor}
+                                fontSize={8.5} textAnchor={port.labelAnchor}
                                 fill={isPinSel ? '#58a6ff' : '#c8cdd4'}
                                 style={{ cursor: 'pointer' }}
                                 onPointerDown={e => e.stopPropagation()}
@@ -2325,8 +2325,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                                 }}
                               >{label}</text>
                               <circle
-                                cx={anchor.x} cy={anchor.y} r={4.6}
-                                fill={KNOB_COLORS[member.direction]} stroke="#101216" strokeWidth={1}
+                                cx={anchor.x} cy={anchor.y} r={2.8}
+                                fill={KNOB_COLORS[member.direction]} stroke="#101216" strokeWidth={0.7}
                                 style={{ cursor: 'pointer' }}
                                 onPointerDown={e => e.stopPropagation()}
                                 onClick={e => {

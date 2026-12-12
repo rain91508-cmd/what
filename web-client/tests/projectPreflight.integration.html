@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WHAT project preflight integration tests</title>
+    <style>
+      body { font: 14px/1.5 ui-monospace, monospace; margin: 2rem; }
+      #results { padding: 1rem; background: #f3f4f6; white-space: pre-wrap; }
+      [data-status="passed"] #results { color: #14532d; }
+      [data-status="failed"] #results { color: #991b1b; }
+    </style>
+  </head>
+  <body>
+    <h1>WHAT project preflight integration tests</h1>
+    <pre id="results">Running browser integration tests…</pre>
+    <script type="module" src="/src/tests/projectPreflight.integration.ts"></script>
+  </body>
+</html>

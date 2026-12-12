@@ -2,9 +2,9 @@ import { PortDirection } from '../../types/kdb';
 import { pinDisplayName, type DiagramBlock } from './diagramTypes';
 
 /**
- * Shared geometry for the example CMOS gate-level library. The coordinates
- * are in the fixed symbol box: the canvas, wire router, SVG export and
- * draw.io export all consume these same named port anchors.
+ * Shared geometry for the example CMOS gate-level library. Coordinates are
+ * compact and fixed: canvas wires and both exports use the exact outline
+ * contact points in these descriptors.
  */
 export type SymbolEdge = 'left' | 'right' | 'top' | 'bottom';
 export type SymbolTextAnchor = 'start' | 'middle' | 'end';
@@ -13,9 +13,6 @@ export interface SymbolPortAnchor {
   x: number;
   y: number;
   edge: SymbolEdge;
-  /** End of the visible lead at the symbol body. */
-  joinX: number;
-  joinY: number;
   labelX: number;
   labelY: number;
   labelAnchor: SymbolTextAnchor;
@@ -37,92 +34,83 @@ export interface DiagramSymbolDescriptor {
   primitives: readonly SymbolPrimitive[];
 }
 
-const W = 156;
-const H = 148;
+// One quarter of the original symbol footprint (156 x 148 px), rounded to a
+// compact 40 x 40 px box. Text labels remain readable at normal canvas zoom.
+const W = 40;
+const H = 40;
 const OUTLINE = '#c8cdd4';
 const BODY = '#1f232a';
 const LABEL = '#e6e9ee';
+const STROKE = 1.5;
 
-const leftPort = (y: number, joinX: number, labelY = y - 7): SymbolPortAnchor => ({
-  x: 0, y, edge: 'left', joinX, joinY: y,
-  labelX: 5, labelY, labelAnchor: 'start',
+const leftPort = (x: number, y: number, labelY = y + 3): SymbolPortAnchor => ({
+  x, y, edge: 'left', labelX: x - 3, labelY, labelAnchor: 'end',
 });
-const rightPort = (y: number, joinX: number, labelY = y - 7): SymbolPortAnchor => ({
-  x: W, y, edge: 'right', joinX, joinY: y,
-  labelX: W - 5, labelY, labelAnchor: 'end',
+const rightPort = (x: number, y: number, labelY = y + 3): SymbolPortAnchor => ({
+  x, y, edge: 'right', labelX: x + 3, labelY, labelAnchor: 'start',
 });
 
 const buffer: DiagramSymbolDescriptor = {
   kind: 'buffer', moduleNames: ['BUF', 'work@BUF'], width: W, height: H,
   ports: {
-    A: leftPort(79, 38),
-    Y: rightPort(79, 112),
+    A: leftPort(12, 22),
+    Y: rightPort(32, 22),
   },
+  // Contacts sit at the triangle's vertical edge and pointed output tip.
   primitives: [
-    { kind: 'line', x1: 0, y1: 79, x2: 38, y2: 79 },
-    { kind: 'path', d: 'M 38 50 L 38 108 L 112 79 Z', fill: BODY, stroke: OUTLINE, strokeWidth: 2 },
-    { kind: 'line', x1: 112, y1: 79, x2: W, y2: 79 },
+    { kind: 'path', d: 'M 12 12 L 12 32 L 32 22 Z', fill: BODY, stroke: OUTLINE, strokeWidth: STROKE },
   ],
 };
 
 const inverter: DiagramSymbolDescriptor = {
   kind: 'inverter', moduleNames: ['NOT', 'work@NOT'], width: W, height: H,
   ports: {
-    A: leftPort(79, 38),
-    Y: rightPort(79, 120),
+    A: leftPort(12, 22),
+    Y: rightPort(33.2, 22),
   },
   primitives: [
-    { kind: 'line', x1: 0, y1: 79, x2: 38, y2: 79 },
-    { kind: 'path', d: 'M 38 50 L 38 108 L 108 79 Z', fill: BODY, stroke: OUTLINE, strokeWidth: 2 },
-    { kind: 'circle', cx: 114, cy: 79, r: 6, fill: BODY, stroke: OUTLINE, strokeWidth: 2 },
-    { kind: 'line', x1: 120, y1: 79, x2: W, y2: 79 },
+    { kind: 'path', d: 'M 12 12 L 12 32 L 28.8 22 Z', fill: BODY, stroke: OUTLINE, strokeWidth: STROKE },
+    { kind: 'circle', cx: 31, cy: 22, r: 2.2, fill: BODY, stroke: OUTLINE, strokeWidth: STROKE },
   ],
 };
 
 const nand: DiagramSymbolDescriptor = {
   kind: 'nand', moduleNames: ['NAND', 'work@NAND'], width: W, height: H,
   ports: {
-    A: leftPort(65, 38),
-    B: leftPort(93, 38),
-    Y: rightPort(79, 111),
+    A: leftPort(12, 17),
+    B: leftPort(12, 27),
+    Y: rightPort(33.4, 22),
   },
   primitives: [
-    { kind: 'line', x1: 0, y1: 65, x2: 38, y2: 65 },
-    { kind: 'line', x1: 0, y1: 93, x2: 38, y2: 93 },
-    { kind: 'path', d: 'M 38 50 L 70 50 A 29 29 0 0 1 70 108 L 38 108 Z', fill: BODY, stroke: OUTLINE, strokeWidth: 2 },
-    { kind: 'circle', cx: 105, cy: 79, r: 6, fill: BODY, stroke: OUTLINE, strokeWidth: 2 },
-    { kind: 'line', x1: 111, y1: 79, x2: W, y2: 79 },
+    { kind: 'path', d: 'M 12 12 L 19 12 A 10 10 0 0 1 19 32 L 12 32 Z', fill: BODY, stroke: OUTLINE, strokeWidth: STROKE },
+    { kind: 'circle', cx: 31.2, cy: 22, r: 2.2, fill: BODY, stroke: OUTLINE, strokeWidth: STROKE },
   ],
 };
 
 const nor: DiagramSymbolDescriptor = {
   kind: 'nor', moduleNames: ['NOR', 'work@NOR'], width: W, height: H,
   ports: {
-    A: leftPort(65, 45),
-    B: leftPort(93, 45),
-    Y: rightPort(79, 120),
+    // On the left quadratic, y=17 and y=27 both meet x=14.25 exactly.
+    A: leftPort(14.25, 17),
+    B: leftPort(14.25, 27),
+    Y: rightPort(35.2, 22),
   },
   primitives: [
-    { kind: 'line', x1: 0, y1: 65, x2: 45, y2: 65 },
-    { kind: 'line', x1: 0, y1: 93, x2: 45, y2: 93 },
-    { kind: 'path', d: 'M 36 50 Q 62 79 36 108 Q 79 108 108 79 Q 79 50 36 50 Z', fill: BODY, stroke: OUTLINE, strokeWidth: 2 },
-    { kind: 'circle', cx: 114, cy: 79, r: 6, fill: BODY, stroke: OUTLINE, strokeWidth: 2 },
-    { kind: 'line', x1: 120, y1: 79, x2: W, y2: 79 },
+    { kind: 'path', d: 'M 12 12 Q 18 22 12 32 Q 25 32 31 22 Q 25 12 12 12 Z', fill: BODY, stroke: OUTLINE, strokeWidth: STROKE },
+    { kind: 'circle', cx: 33, cy: 22, r: 2.2, fill: BODY, stroke: OUTLINE, strokeWidth: STROKE },
   ],
 };
 
 const dffPorts: Record<string, SymbolPortAnchor> = {
-  D: leftPort(69, 42),
-  C: leftPort(91, 42),
-  Q: rightPort(69, 112),
+  D: leftPort(12, 18),
+  C: leftPort(12, 26),
+  Q: rightPort(32, 18),
 };
 const dffBody: SymbolPrimitive[] = [
-  { kind: 'line', x1: 0, y1: 69, x2: 42, y2: 69 },
-  { kind: 'line', x1: 0, y1: 91, x2: 42, y2: 91 },
-  { kind: 'rect', x: 42, y: 51, width: 70, height: 56, fill: BODY, stroke: OUTLINE, strokeWidth: 2 },
-  { kind: 'path', d: 'M 42 85 L 50 91 L 42 97 Z', fill: BODY, stroke: OUTLINE, strokeWidth: 1.5 },
-  { kind: 'line', x1: 112, y1: 69, x2: W, y2: 69 },
-  { kind: 'text', x: 77, y: 82, text: 'DFF', fontSize: 14, anchor: 'middle', fill: LABEL, weight: 600 },
+  { kind: 'rect', x: 12, y: 12, width: 20, height: 20, fill: BODY, stroke: OUTLINE, strokeWidth: STROKE },
+  // Clock-edge notch is drawn inside the body; it is not an external lead.
+  { kind: 'path', d: 'M 12 23 L 16 26 L 12 29 Z', fill: BODY, stroke: OUTLINE, strokeWidth: 1.1 },
+  { kind: 'text', x: 22, y: 24, text: 'DFF', fontSize: 6.5, anchor: 'middle', fill: LABEL, weight: 600 },
 ];
 const dff: DiagramSymbolDescriptor = {
   kind: 'dff', moduleNames: ['DFF', 'work@DFF'], width: W, height: H,
@@ -134,19 +122,17 @@ const dffsr: DiagramSymbolDescriptor = {
   ports: {
     ...dffPorts,
     S: {
-      x: 77, y: 34, edge: 'top', joinX: 77, joinY: 51,
-      labelX: 86, labelY: 46, labelAnchor: 'start',
+      x: 22, y: 12, edge: 'top',
+      labelX: 25, labelY: 11, labelAnchor: 'start',
     },
     R: {
-      x: 77, y: H, edge: 'bottom', joinX: 77, joinY: 107,
-      labelX: 86, labelY: H - 7, labelAnchor: 'start',
+      x: 22, y: 32, edge: 'bottom',
+      labelX: 25, labelY: 39, labelAnchor: 'start',
     },
   },
   primitives: [
     ...dffBody.filter(p => !(p.kind === 'text' && p.text === 'DFF')),
-    { kind: 'line', x1: 77, y1: 34, x2: 77, y2: 51 },
-    { kind: 'line', x1: 77, y1: 107, x2: 77, y2: H },
-    { kind: 'text', x: 77, y: 82, text: 'DFFSR', fontSize: 12, anchor: 'middle', fill: LABEL, weight: 600 },
+    { kind: 'text', x: 22, y: 24, text: 'DFFSR', fontSize: 5.5, anchor: 'middle', fill: LABEL, weight: 600 },
   ],
 };
 
@@ -222,7 +208,7 @@ export function diagramSymbolSvgContent(
   strokeDasharray?: string,
 ): string {
   const parts: string[] = [];
-  parts.push(`<text x="${symbol.width / 2 + titleDx}" y="${17 + titleDy}" font-size="12.5" font-weight="600" fill="#111" text-anchor="middle">${xmlText(title)}</text>`);
+  parts.push(`<text x="${symbol.width / 2 + titleDx}" y="${8 + titleDy}" font-size="8.5" font-weight="600" fill="#111" text-anchor="middle">${xmlText(title)}</text>`);
   if (strokeDasharray) parts.push(`<g stroke-dasharray="${xmlText(strokeDasharray)}">`);
   for (const primitive of symbol.primitives) {
     if (primitive.kind === 'path') {
@@ -242,8 +228,8 @@ export function diagramSymbolSvgContent(
     const { portName } = label;
     const port = symbol.ports[portName];
     if (!port) continue;
-    parts.push(`<circle cx="${port.x}" cy="${port.y}" r="4.6" fill="${label.color ?? '#888'}" stroke="#101216"/>`);
-    parts.push(`<text x="${port.labelX}" y="${port.labelY}" font-size="10.5" fill="#222" text-anchor="${port.labelAnchor}">${xmlText(label.label)}</text>`);
+    parts.push(`<circle cx="${port.x}" cy="${port.y}" r="2.8" fill="${label.color ?? '#888'}" stroke="#101216" stroke-width="0.7"/>`);
+    parts.push(`<text x="${port.labelX}" y="${port.labelY}" font-size="8.5" fill="#222" text-anchor="${port.labelAnchor}">${xmlText(label.label)}</text>`);
   }
   return parts.join('');
 }
