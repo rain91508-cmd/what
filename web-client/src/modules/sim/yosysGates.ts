@@ -126,3 +126,90 @@ export function runYosysGateWorker(
       Object.values(files));
   });
 }
+
+export interface YosysCommandRequest {
+  argv: string[];
+  files: Record<string, Uint8Array>;
+}
+
+export interface YosysCommandResult {
+  outputs: Record<string, Uint8Array>;
+}
+
+/** Run the standard Yosys CLI arguments against a project-backed virtual filesystem. */
+export function runYosysCommandWorker(
+  request: YosysCommandRequest,
+  onLog: YosysLogSink,
+  signal?: AbortSignal,
+  onCancelReady?: (cancel: () => void) => void,
+): Promise<YosysCommandResult> {
+  const worker = new Worker(new URL('../../workers/yosysWorker.ts', import.meta.url), {
+    type: 'module',
+  });
+  const id = nextRequestId++;
+  return new Promise<YosysCommandResult>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      signal?.removeEventListener('abort', cancel);
+      worker.terminate();
+    };
+    const finish = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn();
+    };
+    const cancel = () => finish(() => reject(new DOMException('cancelled', 'AbortError')));
+    onCancelReady?.(cancel);
+    if (signal?.aborted) {
+      cancel();
+      return;
+    }
+    signal?.addEventListener('abort', cancel, { once: true });
+    worker.addEventListener('message', (event: MessageEvent) => {
+      const message = event.data as {
+        id?: number;
+        type?: string;
+        stream?: 'stdout' | 'stderr';
+        text?: string;
+        total?: number;
+        done?: number;
+        outputs?: Record<string, ArrayBuffer>;
+        error?: string;
+      };
+      if (message.id !== id) return;
+      if (message.type === 'log') {
+        if (message.text) onLog(message.stream ?? 'stdout', message.text);
+        return;
+      }
+      if (message.type === 'progress') {
+        const total = Number(message.total ?? 0);
+        const done = Number(message.done ?? 0);
+        const percent = total > 0 ? Math.floor((done * 100) / total) : 0;
+        onLog('stdout', `[YoWASP] Downloading Yosys: ${percent}%\n`);
+        return;
+      }
+      if (message.type === 'done') {
+        const outputs: Record<string, Uint8Array> = {};
+        for (const [path, buffer] of Object.entries(message.outputs ?? {})) {
+          outputs[path] = new Uint8Array(buffer);
+        }
+        finish(() => resolve({ outputs }));
+      } else if (message.type === 'error') {
+        finish(() => reject(new Error(message.error || 'Yosys command failed')));
+      }
+    });
+    worker.addEventListener('error', (event: ErrorEvent) => {
+      finish(() => reject(new Error(event.message || 'Yosys worker failed')));
+    });
+    const files: Record<string, ArrayBuffer> = {};
+    for (const [path, bytes] of Object.entries(request.files)) {
+      files[path] = bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength,
+      ) as ArrayBuffer;
+    }
+    worker.postMessage({ id, type: 'run', argv: request.argv, files },
+      Object.values(files));
+  });
+}

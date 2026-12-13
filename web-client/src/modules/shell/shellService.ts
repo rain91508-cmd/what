@@ -7,7 +7,12 @@
 import { run } from 'wasi-sh';
 import * as projectService from '../sim/projectService';
 import * as store from '../sim/projectStore';
-import { runYosysGateWorker, YOSYS_VERSION, type YosysGateSettings } from '../sim/yosysGates';
+import {
+  runYosysCommandWorker,
+  runYosysGateWorker,
+  YOSYS_VERSION,
+  type YosysGateSettings,
+} from '../sim/yosysGates';
 
 const BUSYBOX_URL = `${import.meta.env.BASE_URL}shell/busybox.wasm`;
 const SCROLLBACK_CAP = 512 * 1024;
@@ -24,7 +29,7 @@ const COMMANDS = [
   'test', '[', 'true', 'false', 'sleep', 'date', 'basename', 'dirname',
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
-  'iverilog', 'vvp', 'make', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
+  'iverilog', 'vvp', 'make', 'yosys', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -42,6 +47,7 @@ interface ActiveRun {
 }
 let running: ActiveRun | null = null;
 let projectKey: string | null | undefined = undefined;
+let suppressShellOutput = false;
 // Relative paths in the current root (files and dirs), for completion.
 let pathCache: string[] = [];
 
@@ -50,7 +56,7 @@ function notify() {
 }
 
 function emitText(text: string) {
-  if (!text) return;
+  if (!text || suppressShellOutput) return;
   scrollback += text;
   if (scrollback.length > SCROLLBACK_CAP) {
     scrollback = scrollback.slice(-Math.floor(SCROLLBACK_CAP * 0.75));
@@ -634,6 +640,103 @@ async function runYosysSynthesis(
   }
 }
 
+const YOSYS_IGNORED_FILE_RE = /\.(?:kdb|fst|vvp|vcd|wasm|zip|tar|gz|png|jpe?g|gif|webp|pdf)$/i;
+
+async function readYosysFiles(root: FileSystemDirectoryHandle): Promise<Record<string, Uint8Array>> {
+  const files: Record<string, Uint8Array> = {};
+  const walk = async (dir: FileSystemDirectoryHandle, prefix: string): Promise<void> => {
+    for await (const entry of (dir as unknown as { values(): AsyncIterable<FileSystemHandle> }).values()) {
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.kind === 'directory') {
+        if (entry.name === '.git' || entry.name === 'node_modules' || path === 'tmp/yosys-liberty-scl-cache') continue;
+        await walk(entry as FileSystemDirectoryHandle, path);
+        continue;
+      }
+      if (path === 'what-state.json' || path === '.make-plan' || YOSYS_IGNORED_FILE_RE.test(path)) continue;
+      const file = await (entry as FileSystemFileHandle).getFile();
+      files[path] = new Uint8Array(await file.arrayBuffer());
+    }
+  };
+  await walk(root, '');
+  return files;
+}
+
+function isSafeYosysOutputPath(path: string): boolean {
+  const parts = path.split('/');
+  return !!path && !path.startsWith('/') &&
+    !['what-project.json', 'what-state.json', '.make-plan'].includes(path) &&
+    !parts.some(part => !part || part === '.' || part === '..');
+}
+
+async function writeShellYosysFile(
+  root: FileSystemDirectoryHandle,
+  path: string,
+  data: Uint8Array,
+): Promise<void> {
+  const parts = path.split('/');
+  if (!isSafeYosysOutputPath(path)) {
+    throw new Error(`Yosys output is not a project-relative path: ${path}`);
+  }
+  let dir = root;
+  for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part, { create: true });
+  const handle = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+  const writable = await handle.createWritable();
+  const buffer = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer;
+  await writable.write(buffer);
+  await writable.close();
+}
+
+async function runYosysCommand(
+  argv: string[],
+  active: ActiveRun,
+  capture?: (text: string) => void,
+  signal?: AbortSignal,
+): Promise<number> {
+  const fail = (message: string) => {
+    report(`[yosys] ${message}\n`, capture);
+    return 1;
+  };
+  if (signal?.aborted || active.cancelled) return 130;
+  if (!argv.length) return fail('interactive mode is unavailable; pass Yosys arguments such as -s <script.ys> or -p <commands>');
+  try {
+    const project = projectService.getCurrent();
+    if (project) await projectService.saveAllFiles();
+    if (signal?.aborted || active.cancelled) return 130;
+    const root = await rootHandle();
+    const files = await readYosysFiles(root);
+    report(`[yosys] Yosys ${YOSYS_VERSION} — ${argv.join(' ')}\n`, capture);
+    const result = await runYosysCommandWorker(
+      { argv, files },
+      (_stream, text) => report(text, capture),
+      signal,
+      (cancel) => { active.cancelCurrent = cancel; },
+    );
+    if (signal?.aborted || active.cancelled) return 130;
+
+    const outputs = Object.entries(result.outputs);
+    const unsafeOutput = outputs.find(([path]) => !isSafeYosysOutputPath(path));
+    if (unsafeOutput) return fail(`refusing unsafe output path: ${unsafeOutput[0]}`);
+    for (const [path, data] of outputs) {
+      if (project) await store.writeProjectBytes(project.name, path, data);
+      else await writeShellYosysFile(root, path, data);
+    }
+    if (outputs.length) {
+      report(`[yosys] wrote ${outputs.length} project file${outputs.length === 1 ? '' : 's'}: ${outputs.map(([path]) => path).join(', ')}\n`, capture);
+    }
+    if (project) {
+      await projectService.refreshCleanFilesFromDisk();
+      await projectService.refreshTree();
+    }
+    await refreshPathCache();
+    return 0;
+  } catch (error) {
+    if ((error as Error)?.name === 'AbortError' || active.cancelled || signal?.aborted) return 130;
+    return fail((error as Error)?.message || String(error));
+  } finally {
+    active.cancelCurrent = undefined;
+  }
+}
+
 async function runMakeCommand(
   line: string,
   active: ActiveRun,
@@ -657,12 +760,18 @@ async function runMakeCommand(
     if (active.cancelled || signal?.aborted) return 130;
     if (!flags.includes('s')) report(`${command}\n`, capture);
     const asyncSynthesis = command.match(/^__what_yosys_synth_gates(?:\s+(.*))?$/);
+    const yosysCommand = command.trim().match(/^yosys(?:\s+(.*))?$/);
     const nestedMake = isMakeCommand(command);
-    const code = asyncSynthesis
-      ? await runYosysSynthesis(shellWords(asyncSynthesis[1] ?? ''), active, capture, signal)
-      : nestedMake
-        ? await runMakeCommand(command, active, capture, signal)
-        : await runWorkerLine(command, active, capture, signal);
+    let code: number;
+    if (asyncSynthesis) {
+      code = await runYosysSynthesis(shellWords(asyncSynthesis[1] ?? ''), active, capture, signal);
+    } else if (yosysCommand) {
+      code = await runYosysCommand(shellWords(yosysCommand[1] ?? ''), active, capture, signal);
+    } else if (nestedMake) {
+      code = await runMakeCommand(command, active, capture, signal);
+    } else {
+      code = await runWorkerLine(command, active, capture, signal);
+    }
     if (code !== 0 && !flags.includes('i')) return code;
   }
   return 0;
@@ -672,16 +781,18 @@ export async function runLine(
   line: string,
   capture?: (text: string) => void,
   signal?: AbortSignal,
-  options?: { adoptKdbArtifacts?: boolean },
+  options?: { adoptKdbArtifacts?: boolean; showInShell?: boolean },
 ): Promise<number> {
   if (running) return -1;
   checkProjectSwitch();
-  if (line.trim()) {
+  if (line.trim() && options?.showInShell !== false) {
     history.push(line);
     if (history.length > 200) history.shift();
   }
   const active: ActiveRun = { cancelled: false };
   running = active;
+  const previousSuppressShellOutput = suppressShellOutput;
+  suppressShellOutput = options?.showInShell === false;
   suppressKdbAdoption = options?.adoptKdbArtifacts === false;
   notify();
   const onAbort = () => {
@@ -696,6 +807,10 @@ export async function runLine(
     if (projectService.getCurrent() && isMakeCommand(line)) {
       return await runMakeCommand(line, active, capture, signal);
     }
+    const yosysCommand = line.trim().match(/^yosys(?:\s+(.*))?$/);
+    if (yosysCommand) {
+      return await runYosysCommand(shellWords(yosysCommand[1] ?? ''), active, capture, signal);
+    }
     const asyncSynthesis = line.trim().match(/^__what_yosys_synth_gates(?:\s+(.*))?$/);
     if (asyncSynthesis && projectService.getCurrent()) {
       return await runYosysSynthesis(shellWords(asyncSynthesis[1] ?? ''), active, capture, signal);
@@ -704,6 +819,7 @@ export async function runLine(
   } finally {
     signal?.removeEventListener('abort', onAbort);
     suppressKdbAdoption = false;
+    suppressShellOutput = previousSuppressShellOutput;
     if (running === active) running = null;
     notify();
   }
@@ -777,7 +893,6 @@ async function runMakeForButton(
   }
   if (signal?.aborted) return { handled: true, ok: false, cancelled: true, lines: [] };
   if (running) return { handled: false, ok: false, lines: [] };
-  emitText(`\n--- ${kind} via make: make ${goal} ---\n`);
   const chunks: string[] = [];
   const lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> = [];
   let carry = '';
@@ -795,7 +910,7 @@ async function runMakeForButton(
       }
     }
   };
-  const code = await runLine(`make ${goal}`, feed, signal);
+  const code = await runLine(`make ${goal}`, feed, signal, { showInShell: false });
   if (carry) {
     const line = { stream: 'stdout' as const, text: carry };
     lines.push(line);

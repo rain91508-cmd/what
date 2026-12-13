@@ -1,0 +1,10 @@
+read_verilog src/comb.v
+read_verilog -lib cmos_cells.v
+hierarchy -check -top comb_top
+synth -top comb_top
+dfflibmap -liberty cmos_cells.lib
+abc -liberty cmos_cells.lib
+opt_clean
+check -assert
+stat -liberty cmos_cells.lib
+write_verilog -noattr build/synth-gates.v

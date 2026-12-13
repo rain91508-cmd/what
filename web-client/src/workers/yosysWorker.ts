@@ -11,6 +11,15 @@ interface SynthesizeMessage {
   files: Record<string, ArrayBuffer>;
 }
 
+interface YosysRunMessage {
+  id: number;
+  type: 'run';
+  argv: string[];
+  files: Record<string, ArrayBuffer>;
+}
+
+type YosysRequest = SynthesizeMessage | YosysRunMessage;
+
 type YosysFileTree = { [name: string]: Uint8Array | YosysFileTree };
 
 function bytes(value: unknown): Uint8Array | null {
@@ -64,6 +73,61 @@ function readPath(tree: Record<string, unknown>, path: string): unknown {
   return value;
 }
 
+function isFileValue(value: unknown): boolean {
+  if (typeof value === 'string' || value instanceof Uint8Array || value instanceof ArrayBuffer ||
+      ArrayBuffer.isView(value) || Array.isArray(value)) return true;
+  if (value && typeof value === 'object') {
+    const values = Object.values(value as Record<string, unknown>);
+    return values.length > 0 && values.every(item => typeof item === 'number');
+  }
+  return false;
+}
+
+function collectFiles(
+  tree: unknown,
+  prefix = '',
+  out: Array<{ path: string; data: Uint8Array }> = [],
+): Array<{ path: string; data: Uint8Array }> {
+  if (!tree || typeof tree !== 'object' || isFileValue(tree)) return out;
+  for (const [name, value] of Object.entries(tree as Record<string, unknown>)) {
+    const path = prefix ? `${prefix}/${name}` : name;
+    if (isFileValue(value)) {
+      const data = bytes(value);
+      if (data) out.push({ path, data });
+    } else if (value && typeof value === 'object') {
+      collectFiles(value, path, out);
+    }
+  }
+  return out;
+}
+
+function sameBytes(left: ArrayBuffer, right: Uint8Array): boolean {
+  const bytesLeft = new Uint8Array(left);
+  if (bytesLeft.byteLength !== right.byteLength) return false;
+  for (let index = 0; index < bytesLeft.byteLength; index++) {
+    if (bytesLeft[index] !== right[index]) return false;
+  }
+  return true;
+}
+
+function collectChangedFiles(
+  tree: unknown,
+  originalFiles: Record<string, ArrayBuffer>,
+): Record<string, ArrayBuffer> {
+  const changed: Record<string, ArrayBuffer> = {};
+  for (const { path, data } of collectFiles(tree)) {
+    if (path.startsWith('/') || path.split('/').some(part => !part || part === '.' || part === '..')) continue;
+    if (path.startsWith('tmp/yosys-liberty-scl-cache/')) continue;
+    const original = originalFiles[path];
+    if (original && sameBytes(original, data)) continue;
+    changed[path] = data.buffer.slice(
+      data.byteOffset,
+      data.byteOffset + data.byteLength,
+    ) as ArrayBuffer;
+  }
+  return changed;
+}
+
 async function loadYosys(): Promise<(
   argv: string[],
   files: YosysFileTree,
@@ -80,9 +144,9 @@ async function loadYosys(): Promise<(
   return module.runYosys;
 }
 
-self.addEventListener('message', (event: MessageEvent<SynthesizeMessage>) => {
+self.addEventListener('message', (event: MessageEvent<YosysRequest>) => {
   const request = event.data;
-  if (!request || request.type !== 'synthesize') return;
+  if (!request || (request.type !== 'synthesize' && request.type !== 'run')) return;
   void (async () => {
     const post = (message: Record<string, unknown>, transfer?: Transferable[]) =>
       self.postMessage({ id: request.id, ...message }, transfer ?? []);
@@ -92,10 +156,7 @@ self.addEventListener('message', (event: MessageEvent<SynthesizeMessage>) => {
       for (const [path, buffer] of Object.entries(request.files)) {
         insertPath(inputFiles, path, new Uint8Array(buffer));
       }
-      const outputDir = request.settings.output.split('/').slice(0, -1).join('/');
-      if (outputDir) insertPath(inputFiles, outputDir);
-      const script = buildYosysGateScript(request.settings);
-      const output = await runYosys(['-p', script], inputFiles, {
+      const options: Record<string, unknown> = {
         stdout: (chunk: unknown) => {
           if (chunk === null || chunk === undefined) return;
           const data = bytes(chunk);
@@ -108,7 +169,17 @@ self.addEventListener('message', (event: MessageEvent<SynthesizeMessage>) => {
         },
         fetchProgress: (progress: { totalLength?: number; doneLength?: number }) =>
           post({ type: 'progress', total: progress.totalLength ?? 0, done: progress.doneLength ?? 0 }),
-      });
+      };
+      if (request.type === 'run') {
+        const output = await runYosys(request.argv, inputFiles, options);
+        const outputs = collectChangedFiles(output, request.files);
+        post({ type: 'done', outputs }, Object.values(outputs));
+        return;
+      }
+      const outputDir = request.settings.output.split('/').slice(0, -1).join('/');
+      if (outputDir) insertPath(inputFiles, outputDir);
+      const script = buildYosysGateScript(request.settings);
+      const output = await runYosys(['-p', script], inputFiles, options);
       const netlist = bytes(readPath(output, request.settings.output));
       if (!netlist) throw new Error(`Yosys did not create ${request.settings.output}`);
       const transferable = netlist.buffer.slice(

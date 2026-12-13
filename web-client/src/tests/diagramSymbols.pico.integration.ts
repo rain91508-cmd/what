@@ -23,8 +23,12 @@ async function run(): Promise<void> {
   let entered = false;
   let created = false;
   let storedKdb = false;
+  let yosysScriptSeen = false;
   const offOutput = shell.onOutput(text => {
-    if (text.includes('[synth-gates]') || text.includes('ERROR')) log(text.trim());
+    if (text.includes('[yosys]') || text.includes('[synth-gates]') || text.includes('ERROR')) {
+      if (text.includes('-s synth-gates.ys')) yosysScriptSeen = true;
+      log(text.trim());
+    }
   });
   try {
     await initWasm();
@@ -45,8 +49,9 @@ async function run(): Promise<void> {
     }
     await project.enterProject(name);
     entered = true;
-    log('Running the demo’s original make synth-gates and make compile-gates targets…');
+    log('Running the demo’s standard yosys -s synthesis recipe and gate compilation…');
     assert(await shell.runLine('make synth-gates') === 0, 'PicoRV32 gate synthesis failed');
+    assert(yosysScriptSeen, 'PicoRV32 Makefile did not invoke yosys -s synth-gates.ys');
     assert(await shell.runLine('make compile-gates') === 0, 'PicoRV32 gate KDB compilation failed');
     const bytes = await store.readArtifact(name, 'gates.kdb');
     assert(bytes, 'The demo did not produce gates.kdb');

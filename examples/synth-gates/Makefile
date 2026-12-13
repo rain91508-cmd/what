@@ -1,9 +1,6 @@
-# WHAT runs this recipe asynchronously in a dedicated YoWASP/Yosys worker.
-# The project manifest supplies the ordered source list, top, language,
-# defines and include directories. Keep these files at the project root.
+# Keep the ordinary Compile button behavior for this example project.
 .PHONY: all compile synth-gates
 
-# Preserve the normal Compile button behavior for this example project.
 all: compile
 
 compile:
@@ -11,4 +8,5 @@ compile:
 	iverilog -g2005 -s comb_top -o build/sim.vvp src/comb.v
 
 synth-gates:
-	__what_yosys_synth_gates cmos_cells.lib cmos_cells.v
+	mkdir -p build
+	yosys -s synth-gates.ys

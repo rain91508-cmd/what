@@ -8,6 +8,8 @@ import combText from '../../../examples/synth-gates/comb.v?raw';
 import seqText from '../../../examples/synth-gates/seq.v?raw';
 import metaText from '../../../examples/synth-gates/meta.v?raw';
 import logicModeText from '../../../examples/synth-gates/include/logic_mode.vh?raw';
+import synthMakefileText from '../../../examples/synth-gates/Makefile?raw';
+import synthScriptText from '../../../examples/synth-gates/synth-gates.ys?raw';
 
 const output = document.querySelector<HTMLElement>('#results')!;
 const cases: string[] = [];
@@ -62,6 +64,66 @@ async function run(): Promise<void> {
     await store.writeProjectFile(projectName, 'cmos_cells.lib', libertyText);
     await store.writeProjectFile(projectName, 'cmos_cells.v', cellModelsText);
     await projectService.enterProject(projectName);
+
+    const directShellStart = shellService.getScrollback().length;
+    let directShellCapture = '';
+    const directShellCode = await shellService.runLine("printf 'direct-shell-output\\n'", text => { directShellCapture += text; });
+    assert(directShellCode === 0, `direct Shell command exited ${directShellCode}`);
+    assert(directShellCapture.includes('direct-shell-output') && shellService.getScrollback().slice(directShellStart).includes('direct-shell-output'), 'direct user Shell output was not retained in Shell');
+    const flowShellStart = shellService.getScrollback().length;
+    const flowHistoryStart = shellService.getHistory().length;
+    let hiddenFlowCapture = '';
+    const hiddenFlowCode = await shellService.runLine("printf 'toolbar-only-output\\n'", text => { hiddenFlowCapture += text; }, undefined, { showInShell: false });
+    assert(hiddenFlowCode === 0 && hiddenFlowCapture.includes('toolbar-only-output'), 'programmatic flow output was not captured');
+    assert(shellService.getScrollback().length === flowShellStart, 'programmatic flow output leaked into Shell scrollback');
+    assert(shellService.getHistory().length === flowHistoryStart, 'programmatic flow command leaked into interactive Shell history');
+    cases.push('PASS direct Shell output stays interactive; programmatic flow output is captured without changing Shell scrollback/history');
+    const toolbarRunId = projectService.beginToolbarConsole(projectName, 'Toolbar flow test');
+    assert(toolbarRunId !== null, 'toolbar flow Console run could not be created');
+    projectService.appendToolbarConsole(projectName, toolbarRunId, { stream: 'stdout', text: 'toolbar output fixture' });
+    assert(projectService.getCurrent()?.consoleLog.some(line => line.kind === 'toolbar' && line.runId === toolbarRunId && line.text === 'toolbar output fixture'), 'toolbar output was not stored as a Console log line');
+    cases.push('PASS toolbar flow output is recorded as a toolbar-tagged Console run');
+
+    const scriptOutputPath = 'build/cli-script-netlist.v';
+    await store.writeProjectFile(projectName, 'cli-flow.ys', synthScriptText.replace('build/synth-gates.v', scriptOutputPath));
+    let scriptOutput = '';
+    const scriptCode = await shellService.runLine('yosys -s cli-flow.ys', text => { scriptOutput += text; });
+    assert(scriptCode === 0, `yosys -s exited ${scriptCode}: ${scriptOutput}`);
+    const scriptNetlist = await store.readProjectFile(projectName, scriptOutputPath);
+    assert(!!scriptNetlist && /\b(NAND|NOR|NOT|BUF)\b/.test(scriptNetlist), 'yosys -s did not persist the script-selected output path');
+    cases.push('PASS standard yosys -s executes a project .ys script and persists its custom output path');
+
+    let missingScriptOutput = '';
+    const missingScriptCode = await shellService.runLine('yosys -s missing-flow.ys', text => { missingScriptOutput += text; });
+    assert(missingScriptCode !== 0, 'yosys -s unexpectedly succeeded when its script was missing');
+    assert(/not found|no such|open|script/i.test(missingScriptOutput), 'missing-script failure did not reach the shell output');
+    cases.push('PASS standard Yosys script errors return nonzero and surface their diagnostic');
+
+    const inlineOutputPath = 'build/cli-inline-netlist.v';
+    const inlineCommands = [
+      'read_verilog -lib cmos_cells.v',
+      'read_verilog src/comb.v',
+      'hierarchy -check -top comb_top',
+      'synth -top comb_top',
+      'abc -liberty cmos_cells.lib',
+      `write_verilog -noattr ${inlineOutputPath}`,
+    ].join('; ');
+    let inlineOutput = '';
+    const inlineCode = await shellService.runLine(`yosys -p '${inlineCommands}'`, text => { inlineOutput += text; });
+    assert(inlineCode === 0, `yosys -p exited ${inlineCode}: ${inlineOutput}`);
+    const inlineNetlist = await store.readProjectFile(projectName, inlineOutputPath);
+    assert(!!inlineNetlist && /\b(NAND|NOR|NOT|BUF)\b/.test(inlineNetlist), 'yosys -p did not persist its custom output path');
+    cases.push('PASS standard yosys -p runs inline commands and persists generated files');
+
+    await store.writeProjectFile(projectName, 'synth-gates.ys', synthScriptText);
+    await store.writeProjectFile(projectName, 'Makefile', synthMakefileText);
+    let makeYosysOutput = '';
+    const makeYosysCode = await shellService.runLine('make synth-gates', text => { makeYosysOutput += text; });
+    assert(makeYosysCode === 0, `standard Make Yosys recipe exited ${makeYosysCode}: ${makeYosysOutput}`);
+    assert(makeYosysOutput.includes('yosys -s synth-gates.ys'), 'Make recipe did not invoke standard yosys -s syntax');
+    assert(!!(await store.readArtifactText(projectName, 'synth-gates.v')), 'standard Make recipe did not persist build/synth-gates.v');
+    assert(!(await store.listProjectTree(projectName)).some(entry => entry.path.startsWith('tmp/yosys-liberty-scl-cache/')), 'Yosys internal SCL cache was persisted into the project');
+    cases.push('PASS standard yosys -s runs from a Make recipe and persists the example netlist');
 
     // The artifact watcher mirrors any shell-produced KDB to the canonical
     // build/design.kdb path. That mirror must not be interpreted as another
@@ -159,9 +221,16 @@ async function run(): Promise<void> {
         '\techo after >> build/synth-order.txt',
         '',
       ].join('\n'));
+      if (target === 'sim') {
+        assert(!shellService.isRunning(), 'Shell remained busy after the Compile cancellation test');
+        assert(await shellService.hasMakeSimulationTarget(), `Simulate did not discover the generated Makefile target: ${JSON.stringify(await store.readProjectFile(projectName, 'Makefile'))}; open=${JSON.stringify(active.explorerFiles.find(file => file.path === 'Makefile')?.content)}`);
+      }
       let interruptRequested = false;
-      const unsubscribe = shellService.onOutput((text) => {
-        if (!interruptRequested && text.includes('[synth-gates] Yosys 0.66.1164')) {
+      const consoleStart = active.consoleLog.length;
+      const shellStart = shellService.getScrollback().length;
+      const unsubscribe = projectService.subscribe(() => {
+        const fresh = projectService.getCurrent()?.consoleLog.slice(consoleStart) ?? [];
+        if (!interruptRequested && fresh.some(line => line.text.includes('[synth-gates] Yosys 0.66.1164'))) {
           interruptRequested = true;
           setTimeout(() => projectService.stopCurrent(), 20);
         }
@@ -174,8 +243,13 @@ async function run(): Promise<void> {
       assert(result.error === 'stopped', `${target} cancellation returned ${JSON.stringify(result)}`);
       assert(await store.readProjectFile(projectName, 'build/synth-order.txt') === 'before\n', `${target} Make recipe continued after cancellation`);
       assert(await store.readArtifactText(projectName, 'synth-gates.v') === null, `${target} cancellation persisted a partial netlist`);
+      assert(shellService.getScrollback().length === shellStart, `${target} button flow output leaked into Shell`);
+      const consoleKind = target === 'sim' ? 'simulate' : 'compile';
+      const currentAfterRun = projectService.getCurrent();
+      const captured = currentAfterRun?.consoleLog.slice(consoleStart) ?? [];
+      assert(captured.some(line => line.kind === consoleKind && line.text.includes('Yosys 0.66.1164')), `${target} button flow output was not captured in Console`);
     }
-    cases.push('PASS Compile and Simulate button Make paths propagate cancellation and stop later recipes');
+    cases.push('PASS Compile and Simulate button Make paths capture output in Console, stay out of Shell, and propagate cancellation');
 
     await store.deleteProjectFile(projectName, 'build/synth-gates.v');
     await store.writeProjectFile(projectName, 'Makefile', [
@@ -201,6 +275,30 @@ async function run(): Promise<void> {
     assert(cancelledOrder === 'before\n', `Make continued past cancellation: ${JSON.stringify(cancelledOrder)}`);
     assert(await store.readArtifactText(projectName, 'synth-gates.v') === null, 'cancelled synthesis persisted a partial netlist');
     cases.push('PASS interrupt cancels synthesis, stops later Make recipes and avoids a partial netlist');
+
+    await store.writeProjectFile(projectName, 'cli-cancel.ys', synthScriptText.replace('build/synth-gates.v', 'build/cli-cancelled.v'));
+    await store.writeProjectFile(projectName, 'Makefile', [
+      '.PHONY: cli-cancel',
+      'cli-cancel:',
+      '\techo before > build/cli-cancel-order.txt',
+      '\tyosys -s cli-cancel.ys',
+      '\techo after >> build/cli-cancel-order.txt',
+      '',
+    ].join('\n'));
+    let standardInterruptRequested = false;
+    const unsubscribeStandard = shellService.onOutput((text) => {
+      if (!standardInterruptRequested && text.includes('[yosys] Yosys 0.66.1164 — -s cli-cancel.ys')) {
+        standardInterruptRequested = true;
+        setTimeout(() => shellService.interrupt(), 20);
+      }
+    });
+    const standardCancelledCode = await shellService.runLine('make cli-cancel');
+    unsubscribeStandard();
+    assert(standardInterruptRequested, 'standard CLI cancellation test did not reach the Yosys worker');
+    assert(standardCancelledCode === 130, `cancelled standard Yosys Make run returned ${standardCancelledCode}, expected 130`);
+    assert(await store.readProjectFile(projectName, 'build/cli-cancel-order.txt') === 'before\n', 'standard Yosys Make recipe continued after cancellation');
+    assert(await store.readProjectFile(projectName, 'build/cli-cancelled.v') === null, 'cancelled standard Yosys run persisted a partial output');
+    cases.push('PASS interrupt cancels standard yosys -s in Make and stops later recipes without persisting partial output');
 
     const missingLibrary = await runMake(projectName, 'missing.lib');
     assert(missingLibrary.code !== 0, 'missing Liberty file unexpectedly succeeded');

@@ -12,6 +12,7 @@ import { WAVEMARK_COLORS } from '../types/wavemark';
 import type { SearchResultGroup, SearchResultItem } from '../types/search';
 import ShellPane from './ShellPane';
 import { useT } from '../i18n';
+import type { ConsoleLogLine } from '../modules/sim/projectService';
 
 interface MessageWindowProps {
   messages: string[];
@@ -34,14 +35,11 @@ interface MessageWindowProps {
   searchResults?: SearchResultGroup[];
   onSearchResultClick?: (result: SearchResultItem) => void;
   onSearchResultDelete?: (searchId: string) => void;
-  // Local simulation output tabs (phase2-spec §3.7)
-  simLogs?: { compile: SimLogLine[]; simulate: SimLogLine[] } | null;
-  /** Identity of the log owner (project name): switching projects
-   * re-baselines unread counts instead of counting the other
-   * project's existing lines as new. */
-  simLogsKey?: string;
-  simRaise?: { kind: 'compile' | 'simulate'; ok: boolean; nonce: number } | null;
-  onSimLineClick?: (kind: 'compile' | 'simulate', text: string, index: number) => void;
+  consoleLogs?: ConsoleLogLine[] | null;
+  consoleLogsKey?: string;
+  consoleRaise?: { kind: 'compile' | 'simulate'; ok: boolean; nonce: number; runId: number } | null;
+  consoleFocusNonce?: number;
+  onConsoleLineClick?: (kind: ConsoleLogLine['kind'], text: string, index: number) => void;
 }
 
 // Component to display file name from module index or fileId
@@ -123,23 +121,16 @@ function DriverFileNameCell({ fileId, width }: { fileId?: number; width: number 
   );
 }
 
-type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | 'loads' | 'trace' | 'compile' | 'simulate' | 'shell';
+type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | 'loads' | 'trace' | 'console' | 'shell';
 
-export interface SimLogLine {
-  stream: 'stdout' | 'stderr';
-  text: string;
-}
-
-function SimLogPane({
+function ConsoleLogPane({
   lines,
-  kind,
   selectedLine,
   onLineClick,
 }: {
-  lines: SimLogLine[];
-  kind: 'compile' | 'simulate';
+  lines: ConsoleLogLine[];
   selectedLine: number;
-  onLineClick?: (kind: 'compile' | 'simulate', text: string, index: number) => void;
+  onLineClick?: (kind: ConsoleLogLine['kind'], text: string, index: number) => void;
 }) {
   const selRef = useRef<HTMLDivElement | null>(null);
   const paneRef = useRef<HTMLDivElement | null>(null);
@@ -157,7 +148,7 @@ function SimLogPane({
   return (
     <div
       ref={paneRef}
-      data-testid={`sim-log-${kind}`}
+      data-testid="console-log"
       onScroll={() => {
         const el = paneRef.current;
         if (el) {
@@ -165,13 +156,15 @@ function SimLogPane({
             el.scrollHeight - el.scrollTop - el.clientHeight < 24;
         }
       }}
-      className={`sim-log-pane sim-log-${kind}`} style={{ flex: 1, overflow: 'auto', fontFamily: 'monospace', fontSize: '11px', padding: '4px 0' }}>
+      className="console-log-pane" style={{ flex: 1, overflow: 'auto', fontFamily: 'monospace', fontSize: '11px', padding: '4px 0' }}>
       {lines.map((l, i) => (
         <div
           key={i}
+          data-kind={l.kind}
+          data-run-id={l.runId}
           ref={i === selectedLine ? selRef : undefined}
-          className="sim-log-line"
-          onClick={() => onLineClick?.(kind, l.text, i)}
+          className="console-log-line"
+          onClick={() => onLineClick?.(l.kind, l.text, i)}
           style={{
             padding: '1px 8px',
             whiteSpace: 'pre-wrap',
@@ -212,7 +205,7 @@ const DEFAULT_WAVEMARK_COL_WIDTHS = {
   action: 40,
 };
 
-export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavemarks = [], onWavemarkClick, onWavemarkDelete, onWavemarkRename, onWavemarkColorChange, onWavemarkGroupsChange, availableGroups = [], searchResults = [], onSearchResultClick, onSearchResultDelete, simLogs, simLogsKey, simRaise, onSimLineClick }: MessageWindowProps) {
+export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavemarks = [], onWavemarkClick, onWavemarkDelete, onWavemarkRename, onWavemarkColorChange, onWavemarkGroupsChange, availableGroups = [], searchResults = [], onSearchResultClick, onSearchResultDelete, consoleLogs, consoleLogsKey, consoleRaise, consoleFocusNonce, onConsoleLineClick }: MessageWindowProps) {
   const { t } = useT();
   const scrollRef = useRef<HTMLDivElement>(null);
   const [activeTab, setActiveTab] = useState<TabType>('messages');
@@ -226,85 +219,62 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     document.addEventListener('mousedown', onDown);
     return () => document.removeEventListener('mousedown', onDown);
   }, [tabMenuOpen]);
-  const [simSelected, setSimSelected] = useState<{ compile: number; simulate: number }>({ compile: -1, simulate: -1 });
-  // Unread-lines indicator for the Compile/Simulate tabs: lines
-  // appended while the tab is not active count; viewing the tab
-  // clears. Counting lives here because this component owns the
-  // active tab. A log reset replaces the array (compile/simulate/
-  // debug-session start), so a new array identity while inactive
-  // counts its lines from zero; appends mutate the same array.
-  // The debug log's 10k-line cap splices the front, so a same-size
-  // array with a new tail still counts the appended lines.
-  const [simUnread, setSimUnread] = useState<{ compile: number; simulate: number }>({ compile: 0, simulate: 0 });
-  const simSeenRef = useRef<{
-    key: string | undefined;
-    compile: { lines: SimLogLine[]; len: number; last: SimLogLine | undefined } | null;
-    simulate: { lines: SimLogLine[]; len: number; last: SimLogLine | undefined } | null;
-  }>({ key: undefined, compile: null, simulate: null });
+  const [consoleSelected, setConsoleSelected] = useState(-1);
+  const [consoleUnread, setConsoleUnread] = useState(0);
   useEffect(() => {
-    const seen = simSeenRef.current;
-    if (!simLogs) {
-      seen.compile = null;
-      seen.simulate = null;
-      seen.key = simLogsKey;
+    if (!consoleLogs && activeTab === 'console') setActiveTab('messages');
+  }, [consoleLogs, activeTab]);
+  const consoleSeenRef = useRef<{
+    key: string | undefined;
+    lines: ConsoleLogLine[];
+    len: number;
+    last: ConsoleLogLine | undefined;
+  } | null>(null);
+  useEffect(() => {
+    const prev = consoleSeenRef.current;
+    if (!consoleLogs) {
+      consoleSeenRef.current = null;
       return;
     }
-    const rebaseline = seen.key !== simLogsKey;
-    seen.key = simLogsKey;
-    let next: { compile: number; simulate: number } | null = null;
-    for (const kind of ['compile', 'simulate'] as const) {
-      const lines = simLogs[kind];
-      const len = lines.length;
-      const last = len > 0 ? lines[len - 1] : undefined;
-      const prev = seen[kind];
-      seen[kind] = { lines, len, last };
-      if (activeTab === kind) {
-        if (simUnread[kind] !== 0) {
-          next = next ?? { ...simUnread };
-          next[kind] = 0;
-        }
-        continue;
-      }
-      if (!prev || rebaseline) {
-        // First sight / project switch: baseline, not unread.
-        if (rebaseline && simUnread[kind] !== 0) {
-          next = next ?? { ...simUnread };
-          next[kind] = 0;
-        }
-        continue;
-      }
-      let added = 0;
-      if (lines !== prev.lines) {
-        // Reset (new run/session): count the new log's lines from 0.
-        next = next ?? { ...simUnread };
-        next[kind] = len;
-        continue;
-      }
-      if (len > prev.len) added = len - prev.len;
-      else if (last !== prev.last && prev.last) {
-        const idx = lines.lastIndexOf(prev.last);
-        added = idx >= 0 ? len - idx - 1 : 1;
-      }
-      if (added > 0) {
-        next = next ?? { ...simUnread };
-        next[kind] = (next[kind] ?? simUnread[kind]) + added;
-      }
+    const rebaseline = !prev || prev.key !== consoleLogsKey;
+    const len = consoleLogs.length;
+    const last = len > 0 ? consoleLogs[len - 1] : undefined;
+    consoleSeenRef.current = { key: consoleLogsKey, lines: consoleLogs, len, last };
+    if (activeTab === 'console' || rebaseline) {
+      if (consoleUnread !== 0) setConsoleUnread(0);
+      return;
     }
-    if (next) setSimUnread(next);
+    let added = 0;
+    if (consoleLogs !== prev.lines) added = len;
+    else if (len > prev.len) added = len - prev.len;
+    else if (last !== prev.last && prev.last) {
+      const idx = consoleLogs.lastIndexOf(prev.last);
+      added = idx >= 0 ? len - idx - 1 : 1;
+    }
+    if (added > 0) setConsoleUnread(n => n + added);
   });
   const unreadSuffix = (n: number) => (n > 0 ? ` (${n > 999 ? '999+' : n})` : '');
-  const lastSimRaiseNonce = useRef(0);
+  const lastConsoleRaiseNonce = useRef(0);
   useEffect(() => {
-    if (!simRaise || simRaise.nonce === lastSimRaiseNonce.current) return;
-    lastSimRaiseNonce.current = simRaise.nonce;
-    if (!simRaise.ok) {
-      setActiveTab(simRaise.kind);
-      setTabOrder(prev => [simRaise.kind, ...prev.filter(id => id !== simRaise.kind)]);
-      const lines = simRaise.kind === 'compile' ? simLogs?.compile : simLogs?.simulate;
-      const firstErr = (lines ?? []).findIndex(l => l.stream === 'stderr');
-      setSimSelected(prev => ({ ...prev, [simRaise.kind]: firstErr }));
+    if (!consoleRaise || consoleRaise.nonce === lastConsoleRaiseNonce.current) return;
+    lastConsoleRaiseNonce.current = consoleRaise.nonce;
+    if (!consoleRaise.ok) {
+      setActiveTab('console');
+      setTabOrder(prev => ['console', ...prev.filter(id => id !== 'console')]);
+      const firstErr = (consoleLogs ?? []).findIndex(
+        l => l.kind === consoleRaise.kind && l.runId === consoleRaise.runId && l.stream === 'stderr',
+      );
+      setConsoleSelected(firstErr);
     }
-  }, [simRaise, simLogs]);
+  }, [consoleRaise, consoleLogs]);
+  const lastConsoleFocusNonce = useRef(0);
+  useEffect(() => {
+    if (!consoleFocusNonce || consoleFocusNonce === lastConsoleFocusNonce.current) return;
+    lastConsoleFocusNonce.current = consoleFocusNonce;
+    setActiveTab('console');
+    setConsoleSelected(-1);
+    setTabOrder(prev => ['console', ...prev.filter(id => id !== 'console')]);
+  }, [consoleFocusNonce]);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [driverGroups, setDriverGroups] = useState<DriverGroup[]>([]);
   const [loadGroups, setLoadGroups] = useState<LoadGroup[]>([]);
@@ -357,18 +327,19 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
   const [traceGroups, setTraceGroups] = useState<TraceGroup[]>([]);
   // Tab strip state (batch 2 #5): display order (persisted), how many
   // tabs fit the strip width, and the tab being dragged.
-  const ALL_MSG_TABS: TabType[] = ['messages', 'bookmarks', 'wavemarks', 'search', 'drivers', 'loads', 'trace', 'compile', 'simulate', 'shell'];
+  const ALL_MSG_TABS: TabType[] = ['messages', 'bookmarks', 'wavemarks', 'search', 'drivers', 'loads', 'trace', 'console', 'shell'];
   const [tabOrder, setTabOrder] = useState<TabType[]>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem('what-msg-tab-order') || '[]') as string[];
-      const valid = saved.filter((x): x is TabType => (ALL_MSG_TABS as string[]).includes(x));
+      const migrated = saved.map(x => x === 'compile' || x === 'simulate' ? 'console' : x);
+      const valid = [...new Set(migrated.filter((x): x is TabType => (ALL_MSG_TABS as string[]).includes(x)))];
       return [...valid, ...ALL_MSG_TABS.filter(id => !valid.includes(id))];
     } catch { return [...ALL_MSG_TABS]; }
   });
   useEffect(() => {
     try { localStorage.setItem('what-msg-tab-order', JSON.stringify(tabOrder)); } catch { /* storage unavailable */ }
   }, [tabOrder]);
-  const orderedIds = tabOrder.filter(id => (id === 'compile' || id === 'simulate') ? !!simLogs : true);
+  const orderedIds = tabOrder.filter(id => id === 'console' ? !!consoleLogs : true);
   const stripRef = useRef<HTMLDivElement>(null);
   const measureRefs = useRef<Partial<Record<TabType, HTMLDivElement | null>>>({});
   const dragTabRef = useRef<TabType | null>(null);
@@ -393,7 +364,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     if (stripRef.current) ro.observe(stripRef.current);
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [orderedIds.join(','), messages.length, bookmarks.length, wavemarks.length, searchResults.length, driverGroups.length, loadGroups.length, traceGroups.length, simLogs?.compile.length, simLogs?.simulate.length, simUnread.compile, simUnread.simulate]);
+  }, [orderedIds.join(','), messages.length, bookmarks.length, wavemarks.length, searchResults.length, driverGroups.length, loadGroups.length, traceGroups.length, consoleLogs?.length, consoleUnread]);
   const [traceFrom, setTraceFrom] = useState('');
   const [traceTo, setTraceTo] = useState('');
   const [traceStages, setTraceStages] = useState(1);
@@ -724,10 +695,10 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
 
   // Fix 9: the views the selector menu can bring front. Labels keep
   // their counts/badges from the old tab strip.
-  const compileBadge = (() => {
-    if (!simLogs) return null;
-    const errs = simLogs.compile.filter(l => /error/i.test(l.text)).length;
-    const warns = simLogs.compile.filter(l => /warning/i.test(l.text)).length;
+  const consoleBadge = (() => {
+    if (!consoleLogs) return null;
+    const errs = consoleLogs.filter(l => /error/i.test(l.text)).length;
+    const warns = consoleLogs.filter(l => /warning/i.test(l.text)).length;
     return errs + warns > 0 ? (
       <span style={{ color: errs > 0 ? '#c62828' : '#fb8c00' }}> ({errs > 0 ? `E${errs}` : ''}{errs > 0 && warns > 0 ? '/' : ''}{warns > 0 ? `W${warns}` : ''})</span>
     ) : null;
@@ -740,11 +711,10 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
     { id: 'drivers', label: `${t('messageTabs.drivers')} (${driverGroups.length})`, title: 'Double-click a signal (signal panel, source, or waveform) to trace its drivers' },
     { id: 'loads', label: `${t('messageTabs.loads')} (${loadGroups.length})`, title: 'Alt+double-click a signal (signal panel, source, or waveform) to trace its loads' },
     { id: 'trace', label: `${t('messageTabs.trace')} (${traceGroups.length})`, title: 'Trace a signal path (stops at flop boundaries, detects combinational loops)' },
-    { id: 'shell', label: t('messageTabs.shell') },
-    ...(simLogs ? [
-      { id: 'compile' as TabType, label: <>{t('project.compile')}{unreadSuffix(simUnread.compile)}{compileBadge}</>, className: 'sim-tab-compile', unread: simUnread.compile },
-      { id: 'simulate' as TabType, label: `${t('project.simulate')}${unreadSuffix(simUnread.simulate)}`, className: 'sim-tab-simulate', unread: simUnread.simulate },
+    ...(consoleLogs ? [
+      { id: 'console' as TabType, label: <>{t('debug.console')}{unreadSuffix(consoleUnread)}{consoleBadge}</>, className: 'console-tab', unread: consoleUnread },
     ] : []),
+    { id: 'shell', label: t('messageTabs.shell') },
   ];
   const tabBtnStyle = (active: boolean): CSSProperties => ({
     padding: '2px 10px', fontSize: '11px', cursor: 'pointer', whiteSpace: 'nowrap',
@@ -1552,10 +1522,8 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
               </>
             )}
           </div>
-        ) : activeTab === 'compile' ? (
-          <SimLogPane lines={simLogs?.compile ?? []} kind="compile" selectedLine={simSelected.compile} onLineClick={onSimLineClick} />
-        ) : activeTab === 'simulate' ? (
-          <SimLogPane lines={simLogs?.simulate ?? []} kind="simulate" selectedLine={simSelected.simulate} onLineClick={onSimLineClick} />
+        ) : activeTab === 'console' ? (
+          <ConsoleLogPane lines={consoleLogs ?? []} selectedLine={consoleSelected} onLineClick={onConsoleLineClick} />
         ) : activeTab === 'shell' ? (
           <ShellPane />
         ) : (

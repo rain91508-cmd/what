@@ -19,6 +19,14 @@ export interface LogLine {
   text: string;
 }
 
+export type ConsoleLogKind = 'compile' | 'simulate' | 'toolbar' | 'debug';
+
+export interface ConsoleLogLine extends LogLine {
+  kind: ConsoleLogKind;
+  runId: number;
+  sourceIndex?: number;
+}
+
 export interface ProjectFileState {
   name: string;
   content: string;
@@ -46,10 +54,11 @@ export interface OpenProject {
   files: ProjectFileState[];
   compileLog: LogLine[];
   simulateLog: LogLine[];
+  consoleLog: ConsoleLogLine[];
   building: boolean;
   simulating: boolean;
-  /** nonce increments on every finished run; App raises tabs off it. */
-  lastOutcome: { kind: 'compile' | 'simulate'; ok: boolean; nonce: number } | null;
+  /** nonce increments on every finished run; App raises Console off it. */
+  lastOutcome: { kind: 'compile' | 'simulate'; ok: boolean; nonce: number; runId: number } | null;
   /** KDB fileId -> src file name, set by App after KDB registration. */
   kdbFileMap: Map<number, string> | null;
   /** The project folder as it actually is (explorer grill, 2026-12-08):
@@ -72,10 +81,21 @@ const listeners = new Set<Listener>();
 const eventListeners = new Set<(e: ProjectEvent) => void>();
 
 let current: OpenProject | null = null;
+interface ProjectLogSync {
+  source: LogLine[];
+  lines: LogLine[];
+  runId: number;
+}
+let projectLogSync: {
+  project: OpenProject | null;
+  compile: ProjectLogSync | null;
+  simulate: ProjectLogSync | null;
+} = { project: null, compile: null, simulate: null };
 let treeSig = '';
 let version = 0;
 let runNonce = 0;
 let abort: AbortController | null = null;
+let consoleRunNonce = 0;
 /** Shell registers its make runner here; compile()/simulate()
  * delegate to it when the project carries a Makefile. */
 let makeRunner: ((
@@ -98,6 +118,7 @@ export function setMakeRunner(
 let stateCapture: (() => unknown | null) | null = null;
 
 function notify() {
+  syncProjectLogsToConsole();
   version++;
   for (const l of listeners) l();
 }
@@ -180,13 +201,16 @@ export async function enterProject(name: string): Promise<OpenProject> {
   const simText = await store.readArtifactText(name, 'simulate.log');
   const toLines = (t: string | null): LogLine[] =>
     t ? t.split('\n').filter((x) => x.length > 0).map((text) => ({ stream: 'stdout' as const, text })) : [];
+  const compileLog = toLines(compileText);
+  const simulateLog = toLines(simText);
   current = {
     name,
     manifest,
     readOnly: manifest.format > 1,
     files,
-    compileLog: toLines(compileText),
-    simulateLog: toLines(simText),
+    compileLog,
+    simulateLog,
+    consoleLog: [],
     building: false,
     simulating: false,
     lastOutcome: null,
@@ -222,58 +246,93 @@ async function persistLogs(): Promise<void> {
   await store.writeArtifact(current.name, 'simulate.log', fmt(current.simulateLog)).catch(() => undefined);
 }
 
-// ---------- debug-session output (Simulate message tab) ----------
-//
-// Debug UART output is routed into the Simulate log instead of a
-// console pane in the debug tab (layout reorganization,
-// 2026-12-11). A session start clears the log so one session's
-// output is one clean block; chunks are line-buffered per stream
-// because worker stdout arrives in arbitrary pieces. This never
-// touches lastOutcome, so the message tabs do not auto-switch.
+const CONSOLE_LOG_LINE_CAP = 20000;
 
-const DEBUG_LOG_LINE_CAP = 10000;
-let debugLogPartial: Record<'stdout' | 'stderr', string> = { stdout: '', stderr: '' };
+function appendConsoleLine(proj: OpenProject, line: ConsoleLogLine): void {
+  proj.consoleLog.push(line);
+  if (proj.consoleLog.length > CONSOLE_LOG_LINE_CAP) {
+    proj.consoleLog.splice(0, proj.consoleLog.length - CONSOLE_LOG_LINE_CAP);
+  }
+}
 
-export function beginDebugSimulateLog(name: string): void {
+function syncProjectLogsToConsole(): void {
+  if (!current) {
+    projectLogSync = { project: null, compile: null, simulate: null };
+    return;
+  }
+  if (projectLogSync.project !== current) {
+    projectLogSync = { project: current, compile: null, simulate: null };
+  }
+  for (const kind of ['compile', 'simulate'] as const) {
+    const lines = kind === 'compile' ? current.compileLog : current.simulateLog;
+    let state = projectLogSync[kind];
+    if (!state || state.source !== lines) {
+      state = { source: lines, lines: [], runId: ++consoleRunNonce };
+      projectLogSync[kind] = state;
+    }
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const seen = state.lines[i];
+      if (seen === line) continue;
+      state.lines[i] = line;
+      const entry: ConsoleLogLine = { ...line, kind, runId: state.runId, sourceIndex: i };
+      if (seen === undefined) {
+        appendConsoleLine(current, entry);
+      } else {
+        const consoleIndex = current.consoleLog.findIndex(
+          (item) => item.kind === kind && item.runId === state!.runId && item.sourceIndex === i,
+        );
+        if (consoleIndex >= 0) current.consoleLog[consoleIndex] = entry;
+      }
+    }
+  }
+}
+
+function latestProjectRunId(proj: OpenProject, kind: 'compile' | 'simulate'): number {
+  for (let i = proj.consoleLog.length - 1; i >= 0; i--) {
+    if (proj.consoleLog[i].kind === kind) return proj.consoleLog[i].runId;
+  }
+  return 0;
+}
+
+function finishProjectRun(proj: OpenProject, kind: 'compile' | 'simulate', ok: boolean): void {
+  proj.lastOutcome = {
+    kind,
+    ok,
+    nonce: ++runNonce,
+    runId: latestProjectRunId(proj, kind),
+  };
+}
+
+/** Add output from toolbar flows that run a project Make target directly. */
+export function beginToolbarConsole(name: string, label: string): number | null {
+  if (!current || current.name !== name) return null;
+  const runId = ++consoleRunNonce;
+  appendConsoleLine(current, { stream: 'stdout', text: `— ${label} —`, kind: 'toolbar', runId });
+  notify();
+  return runId;
+}
+
+export function appendToolbarConsole(name: string, runId: number, line: LogLine): void {
   if (!current || current.name !== name) return;
-  debugLogPartial = { stdout: '', stderr: '' };
-  current.simulateLog = [{ stream: 'stdout', text: `— debug ${name} —` }];
+  appendConsoleLine(current, { ...line, kind: 'toolbar', runId });
   notify();
 }
 
-export function appendDebugSimulateLog(
-  name: string,
-  stream: 'stdout' | 'stderr',
-  text: string,
-): void {
-  if (!current || current.name !== name || !text) return;
-  const parts = (debugLogPartial[stream] + text).split('\n');
-  debugLogPartial[stream] = parts.pop() ?? '';
-  let changed = false;
-  for (const part of parts) {
-    current.simulateLog.push({ stream, text: part.replace(/\r$/, '') });
-    changed = true;
-  }
-  if (current.simulateLog.length > DEBUG_LOG_LINE_CAP) {
-    current.simulateLog.splice(0, current.simulateLog.length - DEBUG_LOG_LINE_CAP);
-    changed = true;
-  }
-  if (changed) notify();
+/** Start a Debug-controlled software UART run in the shared Console. */
+export function beginDebugConsole(name: string): number | null {
+  if (!current || current.name !== name) return null;
+  const runId = ++consoleRunNonce;
+  appendConsoleLine(current, { stream: 'stdout', text: `— debug ${name} —`, kind: 'debug', runId });
+  notify();
+  return runId;
 }
 
-/** Flush a trailing partial line (session terminal state). */
-export function flushDebugSimulateLog(name: string): void {
+/** Append a line-buffered Debug UART line to the shared Console. */
+export function appendDebugConsole(name: string, runId: number, line: LogLine): void {
   if (!current || current.name !== name) return;
-  let changed = false;
-  for (const stream of ['stdout', 'stderr'] as const) {
-    const rest = debugLogPartial[stream];
-    if (rest) {
-      current.simulateLog.push({ stream, text: rest.replace(/\r$/, '') });
-      debugLogPartial[stream] = '';
-      changed = true;
-    }
-  }
-  if (changed) notify();
+  appendConsoleLine(current, { ...line, kind: 'debug', runId });
+  notify();
 }
 
 // ---------- file operations ----------
@@ -718,7 +777,7 @@ export async function compile(): Promise<RunResult> {
       if (viaMake?.handled) {
         if (viaMake.cancelled || abort.signal.aborted) {
           proj.compileLog.push({ stream: 'stderr', text: '— compile stopped —' });
-          proj.lastOutcome = { kind: 'compile', ok: false, nonce: ++runNonce };
+          finishProjectRun(proj, 'compile', false);
           await persistLogs();
           notify();
           return { ok: false, error: 'stopped' };
@@ -728,7 +787,7 @@ export async function compile(): Promise<RunResult> {
           stream: viaMake.ok ? 'stdout' : 'stderr',
           text: viaMake.ok ? '— compile ok (make) —' : '— compile failed (make) —',
         });
-        proj.lastOutcome = { kind: 'compile', ok: viaMake.ok, nonce: ++runNonce };
+        finishProjectRun(proj, 'compile', viaMake.ok);
         await persistLogs();
         notify();
         return { ok: viaMake.ok, error: viaMake.ok ? undefined : 'make failed' };
@@ -768,7 +827,7 @@ export async function compile(): Promise<RunResult> {
     };
     await store.writeArtifact(proj.name, 'last-build.json', JSON.stringify(lb, null, 2));
     proj.compileLog.push({ stream: 'stdout', text: '— compile ok —' });
-    proj.lastOutcome = { kind: 'compile', ok: true, nonce: ++runNonce };
+    finishProjectRun(proj, 'compile', true);
     await persistLogs();
     notify();
     emit({ type: 'kdbReady', kdb: result.kdb });
@@ -776,7 +835,7 @@ export async function compile(): Promise<RunResult> {
   } catch (e: any) {
     if (e?.name === 'AbortError') {
       proj.compileLog.push({ stream: 'stderr', text: '— compile stopped —' });
-      proj.lastOutcome = { kind: 'compile', ok: false, nonce: ++runNonce };
+      finishProjectRun(proj, 'compile', false);
       await persistLogs();
       notify();
       return { ok: false, error: 'stopped' };
@@ -787,7 +846,7 @@ export async function compile(): Promise<RunResult> {
       for (const t of lines.stderr) proj.compileLog.push({ stream: 'stderr', text: t });
     }
     proj.compileLog.push({ stream: 'stderr', text: `— compile failed: ${e?.message ?? e} —` });
-    proj.lastOutcome = { kind: 'compile', ok: false, nonce: ++runNonce };
+    finishProjectRun(proj, 'compile', false);
     await persistLogs();
     notify();
     return { ok: false, error: String(e?.message ?? e) };
@@ -826,14 +885,14 @@ export async function simulate(): Promise<RunResult> {
     } catch (e: any) {
       if (e?.name === 'AbortError' || makeAbort.signal.aborted) {
         proj.simulateLog.push({ stream: 'stderr', text: '— simulate stopped —' });
-        proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+        finishProjectRun(proj, 'simulate', false);
         await persistLogs();
         proj.simulating = false;
         notify();
         return { ok: false, error: 'stopped' };
       }
       proj.simulateLog.push({ stream: 'stderr', text: `— simulate failed: ${e?.message ?? e} —` });
-      proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+      finishProjectRun(proj, 'simulate', false);
       await persistLogs();
       proj.simulating = false;
       notify();
@@ -845,7 +904,7 @@ export async function simulate(): Promise<RunResult> {
       try {
         if (viaMake.cancelled || makeAbort.signal.aborted) {
           proj.simulateLog.push({ stream: 'stderr', text: '— simulate stopped —' });
-          proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+          finishProjectRun(proj, 'simulate', false);
           await persistLogs();
           return { ok: false, error: 'stopped' };
         }
@@ -857,7 +916,7 @@ export async function simulate(): Promise<RunResult> {
           stream: viaMake.ok ? 'stdout' : 'stderr',
           text: viaMake.ok ? '— simulate ok (make) —' : '— simulate failed (make) —',
         });
-        proj.lastOutcome = { kind: 'simulate', ok: viaMake.ok, nonce: ++runNonce };
+        finishProjectRun(proj, 'simulate', viaMake.ok);
         await persistLogs();
         notify();
         return { ok: viaMake.ok, error: viaMake.ok ? undefined : 'make failed' };
@@ -868,7 +927,7 @@ export async function simulate(): Promise<RunResult> {
     }
     if (makeAbort.signal.aborted) {
       proj.simulateLog.push({ stream: 'stderr', text: '— simulate stopped —' });
-      proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+      finishProjectRun(proj, 'simulate', false);
       await persistLogs();
       proj.simulating = false;
       notify();
@@ -895,7 +954,7 @@ export async function simulate(): Promise<RunResult> {
     );
     await store.writeArtifact(proj.name, 'dump.fst', result.fst);
     proj.simulateLog.push({ stream: 'stdout', text: '— simulate ok —' });
-    proj.lastOutcome = { kind: 'simulate', ok: true, nonce: ++runNonce };
+    finishProjectRun(proj, 'simulate', true);
     await persistLogs();
     notify();
     emit({ type: 'waveReady', fst: result.fst, fstName: result.fstName });
@@ -903,7 +962,7 @@ export async function simulate(): Promise<RunResult> {
   } catch (e: any) {
     if (e?.name === 'AbortError') {
       proj.simulateLog.push({ stream: 'stderr', text: '— simulate stopped —' });
-      proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+      finishProjectRun(proj, 'simulate', false);
       await persistLogs();
       notify();
       return { ok: false, error: 'stopped' };
@@ -914,7 +973,7 @@ export async function simulate(): Promise<RunResult> {
       for (const t of lines.stderr) proj.simulateLog.push({ stream: 'stderr', text: t });
     }
     proj.simulateLog.push({ stream: 'stderr', text: `— simulate failed: ${e?.message ?? e} —` });
-    proj.lastOutcome = { kind: 'simulate', ok: false, nonce: ++runNonce };
+    finishProjectRun(proj, 'simulate', false);
     await persistLogs();
     notify();
     return { ok: false, error: String(e?.message ?? e) };

@@ -269,8 +269,12 @@ function App() {
   const [projectMakeActionRunning, setProjectMakeActionRunning] = useState(false)
   const projectMakeActionAbortRef = useRef<AbortController | null>(null)
   const [projectStale, setProjectStale] = useState(false)
+  const [consoleFocusNonce, setConsoleFocusNonce] = useState(0)
   const [debugState, setDebugState] = useState<DebugState>(() => debugSession.getState())
   useEffect(() => debugSession.subscribe(setDebugState), [])
+  const debugConsolePartialRef = useRef<Record<'stdout' | 'stderr', string>>({ stdout: '', stderr: '' })
+  const debugConsoleProjectRef = useRef<string | null>(null)
+  const debugConsoleRunRef = useRef<number | null>(null)
   // Call-stack frame selection: navigation only, valid for the
   // pause it was made at (pauseSeq mismatch = stale, ignored).
   // It never moves the execution highlight or the registers.
@@ -307,23 +311,46 @@ function App() {
     })
     return () => debugSession.setWaveformHandler(null)
   }, [])
-  // Debug UART output -> Simulate message tab (layout
-  // reorganization): cleared at session start, appended live,
-  // no message-tab focus stealing (lastOutcome untouched).
+  // Debug UART output belongs in the shared Console. Worker chunks are
+  // line-buffered so split writes render as complete lines.
   useEffect(() => {
     debugSession.setConsoleHandler((e) => {
-      if (e.type === 'start') projectService.beginDebugSimulateLog(e.projectName)
-      else projectService.appendDebugSimulateLog(e.projectName, e.stream, e.text)
+      if (e.type === 'start') {
+        debugConsoleProjectRef.current = e.projectName
+        debugConsolePartialRef.current = { stdout: '', stderr: '' }
+        debugConsoleRunRef.current = projectService.beginDebugConsole(e.projectName)
+        setConsoleFocusNonce(n => n + 1)
+        return
+      }
+      if (debugConsoleProjectRef.current !== e.projectName || !e.text) return
+      const parts = (debugConsolePartialRef.current[e.stream] + e.text).split('\n')
+      debugConsolePartialRef.current[e.stream] = parts.pop() ?? ''
+      const runId = debugConsoleRunRef.current
+      if (runId !== null) {
+        for (const text of parts) {
+          projectService.appendDebugConsole(e.projectName, runId, {
+            stream: e.stream, text: text.replace(/\r$/, ''),
+          })
+        }
+      }
     })
     return () => debugSession.setConsoleHandler(null)
   }, [])
-  // Flush a trailing partial output line at terminal states so
-  // the Simulate tab holds the complete session output.
+  // Flush trailing partial UART writes when execution ends.
   useEffect(() => {
-    if (debugState.projectName &&
-        !['idle', 'starting', 'running', 'paused', 'stopping'].includes(debugState.status)) {
-      projectService.flushDebugSimulateLog(debugState.projectName)
+    if (!debugState.projectName || debugConsoleProjectRef.current !== debugState.projectName ||
+        ['idle', 'starting', 'running', 'paused', 'stopping'].includes(debugState.status)) return
+    const runId = debugConsoleRunRef.current
+    for (const stream of ['stdout', 'stderr'] as const) {
+      const text = debugConsolePartialRef.current[stream]
+      if (text && runId !== null) {
+        projectService.appendDebugConsole(debugState.projectName, runId, {
+          stream, text: text.replace(/\r$/, ''),
+        })
+      }
+      debugConsolePartialRef.current[stream] = ''
     }
+    debugConsoleRunRef.current = null
   }, [debugState.projectName, debugState.status])
   // Project switch/close ends a live debug session (grill 7); the
   // debug tab stays and names the terminal state.
@@ -339,7 +366,7 @@ function App() {
   const projectHandlersRef = useRef<{ registerKdb: (kdb: Uint8Array) => Promise<boolean>; registerWave: (fst: Uint8Array, fstName: string) => Promise<void> } | null>(null)
   const projectKdbRegistrationRef = useRef<Promise<boolean> | null>(null)
   const projectGateCompileActiveRef = useRef(false)
-  const sessionSimLogsRef = useRef<{ compile: projectService.LogLine[]; simulate: projectService.LogLine[] } | null>(null)
+  const sessionConsoleLogsRef = useRef<projectService.ConsoleLogLine[] | null>(null)
   useEffect(() => projectService.subscribe(() => {
     setProjectVersion(v => v + 1)
     void projectService.isStale().then(setProjectStale)
@@ -2811,8 +2838,8 @@ function App() {
   // Fix 4: (re)load a build artifact from the Files tree.
   const exitProjectFlow = useCallback(async () => {
     const cur = projectService.getCurrent()
-    if (cur && (cur.compileLog.length > 0 || cur.simulateLog.length > 0)) {
-      sessionSimLogsRef.current = { compile: [...cur.compileLog], simulate: [...cur.simulateLog] }
+    if (cur && cur.consoleLog.length > 0) {
+      sessionConsoleLogsRef.current = [...cur.consoleLog]
     }
     await projectService.exitProject()
     setProjectGuardMode(false)
@@ -2916,6 +2943,7 @@ function App() {
   }, [kdbLoaded, currentKdbName, currentWaveName, handleCloseKdb, registerProjectKdb, registerProjectWave, restoreProjectWorkspace, exitProjectFlow, requestExitProject, setMessages])
 
   const handleProjectCompile = useCallback(() => {
+    setConsoleFocusNonce(n => n + 1)
     void projectService.compile()
   }, [])
 
@@ -2928,9 +2956,26 @@ function App() {
   ) => {
     const current = projectService.getCurrent()
     if (!current || current.readOnly || current.building || current.simulating || projectMakeActionAbortRef.current) return
+    setConsoleFocusNonce(n => n + 1)
+    const consoleRunId = projectService.beginToolbarConsole(current.name, actionName)
     if (shellService.isRunning()) {
-      addMessage('The project shell is busy; finish its current command before running another project action')
+      if (consoleRunId !== null) projectService.appendToolbarConsole(current.name, consoleRunId, {
+        stream: 'stderr', text: 'The project shell is busy; finish its current command before running this action',
+      })
       return
+    }
+    let outputCarry = ''
+    const captureFlowOutput = (text: string) => {
+      outputCarry += text
+      const parts = outputCarry.split('\n')
+      outputCarry = parts.pop() ?? ''
+      for (const part of parts) {
+        if (consoleRunId !== null) {
+          projectService.appendToolbarConsole(current.name, consoleRunId, {
+            stream: 'stdout', text: part.replace(/\r$/, ''),
+          })
+        }
+      }
     }
     const controller = new AbortController()
     projectMakeActionAbortRef.current = controller
@@ -2943,23 +2988,34 @@ function App() {
       }
       await shellService.refreshProjectArtifacts()
       await beforeStart?.()
-      const exitCode = await shellService.runLine(`make ${target}`, undefined, controller.signal, {
+      const exitCode = await shellService.runLine(`make ${target}`, captureFlowOutput, controller.signal, {
         adoptKdbArtifacts: target !== 'compile-gates',
+        showInShell: false,
       })
+      if (outputCarry && consoleRunId !== null) {
+        projectService.appendToolbarConsole(current.name, consoleRunId, {
+          stream: 'stdout', text: outputCarry.replace(/\r$/, ''),
+        })
+      }
       if (exitCode === 0) {
         await afterSuccess?.()
-        addMessage(successMessage)
+        if (consoleRunId !== null) projectService.appendToolbarConsole(current.name, consoleRunId, { stream: 'stdout', text: successMessage })
       }
-      else if (exitCode === 130 || controller.signal.aborted) addMessage(`${actionName} stopped`)
-      else addMessage(`${actionName} failed (exit code ${exitCode}); see Shell output for details`)
+      else if (exitCode === 130 || controller.signal.aborted) {
+        if (consoleRunId !== null) projectService.appendToolbarConsole(current.name, consoleRunId, { stream: 'stderr', text: `${actionName} stopped` })
+      } else {
+        if (consoleRunId !== null) projectService.appendToolbarConsole(current.name, consoleRunId, { stream: 'stderr', text: `${actionName} failed (exit code ${exitCode})` })
+      }
     } catch (error) {
-      if (controller.signal.aborted) addMessage(`${actionName} stopped`)
-      else addMessage(`${actionName} failed: ${(error as Error)?.message ?? String(error)}`)
+      const text = controller.signal.aborted
+        ? `${actionName} stopped`
+        : `${actionName} failed: ${(error as Error)?.message ?? String(error)}`
+      if (consoleRunId !== null) projectService.appendToolbarConsole(current.name, consoleRunId, { stream: 'stderr', text })
     } finally {
       if (projectMakeActionAbortRef.current === controller) projectMakeActionAbortRef.current = null
       setProjectMakeActionRunning(false)
     }
-  }, [addMessage])
+  }, [])
 
   const handleProjectSynthesize = useCallback(() => {
     void runProjectMakeTarget('synth-gates', 'Synthesis', 'Synthesis complete: build/synth-gates.v')
@@ -3008,6 +3064,7 @@ function App() {
       setShowDumpBlockDialog(true)
       return
     }
+    setConsoleFocusNonce(n => n + 1)
     void projectService.simulate()
   }, [])
 
@@ -6949,13 +7006,12 @@ function App() {
               searchResults={searchResults}
               onSearchResultClick={handleSearchResultClick}
               onSearchResultDelete={handleSearchResultDelete}
-              simLogs={proj || sessionSimLogsRef.current ? {
-                compile: proj?.compileLog ?? sessionSimLogsRef.current?.compile ?? [],
-                simulate: proj?.simulateLog ?? sessionSimLogsRef.current?.simulate ?? [],
-              } : null}
-              simLogsKey={proj?.name}
-              simRaise={proj?.lastOutcome ?? null}
-              onSimLineClick={(kind, text) => {
+              consoleLogs={proj?.consoleLog ?? sessionConsoleLogsRef.current}
+              consoleLogsKey={proj?.name}
+              consoleRaise={proj?.lastOutcome ?? null}
+              consoleFocusNonce={consoleFocusNonce}
+              onConsoleLineClick={(kind, text) => {
+                if (kind === 'toolbar' || kind === 'debug') return
                 const m = text.match(/^\/src\/([^\s:]+):(\d+):/)
                 if (!m) return
                 const name = m[1]

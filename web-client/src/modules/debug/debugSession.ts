@@ -157,11 +157,9 @@ const DEFAULT_TIMEOUT_CYCLES = 1000000;
 
 type Listener = (s: DebugState) => void;
 type WaveformHandler = (fst: Uint8Array, fstName: string, projectName: string) => void;
-/** Debug UART/console output routing (layout reorganization,
- *  2026-12-11): the session no longer keeps a console buffer for
- *  the debug tab; App routes chunks into the Simulate message
- *  tab. 'start' fires once per session start (clear the log);
- *  'output' carries raw worker stdout/stderr chunks. */
+/** Debug UART output routing: App line-buffers worker chunks into
+ *  the shared message Console. 'start' fires once per session
+ *  start; 'output' carries raw worker stdout/stderr chunks. */
 export type DebugConsoleEvent =
   | { type: 'start'; projectName: string }
   | { type: 'output'; projectName: string; stream: 'stdout' | 'stderr'; text: string };

@@ -30,10 +30,8 @@ import {
 // until the pc button), source panel header carries the
 // paused/state info replacing the editor file-name/save row;
 // bottom row tabs (~35% height) Registers / Call Stack /
-// Breakpoints / Memory / Watchpoint. No console pane: UART
-// output goes to the Simulate message tab (App routes
-// debugSession console events into projectService's simulate
-// log).
+// Breakpoints / Memory / Watchpoint. Software UART output is
+// routed to the shared message Console, not a Debug pane.
 
 export interface DebugPickerOption {
   /** Selection identity, e.g. project:build/sim.vvp, upload:name. */
