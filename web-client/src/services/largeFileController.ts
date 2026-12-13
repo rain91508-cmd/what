@@ -72,9 +72,16 @@ export class LargeFileController {
   private pendingLoads: WindowLoadRequest[] = [];
   private loadedWindow: { startLine: number; endLine: number } | null = null;
   private disposed = false;
+  private initialized = false;
+  private initializationPromise: Promise<boolean> | null = null;
+  private disposedPromise: Promise<void>;
+  private resolveDisposed!: () => void;
 
   constructor(callbacks: LargeFileCallbacks) {
     this.callbacks = callbacks;
+    this.disposedPromise = new Promise(resolve => {
+      this.resolveDisposed = resolve;
+    });
   }
 
   /**
@@ -89,7 +96,12 @@ export class LargeFileController {
    */
   async init(metadata: FileMetadata): Promise<boolean> {
     this.metadata = metadata;
+    if (this.initializationPromise) return this.initializationPromise;
+    this.initializationPromise = this.initializeWorker(metadata);
+    return this.initializationPromise;
+  }
 
+  private async initializeWorker(metadata: FileMetadata): Promise<boolean> {
     try {
       // Create worker
       this.worker = new Worker(
@@ -118,6 +130,7 @@ export class LargeFileController {
 
       if (result.type === 'initialized') {
         console.log('[LargeFileController] Initialized with', result.lineCount, 'lines');
+        this.initialized = true;
         return true;
       } else if (result.type === 'error') {
         throw new Error(result.error || 'Failed to initialize');
@@ -126,6 +139,7 @@ export class LargeFileController {
       return false;
     } catch (error) {
       console.error('[LargeFileController] Failed to init:', error);
+      this.initialized = false;
       this.callbacks.onError(error instanceof Error ? error.message : 'Unknown error');
       return false;
     }
@@ -196,6 +210,18 @@ export class LargeFileController {
     if (this.disposed) return;
     if (!this.worker || !this.metadata) {
       throw new Error('Large file controller is not initialized');
+    }
+    if (!this.initialized) {
+      const ready = this.initializationPromise
+        ? await Promise.race([
+            this.initializationPromise,
+            this.disposedPromise.then(() => false),
+          ])
+        : false;
+      if (this.disposed) return;
+      if (!ready || !this.initialized || !this.worker || !this.metadata) {
+        throw new Error('Large file controller is not initialized');
+      }
     }
 
     const totalLines = Math.max(1, this.metadata.totalLines || visibleEnd + BUFFER_LINES);
@@ -329,7 +355,7 @@ export class LargeFileController {
    * True only when the current controller window matches content installed in the editor.
    */
   isWindowReady(): boolean {
-    return !this.disposed &&
+    return !this.disposed && this.initialized &&
       !this.activeLoad &&
       this.pendingLoads.length === 0 &&
       !!this.loadedWindow &&
@@ -349,6 +375,8 @@ export class LargeFileController {
    */
   dispose(): void {
     this.disposed = true;
+    this.initialized = false;
+    this.resolveDisposed();
     this.activeLoad?.resolve();
     this.activeLoad = null;
     for (const request of this.pendingLoads) request.resolve();

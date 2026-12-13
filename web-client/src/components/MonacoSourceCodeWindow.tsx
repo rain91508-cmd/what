@@ -98,6 +98,8 @@ function MonacoSourceCodeWindow({
   const { provider, waveformName } = useWaveformProvider();
   const { t, language } = useT();
   const [content, setContent] = useState<string>('');
+  const contentRef = useRef(content);
+  contentRef.current = content;
   const [filePath, setFilePath] = useState<string>('');
   const [loading, setLoading] = useState(false);
   const [highlightLine, setHighlightLine] = useState<number | null>(null);
@@ -109,10 +111,13 @@ function MonacoSourceCodeWindow({
   // can be translated synchronously when the large-file window changes.
   const windowStartLineRef = useRef(1);
   const largeFileWindowReadyRef = useRef(false);
+  const initialLargeFileNavigationReadyRef = useRef(false);
+  const lastLargeFileViewSyncKeyRef = useRef<string | null>(null);
   const highlightLineRef = useRef<number | null>(null);
   const internalEditorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
   const editorRef = externalEditorRef || internalEditorRef;
   const pendingHighlightRef = useRef<number | null>(null);
+  const pendingHighlightLayoutFrameRef = useRef<number | null>(null);
   const decorationsRef = useRef<string[]>([]);
   const grayOutDecorationsRef = useRef<string[]>([]);
   const monacoInstance = useMonaco();
@@ -149,6 +154,22 @@ function MonacoSourceCodeWindow({
     return absLine;
   }, []);
 
+  const syncLargeFileEditorView = useCallback((activeEditor: editor.IStandaloneCodeEditor, force = false) => {
+    if (!isLargeFileModeRef.current || !largeFileWindowReadyRef.current) return;
+    const model = activeEditor.getModel();
+    if (!model || model.getValue() !== contentRef.current) return;
+
+    const windowStart = windowStartLineRef.current;
+    const syncKey = `${model.uri.toString()}:${model.getVersionId()}:${windowStart}`;
+    if (!force && lastLargeFileViewSyncKeyRef.current === syncKey) return;
+
+    // Reattaching this same model makes Monaco rebuild its rendered rows and
+    // gutter after the async window was loaded before the editor mounted.
+    activeEditor.setModel(model);
+    activeEditor.layout();
+    lastLargeFileViewSyncKeyRef.current = syncKey;
+  }, []);
+
   // Widths for header sections (module info and file path)
   const [moduleInfoWidth, setModuleInfoWidth] = useState(300);
   const [isDragging, setIsDragging] = useState(false);
@@ -170,6 +191,17 @@ function MonacoSourceCodeWindow({
     highlightLineRef.current = line;
     if (isLargeFileModeRef.current && !largeFileWindowReadyRef.current) return;
 
+    // App tabs can mount the editor before the async KDB window arrives. In
+    // that case the model/cursor update but Monaco can keep rendering the
+    // window's first line until it is laid out again.
+    const layoutToContainer = () => {
+      const container = editor.getDomNode()?.parentElement;
+      const rect = container?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      editor.layout({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
+    };
+    layoutToContainer();
+
     // In windowed large-file mode the model only contains a slice of the file,
     // so shift the absolute line into model-relative (1-based) coordinates.
     const modelLine = absToModelLine(line);
@@ -182,6 +214,23 @@ function MonacoSourceCodeWindow({
     
     // Use Monaco's built-in line highlighting via selection
     editor.setSelection(new monaco.Range(modelLine, 1, modelLine, 1));
+
+    // The first layout can precede Monaco's asynchronous value update. Reflow
+    // once more next frame so the selected line and absolute gutter are rendered
+    // together; cancel stale frames when hierarchy navigation is rapid.
+    if (pendingHighlightLayoutFrameRef.current !== null) {
+      cancelAnimationFrame(pendingHighlightLayoutFrameRef.current);
+    }
+    pendingHighlightLayoutFrameRef.current = requestAnimationFrame(() => {
+      pendingHighlightLayoutFrameRef.current = null;
+      if (highlightLineRef.current !== line || !editor.getModel()) return;
+      layoutToContainer();
+      // The initial large-file window can be installed after the editor's first
+      // layout; reattach after selection/scroll so Monaco rebuilds both rows and
+      // the active absolute-line gutter for the committed hierarchy jump.
+      if (isLargeFileModeRef.current) syncLargeFileEditorView(editor, true);
+      if (revealInCenter) editor.revealLineInCenter(absToModelLine(line));
+    });
     
     // Clear previous decorations
     if (decorationsRef.current.length > 0) {
@@ -200,7 +249,7 @@ function MonacoSourceCodeWindow({
         }
       }
     ]);
-  }, [absToModelLine]);
+  }, [absToModelLine, syncLargeFileEditorView]);
 
   // Apply gray out decoration for lines outside module range
   const applyGrayOutDecoration = useCallback((editor: editor.IStandaloneCodeEditor, startLine: number, endLine: number, _totalLines: number) => {
@@ -1028,6 +1077,42 @@ function MonacoSourceCodeWindow({
     editorRef.current = editor;
     console.log('[State] Editor mounted for tabId:', tabId);
 
+    // A source tab can mount before Monaco has measured its app panel. In that
+    // case Monaco keeps its 5x5 fallback layout even though the panel is visible.
+    // Size from the actual container once now, then keep the editor aligned as
+    // the tab or split pane changes size.
+    const container = editor.getDomNode()?.parentElement;
+    const layoutToContainer = () => {
+      const rect = container?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
+      editor.layout({ width: Math.floor(rect.width), height: Math.floor(rect.height) });
+    };
+    let layoutObserver: ResizeObserver | null = null;
+    if (container && typeof ResizeObserver !== 'undefined') {
+      layoutObserver = new ResizeObserver(layoutToContainer);
+      layoutObserver.observe(container);
+    }
+    layoutToContainer();
+    // The App may load the KDB window before this lazy editor chunk mounts.
+    // In that order the post-commit effect has no editor ref to synchronize.
+    syncLargeFileEditorView(editor);
+    let syncFrame: number | null = null;
+    const layoutFrame = requestAnimationFrame(() => {
+      layoutToContainer();
+      syncFrame = requestAnimationFrame(() => {
+        syncFrame = null;
+        layoutToContainer();
+        // Monaco's onMount callback can run before its first view rows exist;
+        // force a second reattachment after that initial render has settled.
+        syncLargeFileEditorView(editor, true);
+      });
+    });
+    editor.onDidDispose(() => {
+      cancelAnimationFrame(layoutFrame);
+      if (syncFrame !== null) cancelAnimationFrame(syncFrame);
+      layoutObserver?.disconnect();
+    });
+
     // Restore state if available (use tabId as cache key for stable identity)
     const cacheKey = tabId;
     const savedStateRaw = editorStateCache.get(cacheKey);
@@ -1201,6 +1286,7 @@ function MonacoSourceCodeWindow({
     const disposable3 = editor.onDidScrollChange(async () => {
       const controller = largeFileControllerRef.current;
       if (!isLargeFileModeRef.current || !controller || !largeFileWindowReadyRef.current) return;
+      if (!initialLargeFileNavigationReadyRef.current) return;
       if (!controller.isWindowReady()) return;
 
       const windowStart = windowStartLineRef.current;
@@ -1229,6 +1315,8 @@ function MonacoSourceCodeWindow({
     const cachedForMount = editorStateCache.get(tabId);
     const hasCachedState = !!cachedForMount && cachedForMount.jumpSeq === jumpSeq;
     setTimeout(() => {
+      const initialLargeFileTarget = signalDeclarationLine ?? (startFromLine1 ? 1 : null) ??
+        pendingHighlightRef.current ?? highlightLineRef.current ?? highlightLine ?? moduleStartLine;
       if (pendingHighlightRef.current) {
         applyHighlight(editor, pendingHighlightRef.current, !hasCachedState);
         pendingHighlightRef.current = null;
@@ -1236,6 +1324,25 @@ function MonacoSourceCodeWindow({
         // Only apply highlight with scroll if no cached state
         // (highlight is already applied in the cache restoration logic above)
         applyHighlight(editor, highlightLine, true);
+      }
+
+      // The App's KDB window can be ready before the lazy Monaco editor mounts,
+      // so the post-commit navigation effect may have already returned without
+      // an editor ref. Complete that first jump from the mount path once both
+      // the current model value and the loaded window are installed.
+      const mountedModel = editor.getModel();
+      if (isLargeFileModeRef.current && largeFileWindowReadyRef.current &&
+          mountedModel?.getValue() === contentRef.current) {
+        syncLargeFileEditorView(editor, true);
+        if (initialLargeFileTarget) {
+          const windowStart = windowStartLineRef.current;
+          const windowEnd = windowStart + mountedModel.getLineCount() - 1;
+          if (initialLargeFileTarget >= windowStart && initialLargeFileTarget <= windowEnd) {
+            applyHighlight(editor, initialLargeFileTarget, !hasCachedState);
+            syncLargeFileEditorView(editor, true);
+          }
+        }
+        initialLargeFileNavigationReadyRef.current = true;
       }
 
       // Apply gray out decoration if module range is set
@@ -1284,7 +1391,7 @@ function MonacoSourceCodeWindow({
       disposable4.dispose();
       disposable5.dispose();
     };
-  }, [highlightLine, applyHighlight, content, applyGrayOutDecoration, windowStartLine, toggleLineExpansion, displayModuleIndex, fileId, tabId, jumpSeq]);
+  }, [highlightLine, applyHighlight, content, applyGrayOutDecoration, windowStartLine, toggleLineExpansion, displayModuleIndex, fileId, tabId, jumpSeq, syncLargeFileEditorView, signalDeclarationLine, startFromLine1, moduleStartLine]);
 
   // Save editor state when component unmounts
   // Note: We don't rely on this for expandedLines since the ref may be reset on remount
@@ -1530,6 +1637,60 @@ function MonacoSourceCodeWindow({
     }
   }, [signalDeclarationLine, jumpSeq, content, applyHighlight, tabId]);
 
+  // The App can create a source tab and deliver its jump target before Monaco
+  // has installed the first large-file window into the new editor model. The
+  // earlier selection is then clamped to the old model's line count. Reapply
+  // after the content/window state commits and Monaco has installed that exact
+  // value in its model. Do not release scroll handling while the old model is
+  // still active: it clamps the absolute target to the start of the window.
+  useEffect(() => {
+    const editor = editorRef.current;
+    const line = signalDeclarationLine ?? (startFromLine1 ? 1 : null) ??
+      highlightLineRef.current ?? highlightLine ?? moduleStartLine;
+    if (!editor || !isLargeFileModeRef.current || !largeFileWindowReadyRef.current) return;
+
+    const windowStart = windowStartLineRef.current;
+    let frame = 0;
+    let attempts = 0;
+    let cancelled = false;
+    const applyWhenModelReady = () => {
+      if (cancelled || windowStartLineRef.current !== windowStart) return;
+      const model = editor.getModel();
+      if (!model || model.getValue() !== content) {
+        if (attempts++ < 120) frame = requestAnimationFrame(applyWhenModelReady);
+        return;
+      }
+
+      // If the editor mounted after the content commit, this is the first
+      // point where both its live model and the loaded source window are ready.
+      if (!initialLargeFileNavigationReadyRef.current) syncLargeFileEditorView(editor);
+
+      if (!line) {
+        initialLargeFileNavigationReadyRef.current = true;
+        return;
+      }
+
+      const windowEnd = windowStart + model.getLineCount() - 1;
+      if (line < windowStart || line > windowEnd) return;
+      const modelLine = absToModelLine(line);
+      if (modelLine < 1 || modelLine > model.getLineCount()) return;
+      const cachedState = editorStateCache.get(tabId);
+      // A StrictMode cleanup can save the editor's initial view before the
+      // first hierarchy highlight is committed. That same-sequence cache is
+      // not a restored user view, so the first completed jump must still reveal.
+      const shouldReveal = !initialLargeFileNavigationReadyRef.current ||
+        !cachedState || cachedState.jumpSeq !== jumpSeq;
+      applyHighlight(editor, line, shouldReveal);
+      initialLargeFileNavigationReadyRef.current = true;
+    };
+    frame = requestAnimationFrame(applyWhenModelReady);
+
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+    };
+  }, [content, windowStartLine, highlightLine, signalDeclarationLine, startFromLine1, moduleStartLine, tabId, jumpSeq, applyHighlight, absToModelLine, syncLargeFileEditorView]);
+
   // Refresh all view zones when language changes
   useEffect(() => {
     if (editorRef.current && expandedLines.current.size > 0) {
@@ -1556,6 +1717,8 @@ function MonacoSourceCodeWindow({
 
   const loadSourceFile = async () => {
     largeFileWindowReadyRef.current = false;
+    initialLargeFileNavigationReadyRef.current = false;
+    lastLargeFileViewSyncKeyRef.current = null;
     windowStartLineRef.current = 1;
 
     // Determine how to load the file:
@@ -1655,16 +1818,40 @@ function MonacoSourceCodeWindow({
             setContent(content);
             setWindowStartLine(startLine);
 
-            // The window shifted: re-apply the current highlight and gray-out
-            // using model-relative coordinates so they track the new slice.
             const editor = editorRef.current;
             if (editor) {
-              if (highlightLineRef.current) {
-                applyHighlight(editor, highlightLineRef.current, false);
-              }
-              if (moduleStartLine && moduleEndLine) {
-                applyGrayOutDecoration(editor, moduleStartLine, moduleEndLine, 0);
-              }
+              // The same source tab can switch from a late-file window to an
+              // early one (or back) without remounting Monaco. Wait until both
+              // React state and Monaco's model contain this exact window, then
+              // refresh the rendered rows/gutter after applying the new target.
+              let syncAttempts = 0;
+              const syncCommittedWindow = () => {
+                if (windowStartLineRef.current !== startLine) return;
+                const model = editor.getModel();
+                if (contentRef.current !== content || !model || model.getValue() !== content) {
+                  if (syncAttempts++ < 120) window.setTimeout(syncCommittedWindow, 16);
+                  return;
+                }
+
+                syncLargeFileEditorView(editor, true);
+                const targetLine = signalDeclarationLine ?? (startFromLine1 ? 1 : null) ??
+                  highlightLineRef.current ?? highlightLine ?? moduleStartLine;
+                const windowEnd = startLine + model.getLineCount() - 1;
+                if (moduleStartLine && moduleEndLine) {
+                  applyGrayOutDecoration(editor, moduleStartLine, moduleEndLine, 0);
+                }
+                if (targetLine && targetLine >= startLine && targetLine <= windowEnd) {
+                  const cachedState = editorStateCache.get(tabId);
+                  const shouldReveal = !initialLargeFileNavigationReadyRef.current ||
+                    !cachedState || cachedState.jumpSeq !== jumpSeq;
+                  applyHighlight(editor, targetLine, shouldReveal);
+                  syncLargeFileEditorView(editor, true);
+                  initialLargeFileNavigationReadyRef.current = true;
+                } else if (!targetLine) {
+                  initialLargeFileNavigationReadyRef.current = true;
+                }
+              };
+              window.setTimeout(syncCommittedWindow, 0);
             }
           },
           onLoadingChange: (loading) => {
@@ -1744,20 +1931,37 @@ function MonacoSourceCodeWindow({
   // Get or create model for the file
   const getModel = useCallback(() => {
     if (!monacoInstance || !filePath || !content) return null;
+
+    const normalizedPath = filePath.startsWith('/') ? filePath.slice(1) : filePath;
+    const modelUri = monacoInstance.Uri.parse(`file://${normalizedPath}`);
     
     if (modelCache.has(filePath)) {
       const cachedModel = modelCache.get(filePath)!;
-      if (cachedModel.getValue() !== content) {
-        cachedModel.setValue(content);
+      if (!cachedModel.isDisposed()) {
+        if (cachedModel.getValue() !== content) {
+          cachedModel.setValue(content);
+        }
+        return cachedModel;
       }
-      return cachedModel;
+      modelCache.delete(filePath);
+    }
+
+    // The same path can be mounted in more than one source tab, and Monaco's
+    // registry can outlive an individual cache entry. Reuse its model instead
+    // of throwing when createModel sees an already-registered URI.
+    const registeredModel = monacoInstance.editor.getModel(modelUri);
+    if (registeredModel) {
+      if (registeredModel.getValue() !== content) {
+        registeredModel.setValue(content);
+      }
+      modelCache.set(filePath, registeredModel);
+      return registeredModel;
     }
     
-    const normalizedPath = filePath.startsWith('/') ? filePath.slice(1) : filePath;
     const model = monacoInstance.editor.createModel(
       content,
       'verilog',
-      monacoInstance.Uri.parse(`file://${normalizedPath}`)
+      modelUri
     );
     
     modelCache.set(filePath, model);
