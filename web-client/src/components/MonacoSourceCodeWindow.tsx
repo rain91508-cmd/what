@@ -108,6 +108,7 @@ function MonacoSourceCodeWindow({
   // Mirror of windowStartLine (and last highlight) kept in a ref so decorations
   // can be translated synchronously when the large-file window changes.
   const windowStartLineRef = useRef(1);
+  const largeFileWindowReadyRef = useRef(false);
   const highlightLineRef = useRef<number | null>(null);
   const internalEditorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
   const editorRef = externalEditorRef || internalEditorRef;
@@ -167,6 +168,7 @@ function MonacoSourceCodeWindow({
     // Remember the absolute line so the highlight can be re-applied (translated)
     // after a large-file window change.
     highlightLineRef.current = line;
+    if (isLargeFileModeRef.current && !largeFileWindowReadyRef.current) return;
 
     // In windowed large-file mode the model only contains a slice of the file,
     // so shift the absolute line into model-relative (1-based) coordinates.
@@ -1197,7 +1199,12 @@ function MonacoSourceCodeWindow({
 
     // Handle scroll for large file mode
     const disposable3 = editor.onDidScrollChange(async () => {
-      if (!isLargeFileModeRef.current || !largeFileControllerRef.current) return;
+      const controller = largeFileControllerRef.current;
+      if (!isLargeFileModeRef.current || !controller || !largeFileWindowReadyRef.current) return;
+      if (!controller.isWindowReady()) return;
+
+      const windowStart = windowStartLineRef.current;
+      if (controller.getWindowState().startLine !== windowStart) return;
 
       const visibleRanges = editor.getVisibleRanges();
       if (!visibleRanges || visibleRanges.length === 0) return;
@@ -1207,10 +1214,14 @@ function MonacoSourceCodeWindow({
       const visibleEnd = visibleRange.endLineNumber;
 
       // Adjust for window offset in large file mode
-      const adjustedStart = visibleStart + windowStartLine - 1;
-      const adjustedEnd = visibleEnd + windowStartLine - 1;
+      const adjustedStart = visibleStart + windowStart - 1;
+      const adjustedEnd = visibleEnd + windowStart - 1;
 
-      await largeFileControllerRef.current.ensureWindow(adjustedStart, adjustedEnd);
+      try {
+        await controller.ensureWindow(adjustedStart, adjustedEnd);
+      } catch (error) {
+        console.error('[MonacoSourceCodeWindow] Failed to load visible large-file window:', error);
+      }
     });
 
     // Check if there's a pending highlight to apply
@@ -1335,10 +1346,15 @@ function MonacoSourceCodeWindow({
 
   // Load source file when module or highlight settings change
   useEffect(() => {
+    largeFileWindowReadyRef.current = false;
+    windowStartLineRef.current = 1;
+    setWindowStartLine(1);
+    highlightLineRef.current = null;
     loadSourceFile();
 
     // Cleanup large file controller when component unmounts or file changes
     return () => {
+      largeFileWindowReadyRef.current = false;
       if (largeFileControllerRef.current) {
         largeFileControllerRef.current.dispose();
         largeFileControllerRef.current = null;
@@ -1474,14 +1490,16 @@ function MonacoSourceCodeWindow({
     // does not change and loadSourceFile does not re-run). We must ensure the window
     // covers the target line before translating it into model coordinates,
     // otherwise the model-relative line is out of range and Monaco clamps it wrong.
-      if (isLargeFileModeRef.current && largeFileControllerRef.current) {
-      largeFileControllerRef.current
-        .ensureWindow(highlightLine - 50, highlightLine + 50)
+    if (isLargeFileModeRef.current && largeFileControllerRef.current) {
+      largeFileControllerRef.current.ensureWindow(highlightLine - 50, highlightLine + 50)
         .then(() => {
           applyHighlight(editor, highlightLine, shouldRevealInCenter);
           if (moduleStartLine && moduleEndLine) {
             applyGrayOutDecoration(editor, moduleStartLine, moduleEndLine, 0);
           }
+        })
+        .catch(error => {
+          console.error('[MonacoSourceCodeWindow] Failed to load highlight window:', error);
         });
     } else {
       applyHighlight(editor, highlightLine, shouldRevealInCenter);
@@ -1537,6 +1555,9 @@ function MonacoSourceCodeWindow({
   }, [language]);
 
   const loadSourceFile = async () => {
+    largeFileWindowReadyRef.current = false;
+    windowStartLineRef.current = 1;
+
     // Determine how to load the file:
     // 1. If displayModuleIndex > 0, use it to get module and fileId
     // 2. If fileId is provided (for file mode when displayModuleIndex is 0), use it directly
@@ -1630,6 +1651,7 @@ function MonacoSourceCodeWindow({
         const controller = new LargeFileController({
           onContentChange: (content, startLine) => {
             windowStartLineRef.current = startLine;
+            largeFileWindowReadyRef.current = true;
             setContent(content);
             setWindowStartLine(startLine);
 
@@ -1649,6 +1671,7 @@ function MonacoSourceCodeWindow({
             setLoading(loading);
           },
           onError: (error) => {
+            largeFileWindowReadyRef.current = false;
             console.error('[MonacoSourceCodeWindow] Large file error:', error);
             setContent(`// Error loading large file: ${error}`);
           },
@@ -1690,6 +1713,7 @@ function MonacoSourceCodeWindow({
         if (fileContent !== null) {
           setContent(fileContent);
           windowStartLineRef.current = 1;
+          largeFileWindowReadyRef.current = false;
           setWindowStartLine(1);
           
           // Priority: signalDeclarationLine > startFromLine1 > module.startLine
@@ -1854,7 +1878,11 @@ function MonacoSourceCodeWindow({
             scrollBeyondLastLine: false,
             fontSize: 12,
             fontFamily: 'Consolas, Monaco, monospace',
-            lineNumbers: 'on',
+            lineNumbers: (lineNumber: number) => String(
+              isLargeFileModeRef.current
+                ? lineNumber + windowStartLineRef.current - 1
+                : lineNumber
+            ),
             renderLineHighlight: 'all',
             automaticLayout: true,
             folding: true,

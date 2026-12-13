@@ -31,6 +31,7 @@ import { isOpfsAvailable } from './utils/opfsUtils'
 
 // Modules
 import { kdbManager } from './modules/knowledge/kdbManager'
+import { resolveHierarchySourceTarget } from './modules/knowledge/sourceNavigation'
 import { traceManager } from './modules/knowledge/traceManager'
 import { waveManager } from './modules/wSignal'
 import { searchManager } from './modules/search/searchManager'
@@ -3320,40 +3321,16 @@ function App() {
     // Update global selected module index
     setSelectedModuleIndex(moduleIndex)
     
-    // Get module info
-    const module = kdbManager.getModuleById(moduleIndex);
-    
-    // For hierarchy double-click:
-    // - selectedModule = clicked module (moduleIndex)
-    // - displayModule = the clicked module's DEFINITION (fix 8: for an
-    //   instance, its own module definition — the instantiation site in
-    //   the parent file is not the DUT's source)
-    // - highlightLine = the definition's start line
-    let displayModuleId = moduleIndex;
-    let highlightLine = module?.definition?.startLine || 1;
-    if (module?.isInstance && module.defModuleId) {
-      const defModule = kdbManager.getModuleById(module.defModuleId);
-      if (defModule) {
-        displayModuleId = module.defModuleId;
-        highlightLine = defModule.definition?.startLine || 1;
-      }
-    }
-
-    // Resolve and pass the definition's KDB file/range explicitly. In the
-    // synthesized gate hierarchy this is build/synth-gates.v; carrying the
-    // file ID avoids deriving the source from the selected instance context.
-    const displayRange = kdbManager.getDisplayRange(displayModuleId);
-    const displayFileId = displayRange?.fileId
-      ?? kdbManager.getModuleById(displayModuleId)?.definition?.fileId;
-    if (displayRange?.startLine) highlightLine = displayRange.startLine;
+    const sourceTarget = resolveHierarchySourceTarget(moduleIndex);
+    if (!sourceTarget) return;
 
     // Use unified function to set source display
     await setSourceDisplay({
-      displayModuleId: displayModuleId,
+      displayModuleId: sourceTarget.displayModuleId,
       selectedModuleId: moduleIndex,
-      fileId: displayFileId,
-      startFromLine: highlightLine,
-      displayRangeOverride: displayRange ?? undefined,
+      fileId: sourceTarget.fileId,
+      startFromLine: sourceTarget.highlightLine,
+      displayRangeOverride: sourceTarget.displayRange ?? undefined,
       addToHistory: true
     });
     

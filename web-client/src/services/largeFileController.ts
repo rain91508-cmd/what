@@ -15,7 +15,7 @@
 // ============================================
 
 const LARGE_FILE_THRESHOLD = 2 * 1024 * 1024; // 2MB threshold for large file mode
-const WINDOW_SIZE = 2000; // Number of lines in window
+const WINDOW_SIZE = 2000; // Minimum number of lines in a window
 const BUFFER_LINES = 1000; // Extra lines to load before/after visible area
 
 // ============================================
@@ -45,6 +45,14 @@ export interface LargeFileCallbacks {
   onError: (error: string) => void;
 }
 
+interface WindowLoadRequest {
+  startLine: number;
+  endLine: number;
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+}
+
 // ============================================
 // Large File Controller
 // ============================================
@@ -60,7 +68,10 @@ export class LargeFileController {
   };
   private callbacks: LargeFileCallbacks;
   private isLoading = false;
-  private pendingLoad: { start: number; end: number } | null = null;
+  private activeLoad: WindowLoadRequest | null = null;
+  private pendingLoads: WindowLoadRequest[] = [];
+  private loadedWindow: { startLine: number; endLine: number } | null = null;
+  private disposed = false;
 
   constructor(callbacks: LargeFileCallbacks) {
     this.callbacks = callbacks;
@@ -93,7 +104,9 @@ export class LargeFileController {
 
       this.worker.onerror = (error) => {
         console.error('[LargeFileController] Worker error:', error);
-        this.callbacks.onError('Worker error: ' + error.message);
+        const message = 'Worker error: ' + error.message;
+        this.failLoads(new Error(message));
+        this.callbacks.onError(message);
       };
 
       // Initialize worker with file
@@ -146,11 +159,12 @@ export class LargeFileController {
       case 'lines':
         this.handleLinesLoaded(data.text);
         break;
-      case 'error':
-        this.isLoading = false;
-        this.callbacks.onLoadingChange(false);
-        this.callbacks.onError(data.error || 'Unknown error');
+      case 'error': {
+        const message = data.error || 'Unknown error';
+        this.failLoads(new Error(message));
+        this.callbacks.onError(message);
         break;
+      }
     }
   }
 
@@ -158,78 +172,150 @@ export class LargeFileController {
    * Handle loaded lines
    */
   private handleLinesLoaded(text: string): void {
-    this.isLoading = false;
-    this.callbacks.onLoadingChange(false);
-    this.callbacks.onContentChange(text, this.windowState.startLine);
+    const completed = this.activeLoad;
+    if (!completed) return;
 
-    // Check if there's a pending load
-    if (this.pendingLoad) {
-      const { start, end } = this.pendingLoad;
-      this.pendingLoad = null;
-      this.loadWindow(start, end);
-    }
+    this.loadedWindow = {
+      startLine: completed.startLine,
+      endLine: completed.endLine,
+    };
+
+    // Update the model and its absolute-line offset before completing the load
+    // promise. Callers of ensureWindow may now safely translate the target line.
+    this.callbacks.onContentChange(text, completed.startLine);
+    this.activeLoad = null;
+    this.isLoading = false;
+    completed.resolve();
+    this.startNextLoad();
   }
 
   /**
-   * Update visible range and ensure window covers it
+   * Update visible range and ensure its buffered window is loaded before resolving.
    */
   async ensureWindow(visibleStart: number, visibleEnd: number): Promise<void> {
-    this.windowState.visibleStart = visibleStart;
-    this.windowState.visibleEnd = visibleEnd;
+    if (this.disposed) return;
+    if (!this.worker || !this.metadata) {
+      throw new Error('Large file controller is not initialized');
+    }
 
-    // Check if visible range is within current window (with buffer)
-    // Window should cover: [visibleStart - BUFFER_LINES, visibleEnd + BUFFER_LINES]
-    const requiredStart = Math.max(1, visibleStart - BUFFER_LINES);
-    const requiredEnd = Math.min(
-      this.metadata?.totalLines || visibleEnd + BUFFER_LINES,
-      visibleEnd + BUFFER_LINES
+    const totalLines = Math.max(1, this.metadata.totalLines || visibleEnd + BUFFER_LINES);
+    const firstVisible = Math.max(1, Math.min(totalLines, Math.floor(visibleStart)));
+    const lastVisible = Math.max(firstVisible, Math.min(totalLines, Math.floor(visibleEnd)));
+    const requiredStart = Math.max(1, firstVisible - BUFFER_LINES);
+    const requiredEnd = Math.min(totalLines, lastVisible + BUFFER_LINES);
+
+    this.windowState.visibleStart = firstVisible;
+    this.windowState.visibleEnd = lastVisible;
+
+    const covers = (window: { startLine: number; endLine: number } | null) =>
+      !!window && window.startLine <= requiredStart && window.endLine >= requiredEnd;
+
+    // A buffered range can be slightly larger than WINDOW_SIZE when the visible
+    // viewport itself is wide; extend the window enough to cover the full request.
+    const newStart = requiredStart;
+    const newEnd = Math.min(
+      totalLines,
+      Math.max(requiredEnd, newStart + WINDOW_SIZE - 1)
     );
 
-    // Check if current window covers the required range
-    const windowCovers = 
-      this.windowState.startLine <= requiredStart && 
-      this.windowState.endLine >= requiredEnd;
+    while (!this.disposed) {
+      if (this.activeLoad && covers(this.activeLoad)) {
+        await this.activeLoad.promise;
+        continue;
+      }
 
-    if (!windowCovers) {
-      // Calculate new window centered around visible area
-      const windowSize = WINDOW_SIZE;
-      const newStart = Math.max(1, visibleStart - Math.floor(windowSize / 2));
-      const newEnd = Math.min(
-        this.metadata?.totalLines || visibleEnd + Math.floor(windowSize / 2),
-        newStart + windowSize - 1
-      );
+      const pending = this.pendingLoads.find(request => covers(request));
+      if (pending) {
+        await pending.promise;
+        continue;
+      }
+
+      if (!this.activeLoad && this.pendingLoads.length === 0 && covers(this.loadedWindow)) {
+        return;
+      }
 
       await this.loadWindow(newStart, newEnd);
     }
   }
 
   /**
-   * Load window content from worker
+   * Load a window, resolving only after the worker returns and onContentChange ran.
    */
-  private async loadWindow(startLine: number, endLine: number): Promise<void> {
-    // Debounce: if already loading, queue the request
-    if (this.isLoading) {
-      this.pendingLoad = { start: startLine, end: endLine };
+  private loadWindow(startLine: number, endLine: number): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+
+    let resolve!: () => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+      resolve = resolvePromise;
+      reject = rejectPromise;
+    });
+    const request: WindowLoadRequest = { startLine, endLine, promise, resolve, reject };
+
+    if (this.activeLoad) {
+      this.pendingLoads.push(request);
+    } else {
+      this.startWindowLoad(request);
+    }
+
+    return promise;
+  }
+
+  private startWindowLoad(request: WindowLoadRequest): void {
+    if (this.disposed) {
+      request.resolve();
       return;
     }
 
+    this.activeLoad = request;
     this.isLoading = true;
+    this.windowState.startLine = request.startLine;
+    this.windowState.endLine = request.endLine;
     this.callbacks.onLoadingChange(true);
 
-    this.windowState.startLine = startLine;
-    this.windowState.endLine = endLine;
-
     try {
-      this.worker?.postMessage({
+      if (!this.worker) throw new Error('Worker not initialized');
+      this.worker.postMessage({
         type: 'readLines',
-        startLine,
-        endLine,
+        startLine: request.startLine,
+        endLine: request.endLine,
       });
     } catch (error) {
+      this.activeLoad = null;
       this.isLoading = false;
-      this.callbacks.onLoadingChange(false);
+      request.reject(error);
       this.callbacks.onError(error instanceof Error ? error.message : 'Failed to load');
+      this.startNextLoad();
     }
+  }
+
+  private startNextLoad(): void {
+    if (this.disposed || this.activeLoad) return;
+
+    while (this.pendingLoads.length > 0) {
+      const request = this.pendingLoads.shift()!;
+      if (
+        this.loadedWindow &&
+        this.loadedWindow.startLine <= request.startLine &&
+        this.loadedWindow.endLine >= request.endLine
+      ) {
+        request.resolve();
+        continue;
+      }
+      this.startWindowLoad(request);
+      return;
+    }
+
+    this.callbacks.onLoadingChange(false);
+  }
+
+  private failLoads(error: Error): void {
+    this.activeLoad?.reject(error);
+    this.activeLoad = null;
+    for (const request of this.pendingLoads) request.reject(error);
+    this.pendingLoads = [];
+    this.isLoading = false;
+    this.callbacks.onLoadingChange(false);
   }
 
   /**
@@ -237,6 +323,18 @@ export class LargeFileController {
    */
   getWindowState(): WindowState {
     return { ...this.windowState };
+  }
+
+  /**
+   * True only when the current controller window matches content installed in the editor.
+   */
+  isWindowReady(): boolean {
+    return !this.disposed &&
+      !this.activeLoad &&
+      this.pendingLoads.length === 0 &&
+      !!this.loadedWindow &&
+      this.windowState.startLine === this.loadedWindow.startLine &&
+      this.windowState.endLine === this.loadedWindow.endLine;
   }
 
   /**
@@ -250,6 +348,13 @@ export class LargeFileController {
    * Clean up resources
    */
   dispose(): void {
+    this.disposed = true;
+    this.activeLoad?.resolve();
+    this.activeLoad = null;
+    for (const request of this.pendingLoads) request.resolve();
+    this.pendingLoads = [];
+    this.isLoading = false;
+
     if (this.worker) {
       this.worker.postMessage({ type: 'close' });
       this.worker.terminate();

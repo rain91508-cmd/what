@@ -8,6 +8,7 @@ import { kdbManager } from '../modules/knowledge/kdbManager';
 import * as project from '../modules/sim/projectService';
 import * as store from '../modules/sim/projectStore';
 import * as shell from '../modules/shell/shellService';
+import { runPicoGateNavigationRegression } from './picoGateNavigation.integration';
 import { initWasm } from '../wasm/waveformProvider';
 
 const output = document.querySelector<HTMLElement>('#results')!;
@@ -73,6 +74,10 @@ async function run(): Promise<void> {
     }
     assert(cpuGateSourceFound, 'No CPU hierarchy instance resolved to build/synth-gates.v');
     log('PASS CPU hierarchy definitions resolve to the generated gate-level Verilog source');
+
+    const navigationMount = document.querySelector<HTMLElement>('#navigation-test');
+    assert(navigationMount, 'Pico hierarchy navigation test mount is missing');
+    await runPicoGateNavigationRegression(navigationMount, log);
 
     const instances: Array<{ id: number; defId: number }> = [];
     for (let id = 1;; ++id) {

@@ -8,6 +8,7 @@
       body { font: 14px/1.5 ui-monospace, monospace; margin: 2rem; white-space: pre-wrap; }
       h1 { font: 600 1.1rem system-ui, sans-serif; }
       #results { padding: 1rem; background: #f3f4f6; }
+      #navigation-test { height: 640px; margin-top: 1rem; border: 1px solid #a0a0a0; white-space: normal; }
       [data-status="passed"] #results { color: #14532d; }
       [data-status="failed"] #results { color: #991b1b; }
     </style>
@@ -15,6 +16,7 @@
   <body>
     <h1>WHAT PicoRV32 CMOS symbol integration test</h1>
     <pre id="results">Preparing the demo project…</pre>
+    <div id="navigation-test"></div>
     <script type="module" src="/src/tests/diagramSymbols.pico.integration.ts"></script>
   </body>
 </html>
