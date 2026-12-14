@@ -56,3 +56,9 @@ PY
 ```
 
 With the proxy running, execute `python3 tests/debugBreakpoint.e2e.py` from `web-client` (or pass a URL as its first argument; `WHAT_BASE_URL` defaults to `http://localhost:5180`). It imports the checked-in PicoRV32 demo, compiles it through the UI, verifies that a gutter breakpoint on `include/firmware/hello.c:50` resolves to a hexadecimal address, resumes, and verifies the breakpoint is hit at that same source location. The test uses an ephemeral browser profile and prints page errors and UI state on failure. An optional Chromium executable can be supplied with `WHAT_BROWSER_EXECUTABLE`, `BROWSER_EXECUTABLE_PATH`, or `PLAYWRIGHT_BROWSER_EXECUTABLE_PATH`.
+
+## Python regression checkers
+
+The  directory holds the Playwright regression suite
+(one checker per user-found issue, driven against the built
+client). See  for how to run them.
