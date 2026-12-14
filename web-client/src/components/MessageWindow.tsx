@@ -126,25 +126,35 @@ type TabType = 'messages' | 'bookmarks' | 'wavemarks' | 'search' | 'drivers' | '
 function ConsoleLogPane({
   lines,
   selectedLine,
+  followTailNonce = 0,
   onLineClick,
 }: {
   lines: ConsoleLogLine[];
   selectedLine: number;
+  followTailNonce?: number;
   onLineClick?: (kind: ConsoleLogLine['kind'], text: string, index: number) => void;
 }) {
   const selRef = useRef<HTMLDivElement | null>(null);
   const paneRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const lastFollowTailNonceRef = useRef(followTailNonce);
+  const latestLine = lines[lines.length - 1];
   useEffect(() => {
     selRef.current?.scrollIntoView({ block: 'nearest' });
   }, [selectedLine]);
-  // Live append (debug UART output): follow the tail only when
-  // the reader is already at the bottom; never yank the view
-  // away from someone reading earlier output.
+  // Flow focus (for example, starting synthesis) resumes tail-follow;
+  // otherwise follow streamed output only while the reader stays at the
+  // bottom. Track the latest line as well as the count because the log is
+  // bounded and can replace its oldest line without changing its length.
   useEffect(() => {
     const el = paneRef.current;
-    if (el && stickToBottomRef.current) el.scrollTop = el.scrollHeight;
-  }, [lines.length]);
+    if (!el) return;
+    if (lastFollowTailNonceRef.current !== followTailNonce) {
+      lastFollowTailNonceRef.current = followTailNonce;
+      stickToBottomRef.current = true;
+    }
+    if (stickToBottomRef.current) el.scrollTop = el.scrollHeight;
+  }, [followTailNonce, latestLine, lines.length]);
   return (
     <div
       ref={paneRef}
@@ -1523,7 +1533,7 @@ export function MessageWindow({ messages, onBookmarkClick, onDriverClick, wavema
             )}
           </div>
         ) : activeTab === 'console' ? (
-          <ConsoleLogPane lines={consoleLogs ?? []} selectedLine={consoleSelected} onLineClick={onConsoleLineClick} />
+          <ConsoleLogPane lines={consoleLogs ?? []} selectedLine={consoleSelected} followTailNonce={consoleFocusNonce ?? 0} onLineClick={onConsoleLineClick} />
         ) : activeTab === 'shell' ? (
           <ShellPane />
         ) : (

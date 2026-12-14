@@ -15,3 +15,40 @@ Open `/tests/diagramConnectionCompatibility.integration.html` for focused covera
 Open `/tests/projectPreflight.integration.html` for Makefile simulation-target detection, unsaved Makefile edits, and Debug source-path resolution, including ambiguous basenames.
 
 Open `/tests/consoleRouting.integration.html` to verify the single message Console tab combines Compile, Simulate, toolbar and Debug UART output, while Debug remains run-control UI without a Console tab or pane.
+
+For the Python Playwright debug-breakpoint regression, install `playwright` and its Chromium binary (`python3 -m pip install playwright && python3 -m playwright install chromium`). The debug worker requires cross-origin isolation: Vite's default server does not add the required headers, so run Vite on 5179, then run this temporary proxy on 5180 from a second terminal:
+
+```sh
+# terminal 1, from web-client
+npm run dev -- --port 5179
+
+# terminal 2, from web-client; keep this process running
+python3 - <<'PY'
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
+
+class Proxy(BaseHTTPRequestHandler):
+    def do_GET(self):
+        target = 'http://127.0.0.1:5179' + self.path
+        try:
+            with urlopen(Request(target, headers={'Accept-Encoding': 'identity'}), timeout=30) as response:
+                body = response.read()
+                self.send_response(response.status)
+                for key, value in response.headers.items():
+                    if key.lower() not in {'connection', 'content-length', 'transfer-encoding'}:
+                        self.send_header(key, value)
+                self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
+                self.send_header('Cross-Origin-Embedder-Policy', 'require-corp')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        except Exception as error:
+            self.send_error(502, str(error))
+    def log_message(self, format, *args):
+        pass
+
+ThreadingHTTPServer(('127.0.0.1', 5180), Proxy).serve_forever()
+PY
+```
+
+With the proxy running, execute `python3 tests/debugBreakpoint.e2e.py` from `web-client` (or pass a URL as its first argument; `WHAT_BASE_URL` defaults to `http://localhost:5180`). It imports the checked-in PicoRV32 demo, compiles it through the UI, verifies that a gutter breakpoint on `include/firmware/hello.c:50` resolves to a hexadecimal address, resumes, and verifies the breakpoint is hit at that same source location. The test uses an ephemeral browser profile and prints page errors and UI state on failure. An optional Chromium executable can be supplied with `WHAT_BROWSER_EXECUTABLE`, `BROWSER_EXECUTABLE_PATH`, or `PLAYWRIGHT_BROWSER_EXECUTABLE_PATH`.

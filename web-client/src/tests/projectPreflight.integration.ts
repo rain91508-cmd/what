@@ -1,7 +1,7 @@
 import * as store from '../modules/sim/projectStore';
 import * as projectService from '../modules/sim/projectService';
 import * as shellService from '../modules/shell/shellService';
-import { resolveDebugSourcePath } from '../modules/debug/sourcePaths';
+import { breakpointLookupPaths, resolveDebugSourcePath } from '../modules/debug/sourcePaths';
 
 const output = document.querySelector<HTMLElement>('#results')!;
 function assert(condition: unknown, message: string): asserts condition {
@@ -17,6 +17,10 @@ async function run(): Promise<void> {
     assert(resolveDebugSourcePath('./include/firmware/unique.c', paths) === 'include/firmware/unique.c', 'relative source path not normalized');
     assert(resolveDebugSourcePath('C:\\build\\unique.c', paths) === 'include/firmware/unique.c', 'unique basename fallback failed');
     assert(resolveDebugSourcePath('../unique.c', paths) === null, 'parent traversal must be rejected');
+    assert(JSON.stringify(breakpointLookupPaths('include/firmware/hello.c')) === JSON.stringify(['include/firmware/hello.c', '/include/firmware/hello.c']), 'breakpoint paths must try the project path before the virtual root');
+    assert(JSON.stringify(breakpointLookupPaths('/include/firmware/hello.c')) === JSON.stringify(['/include/firmware/hello.c', 'include/firmware/hello.c']), 'rooted paths should be deduplicated');
+    assert(JSON.stringify(breakpointLookupPaths('./include/firmware/hello.c')) === JSON.stringify(['./include/firmware/hello.c', 'include/firmware/hello.c', '/include/firmware/hello.c']), 'relative paths should be normalized without basename fallback');
+    assert(breakpointLookupPaths('../hello.c').length === 0, 'breakpoint lookup must reject traversal');
     await store.createProject(name, 'browser integration test');
     await projectService.enterProject(name);
     assert(!await shellService.hasMakeSimulationTarget(), 'a missing Makefile must use the built-in preflight');
@@ -32,7 +36,7 @@ async function run(): Promise<void> {
     assert((await projectService.openExplorerFile('Makefile')).content.includes('only compile'), 'opening an existing file lost unsaved edits');
     projectService.updateExplorerContent('Makefile', 'sim:\n\techo unsaved simulation\n');
     assert(await shellService.hasMakeSimulationTarget(), 'unsaved simulation target not detected');
-    output.textContent = 'PASS exact and unique Debug source paths; ambiguous names and traversal rejected\nPASS missing Makefile and compile-only Makefile retain preflight\nPASS sim/simulate targets bypass it\nPASS unsaved Makefile contents are honored and edits preserved\n';
+    output.textContent = 'PASS Debug source and breakpoint path forms; ambiguous names and traversal rejected\nPASS missing Makefile and compile-only Makefile retain preflight\nPASS sim/simulate targets bypass it\nPASS unsaved Makefile contents are honored and edits preserved\n';
     document.body.dataset.status = 'passed';
   } catch (error) {
     output.textContent = `FAIL ${(error as Error).stack ?? error}`;

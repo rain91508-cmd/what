@@ -23,6 +23,7 @@ import type {
   ElfMode,
   EntryMode,
 } from '../modules/debug/protocol';
+import { breakpointLookupPaths } from '../modules/debug/sourcePaths';
 
 const post = (e: DmWorkerEvent) => (self as any).postMessage(e);
 
@@ -254,11 +255,15 @@ function resolveBreakpoints(defs: DebugBreakpoint[]): BreakpointResolution[] {
     };
     if (!symLoaded || !sym) return unresolved;
     try {
-      const path = new TextEncoder().encode(bp.file);
-      const ptr = sym.sym_input_reserve(path.length);
-      if (!ptr) return unresolved;
-      new Uint8Array(sym.memory.buffer, ptr, path.length).set(path);
-      const doc = readSym(sym.sym_lookup_line(path.length, bp.line));
+      let doc: any = null;
+      for (const candidate of breakpointLookupPaths(bp.file)) {
+        const path = new TextEncoder().encode(candidate);
+        const ptr = sym.sym_input_reserve(path.length);
+        if (!ptr) return unresolved;
+        new Uint8Array(sym.memory.buffer, ptr, path.length).set(path);
+        doc = readSym(sym.sym_lookup_line(path.length, bp.line));
+        if (doc?.found === true) break;
+      }
       if (!doc || doc.found !== true || typeof doc.address !== 'number' || doc.address === 0) {
         return unresolved;
       }
