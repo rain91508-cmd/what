@@ -20,6 +20,8 @@ Open `/tests/fileContent.integration.html` to check that project files are class
 
 Open `/tests/consoleRouting.integration.html` to verify the single message Console tab combines Compile, Simulate, toolbar and Debug UART output, while Debug remains run-control UI without a Console tab or pane.
 
+With Vite running, execute `python3 tests/menuHover.e2e.py` to check pointer movement across menu labels and padding, disabled items, and language submenu highlighting. Set `WHAT_URL` to test a different host or `WHAT_BROWSER_EXECUTABLE` to select Chromium.
+
 For the Python Playwright debug-breakpoint regression, install `playwright` and its Chromium binary (`python3 -m pip install playwright && python3 -m playwright install chromium`). The debug worker requires cross-origin isolation: Vite's default server does not add the required headers, so run Vite on 5179, then run this temporary proxy on 5180 from a second terminal:
 
 ```sh

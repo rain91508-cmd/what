@@ -77,6 +77,11 @@ body {
   background: #c0c0c0;
 }
 
+.menu-dropdown-item:not(.disabled):hover,
+.menu-dropdown-item.selected {
+  background-color: #e3f2fd;
+}
+
 /* Tool Bar - DVE Style */
 .tool-bar {
   display: flex;

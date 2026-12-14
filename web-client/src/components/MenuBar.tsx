@@ -267,14 +267,6 @@ export function MenuBar({
             justifyContent: 'space-between',
             alignItems: 'center',
           }}
-          onMouseEnter={(e) => {
-            if (!item.disabled) {
-              (e.target as HTMLElement).style.backgroundColor = '#e3f2fd';
-            }
-          }}
-          onMouseLeave={(e) => {
-            (e.target as HTMLElement).style.backgroundColor = 'transparent';
-          }}
         >
           <span>{item.label}</span>
           {hasSubmenu && <span style={{ marginLeft: '16px' }}>▶</span>}
@@ -304,22 +296,13 @@ export function MenuBar({
                   />
                 ) : (
                   <div
-                    className={`menu-dropdown-item ${subItem.disabled ? 'disabled' : ''}`}
+                    className={`menu-dropdown-item ${subItem.disabled ? 'disabled' : ''} ${language === languages.find(l => l.nativeName === subItem.label)?.code ? 'selected' : ''}`}
                     onClick={() => handleSubmenuItemClick(subItem)}
                     style={{
                       padding: '6px 16px',
                       cursor: subItem.disabled ? 'default' : 'pointer',
                       color: subItem.disabled ? '#999' : '#333',
                       whiteSpace: 'nowrap',
-                      backgroundColor: language === languages.find(l => l.nativeName === subItem.label)?.code ? '#e3f2fd' : 'transparent',
-                    }}
-                    onMouseEnter={(e) => {
-                      if (!subItem.disabled) {
-                        (e.target as HTMLElement).style.backgroundColor = '#e3f2fd';
-                      }
-                    }}
-                    onMouseLeave={(e) => {
-                      (e.target as HTMLElement).style.backgroundColor = language === languages.find(l => l.nativeName === subItem.label)?.code ? '#e3f2fd' : 'transparent';
                     }}
                   >
                     {language === languages.find(l => l.nativeName === subItem.label)?.code ? '✓ ' : ''}{subItem.label}
