@@ -72,3 +72,4 @@ with sync_playwright() as p:
 
 print(f"SUMMARY dtype-table: {sum(results)}/{len(results)} passed", flush=True)
 print("done")
+raise SystemExit(1 if not results or not all(results) else 0)

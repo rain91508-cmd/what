@@ -89,7 +89,7 @@ def show_compile_log(pg):
 def main():
     ck = harness2.Checker('shellmake')
     pw, browser, pg = harness2.start_browser(ck)
-    harness2.URL = 'http://127.0.0.1:18081/'
+    harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
     pg.goto(harness2.URL)
     pg.wait_for_timeout(3500)
     menu(pg, 'Import Project...', bar='Project')

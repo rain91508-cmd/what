@@ -95,4 +95,6 @@ with sync_playwright() as p:
     pg.screenshot(path=f"{out}/struct-smem-final.png")
     say(f"SUMMARY smem: {sum(1 for _, ok in results if ok)}/{len(results)} passed")
     LOG.close(); RES.close(); b.close()
+status = 1 if not results or any(not ok for _, ok in results) else 0
 print("done")
+raise SystemExit(status)

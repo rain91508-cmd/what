@@ -1,108 +1,93 @@
 # WHAT browser regression checkers
 
-One Playwright checker per user-found WHAT issue — the standing
-rule is that every issue found in the app gets a checker here, and
-a fix counts only when its checker is green. Each checker drives
-the real built client in Chromium, asserts what the user would
-see, prints one `PASS`/`FAIL` line per assertion plus a
-`SUMMARY <name>: N/N passed` line, and writes `<name>.txt` and
-`<name>-console.log` next to the scripts.
-
-## Files
-
-- `harness2.py` — the shared harness: the `Checker` reporter,
-  `start_browser` (fresh profile, empty OPFS), and `connect`.
-  Checkers also import helpers from each other (e.g.
-  `check_splitorigin.wait_for`, `check_reopen.add_signal`), and
-  four of them (`check_loads`, `check_loads_wave`, `check_snap`,
-  `check_tabui`) read and exec the proven `dbg_loads.py` /
-  `dbg_loads3.py` / `dbg_snap1.py` flows in this directory.
-- `check_*.py` — the gates, one per issue or feature.
-- `cors_static_server.py` — a tiny CORS static file server used
-  to host the static-mode fixtures below.
-- `kdb_oracle.py` — a raw-KDB field walker used by the one
-  browser-free checker, `check_widths.py`.
+These Playwright scripts exercise the built WHAT client in Chromium. Each checker prints one `PASS` or `FAIL` line per assertion and a final summary; failed checks and checks that run no assertions exit nonzero. Logs and result files are written beside the checker scripts.
 
 ## Prerequisites
+
+Install the Python dependencies and browser once:
 
 ```sh
 python3 -m pip install playwright pillow
 python3 -m playwright install chromium
 ```
 
-## The app under test
-
-Checkers drive the app at `http://127.0.0.1:18081`
-(`harness2.URL`). The usual setup is the what-server on the dev
-host **whss5** (it serves `web-client/dist` on port 8080),
-reached through a tunnel:
+Build the client before testing code changes:
 
 ```sh
-ssh -N -L 18081:127.0.0.1:8080 whss5
+cd web-client
+npm run build
 ```
 
-Two variations to know about:
+Most checkers can use an already-running WHAT host. Checkers that start an isolated local WHAT server also need the Rust server binary:
 
-- The load-tracing family — `check_loads`, `check_loads_wave`,
-  `check_snap`, `check_tabui`, and also `check_cva6`,
-  `check_search`, `check_toolbar` — points at the same server
-  through port **18080** instead. Forward both ports
-  (`-L 18080:127.0.0.1:8080` too) when running those.
-- `check_jumpreuse`, `check_splitorigin`, `check_wavefallback`
-  (and checkers importing them) point at a scratch what-server
-  on whss5 port **18099**, serving a scratch data directory;
-  forward it the same way (`-L 18099:127.0.0.1:18099`).
-  `check_localsim` starts its own scratch server and tunnel.
+```sh
+cargo build --release --manifest-path server/Cargo.toml
+```
 
-Rebuild `web-client` (`npm run build`) so the served dist matches
-the sources you mean to test. Serving a built `dist` locally on
-port 18081 instead also works — edit `harness2.URL` if you serve
-it elsewhere. Several checkers additionally shell out to
-`ssh`/`scp` against the `whss5` host alias (your `~/.ssh/config`)
-to start their own tunnels or a scratch server on the host; that
-is the arrangement they were written under.
+The default binary path is `server/target/release/what-server`. `WHAT_SERVER_BIN` and `WHAT_DIST_DIR` can point to alternate local build outputs.
 
-Demo projects come from this repo: checkers import the zips in
-`examples/projects/` by repo-relative path.
+## Host configuration
 
-## Static-host fixtures
+The shared harness defaults to `http://127.0.0.1:18081/`. To test a different built client host, set `WHAT_URL`:
 
-`check_staticproj`, `check_staticproj_default` and `check_static`
-test static mode, where a plain file host replaces the API. Serve
-a directory containing `kdb_fst/what-index.json` (generate the
-index with `examples/make_static_index.py`) with
-`cors_static_server.py`, and tunnel it like the app:
+```sh
+WHAT_URL=http://localhost:8080/ python3 check_toolbar.py
+```
 
-- port **18101** — an index listing only the PicoRV32 project;
-- port **18102** — an index listing one design (any `.kdb`) plus
-  the PicoRV32 project.
+When the API port differs from the port inferred from `WHAT_URL` or a checker's normal default, set `WHAT_API_PORT` as well. This is useful for a split-origin deployment. Checkers that start their own isolated server select their own available port and do not need this override.
 
-## Checkers with special inputs
+```sh
+WHAT_URL=http://my-test-host:8080/ WHAT_API_PORT=18080 python3 check_toolbar.py
+```
 
-- `check_blobwave` needs `fixtures/pickedpico.fst` and
-  `fixtures/pickedpico2.fst` next to the scripts (PicoRV32 demo
-  FSTs, ~14 MB each; not committed — simulate the demo and save
-  its `dump.fst`).
-- `check_client` and `check_dtype_client` compare against golden
-  logs supplied through the `WHAT_GOLDEN_LOG` and
-  `WHAT_DTYPE_GOLDEN_LOG` environment variables (a plain file
-  named `golden.log` / `dtype_golden.log` in this directory is
-  the default).
-- `check_driverkind` needs a kind-annotated cva6 KDB on whss5 at
-  `/Local/chenpeng/rebuild/out/cva6_kind.kdb`.
-- `check_widths` needs no browser: `python3 check_widths.py
-  <raw.kdb> [more.kdb ...]`.
+No checker requires a particular SSH host, tunnel alias, or shared remote `/tmp` directory. Static-mode checkers create temporary local manifests and CORS-enabled file servers; fixture files created for a run are isolated and cleaned up automatically.
 
-## Running
+## Fixture configuration
+
+Fixture variables accept local file paths. Defaults are used where available; missing required inputs are reported with the variable name to set.
+
+| Variable | Used for |
+| --- | --- |
+| `WHAT_DIST_DIR` | Built client distribution directory for local WHAT servers. Defaults to `web-client/dist`. |
+| `WHAT_SERVER_BIN` | Local WHAT server executable. Defaults to `server/target/release/what-server`. |
+| `WHAT_CVA6_KDB` | cva6 KDB for local-wave/static checks; defaults to `examples/cva6_test.kdb` where applicable. |
+| `WHAT_CVA6_FST` | Matching cva6 waveform for local-wave, static, and waveform checks. |
+| `WHAT_KIND_KDB` | Kind-annotated cva6 KDB for driver-kind, trace-path, and related checks. |
+| `WHAT_CVA6_KIND_KDB` | Optional override for the cva6 kind KDB used by the diagram checker. |
+| `WHAT_C910_KDB` | c910 KDB used by the diagram checker. |
+| `WHAT_PICORV32_KDB` / `WHAT_PICORV32_FST` | Matching PicoRV32 KDB and FST for blob-wave checks. |
+| `WHAT_STATIC_KDB` | KDB used by the static-host default-tab check; defaults to `examples/cva6_test.kdb`. |
+| `WHAT_GOLDEN_LOG` | Structural client check ground truth; defaults to `golden.log` beside the scripts. |
+| `WHAT_DTYPE_GOLDEN_LOG` | Dtype client ground truth; defaults to `dtype_golden.log` beside the scripts. |
+| `WHAT_DBG_LOADS_SCRIPT` | Optional `dbg_loads.py` helper used by `check_loads.py` and `check_tabui.py`. |
+| `WHAT_DBG_LOADS_WAVE_SCRIPT` | Optional `dbg_loads3.py` helper used by `check_loads_wave.py`. |
+| `WHAT_DBG_SNAP_SCRIPT` | Optional `dbg_snap1.py` helper used by `check_snap.py`. |
+
+`check_staticproj.py` and `check_staticproj_default.py` generate their project fixtures from `examples/projects/picorv32-hello.zip`. `check_localsim.py` also extracts the PicoRV32 source from that repository archive. The `dbg_loads.py`, `dbg_loads3.py`, and `dbg_snap1.py` helpers are included here; the matching `WHAT_DBG_*` variables can override their paths. Golden logs, FST files, and kind-annotated KDBs still need local fixture paths for the checks that use them.
+
+## Running checks
+
+Run an individual checker from this directory:
 
 ```sh
 cd web-client/tests/checkers
-python3 check_<name>.py
+python3 check_toolbar.py
 ```
 
-## Notes
+Or run it from any working directory by giving its path:
 
-Checkers encode the UI as it was when their issue was fixed.
-When the UI moves, selector or geometry drift is the usual
-failure mode — repair the checker, don't delete the assertion.
-(`check_dtype_client` is currently in that state.)
+```sh
+python3 /path/to/what/web-client/tests/checkers/check_toolbar.py
+```
+
+`check_widths.py` is browser-free and accepts one or more raw KDB files:
+
+```sh
+python3 check_widths.py path/to/design.kdb [more.kdb ...]
+```
+
+Checkers that need special fixtures include `check_blobwave.py`, `check_driverkind.py`, `check_tracepath.py`, `check_diagram.py`, `check_hierarchy.py`, `check_static.py`, `check_client.py`, `check_dtype_client.py`, `check_dtype_table.py`, `check_loads.py`, `check_loads_wave.py`, `check_snap.py`, and `check_tabui.py`. Set the corresponding variables above before running them. Each checker starts its own isolated local server when its assertions require server-side fixture manipulation.
+
+## Maintenance notes
+
+Keep the assertion when repairing a checker for UI changes; update selectors or geometry to reflect the current UI rather than deleting coverage. A checker result is green only when the process exits with status 0 and its summary shows all assertions passed.

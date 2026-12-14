@@ -53,7 +53,7 @@ def main():
         # The splitorigin/reopen imports point harness2 at :18099;
         # the shell needs no server at all, so serve the app from
         # the production-dist origin instead.
-        harness2.URL = 'http://127.0.0.1:18081/'
+        harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
         pg.goto(harness2.URL)
         pg.wait_for_timeout(2500)
 

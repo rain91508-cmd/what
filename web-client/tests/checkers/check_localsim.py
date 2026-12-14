@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Regression: WHAT local Verilog simulation (phase2-spec §7).
 
-Drives the full project flow in the real client against a scratch
-server on whss5 :18099 serving the current dist:
+Drives the full project flow in the real client against an isolated
+local scratch server serving the current dist:
 
   1. create project -> add smoke design -> Compile -> KDB loads,
      hierarchy renders, drivers.bin holds driver records;
@@ -17,13 +17,14 @@ server on whss5 :18099 serving the current dist:
   5. picorv32 single-file project compiles in-browser, hierarchy and
      driver records present.
 """
-import json, os, subprocess, sys, tempfile, time
+import json, os, sys, tempfile, time
+from zipfile import ZipFile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
 from harness2 import Checker, start_browser
+import checker_env
 
-PORT = "18099"
-harness2.URL = f"http://127.0.0.1:{PORT}/"
+PORT = ""
 ck = Checker("check_localsim")
 
 COUNTER = """module counter(input wire clk, input wire rst, output reg [7:0] q);
@@ -48,39 +49,6 @@ TB = """module tb;
   end
 endmodule
 """
-
-
-def ssh(cmd):
-    return subprocess.run(["ssh", "-F", os.path.expanduser("~/.ssh/config"), "whss5", cmd],
-                          capture_output=True, text=True, timeout=120).stdout
-
-
-def http_ok(url):
-    import urllib.request
-    try:
-        with urllib.request.urlopen(url, timeout=5) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
-def ensure_setup():
-    if not http_ok(f"http://127.0.0.1:{PORT}/health"):
-        ssh(f"mkdir -p /tmp/localsim/kdb /tmp/localsim/waves && "
-            f"(setsid nohup /Local/chenpeng/what/server/target/release/what-server "
-            f"--host 127.0.0.1 --port {PORT} --kdb-dir /tmp/localsim/kdb "
-            f"--wave-dir /tmp/localsim/waves "
-            f"--web-dir /Local/chenpeng/what/web-client/dist "
-            f"> /tmp/localsim_server.log 2>&1 < /dev/null &); sleep 2")
-        subprocess.run(["bash", "-c",
-                        f"(setsid nohup ssh -F ~/.ssh/config -N -L {PORT}:127.0.0.1:{PORT} "
-                        f"whss5 < /dev/null > /tmp/tunnel{PORT}.log 2>&1 &); sleep 3"],
-                       capture_output=True)
-    for _ in range(30):
-        if http_ok(f"http://127.0.0.1:{PORT}/health"):
-            return
-        time.sleep(1)
-    raise AssertionError("scratch server not up")
 
 
 def click_text(pg, text, exact=True, timeout=10, scope=None):
@@ -187,13 +155,16 @@ def drivers_bin_records(pg):
     }""")
 
 
-ensure_setup()
+server_url, server_port, _server, _server_root = checker_env.start_what_server()
+PORT = str(server_port)
+harness2.URL = server_url
 tmp = tempfile.mkdtemp(prefix="localsim-")
 counter_p = os.path.join(tmp, "counter.v")
 tb_p = os.path.join(tmp, "tb.v")
 open(counter_p, "w").write(COUNTER)
 open(tb_p, "w").write(TB)
-pico_src = ssh("cat /Local/chenpeng/rebuild/picorv32/src/picorv32.v")
+with ZipFile(checker_env.REPO_ROOT / "examples" / "projects" / "picorv32-hello.zip") as project_zip:
+    pico_src = project_zip.read("src/picorv32.v").decode("utf-8")
 pico_p = os.path.join(tmp, "picorv32.v")
 open(pico_p, "w").write(pico_src)
 ck.say("picorv32.v bytes:", len(pico_src))
@@ -786,8 +757,8 @@ try:
     menu(pg, "Close Project (pico)", bar="Project")
     time.sleep(0.5)
 finally:
-    ck.summary()
     try: b.close()
     except Exception: pass
     try: pw.stop()
     except Exception: pass
+    ck.summary()

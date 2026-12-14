@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Regression: Trace TAB (MessageWindow) - path tracing between signals.
 
-Shares the :18090 instance + kind-stamped cva6 KDB with
-check_driverkind.py (same /tmp/wtest-kind dirs).
+Starts an isolated local server with the configured kind-stamped cva6
+KDB. It shares no server directory or fixed port with other checks.
 
 Ground truth (from the KDB graph, see gt_trace.py / gt_allpaths.py):
   - comb path work@alu.fu_data_i -> operand_a -> operand_a_bitmanip ->
@@ -14,55 +14,13 @@ Ground truth (from the KDB graph, see gt_trace.py / gt_allpaths.py):
 """
 import os
 import re
-import subprocess
 import sys
 import time
-import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
 from harness2 import start_browser
-
-PORT = "18090"
-KIND_KDB_SRC = "/Local/chenpeng/rebuild/out/cva6_kind.kdb"
-
-
-def http_ok(url):
-    try:
-        with urllib.request.urlopen(url, timeout=3) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
-def ssh(cmd, timeout=120):
-    return subprocess.run(["ssh", "-F", os.path.expanduser("~/.ssh/config"), "whss5", cmd],
-                          capture_output=True, text=True, timeout=timeout)
-
-
-def ensure_setup():
-    if http_ok(f"http://127.0.0.1:{PORT}/health"):
-        return
-    r = ssh("ls /Local/chenpeng/what-data/bin/what-server 2>/dev/null; "
-            "ls /Local/chenpeng/what/server/target/release/what-server 2>/dev/null; "
-            "which what-server 2>/dev/null; ls /tmp/wtest-kind/kdb/ 2>/dev/null")
-    print("server binary probe:", r.stdout.strip().replace("\n", " | "))
-    ssh("mkdir -p /tmp/wtest-kind/kdb /tmp/wtest-kind/waves && "
-        f"cp {KIND_KDB_SRC} /tmp/wtest-kind/kdb/cva6.kdb && "
-        "cp /Local/chenpeng/what-data/waves/cva6.fst /tmp/wtest-kind/waves/ 2>/dev/null; true")
-    ssh("fuser -k 18090/tcp 2>/dev/null; sleep 1; "
-        "setsid nohup /Local/chenpeng/what/server/target/release/what-server "
-        "--host 127.0.0.1 --port 18090 --kdb-dir /tmp/wtest-kind/kdb "
-        "--wave-dir /tmp/wtest-kind/waves --web-dir /Local/chenpeng/what/web-client/dist "
-        "> /tmp/what-18090.log 2>&1 < /dev/null & sleep 2; curl -s http://127.0.0.1:18090/health || true")
-    subprocess.Popen(["ssh", "-F", os.path.expanduser("~/.ssh/config"), "-N",
-                      "-L", f"{PORT}:127.0.0.1:{PORT}", "whss5"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(15):
-        if http_ok(f"http://127.0.0.1:{PORT}/health"):
-            return
-        time.sleep(1)
-    raise RuntimeError("kind/trace server :18090 did not come up")
+import checker_env
 
 
 def dismiss_stray_dialogs(pg):
@@ -113,12 +71,16 @@ def delete_group(pg, frm_part, to_part):
 
 
 def main():
-    ensure_setup()
-    harness2.URL = f"http://127.0.0.1:{PORT}/"
+    kind_kdb = checker_env.fixture_path("WHAT_KIND_KDB")
+    cva6_fst = checker_env.optional_fixture("WHAT_CVA6_FST")
+    harness2.URL, port, _server, _server_root = checker_env.start_what_server(
+        kdbs={"cva6.kdb": kind_kdb},
+        waves={"cva6.fst": cva6_fst} if cva6_fst else {},
+    )
     ck = harness2.Checker("tracepath")
     pw, b, pg = start_browser(ck)
     try:
-        harness2.connect(pg, port=PORT)
+        harness2.connect(pg, port=str(port))
         harness2.load_kdb(pg, "cva6")
         dismiss_stray_dialogs(pg)
 

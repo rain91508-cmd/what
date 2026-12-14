@@ -3,25 +3,32 @@
 a static server whose what-index.json lists `projects` — after
 connecting, the first dialog gains Designs/Projects tabs; picking
 a project downloads the zip and imports it, and NO waveform
-selection follows. Fixture: a CORS static server on :18101 (on
-whss5, /tmp/staticproj) whose index lists only the PicoRV32
-project; the app itself loads from :18081.
+selection follows. The checker creates a temporary CORS static host
+and serves its own project manifest; WHAT_URL may point at any built
+WHAT client host.
 """
 import os
 import sys
 import time
+from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
+import checker_env
 from check_splitorigin import wait_for
 
 
 def main():
-    harness2.URL = 'http://127.0.0.1:18081/'
+    harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
+    static_root = checker_env.create_static_fixture(projects={
+        'picorv32-hello.zip': checker_env.REPO_ROOT / 'examples' / 'projects' / 'picorv32-hello.zip'
+    })
+    static_url, _static_server = checker_env.start_static_server(static_root, cors=True)
+    static_port = str(urlsplit(static_url).port)
     ck = harness2.Checker('staticproj')
     pw, browser, pg = harness2.start_browser(ck)
     try:
-        harness2.connect(pg, port='18101')
+        harness2.connect(pg, port=static_port)
         # The first dialog after connecting: the KDB selection,
         # now with tabs because the index lists a project.
         tab = wait_for(lambda: pg.evaluate("""() => {

@@ -1,5 +1,8 @@
+import os
 import time, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import checker_env
+import harness2
 src = open(os.path.dirname(os.path.abspath(__file__)) + "/check_client.py").read()
 head = src.split("with sync_playwright()")[0]
 g = {"__name__": "harness"}
@@ -17,14 +20,14 @@ WIDTH = {"e_state":2,"e_sparse":3,"e_color":32,"e_nib":4,"e_inline":2,
          "w_wire":1,"t_byte":8,"t_short":16,"t_int":32,"t_integer":32,
          "t_long":64,"t_word":32,"v_signed":8,"l_wide":64}
 ENUMS = {"e_state","e_sparse","e_color","e_nib","e_inline"}
-import os
 SKIP = set(filter(None, os.environ.get("SKIP", "").split(",")))
 SIGS = [s for s in sorted(WIDTH) if s not in SKIP]
 LITERALS = {"IDLE","REQ","ACK","DONE","S_A","S_B","S_C","S_E","RED","GREEN",
             "BLUE","N0","N1","N2","P0","P1","P2","P3"}
 
+gold_path = checker_env.fixture_path("WHAT_DTYPE_GOLDEN_LOG", checker_env.CHECKER_DIR / "dtype_golden.log")
 gold = {}
-for line in open(os.environ.get("WHAT_DTYPE_GOLDEN_LOG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dtype_golden.log"))):
+for line in gold_path.open():
     m = re.match(r"GOLD t=(\d+) sig=(\S+) parent=(-?[0-9a-f]+)(.*)$", line.strip())
     if not m: continue
     t, sig, raw, rest = int(m.group(1)), m.group(2), m.group(3), m.group(4)
@@ -32,6 +35,8 @@ for line in open(os.environ.get("WHAT_DTYPE_GOLDEN_LOG", os.path.join(os.path.di
     lit = (re.search(r"lit=(\S+)", rest) or [None, None])[1]
     dm = re.search(r"dec=(-?\d+)", rest)
     gold.setdefault(sig, {})[t] = (val, lit, int(dm.group(1)) if dm else None)
+if not gold:
+    raise checker_env.CheckerSetupError(f"No GOLD records found in {gold_path}; provide a populated WHAT_DTYPE_GOLDEN_LOG.")
 
 out = os.path.dirname(os.path.abspath(__file__))
 LOG = open(f"{out}/dtype-console.log", "w", buffering=1)
@@ -43,19 +48,8 @@ def report(tag, ok, detail=""):
     say(f"[{'PASS' if ok else 'FAIL'}] {tag} {detail if not ok else ''}")
 
 def load_dtype(pg):
-    pg.goto(URL, wait_until="networkidle", timeout=60000)
+    harness2.connect(pg)
     time.sleep(2)
-    for el in pg.query_selector_all("button"):
-        if (el.get_attribute("title") or "") == "Connect to Server":
-            el.click(); break
-    time.sleep(1.5)
-    for el in pg.query_selector_all("input"):
-        if el.is_visible() and el.get_attribute("value") == "8080":
-            el.fill("18081")
-    for el in pg.query_selector_all("button"):
-        if (el.inner_text() or "").strip() == "Connect":
-            el.click(); break
-    time.sleep(4)
     pg.get_by_text("dtype_test", exact=True).first.click(); time.sleep(1)
     for el in pg.query_selector_all("button"):
         if (el.inner_text() or "").strip() == "Download & Load":
@@ -259,4 +253,6 @@ with sync_playwright() as p:
     pg.screenshot(path=f"{out}/dtype-final.png")
     say(f"SUMMARY dtype-client: {sum(1 for _, ok in results if ok)}/{len(results)} passed")
     LOG.close(); b.close()
+status = 1 if not results or any(not ok for _, ok in results) else 0
 print("done")
+raise SystemExit(status)

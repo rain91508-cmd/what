@@ -1,113 +1,194 @@
-"""Snap-to-transition comprehensive test on cva6 (main server).
+"""Snap-to-transition comprehensive test on the archived CVA6 example pair.
 
 Phases:
  1. calibrate viewport via ruler clicks (ruler never snaps)
- 2. discover btb_update.valid edges via snap-assisted scan
+ 2. discover btb_update[128:0] vector edges via snap-assisted scan
  3. distance ladder around a sparse edge at default zoom -> empirical px threshold
  4. midpoint + group-row + ruler controls
  5. zoom-in ladder until range < 250 (floor regime) -> threshold growth
  6. clk grid at deep zoom, then LoD>=1 bucket probe at mid zoom
 """
 import os
-import time, sys
+import time
+import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
-harness2.URL = "http://127.0.0.1:18080/"
+harness2.URL = harness2.configured_url("http://127.0.0.1:18080/")
 from playwright.sync_api import sync_playwright
 
 ck = harness2.Checker("snap1")
 pw, b, pg = harness2.start_browser(ck)
 pg.set_default_timeout(15000)
-harness2.connect(pg, port="18080")
-ck.say("kdb load:", harness2.load_kdb(pg, "cva6"))
-wave_ok = False
-for attempt in range(3):
-    pg.evaluate("""() => {
-      const ov = document.querySelector('.dialog-overlay');
-      if (!ov) return;
-      const item = [...ov.querySelectorAll('*')].filter(e => e.children.length === 0
-        && (e.innerText||'').trim() === 'cva6')[0];
-      if (item) item.click();
-    }""")
-    time.sleep(1)
-    pg.evaluate("""() => {
-      const ov = document.querySelector('.dialog-overlay');
-      if (!ov) return;
-      const btn = [...ov.querySelectorAll('button')].filter(x => (x.innerText||'').trim() === 'OK')[0];
-      if (btn) btn.click();
-    }""")
-    for _ in range(30):
-        time.sleep(2)
-        if 'Waveform "cva6" loaded' in pg.inner_text("body"):
-            wave_ok = True; break
-    if wave_ok: break
-ck.say("wave load:", wave_ok)
-harness2.click_button(pg, "⌇+"); time.sleep(1.5)
-box = pg.evaluate("""() => {
-  const els = [...document.querySelectorAll('span,div')].filter(e => e.children.length === 0
-    && (e.innerText||'').trim() === 'i_frontend' && e.getBoundingClientRect().width > 0
-    && e.getBoundingClientRect().left < 300 && e.getBoundingClientRect().top > 60);
-  els.sort((a, b2) => a.getBoundingClientRect().top - b2.getBoundingClientRect().top);
-  const r = els[0].getBoundingClientRect();
-  return {x: r.left + 8, y: r.top + 5};
+setup_errors = []
+try:
+    harness2.connect(pg, port="18080")
+except Exception as exc:
+    setup_errors.append(f"WHAT connection failed: {exc}")
+try:
+    kdb_ok = harness2.load_kdb(pg, "cva6")
+except Exception as exc:
+    kdb_ok = False
+    setup_errors.append(f"cva6 KDB selection/load failed: {exc}")
+ck.say("kdb load:", kdb_ok)
+if not kdb_ok:
+    setup_errors.append("cva6 KDB did not report parsed successfully")
+time.sleep(1)
+pg.set_viewport_size({"width": 1600, "height": 950})
+pg.evaluate("""() => {
+  const ov = document.querySelector('.dialog-overlay');
+  const btn = ov && [...ov.querySelectorAll('button')].find(x => /Cancel|Close/.test((x.innerText||'').trim()));
+  if (btn) btn.click();
 }""")
-pg.mouse.click(box["x"], box["y"]); time.sleep(2)
+time.sleep(0.4)
+opened = harness2.click_toolbar_matching(pg, "open", "waveform")
+ck.say("open waveform toolbar button:", opened)
+if not opened:
+    setup_errors.append("Open Waveform toolbar button was not found")
+
+wave_item = False
+for _ in range(60):
+    wave_item = pg.evaluate("""() => {
+      const ov = document.querySelector('.dialog-overlay');
+      if (!ov) return false;
+      const item = [...ov.querySelectorAll('*')].find(e => e.children.length === 0
+        && (e.innerText||'').trim() === 'cva6');
+      if (item) { item.click(); return true; }
+      return false;
+    }""")
+    if wave_item:
+        break
+    time.sleep(0.5)
+ck.say("wave dialog item:", wave_item)
+if wave_item:
+    time.sleep(0.5)
+    ok_clicked = pg.evaluate("""() => {
+      const ov = document.querySelector('.dialog-overlay');
+      const btn = ov && [...ov.querySelectorAll('button')].find(x => (x.innerText||'').trim() === 'OK');
+      if (btn) { btn.click(); return true; }
+      return false;
+    }""")
+    if not ok_clicked:
+        setup_errors.append("waveform picker had no OK button after selecting cva6")
+else:
+    setup_errors.append("cva6 FST was not listed by the configured WHAT server")
+wave_ok = False
+for _ in range(60):
+    if 'Waveform "cva6" loaded' in pg.inner_text("body"):
+        wave_ok = True
+        break
+    time.sleep(0.5)
+ck.say("wave load:", wave_ok)
+if not wave_ok:
+    setup_errors.append("cva6 waveform did not report loaded; check the local KDB/FST pair")
+
+wave_tab_title = harness2.click_toolbar_matching(pg, "add", "waveform") if wave_ok else None
+ck.say("Add Waveform Tab:", wave_tab_title)
+if not wave_tab_title:
+    setup_errors.append("Add Waveform Tab control was unavailable")
+else:
+    active_wave = False
+    for _ in range(30):
+        active_wave = pg.evaluate("""() => {
+          const tab = document.querySelector('.tab-button.active');
+          return !!tab && (tab.innerText||'').includes('Waveform');
+        }""")
+        if active_wave:
+            break
+        time.sleep(0.25)
+    if not active_wave:
+        setup_errors.append("Add Waveform Tab did not activate a waveform tab")
+if not pg.query_selector('input[placeholder="Search signals..."]'):
+    panel_open = harness2.click_button(pg, "⌇+")
+    ck.say("signal panel opened:", panel_open)
+    time.sleep(1)
+module_ok = harness2.select_module(pg, "i_frontend")
+ck.say("tree i_frontend selected:", module_ok)
+if not module_ok:
+    setup_errors.append("visible i_frontend hierarchy entry was not found")
 
 def add_to_wave(name):
     inp = pg.query_selector("input[placeholder='Search signals...']")
-    inp.fill(""); time.sleep(0.5)
-    inp.fill(name); time.sleep(1.2)
-    row = pg.evaluate("""(nm) => {
-      const els = [...document.querySelectorAll('[data-signal-global-id]')];
-      for (const e of els) {
-        const t = (e.innerText||'').split(String.fromCharCode(10)).join(' ').trim();
-        if (t.startsWith(nm) || t.includes(nm + '[')) {
-          const r = e.getBoundingClientRect();
-          if (r.width > 0) return {x: r.left + 42, y: r.top + r.height / 2};
-        }
-      }
-      return null;
-    }""", name)
-    if not row: return False
+    if not inp:
+        setup_errors.append(f"signal search input missing while adding {name}")
+        return False
+    inp.fill("")
+    time.sleep(0.4)
+    inp.fill(name)
+    time.sleep(1.2)
+    row = harness2.signal_row(pg, name)
+    if not row:
+        setup_errors.append(f"{name} is absent from the visible i_frontend signal rows")
+        return False
+    target = harness2.signal_row_target(row)
+    if not target:
+        setup_errors.append(f"{name} row has no interactive signal body")
+        return False
+    title = target.get_attribute("title") or ""
+    if "add" not in title.lower() or "waveform" not in title.lower():
+        setup_errors.append(f"{name} row is not in waveform-add mode: {title!r}")
+        return False
     before = pg.evaluate("() => document.querySelectorAll('.waveform-signal-name').length")
-    pg.mouse.dblclick(row["x"], row["y"]); time.sleep(2)
-    for _ in range(12):
-        for el in pg.query_selector_all("button"):
-            try:
-                if (el.inner_text() or "").strip() in ("Confirm", "OK") and el.is_visible():
-                    el.click()
-            except Exception:
-                pass
-        if pg.evaluate("() => document.querySelectorAll('.waveform-signal-name').length") > before:
+    target.dblclick()
+    dialog = None
+    for _ in range(30):
+        dialog = pg.evaluate("""() => {
+          const ov = document.querySelector('.dialog-overlay');
+          return ov ? {text: (ov.innerText||'').trim(), buttons: [...ov.querySelectorAll('button')].map(b => (b.innerText||'').trim())} : null;
+        }""")
+        if dialog:
+            button = pg.evaluate("""() => {
+              const ov = document.querySelector('.dialog-overlay');
+              const b = ov && [...ov.querySelectorAll('button')].find(x => /^(Confirm|OK|Add|Load)$/.test((x.innerText||'').trim()));
+              if (b) { b.click(); return true; }
+              return false;
+            }""")
+            if button:
+                ck.say(f"{name} add confirmation:", dialog.get("text", ""))
+        count = pg.evaluate("() => document.querySelectorAll('.waveform-signal-name').length")
+        if count > before:
             return True
-        time.sleep(1.2)
+        time.sleep(0.5)
+    detail = f"visible row did not add after double-click; dialog={dialog}"
+    setup_errors.append(f"{name} signal add failed (possible KDB/FST incompatibility or UI interaction): {detail}")
     return False
 
 ck.say("add clk_i:", add_to_wave("clk_i"))
 ck.say("add btb_update:", add_to_wave("btb_update"))
 time.sleep(1)
-# expand btb_update
 exp = pg.evaluate("""() => {
   const n = [...document.querySelectorAll('.waveform-signal-name')]
-    .filter(e => (e.innerText||'').includes('btb_update'))[0];
+    .find(e => (e.innerText||'').includes('btb_update'));
   if (!n) return null;
   const r = n.getBoundingClientRect();
   return {x: r.left - 12, y: r.top + r.height / 2};
 }""")
-pg.mouse.click(exp["x"], exp["y"]); time.sleep(2)
+if exp:
+    pg.mouse.click(exp["x"], exp["y"])
+    time.sleep(2)
+else:
+    setup_errors.append("btb_update waveform row was not rendered for expansion")
 
 GEO = pg.evaluate("""() => {
-  const c = document.querySelector('canvas');
+  const cs = [...document.querySelectorAll('canvas')];
+  const c = cs.find(x => { const r = x.getBoundingClientRect(); return r.width > 400 && r.height > 200; });
+  if (!c) return null;
   const r = c.getBoundingClientRect();
   return {left: r.left, top: r.top, width: r.width, height: r.height};
 }""")
 ck.say("canvas:", GEO)
-CL, CT, CW = GEO["left"], GEO["top"], GEO["width"]
+if GEO:
+    CL, CT, CW = GEO["left"], GEO["top"], GEO["width"]
+else:
+    CL, CT, CW = 0, 0, 0
+    setup_errors.append("visible waveform canvas geometry was not found")
 
 def row_cy(label):
     return pg.evaluate("""(lb) => {
-      const n = [...document.querySelectorAll('.waveform-signal-name')]
-        .filter(e => (e.innerText||'').trim() === lb)[0];
+      const n = [...document.querySelectorAll('.waveform-signal-name')].find(e => {
+        const text = (e.innerText||'').trim();
+        const full = e.getAttribute('title') || '';
+        return text === lb || text.endsWith('.' + lb) || full.endsWith('.' + lb);
+      });
       if (!n) return null;
       const r = n.getBoundingClientRect();
       return r.top + r.height / 2;
@@ -139,9 +220,13 @@ def click_at(x_page, y_page):
 
 def calibrate():
     """Ruler clicks at x=left+1 and x=left+W-2 -> (timeStart, timePerPx, range)."""
+    if not GEO or CW <= 3:
+        return None
     y = CT + 10
     c1 = click_at(CL + 1, y)
     c2 = click_at(CL + CW - 2, y)
+    if c1 is None or c2 is None or c1 == c2:
+        return None
     tpp = (c2 - c1) / (CW - 3)
     tstart = c1 - 1 * tpp
     return tstart, tpp, tpp * CW
@@ -152,15 +237,28 @@ def raw_time(x_page, tstart, tpp):
 def x_of(t, tstart, tpp):
     return CL + (t - tstart) / tpp
 
-# ---------- phase 1+2: calibrate, find valid edges ----------
-vy = row_cy("valid")
+# ---------- phase 1+2: calibrate, find btb_update vector edges ----------
+if setup_errors or not GEO:
+    ck.say("SETUP FAILURE: snap phases blocked:", "; ".join(setup_errors) or "waveform canvas unavailable")
+    ck.summary()
+vy = row_cy("btb_update[128:0]")
 gy = pg.evaluate("""() => {
   const n = [...document.querySelectorAll('.waveform-signal-name')][0];
+  if (!n) return null;
   const r = n.getBoundingClientRect();
   return r.top + r.height / 2;
 }""")
-ck.say("valid row cy:", vy, "first row cy:", gy)
-ts, tpp, rng = calibrate()
+ck.say("btb_update vector row cy:", vy, "first row cy:", gy)
+if vy is None or gy is None:
+    names = pg.evaluate("""() => [...document.querySelectorAll('.waveform-signal-name')]
+      .map(e => (e.innerText||'').trim()).filter(Boolean)""")
+    ck.say("SETUP FAILURE: required waveform signal rows were not rendered; visible labels:", names[:8], "total:", len(names))
+    ck.summary()
+calibration = calibrate()
+if calibration is None:
+    ck.say("SETUP FAILURE: cursor position control did not provide usable ruler calibration.")
+    ck.summary()
+ts, tpp, rng = calibration
 ck.say(f"calibration: timeStart={ts:.1f} tpp={tpp:.3f} range={rng:.1f}")
 ck.say(f"code prediction: threshold_time=max(0.04*{rng:.0f},10)={max(0.04*rng,10):.1f} -> {max(0.04*rng,10)/tpp:.1f}px")
 
@@ -173,7 +271,7 @@ while x < CL + CW - 4:
         edges.add(cur)
     x += 15
 edges = sorted(edges)
-ck.say("valid edges found:", edges)
+ck.say("btb_update vector edges found:", edges)
 
 # ---------- phase 3: ladder around a well-isolated edge ----------
 if len(edges) >= 2:
@@ -223,7 +321,7 @@ if len(edges) >= 2:
             set_start(max(0, E - rng2 / 2))
             ts2, tpp2, rng2 = calibrate()
             ck.say(f"  recentered: start={ts2:.1f} range={rng2:.1f}")
-        vy2 = row_cy("valid")
+        vy2 = row_cy("btb_update[128:0]")
         for d in (5, 15, 29, 45, 70, 110, 180):
             xx = x_of(E, ts2, tpp2) + d
             if xx <= CL + 1 or xx >= CL + CW - 2: continue

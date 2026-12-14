@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
 from harness2 import Checker, start_browser
 
-harness2.URL = "http://127.0.0.1:18099/"
+harness2.URL = harness2.configured_url("http://127.0.0.1:18099/")
 ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "digital-clock.zip")
 
 

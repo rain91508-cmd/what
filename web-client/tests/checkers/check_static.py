@@ -1,11 +1,9 @@
 """Regression checker: static-server mode.
 
-Self-contained setup: builds a plain static docroot on whss5
-(/tmp/what-static = client dist at the root, with cva6.kdb +
-cva6.fst + what-index.json under kdb_fst/, the manifest written
-by the repo's make_static_index.py) and serves it with python
-http.server on port 18087 — a host with NO WHAT API at all.
-Local tunnel 18087 is opened if needed.
+Builds a per-run static docroot and serves it locally on a free
+loopback port. Set WHAT_CVA6_KDB and WHAT_CVA6_FST to matching
+fixtures when they are not available at the repository defaults;
+WHAT_DIST_DIR may select the built client.
 
 Flow: /api/wave/list 404s (premise) -> the connect-time race picks
 the manifest -> KDB list comes from the manifest and the KDB opens
@@ -15,20 +13,19 @@ its info is answered by the local wave core (end_time 2607) -> the
 wave opens and a LoD0 tile is served locally at the production
 size (31,628 B).
 """
-import os
+import atexit
 import glob
-import subprocess
+import os
+import shutil
+import tempfile
 import time
 import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
 
 import harness2
 from harness2 import start_browser
-
-SSH = ["ssh", "-F", os.path.expanduser("~/.ssh/config"), "whss5"]
-
-
-def ssh(cmd):
-    subprocess.run(SSH + [cmd], check=True, capture_output=True, timeout=300)
+import checker_env
 
 
 def http_status(url):
@@ -39,33 +36,24 @@ def http_status(url):
         return getattr(e, "code", 0)
 
 
-def ensure_setup():
-    ssh("rm -rf /tmp/what-static && mkdir -p /tmp/what-static/kdb_fst && "
-        "cp -r /Local/chenpeng/what/web-client/dist/. /tmp/what-static/ && "
-        "cp /Local/chenpeng/what-data/kdb/cva6.kdb /tmp/what-static/kdb_fst/ && "
-        "cp /Local/chenpeng/what-data/waves/cva6.fst /tmp/what-static/kdb_fst/ && "
-        "python3 /Local/chenpeng/what/make_static_index.py /tmp/what-static/kdb_fst")
-    if http_status("http://127.0.0.1:18087/kdb_fst/what-index.json") != 200:
-        subprocess.Popen(["ssh", "-F", os.path.expanduser("~/.ssh/config"), "-N",
-                          "-L", "18087:127.0.0.1:18087", "whss5"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(3)
-    if http_status("http://127.0.0.1:18087/kdb_fst/what-index.json") != 200:
-        ssh("setsid nohup python3 -m http.server 18087 --bind 127.0.0.1 "
-            "--directory /tmp/what-static >/tmp/what-static-server.log "
-            "2>&1 < /dev/null &")
-        for _ in range(15):
-            if http_status("http://127.0.0.1:18087/kdb_fst/what-index.json") == 200:
-                break
-            time.sleep(1)
-
-
-ensure_setup()
-harness2.URL = "http://127.0.0.1:18087/"
+repo = checker_env.REPO_ROOT
+kdb = checker_env.fixture_path("WHAT_CVA6_KDB", repo / "examples" / "cva6_test.kdb")
+fst = checker_env.fixture_path("WHAT_CVA6_FST")
+docroot = Path(tempfile.mkdtemp(prefix="what-static-check-"))
+atexit.register(shutil.rmtree, docroot, ignore_errors=True)
+shutil.copytree(checker_env.CLIENT_DIST, docroot, dirs_exist_ok=True)
+data_dir = docroot / "kdb_fst"
+data_dir.mkdir(exist_ok=True)
+shutil.copy2(kdb, data_dir / "cva6.kdb")
+shutil.copy2(fst, data_dir / "cva6.fst")
+checker_env.make_static_index(data_dir)
+static_url, _static_server = checker_env.start_static_server(docroot)
+static_port = str(urlsplit(static_url).port)
+harness2.URL = static_url
 
 ck = harness2.Checker("static-reg")
 pw, b, pg = start_browser(ck)
-harness2.connect(pg, port="18087")
+harness2.connect(pg, port=static_port)
 
 # 1. service worker controls the page
 controlled = False
@@ -89,7 +77,7 @@ ck.report("kdb-from-manifest-opened", ok)
 
 # 4. the race picked static mode (console evidence)
 log_text = ""
-for path in glob.glob("static-reg-console.log"):
+for path in glob.glob(os.path.join(harness2.OUT, "static-reg-console.log")):
     with open(path, errors="replace") as f:
         log_text = f.read()
 ck.report("static-mode-detected",

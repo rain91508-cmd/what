@@ -2,26 +2,36 @@
 """WHAT static host default-tab gate (user request, 2026-12-09):
 when a host offers BOTH designs (KDBs) and projects, the connect
 dialog must land on the Projects tab by default — a project is the
-one-click path. Fixture: a CORS static server on :18102 (on whss5,
-/tmp/staticproj2) whose index lists one dummy KDB and the PicoRV32
-project; the app itself loads from :18081. With the pre-change
+one-click path. The checker generates an isolated CORS-enabled static
+fixture containing a KDB and the PicoRV32 project. With the pre-change
 code the dialog defaulted to Designs whenever any valid KDB
-existed, so 'project-tab-default' fails there.
+existed, so 'project-tab-default' fails there. The fixture is served
+from an isolated temporary CORS-enabled host; point WHAT_URL at any
+running built client host.
 """
 import os
 import sys
+from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
+import checker_env
 from check_splitorigin import wait_for
 
 
 def main():
-    harness2.URL = 'http://127.0.0.1:18081/'
+    harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
+    sample_kdb = checker_env.fixture_path(
+        'WHAT_STATIC_KDB', checker_env.REPO_ROOT / 'examples' / 'cva6_test.kdb')
+    static_root = checker_env.create_static_fixture(
+        kdbs={'demo.kdb': sample_kdb},
+        projects={'picorv32-hello.zip': checker_env.REPO_ROOT / 'examples' / 'projects' / 'picorv32-hello.zip'})
+    static_url, _static_server = checker_env.start_static_server(static_root, cors=True)
+    static_port = str(urlsplit(static_url).port)
     ck = harness2.Checker('staticproj_default')
     pw, browser, pg = harness2.start_browser(ck)
     try:
-        harness2.connect(pg, port='18102')
+        harness2.connect(pg, port=static_port)
         tabs = wait_for(lambda: pg.evaluate("""() => {
           const d = document.querySelector('.dialog');
           return d && d.querySelector('[data-tab="project"]')

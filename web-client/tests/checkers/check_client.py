@@ -1,22 +1,27 @@
 import os
 import time, re, sys
 from playwright.sync_api import sync_playwright
+import checker_env
+import harness2
 
 MODE = sys.argv[1] if len(sys.argv) > 1 else "expand"
-URL = "http://127.0.0.1:18081/"
+URL = harness2.configured_url("http://127.0.0.1:18081/")
 out = os.path.dirname(os.path.abspath(__file__))
 LOG = open(f"{out}/struct-console-{MODE}.log", "w", buffering=1)
 RES = open(f"{out}/struct-client-{MODE}.txt", "w")
 def say(*a):
     s = " ".join(str(x) for x in a); print(s); RES.write(s + "\n"); RES.flush()
 
+gold_path = checker_env.fixture_path("WHAT_GOLDEN_LOG", checker_env.CHECKER_DIR / "golden.log")
 gold = {}
-for line in open(os.environ.get("WHAT_GOLDEN_LOG", os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden.log"))):
+for line in gold_path.open():
     m = re.match(r"GOLD t=(\d+) sig=(\S+) parent=([0-9a-f]+)(.*)$", line.strip())
     if not m: continue
     t, sig, parent, rest = int(m.group(1)), m.group(2), int(m.group(3), 16), m.group(4)
     mem = {kv.group(1): int(kv.group(2), 16) for kv in re.finditer(r"m\.(\S+?)=([0-9a-f]+)", rest)}
     gold.setdefault(sig, {})[t] = (parent, mem)
+if not gold:
+    raise checker_env.CheckerSetupError(f"No GOLD records found in {gold_path}; provide a populated WHAT_GOLDEN_LOG.")
 
 ROWLABEL = {
     "s_pkt": "s_pkt[44:0]", "s_flags": "s_flags[34:0]", "s_wide": "s_wide[133:0]",
@@ -68,19 +73,8 @@ def report(tag, ok, detail=""):
     say(f"[{'PASS' if ok else 'FAIL'}] {tag} {detail if not ok else ''}")
 
 def load_all(pg):
-    pg.goto(URL, wait_until="networkidle", timeout=60000)
+    harness2.connect(pg)
     time.sleep(2)
-    for el in pg.query_selector_all("button"):
-        if (el.get_attribute("title") or "") == "Connect to Server":
-            el.click(); break
-    time.sleep(1.5)
-    for el in pg.query_selector_all("input"):
-        if el.is_visible() and el.get_attribute("value") == "8080":
-            el.fill("18081")
-    for el in pg.query_selector_all("button"):
-        if (el.inner_text() or "").strip() == "Connect":
-            el.click(); break
-    time.sleep(4)
     pg.get_by_text("struct_test", exact=True).first.click(); time.sleep(1)
     for el in pg.query_selector_all("button"):
         if (el.inner_text() or "").strip() == "Download & Load":
@@ -353,4 +347,6 @@ with sync_playwright() as p:
     pg.screenshot(path=f"{out}/struct-{MODE}-final.png")
     say(f"SUMMARY {MODE}: {sum(1 for _, ok in results if ok)}/{len(results)} passed")
     LOG.close(); RES.close(); b.close()
+status = 1 if not results or any(not ok for _, ok in results) else 0
 print("done")
+raise SystemExit(status)

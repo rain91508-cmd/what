@@ -12,6 +12,7 @@ On the picorv32-hello project (Makefile delegation path):
 import os
 import sys
 import time
+from urllib.parse import urlsplit
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
@@ -72,7 +73,7 @@ def opfs_mtime(pg, rel):
 
 
 def main():
-    harness2.URL = 'http://127.0.0.1:18081/'
+    harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
     ck = harness2.Checker('resimbtn')
     pw, browser, pg = harness2.start_browser(ck)
     try:
@@ -145,7 +146,7 @@ def main():
         from check_picodemo import opfs_read
         pg.context.grant_permissions(
             ['clipboard-read', 'clipboard-write'],
-            origin='http://127.0.0.1:18081')
+            origin=f"{urlsplit(harness2.URL).scheme}://{urlsplit(harness2.URL).netloc}")
         cur = (opfs_read(pg, 'src/hello.c') or {}).get('text', '')
         assert 'fib(12)' in cur, 'hello.c source not readable'
         new_text = cur.replace('fib(12)', 'fib(13)')

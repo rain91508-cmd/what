@@ -9,7 +9,7 @@ import os
 import time, sys, re
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
-harness2.URL = "http://127.0.0.1:18080/"
+harness2.URL = harness2.configured_url("http://127.0.0.1:18080/")
 ck = harness2.Checker("search-reg")
 pw, b, pg = harness2.start_browser(ck)
 pg.set_default_timeout(15000)

@@ -96,7 +96,7 @@ def click_tab_real(pg, needle):
 
 
 def main():
-    harness2.URL = 'http://127.0.0.1:18081/'
+    harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
     ck = harness2.Checker('waverender')
     pw, browser, pg = harness2.start_browser(ck)
     pg.on('console', lambda m: RENDERS.append(time.time())

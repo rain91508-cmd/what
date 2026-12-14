@@ -6,20 +6,38 @@ parent by stripping exactly one segment off its UHDM full name, so
 every generate-scope instance was recorded parentless (213 of 357
 instances in cva6) and never showed in the tree.
 
-Runs against the kind server on :18090 (cva6 KDB regenerated with
-the fixed interpreter). Output: "SUMMARY hierarchy: N/N passed".
+Starts an isolated local server with the kind-annotated cva6 KDB
+regenerated with the fixed interpreter. Output: "SUMMARY hierarchy:
+N/N passed".
 """
 import os
 import sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
-from check_diagram import ensure_setup, dismiss_stray_dialogs, PORT
+import checker_env
 
-ensure_setup()
-harness2.URL = f"http://127.0.0.1:{PORT}/"
+kind_kdb = checker_env.fixture_path("WHAT_KIND_KDB")
+cva6_fst = checker_env.optional_fixture("WHAT_CVA6_FST")
+harness2.URL, PORT, _server, _server_root = checker_env.start_what_server(
+    kdbs={"cva6.kdb": kind_kdb},
+    waves={"cva6.fst": cva6_fst} if cva6_fst else {},
+)
+PORT = str(PORT)
 ck = harness2.Checker("hierarchy")
 pw, b, pg = harness2.start_browser(ck)
 pg.set_default_timeout(15000)
+
+
+def dismiss_stray_dialogs(pg):
+    for _ in range(3):
+        if pg.locator(".dialog-overlay").count() == 0:
+            return
+        cancel = pg.locator(".dialog").get_by_role("button", name="Cancel", exact=True)
+        if cancel.count():
+            cancel.first.click()
+        else:
+            pg.keyboard.press("Escape")
+        pg.wait_for_timeout(400)
 
 
 def span(name):

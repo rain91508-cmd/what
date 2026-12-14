@@ -90,7 +90,7 @@ def gray_run_max(png_path):
 
 
 def main():
-    harness2.URL = 'http://127.0.0.1:18081/'
+    harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
     ck = harness2.Checker('wavegap')
     pw, browser, pg = harness2.start_browser(ck)
     pg.context.add_init_script(
@@ -221,7 +221,7 @@ def main():
             n[0] += 1
             cnt = pg.locator('canvas.waveform-canvas').count()
             for ci in range(cnt):
-                p = (fos.path.dirname(os.path.abspath(__file__)) + '/'
+                p = (os.path.dirname(os.path.abspath(__file__)) + '/'
                      f'wavegap-{n[0]:02d}-{tag}-c{ci}.png')
                 try:
                     pg.locator('canvas.waveform-canvas').nth(ci) \

@@ -1,10 +1,8 @@
 """Regression checker: local wave service (service worker + OPFS).
 
-Self-contained setup: uses a DEDICATED server instance on whss5
-port 18084 (started if not running) whose wave dir is a scratch
-copy (/tmp/wtest/waves), so the test can move the server-side FST
-away to prove requests are served locally. Local tunnel 18084 is
-opened if needed.
+Starts an isolated local server with scratch copies of the configured
+cva6 fixtures, so the test can move its waveform without affecting
+other runs. Set WHAT_CVA6_KDB and WHAT_CVA6_FST when using custom data.
 
 Flow: SW controls the page -> remote baseline -> load cva6 KDB ->
 wave dialog -> tick the single "Serve locally" checkbox -> OK
@@ -15,53 +13,19 @@ fstapi 31,628 B — the local core is byte-identical to the server)
 while /api/wave/list still reflects the remote server.
 """
 import os
-import subprocess
 import time
-import urllib.request
 
 import harness2
 from harness2 import start_browser
+import checker_env
 
-SSH = ["ssh", "-F", os.path.expanduser("~/.ssh/config"), "whss5"]
-
-
-def ssh(cmd):
-    subprocess.run(SSH + [cmd], check=True, capture_output=True, timeout=120)
-
-
-def http_ok(url):
-    try:
-        with urllib.request.urlopen(url, timeout=3) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
-def ensure_setup():
-    ssh("mkdir -p /tmp/wtest/waves && "
-        "[ -f /tmp/wtest/waves/cva6.fst ] || cp /Local/chenpeng/what-data/waves/cva6.fst /tmp/wtest/waves/")
-    if not http_ok("http://127.0.0.1:18084/health"):
-        # maybe the server is up on whss5 but the tunnel is down
-        subprocess.Popen(["ssh", "-F", os.path.expanduser("~/.ssh/config"), "-N",
-                          "-L", "18084:127.0.0.1:18084", "whss5"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(3)
-    if not http_ok("http://127.0.0.1:18084/health"):
-        ssh("setsid nohup /Local/chenpeng/what/server/target/release/what-server "
-            "--host 127.0.0.1 --port 18084 --kdb-dir /Local/chenpeng/what-data/kdb "
-            "--wave-dir /tmp/wtest/waves --web-dir /Local/chenpeng/what/web-client/dist "
-            ">/tmp/what-18084.log 2>&1 < /dev/null &")
-        for _ in range(15):
-            if http_ok("http://127.0.0.1:18084/health"):
-                break
-            time.sleep(1)
-
-
-ensure_setup()
-harness2.URL = "http://127.0.0.1:18084/"
+kdb = checker_env.fixture_path("WHAT_CVA6_KDB", checker_env.REPO_ROOT / "examples" / "cva6_test.kdb")
+fst = checker_env.fixture_path("WHAT_CVA6_FST")
+harness2.URL, server_port, _server, server_root = checker_env.start_what_server(
+    kdbs={"cva6.kdb": kdb}, waves={"cva6.fst": fst})
 ck = harness2.Checker("localwave-reg")
 pw, b, pg = start_browser(ck)
-harness2.connect(pg, port="18084")
+harness2.connect(pg, port=str(server_port))
 
 # 1. service worker controls the page
 controlled = False
@@ -149,8 +113,10 @@ ck.report("opfs-import", opfs.get("cva6.fst") == 809984 and "cva6.local" in opfs
 
 # 6. move the server-side FST away: local requests must still work,
 #    remote-only requests (list) must reflect the server's reality.
+wave_path = server_root / "waves" / "cva6.fst"
+moved_path = server_root / "cva6.fst.away"
 try:
-    ssh("mv /tmp/wtest/waves/cva6.fst /tmp/wtest/cva6.fst.away")
+    os.replace(wave_path, moved_path)
     res = pg.evaluate("""async () => {
       const info = await fetch('/api/wave/cva6/info');
       let endTime = null;
@@ -167,6 +133,9 @@ try:
     ck.report("tile-served-locally", res["tileStatus"] == 200 and res["tileLen"] == 31628, f"tileLen={res['tileLen']}")
     ck.report("list-still-remote", res["listWaves"] == 0, f"listWaves={res['listWaves']}")
 finally:
-    ssh("mv /tmp/wtest/cva6.fst.away /tmp/wtest/waves/cva6.fst")
+    if moved_path.exists():
+        os.replace(moved_path, wave_path)
 
+b.close()
+pw.stop()
 ck.summary()

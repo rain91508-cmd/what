@@ -1,8 +1,7 @@
 """Regression checker: picked-file (Blob) waves + demand paging.
 
-Uses its OWN dedicated instance on :18088 (wave dir
-/tmp/wtest-blob/waves) so it cannot disturb check_localwave's
-:18084 scratch dir. The server has picorv32.fst; the browser picks
+Uses its own isolated local server and temporary copies so it cannot
+disturb check_localwave or other runs. The server has picorv32.fst; the browser picks
 a byte-identical copy named pickedpico.fst from local disk — a
 name the server does not list. Assertions:
 
@@ -16,66 +15,38 @@ name the server does not list. Assertions:
 - a LoD0 tile for the first leaf signal is byte-identical between
   the blob-served wave and the server-served original.
 """
+import atexit
 import glob
 import json
 import os
-import subprocess
+import shutil
+import tempfile
 import time
-import urllib.request
+from pathlib import Path
 
 import harness2
 from harness2 import start_browser
+import checker_env
 
-SSH = ["ssh", "-F", os.path.expanduser("~/.ssh/config"), "whss5"]
-FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "pickedpico.fst")
-FIXTURE2 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "pickedpico2.fst")
-FILE_SIZE = 13751367
-
-
-def ssh(cmd):
-    subprocess.run(SSH + [cmd], check=True, capture_output=True, timeout=120)
-
-
-def http_ok(url):
-    try:
-        with urllib.request.urlopen(url, timeout=3) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
-def ensure_setup():
-    ssh("mkdir -p /tmp/wtest-blob/waves && "
-        "[ -f /tmp/wtest-blob/waves/picorv32.fst ] || cp /Local/chenpeng/what-data/waves/picorv32.fst /tmp/wtest-blob/waves/")
-    if not http_ok("http://127.0.0.1:18088/health"):
-        subprocess.Popen(["ssh", "-F", os.path.expanduser("~/.ssh/config"), "-N",
-                          "-L", "18088:127.0.0.1:18088", "whss5"],
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(3)
-    if not http_ok("http://127.0.0.1:18088/health"):
-        ssh("setsid nohup /Local/chenpeng/what/server/target/release/what-server "
-            "--host 127.0.0.1 --port 18088 --kdb-dir /Local/chenpeng/what-data/kdb "
-            "--wave-dir /tmp/wtest-blob/waves --web-dir /Local/chenpeng/what/web-client/dist "
-            ">/tmp/what-18088.log 2>&1 < /dev/null &")
-        for _ in range(15):
-            if http_ok("http://127.0.0.1:18088/health"):
-                break
-            time.sleep(1)
-    if not os.path.exists(FIXTURE):
-        os.makedirs(os.path.dirname(FIXTURE), exist_ok=True)
-        subprocess.run(["scp", "-F", os.path.expanduser("~/.ssh/config"),
-                        "whss5:/Local/chenpeng/what-data/waves/picorv32.fst", FIXTURE],
-                       check=True, timeout=300)
-    if not os.path.exists(FIXTURE2):
-        import shutil
-        shutil.copyfile(FIXTURE, FIXTURE2)
-
-
-ensure_setup()
-harness2.URL = "http://127.0.0.1:18088/"
+fst_source = checker_env.fixture_path("WHAT_PICORV32_FST")
+kdb_source = checker_env.fixture_path("WHAT_PICORV32_KDB")
+fixture_root = Path(tempfile.mkdtemp(prefix="what-blobwave-check-"))
+atexit.register(shutil.rmtree, fixture_root, ignore_errors=True)
+FIXTURE = fixture_root / "pickedpico.fst"
+FIXTURE2 = fixture_root / "pickedpico2.fst"
+shutil.copy2(fst_source, FIXTURE)
+shutil.copy2(fst_source, FIXTURE2)
+FILE_SIZE = FIXTURE.stat().st_size
+url_root = fixture_root / "url"
+url_root.mkdir()
+shutil.copy2(fst_source, url_root / "urlwave.fst")
+URL_WAVE, _url_server = checker_env.start_static_server(url_root, cors=True)
+URL_WAVE = URL_WAVE + "urlwave.fst"
+harness2.URL, server_port, _server, _server_root = checker_env.start_what_server(
+    kdbs={"picorv32.kdb": kdb_source}, waves={"picorv32.fst": fst_source})
 ck = harness2.Checker("blobwave-reg")
 pw, b, pg = start_browser(ck)
-harness2.connect(pg, port="18088")
+harness2.connect(pg, port=str(server_port))
 
 # 1. service worker controls the page
 controlled = False
@@ -129,7 +100,7 @@ ck.report("blob-wave-loaded", loaded)
 # 5. console evidence of the blob registration
 time.sleep(1)
 log_text = ""
-for path in glob.glob("blobwave-reg-console.log"):
+for path in glob.glob(os.path.join(harness2.OUT, "blobwave-reg-console.log")):
     log_text = open(path).read()
 ck.report("console-blob-registered",
           "pickedpico is served locally from the picked file" in log_text)
@@ -232,25 +203,8 @@ info2 = pg.evaluate("""async () => {
 ck.report("menu-info-from-blob",
           info2["st"] == 200 and info2["end"] == info["endRef"], f"{info2}")
 
-# 11. File menu "Open Waveform URL...": the file is downloaded
-#     into OPFS under the URL filename's stem and opened locally.
-ssh("mkdir -p /tmp/wtest-url && "
-    "[ -f /tmp/wtest-url/urlwave.fst ] || cp /Local/chenpeng/what-data/waves/picorv32.fst /tmp/wtest-url/urlwave.fst")
-subprocess.run(["scp", "-F", os.path.expanduser("~/.ssh/config"),
-                os.path.join(os.path.dirname(os.path.abspath(__file__)), "cors_static_server.py"),
-                "whss5:/tmp/cors_static_server.py"], check=True, timeout=60)
-if not http_ok("http://127.0.0.1:18089/urlwave.fst"):
-    subprocess.Popen(["ssh", "-F", os.path.expanduser("~/.ssh/config"), "-N",
-                      "-L", "18089:127.0.0.1:18089", "whss5"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    time.sleep(2)
-if not http_ok("http://127.0.0.1:18089/urlwave.fst"):
-    ssh("setsid nohup python3 /tmp/cors_static_server.py 18089 /tmp/wtest-url "
-        ">/tmp/what-18089.log 2>&1 < /dev/null &")
-    for _ in range(10):
-        if http_ok("http://127.0.0.1:18089/urlwave.fst"):
-            break
-        time.sleep(1)
+# 11. File menu "Open Waveform URL...": the local CORS host serves
+#     a temporary copy, which is downloaded and opened locally.
 # The File menu may still be open from the previous segment (the
 # synthetic item click fires the action but can leave the menu
 # state open) - only toggle it when it is closed.
@@ -285,7 +239,7 @@ if not url_item:
     print("URL-ITEM DEBUG:", url_err, vis)
 ck.report("file-menu-url-item", bool(url_item), url_err)
 time.sleep(2)
-pg.fill('.dialog-overlay input[type="text"]', 'http://127.0.0.1:18089/urlwave.fst')
+pg.fill('.dialog-overlay input[type="text"]', URL_WAVE)
 time.sleep(1)
 pg.locator('.dialog-overlay button', has_text='Load').first.click()
 loaded3 = False
@@ -316,3 +270,6 @@ ck.report("url-info-from-opfs",
 ck.report("url-opfs-copy",
           "urlwave.fst" in info3["files"] and "urlwave.local" in info3["files"],
           f"{info3['files']}")
+b.close()
+pw.stop()
+ck.summary()

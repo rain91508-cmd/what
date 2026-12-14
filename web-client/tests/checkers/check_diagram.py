@@ -17,51 +17,15 @@ Ground truth (offline, gt_diagram.py over the cva6 KDB):
 """
 import os
 import re
-import subprocess
 import sys
+import tempfile
 import time
-import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
 from harness2 import start_browser
-
-PORT = "18090"
-KIND_KDB_SRC = "/Local/chenpeng/what-data/kdb/cva6.kdb"
-
-
-def http_ok(url):
-    try:
-        with urllib.request.urlopen(url, timeout=3) as r:
-            return r.status == 200
-    except Exception:
-        return False
-
-
-def ssh(cmd, timeout=120):
-    return subprocess.run(["ssh", "-F", os.path.expanduser("~/.ssh/config"), "whss5", cmd],
-                          capture_output=True, text=True, timeout=timeout)
-
-
-def ensure_setup():
-    if http_ok(f"http://127.0.0.1:{PORT}/health"):
-        return
-    ssh("mkdir -p /tmp/wtest-kind/kdb /tmp/wtest-kind/waves && "
-        f"cp {KIND_KDB_SRC} /tmp/wtest-kind/kdb/cva6.kdb && "
-        "cp /Local/chenpeng/what-data/waves/cva6.fst /tmp/wtest-kind/waves/ 2>/dev/null; true")
-    ssh("fuser -k 18090/tcp 2>/dev/null; sleep 1; "
-        "setsid nohup /Local/chenpeng/what/server/target/release/what-server "
-        "--host 127.0.0.1 --port 18090 --kdb-dir /tmp/wtest-kind/kdb "
-        "--wave-dir /tmp/wtest-kind/waves --web-dir /Local/chenpeng/what/web-client/dist "
-        "> /tmp/what-18090.log 2>&1 < /dev/null & sleep 2; curl -s http://127.0.0.1:18090/health || true")
-    subprocess.Popen(["ssh", "-F", os.path.expanduser("~/.ssh/config"), "-N",
-                      "-L", f"{PORT}:127.0.0.1:{PORT}", "whss5"],
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(15):
-        if http_ok(f"http://127.0.0.1:{PORT}/health"):
-            return
-        time.sleep(1)
-    raise RuntimeError("kind/trace server :18090 did not come up")
+import checker_env
+PORT = ""
 
 
 def dismiss_stray_dialogs(pg):
@@ -253,8 +217,15 @@ def knob_right(pg, label):
 
 
 def main():
-    ensure_setup()
-    harness2.URL = f"http://127.0.0.1:{PORT}/"
+    cva6_kdb = checker_env.optional_fixture("WHAT_CVA6_KIND_KDB") or checker_env.fixture_path("WHAT_KIND_KDB")
+    c910_kdb = checker_env.fixture_path("WHAT_C910_KDB")
+    cva6_fst = checker_env.optional_fixture("WHAT_CVA6_FST")
+    global PORT
+    harness2.URL, port, _server, _server_root = checker_env.start_what_server(
+        kdbs={"cva6.kdb": cva6_kdb, "c910.kdb": c910_kdb},
+        waves={"cva6.fst": cva6_fst} if cva6_fst else {},
+    )
+    PORT = str(port)
     ck = harness2.Checker("diagram")
     pw, b, pg = start_browser(ck)
     try:
@@ -643,21 +614,24 @@ def main():
         with pg.expect_download(timeout=8000) as dl:
             pg.get_by_role("button", name="drawio XML").click()
         d = dl.value
-        path = f"/tmp/diagram-export.drawio"
-        d.save_as(path)
-        content = open(path).read()
-        ck.report("export-drawio", d.suggested_filename == "diagram.drawio"
-                  and "<mxfile" in content and "MyStage" in content,
-                  f"file={d.suggested_filename} bytes={len(content)}")
+        with tempfile.TemporaryDirectory(prefix="what-diagram-export-") as export_dir:
+            path = os.path.join(export_dir, "diagram.drawio")
+            d.save_as(path)
+            content = open(path).read()
+            ck.report("export-drawio", d.suggested_filename == "diagram.drawio"
+                      and "<mxfile" in content and "MyStage" in content,
+                      f"file={d.suggested_filename} bytes={len(content)}")
         pg.get_by_role("button", name=re.compile(r"^Export")).click()
         with pg.expect_download(timeout=8000) as dl:
             pg.get_by_role("button", name="SVG").click()
         d = dl.value
-        d.save_as("/tmp/diagram-export.svg")
-        content = open("/tmp/diagram-export.svg").read()
-        ck.report("export-svg", d.suggested_filename == "diagram.svg"
-                  and "<svg" in content and "MyStage" in content,
-                  f"file={d.suggested_filename} bytes={len(content)}")
+        with tempfile.TemporaryDirectory(prefix="what-diagram-export-") as export_dir:
+            path = os.path.join(export_dir, "diagram.svg")
+            d.save_as(path)
+            content = open(path).read()
+            ck.report("export-svg", d.suggested_filename == "diagram.svg"
+                      and "<svg" in content and "MyStage" in content,
+                      f"file={d.suggested_filename} bytes={len(content)}")
 
         # --- Issue-1/3/4/5 interactions ---------------------------------
 
@@ -3414,21 +3388,8 @@ def main():
         # back almost immediately after switching to it — the
         # connection cache is shared across tabs now (pre-fix the
         # old tab sat blank ~2.7 s while its private cache
-        # re-warmed). The scratch server is restarted with c910
-        # added to its KDB dir.
-        ssh("cp /Local/chenpeng/what-data/kdb/c910.kdb "
-            "/tmp/wtest-kind/kdb/ 2>/dev/null; true")
-        ssh("fuser -k 18090/tcp 2>/dev/null; sleep 1; "
-            "setsid nohup /Local/chenpeng/what/server/target/release/what-server "
-            "--host 127.0.0.1 --port 18090 --kdb-dir /tmp/wtest-kind/kdb "
-            "--wave-dir /tmp/wtest-kind/waves "
-            "--web-dir /Local/chenpeng/what/web-client/dist "
-            "> /tmp/what-18090.log 2>&1 < /dev/null & sleep 2; "
-            "curl -s http://127.0.0.1:18090/health || true")
-        for _ in range(15):
-            if http_ok(f"http://127.0.0.1:{PORT}/health"):
-                break
-            time.sleep(1)
+        # c910 is served by the same isolated local server; keeping both
+        # fixtures loaded preserves the connection-cache test without a restart.
         pg6 = b.new_page(viewport={"width": 1600, "height": 950})
         pg6.on("console",
                lambda m: ck.log.write(f"[pg6 {m.type}] {m.text}\n"))
