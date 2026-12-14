@@ -94,7 +94,32 @@ for k in c910.kdb cv32e40p.kdb cva6.kdb ibex.kdb veer_eh2.kdb xiangshan.kdb; do
 done
 
 # ------------------------------ packaging ---------------------------------
+step "checking script-driven synthesis in packaged demo projects"
+python3 - "$HWDA/examples/projects" <<'PY'
+import sys
+import zipfile
+from pathlib import Path
+
+projects_dir = Path(sys.argv[1])
+for name in ("digital-clock", "picorv32-hello"):
+    archive = projects_dir / f"{name}.zip"
+    if not archive.is_file():
+        raise SystemExit(f"ERROR: required demo ZIP is missing: {archive}")
+    with zipfile.ZipFile(archive) as project:
+        names = set(project.namelist())
+        if "synth-gates.ys" not in names:
+            raise SystemExit(f"ERROR: {archive} is missing synth-gates.ys")
+        makefile = project.read("Makefile").decode("utf-8")
+        if "yosys -s synth-gates.ys" not in makefile:
+            raise SystemExit(f"ERROR: {archive} does not invoke the standard Yosys script")
+        if "__what_yosys_synth_gates" in makefile:
+            raise SystemExit(f"ERROR: {archive} still invokes the legacy synthesis helper")
+        print(f"OK: {archive.name} includes synth-gates.ys and uses yosys -s")
+PY
+
 step "packaging kdb/ + waves/ + projects/ into examples_kdb_waves.tar.xz"
+# The KDB/FST payload is produced under server/examples; project ZIPs come
+# from examples/projects and are the source of truth for the bundled demos.
 ( cd "$HWDA" && tar -cJf examples/examples_kdb_waves.tar.xz \
   -C server/examples kdb waves \
   -C examples projects )
