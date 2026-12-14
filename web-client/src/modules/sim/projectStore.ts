@@ -460,7 +460,7 @@ export async function readZip(bytes: Uint8Array): Promise<ZipEntry[]> {
   return out;
 }
 
-/** Export: manifest + sources + include files. No build/, no state (§4.5). */
+/** Export all project files except root build/ artifacts (§4.5). */
 export async function exportProjectZip(project: string): Promise<Uint8Array> {
   const m = await loadManifest(project);
   const entries: ZipEntry[] = [
@@ -485,6 +485,27 @@ export async function exportProjectZip(project: string): Promise<Uint8Array> {
       break;
     }
   }
+  const archivedPaths = new Set(entries.map((entry) => entry.name));
+  // Preserve every other project file, including binary assets, workspace
+  // state, and future file types. Only root build/ outputs are omitted.
+  const walkFiles = async (dir: FileSystemDirectoryHandle, prefix: string): Promise<void> => {
+    for await (const handle of (dir as any).values()) {
+      const entry = handle as FileSystemHandle;
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.kind === 'directory') {
+        if (!prefix && entry.name === 'build') continue;
+        await walkFiles(entry as FileSystemDirectoryHandle, path);
+      } else {
+        if (archivedPaths.has(path)) continue;
+        const data = await readProjectBytes(project, path);
+        if (data !== null) {
+          entries.push({ name: path, data });
+          archivedPaths.add(path);
+        }
+      }
+    }
+  };
+  await walkFiles(await projectDir(project), '');
   return makeZip(entries);
 }
 
@@ -615,8 +636,8 @@ export interface ImportResult {
 
 /**
  * Import a zip as a new project. A zip carrying what-project.json at its
- * root restores manifest + files; any other zip contributes its .v/.sv/.vh/
- * .svh files as sources of a fresh project (Settings opens, §4.5).
+ * root restores manifest + files; other safe entries outside build/ are
+ * preserved as project files. Manifest-less zips also adopt HDL files as sources.
  */
 export async function importProjectZip(
   zipBytes: Uint8Array,
@@ -625,8 +646,10 @@ export async function importProjectZip(
 ): Promise<ImportResult> {
   const entries = await readZip(zipBytes);
   const byName = new Map(entries.map((e) => [e.name.replace(/^\.\//, ''), e]));
+  const handledEntries = new Set<string>();
   const dec = new TextDecoder();
   const manifestEntry = byName.get(MANIFEST_FILE);
+  if (manifestEntry) handledEntries.add(manifestEntry.name);
   let name = fallbackName;
   let manifest: ProjectManifest | null = null;
   if (manifestEntry) {
@@ -656,6 +679,7 @@ export async function importProjectZip(
       if (e) {
         await writeProjectFile(name, srcRelPath(f), dec.decode(e.data));
         kept.push(f);
+        handledEntries.add(e.name);
       }
     }
     m.files = kept;
@@ -665,6 +689,7 @@ export async function importProjectZip(
       if (e) {
         await writeProjectFile(name, includeRelPath(inc.dir, inc.name), dec.decode(e.data));
         keptInc.push(inc);
+        handledEntries.add(e.name);
       }
     }
     m.includeFiles = keptInc;
@@ -673,17 +698,34 @@ export async function importProjectZip(
     const mkEntry = byName.get('Makefile') ?? byName.get('makefile');
     if (mkEntry) {
       await writeProjectFile(name, 'Makefile', dec.decode(mkEntry.data));
+      handledEntries.add(mkEntry.name);
     }
   } else {
     // Manifest-less: adopt every source-looking file by basename.
     const seen = new Set<string>();
     for (const e of entries) {
-      const base = e.name.split('/').pop() ?? '';
+      const sourcePath = e.name.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+      if (sourcePath.startsWith('build/')) continue;
+      const base = sourcePath.split('/').pop() ?? '';
       if (!/\.(v|sv|vh|svh)$/i.test(base) || seen.has(base)) continue;
       seen.add(base);
       await writeProjectFile(name, srcRelPath(base), dec.decode(e.data));
       m.files.push(base);
+      handledEntries.add(e.name);
     }
+  }
+  // Preserve all remaining safe project files with their original paths.
+  // This also keeps arbitrary binary assets and future file types intact.
+  const restoredPaths = new Set<string>();
+  for (const e of entries) {
+    const path = e.name.replace(/\\/g, '/').replace(/^(?:\.\/)+/, '');
+    const parts = path.split('/');
+    if (!path || path.startsWith('/') || /^[A-Za-z]:/.test(parts[0]) ||
+        parts.some((part) => !part || part === '.' || part === '..') ||
+        path === MANIFEST_FILE || path.startsWith('build/') ||
+        handledEntries.has(e.name) || restoredPaths.has(path)) continue;
+    await writeProjectBytes(name, path, e.data);
+    restoredPaths.add(path);
   }
   await saveManifest(name, m);
   return { name, manifest: m, hasManifest: !!manifest };

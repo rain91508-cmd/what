@@ -12,8 +12,10 @@ import { runPicoGateNavigationRegression } from './picoGateNavigation.integratio
 import { initWasm } from '../wasm/waveformProvider';
 
 const output = document.querySelector<HTMLElement>('#results')!;
-const name = `cmos-pico-test-${Date.now()}`;
-const kdbId = `${name}.kdb`;
+let name = `cmos-pico-test-${Date.now()}`;
+let kdbId = '';
+let roundTripName = '';
+let manifestlessName = '';
 const log = (message: string) => { output.textContent += `\n${message}`; };
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -35,18 +37,59 @@ async function run(): Promise<void> {
     await indexedDBManager.initialize();
     const response = await fetch(demoUrl);
     assert(response.ok, `Cannot read demo archive: ${response.status}`);
-    const entries = await store.readZip(new Uint8Array(await response.arrayBuffer()));
-    const manifestEntry = entries.find(entry => entry.name === 'what-project.json');
-    assert(manifestEntry, 'Demo archive has no manifest');
-    await store.createProject(name, 'symbol-integration-test');
+    const imported = await store.importProjectZip(
+      new Uint8Array(await response.arrayBuffer()), name, 'symbol-integration-test');
+    name = imported.name;
+    kdbId = `${name}.kdb`;
     created = true;
-    const decoder = new TextDecoder();
-    const manifest = JSON.parse(decoder.decode(manifestEntry.data));
-    manifest.name = name;
-    await store.saveManifest(name, manifest);
-    for (const entry of entries) {
-      if (entry.name !== 'what-project.json') await store.writeProjectFile(name, entry.name, decoder.decode(entry.data));
-    }
+    assert(imported.hasManifest, 'Demo archive manifest was not recognized by the project importer');
+    const script = await store.readProjectFile(name, 'synth-gates.ys');
+    assert(script?.includes('write_verilog -noattr build/synth-gates.v'),
+      'Project import did not preserve the root synth-gates.ys script');
+    assert((await store.listProjectTree(name)).some(entry => entry.path === 'synth-gates.ys'),
+      'Imported synth-gates.ys is absent from the project file tree');
+    const binaryAsset = new Uint8Array([0, 255, 17, 128, 42]);
+    const workspaceState = { zipRuleTest: 'preserved' };
+    await store.writeProjectBytes(name, 'assets/future-format.bin', binaryAsset);
+    await store.writeProjectBytes(name, 'build/zip-exclusion-check.bin', new Uint8Array([1, 2, 3]));
+    await store.writeProjectState(name, workspaceState);
+    const exportedZip = await store.exportProjectZip(name);
+    const exportedEntries = await store.readZip(exportedZip);
+    const exportedScript = exportedEntries.find(entry => entry.name === 'synth-gates.ys');
+    assert(exportedScript && new TextDecoder().decode(exportedScript.data) === script,
+      'Project export did not preserve the imported Yosys script');
+    const exportedAsset = exportedEntries.find(entry => entry.name === 'assets/future-format.bin');
+    assert(exportedAsset && exportedAsset.data.every((byte, index) => byte === binaryAsset[index]),
+      'Project export did not preserve an arbitrary binary file');
+    assert(exportedEntries.some(entry => entry.name === 'what-state.json'),
+      'Project export did not preserve workspace state');
+    assert(!exportedEntries.some(entry => entry.name.startsWith('build/')),
+      'Project export included a file under root build/');
+    const roundTrip = await store.importProjectZip(exportedZip, `${name}-roundtrip`, 'zip-round-trip-test');
+    roundTripName = roundTrip.name;
+    const restoredAsset = await store.readProjectBytes(roundTripName, 'assets/future-format.bin');
+    assert(restoredAsset?.every((byte, index) => byte === binaryAsset[index]),
+      'ZIP import did not preserve an arbitrary binary file');
+    assert(JSON.stringify(await store.readProjectState(roundTripName)) === JSON.stringify(workspaceState),
+      'ZIP import did not preserve workspace state');
+    assert(await store.readProjectBytes(roundTripName, 'build/zip-exclusion-check.bin') === null,
+      'ZIP import restored a file under root build/');
+    const importedLooseZip = await store.importProjectZip(store.makeZip([
+      { name: 'build/generated.v', data: new TextEncoder().encode('module generated; endmodule') },
+      { name: 'assets/import-note.txt', data: new TextEncoder().encode('keep me') },
+    ]), `${name}-manifestless`, 'zip-rule-test');
+    manifestlessName = importedLooseZip.name;
+    assert(
+      (await store.readProjectBytes(manifestlessName, 'build/generated.v')) === null &&
+      (await store.readProjectBytes(manifestlessName, 'src/generated.v')) === null,
+      'Manifest-less ZIP import adopted an HDL file from root build/'
+    );
+    const importedNote = await store.readProjectBytes(manifestlessName, 'assets/import-note.txt');
+    assert(
+      new TextDecoder().decode(importedNote ?? new Uint8Array()) === 'keep me',
+      'Manifest-less ZIP import did not preserve a non-build asset'
+    );
+    log('PASS ZIP preserves arbitrary files and excludes root build/ on import and export');
     await project.enterProject(name);
     entered = true;
     log('Running the demo’s standard yosys -s synthesis recipe and gate compilation…');
@@ -135,6 +178,8 @@ async function run(): Promise<void> {
     offOutput();
     if (entered) await project.exitProject();
     if (created) await store.deleteProject(name);
+    if (roundTripName) await store.deleteProject(roundTripName);
+    if (manifestlessName) await store.deleteProject(manifestlessName);
     if (storedKdb) {
       const db = (indexedDBManager as unknown as { db: { delete: (store: string, key: string) => Promise<void> } }).db;
       await db.delete('knowledge-base', kdbId);
