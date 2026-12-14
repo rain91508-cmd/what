@@ -14,6 +14,8 @@ Open `/tests/diagramConnectionCompatibility.integration.html` for focused covera
 
 Open `/tests/projectPreflight.integration.html` for Makefile simulation-target detection, unsaved Makefile edits, and Debug source-path resolution, including ambiguous basenames.
 
+Open `/tests/projectUiInteractions.integration.html` to verify Open Project waits for deletion before refreshing its project list and that file-tree folders expand and collapse on a single left click.
+
 Open `/tests/fileContent.integration.html` to check that project files are classified by their first 1 KiB of content, including UTF-8 and UTF-16LE text, binary data, and the OPFS prefix reader.
 
 Open `/tests/consoleRouting.integration.html` to verify the single message Console tab combines Compile, Simulate, toolbar and Debug UART output, while Debug remains run-control UI without a Console tab or pane.

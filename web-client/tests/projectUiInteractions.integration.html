@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>WHAT project UI interaction integration tests</title>
+    <style>
+      body { font: 14px/1.5 ui-monospace, monospace; margin: 2rem; }
+      #results { padding: 1rem; background: #f3f4f6; white-space: pre-wrap; }
+      [data-status="passed"] #results { color: #14532d; }
+      [data-status="failed"] #results { color: #991b1b; }
+      #test-mount { display: flex; gap: 1rem; min-height: 360px; }
+      #test-mount > div { flex: 1; min-width: 0; border: 1px solid #ddd; }
+    </style>
+  </head>
+  <body>
+    <h1>WHAT project UI interaction integration tests</h1>
+    <pre id="results">Running browser integration tests…</pre>
+    <div id="test-mount"></div>
+    <script type="module" src="/src/tests/projectUiInteractions.integration.tsx"></script>
+  </body>
+</html>

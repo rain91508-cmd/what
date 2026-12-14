@@ -7519,7 +7519,7 @@ function App() {
       {showOpenProjectDialog && (
         <OpenProjectDialog
           onOpen={(name) => { setShowOpenProjectDialog(false); void enterProjectFlow(name) }}
-          onDelete={(name) => { void projectStore.deleteProject(name) }}
+          onDelete={(name) => projectStore.deleteProject(name)}
           onCancel={() => setShowOpenProjectDialog(false)}
         />
       )}

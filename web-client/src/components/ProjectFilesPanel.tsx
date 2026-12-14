@@ -254,10 +254,12 @@ export function ProjectFilesPanel(props: ProjectPanelProps) {
           data-file={node.name}
           data-path={node.path}
           {...(artifact ? { 'data-artifact': artifact } : {})}
-          onClick={() => setSelected(node.path)}
-          onDoubleClick={() => {
+          onClick={() => {
+            setSelected(node.path);
             if (isDir) toggleDir(node.path);
-            else props.onOpenEntry(node.path);
+          }}
+          onDoubleClick={() => {
+            if (!isDir) props.onOpenEntry(node.path);
           }}
           style={{
             ...rowStyle,

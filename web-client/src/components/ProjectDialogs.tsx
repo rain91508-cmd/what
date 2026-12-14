@@ -62,7 +62,7 @@ export function OpenProjectDialog({
   onCancel,
 }: {
   onOpen: (name: string) => void;
-  onDelete: (name: string) => void;
+  onDelete: (name: string) => Promise<void>;
   onCancel: () => void;
 }) {
   const { t } = useT();
@@ -92,6 +92,8 @@ export function OpenProjectDialog({
             {projects.map((p) => (
               <div
                 key={p.name}
+                className="open-project-row"
+                data-project={p.name}
                 onClick={() => setSelected(p.name)}
                 onDoubleClick={() => p.manifestOk && onOpen(p.name)}
                 style={{
@@ -114,7 +116,12 @@ export function OpenProjectDialog({
                 {confirmDelete === p.name ? (
                   <span>
                     <button
-                      onClick={(e) => { e.stopPropagation(); onDelete(p.name); setConfirmDelete(null); void refresh(); }}
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        await onDelete(p.name);
+                        setConfirmDelete(null);
+                        await refresh();
+                      }}
                       style={{ color: '#c62828', marginRight: '4px' }}
                     >
                       {t('project.delete')}?
