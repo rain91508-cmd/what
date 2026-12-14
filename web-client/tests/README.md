@@ -59,6 +59,6 @@ With the proxy running, execute `python3 tests/debugBreakpoint.e2e.py` from `web
 
 ## Python regression checkers
 
-The  directory holds the Playwright regression suite
+The `checkers/` directory holds the Playwright regression suite
 (one checker per user-found issue, driven against the built
-client). See  for how to run them.
+client). See `checkers/README.md` for how to run them.
