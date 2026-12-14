@@ -63,6 +63,7 @@ import { setWaveFallbackListener, getWaveGeneration } from './modules/wSignal/lo
 import { opfsDeleteWaveCache } from './core/cache/opfsAccess'
 import * as projectService from './modules/sim/projectService'
 import * as projectStore from './modules/sim/projectStore'
+import { isTextFilePrefix, TEXT_FILE_SNIFF_BYTES } from './modules/sim/fileContent'
 import * as shellService from './modules/shell/shellService'
 import { HexWindow } from './components/HexWindow'
 import { DebugWindow, type DebugPickerOption } from './components/DebugWindow'
@@ -3523,11 +3524,9 @@ function App() {
       openProjectFileTab(path.slice(4))
       return
     }
-    const TEXT_EXTS = new Set(['v', 'sv', 'vh', 'svh', 'c', 'h', 'cc',
-      'cpp', 'cxx', 'hpp', 'hh', 'json', 'md', 'txt', 'log', 'hex',
-      'mem', 's', 'py', 'js', 'mjs', 'ts', 'yaml', 'yml', 'toml',
-      'ini', 'cfg', 'sh', 'bash', 'xml', 'html', 'csv', ''])
-    if (TEXT_EXTS.has(ext) || base === 'Makefile' || base === 'makefile') {
+    const prefix = await projectStore.readProjectFilePrefix(
+      projNow.name, path, TEXT_FILE_SNIFF_BYTES)
+    if (prefix !== null && isTextFilePrefix(prefix)) {
       try {
         await projectService.openExplorerFile(path)
         openExplorerTab(path)

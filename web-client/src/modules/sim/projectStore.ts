@@ -574,6 +574,23 @@ export async function readProjectBytes(
   return readBytesFile(dir, parts[parts.length - 1]);
 }
 
+export async function readProjectFilePrefix(
+  name: string,
+  relPath: string,
+  maxBytes: number
+): Promise<Uint8Array | null> {
+  const parts = relPath.split('/');
+  const dir = await subDir(await projectDir(name), parts.slice(0, -1));
+  try {
+    const handle = await dir.getFileHandle(parts[parts.length - 1]);
+    const file = await handle.getFile();
+    const limit = Number.isFinite(maxBytes) ? Math.max(0, Math.floor(maxBytes)) : 0;
+    return new Uint8Array(await file.slice(0, limit).arrayBuffer());
+  } catch {
+    return null;
+  }
+}
+
 export async function writeProjectBytes(
   name: string,
   relPath: string,

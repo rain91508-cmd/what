@@ -14,6 +14,8 @@ Open `/tests/diagramConnectionCompatibility.integration.html` for focused covera
 
 Open `/tests/projectPreflight.integration.html` for Makefile simulation-target detection, unsaved Makefile edits, and Debug source-path resolution, including ambiguous basenames.
 
+Open `/tests/fileContent.integration.html` to check that project files are classified by their first 1 KiB of content, including UTF-8 and UTF-16LE text, binary data, and the OPFS prefix reader.
+
 Open `/tests/consoleRouting.integration.html` to verify the single message Console tab combines Compile, Simulate, toolbar and Debug UART output, while Debug remains run-control UI without a Console tab or pane.
 
 For the Python Playwright debug-breakpoint regression, install `playwright` and its Chromium binary (`python3 -m pip install playwright && python3 -m playwright install chromium`). The debug worker requires cross-origin isolation: Vite's default server does not add the required headers, so run Vite on 5179, then run this temporary proxy on 5180 from a second terminal:
