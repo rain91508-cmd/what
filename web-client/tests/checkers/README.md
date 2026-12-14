@@ -13,7 +13,10 @@ see, prints one `PASS`/`FAIL` line per assertion plus a
 - `harness2.py` — the shared harness: the `Checker` reporter,
   `start_browser` (fresh profile, empty OPFS), and `connect`.
   Checkers also import helpers from each other (e.g.
-  `check_splitorigin.wait_for`, `check_reopen.add_signal`).
+  `check_splitorigin.wait_for`, `check_reopen.add_signal`), and
+  four of them (`check_loads`, `check_loads_wave`, `check_snap`,
+  `check_tabui`) read and exec the proven `dbg_loads.py` /
+  `dbg_loads3.py` / `dbg_snap1.py` flows in this directory.
 - `check_*.py` — the gates, one per issue or feature.
 - `cors_static_server.py` — a tiny CORS static file server used
   to host the static-mode fixtures below.
@@ -29,13 +32,27 @@ python3 -m playwright install chromium
 
 ## The app under test
 
-Checkers drive `http://127.0.0.1:18081` (`harness2.URL`). The
-usual setup is the what-server on the dev host **whss5** (it
-serves `web-client/dist` on port 8080), reached through a tunnel:
+Checkers drive the app at `http://127.0.0.1:18081`
+(`harness2.URL`). The usual setup is the what-server on the dev
+host **whss5** (it serves `web-client/dist` on port 8080),
+reached through a tunnel:
 
 ```sh
 ssh -N -L 18081:127.0.0.1:8080 whss5
 ```
+
+Two variations to know about:
+
+- The load-tracing family — `check_loads`, `check_loads_wave`,
+  `check_snap`, `check_tabui`, and also `check_cva6`,
+  `check_search`, `check_toolbar` — points at the same server
+  through port **18080** instead. Forward both ports
+  (`-L 18080:127.0.0.1:8080` too) when running those.
+- `check_jumpreuse`, `check_splitorigin`, `check_wavefallback`
+  (and checkers importing them) point at a scratch what-server
+  on whss5 port **18099**, serving a scratch data directory;
+  forward it the same way (`-L 18099:127.0.0.1:18099`).
+  `check_localsim` starts its own scratch server and tunnel.
 
 Rebuild `web-client` (`npm run build`) so the served dist matches
 the sources you mean to test. Serving a built `dist` locally on
