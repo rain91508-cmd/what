@@ -34,10 +34,21 @@ async function run(): Promise<void> {
   const proportions: DebugLayoutProportions = { sourceRatio: 0.6, topRatio: 0.65 };
   const noOp = () => {};
   let focusNonce = 0;
+  let pendingScrollEvent = 0;
+  function MessageFixture({ scrollEvent }: { scrollEvent: number }) {
+    React.useLayoutEffect(() => {
+      if (scrollEvent) {
+        // A scroll event from the previous programmatic tail-follow can be
+        // delivered after a burst enlarges the log but before paint.
+        mount.querySelector<HTMLElement>('[data-testid="console-log"]')?.dispatchEvent(new Event('scroll'));
+      }
+    }, [scrollEvent]);
+    return <MessageWindow messages={[]} consoleLogs={consoleLines} consoleLogsKey="fixture" consoleFocusNonce={focusNonce} />;
+  }
   const renderFixtures = () => root.render(
     <I18nProvider>
       <div data-testid="messages-fixture" style={{ width: '1450px', height: '300px' }}>
-        <MessageWindow messages={[]} consoleLogs={consoleLines} consoleLogsKey="fixture" consoleFocusNonce={focusNonce} />
+        <MessageFixture scrollEvent={pendingScrollEvent} />
       </div>
       <div data-testid="debug-fixture" style={{ width: '850px', height: '600px' }}>
         <DebugWindow
@@ -143,12 +154,25 @@ async function run(): Promise<void> {
     pane = getConsolePane();
     assert(atBottom(pane), 'A new synthesis run did not resume Console tail-follow');
 
+    for (let i = 0; i < 50; i++) {
+      consoleLines.push({ stream: 'stdout', text: `Burst synthesis output ${i}`, kind: 'toolbar', runId: 7 });
+    }
+    pendingScrollEvent++;
+    renderFixtures();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    pane = getConsolePane();
+    assert(atBottom(pane), 'A delayed scroll event during a synthesis burst disabled Console tail-follow');
+    consoleLines.push({ stream: 'stdout', text: 'Synthesis after burst', kind: 'toolbar', runId: 7 });
+    renderFixtures();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert(atBottom(getConsolePane()), 'Console did not continue following output after a delayed scroll event');
+
     const debugFixture = mount.querySelector('[data-testid="debug-fixture"]')!;
     assert(debugFixture.querySelector('[data-testid="debug-bottom-pane-registers"]'), 'Debug run-control pane did not render');
     assert(!debugFixture.querySelector('[data-testid="debug-bottom-tab-console"]'), 'Debug Console tab remains');
     assert(!debugFixture.querySelector('[data-testid="debug-bottom-pane-console"]'), 'Debug Console pane remains');
 
-    output.textContent = 'PASS one shared Console renders Compile, Simulate, toolbar and Debug UART output\nPASS synthesis start restores tail-follow while streamed capped logs stay current\nPASS manual scrollback remains stable during a running synthesis stream\nPASS Debug remains run-control UI without a Console tab or pane\n';
+    output.textContent = 'PASS one shared Console renders Compile, Simulate, toolbar and Debug UART output\nPASS synthesis start restores tail-follow while streamed capped logs stay current\nPASS delayed scroll events during synthesis bursts do not interrupt tail-follow\nPASS manual scrollback remains stable during a running synthesis stream\nPASS Debug remains run-control UI without a Console tab or pane\n';
     document.body.dataset.status = 'passed';
   } catch (error) {
     output.textContent = `FAIL ${(error as Error).stack ?? error}`;

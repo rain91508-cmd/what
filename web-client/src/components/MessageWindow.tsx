@@ -1,4 +1,4 @@
-import { useRef, useEffect, useState, type ReactNode, type CSSProperties } from 'react';
+import { useRef, useEffect, useLayoutEffect, useState, type ReactNode, type CSSProperties } from 'react';
 import { bookmarkManager, type Bookmark } from '../types/bookmark';
 import { driverManager } from '../modules/knowledge/driverManager';
 import { loadManager } from '../modules/knowledge/loadManager';
@@ -146,7 +146,9 @@ function ConsoleLogPane({
   // otherwise follow streamed output only while the reader stays at the
   // bottom. Track the latest line as well as the count because the log is
   // bounded and can replace its oldest line without changing its length.
-  useEffect(() => {
+  // Update before paint/scroll events, so a delayed programmatic scroll event
+  // cannot mistake newly appended output for the reader scrolling away.
+  useLayoutEffect(() => {
     const el = paneRef.current;
     if (!el) return;
     if (lastFollowTailNonceRef.current !== followTailNonce) {
