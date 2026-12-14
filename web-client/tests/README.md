@@ -8,6 +8,10 @@ For the diagram symbols suite, start Vite in the same way and open `/tests/diagr
 
 For the slower real-demo regression, open `/tests/diagramSymbols.pico.integration.html`. It imports the checked-in PicoRV32 demo into a temporary project, runs its original `make synth-gates` and `make compile-gates` targets, checks real KDB instance recognition and port mappings, verifies CPU hierarchy definitions resolve to `/build/synth-gates.v`, validates source-file boundaries and KDB reload cache invalidation, and removes its test project and KDB afterward.
 
+Open `/tests/diagramSymbols.clock.integration.html` to synthesize and compile the checked-in digital-clock demo, then expand the DUT's `sec` output in the browser. It checks the six `DFFSR.Q` drivers in the generated netlist against the diagram's recovered connections and verifies that the gate symbols and wires are drawn. Its temporary project and KDB are removed afterward. The current KDB compiler can omit indexed cell-port edges, so this test exercises the diagram's source-backed compatibility recovery rather than asserting that those raw edges were serialized.
+
+Open `/tests/diagramConnectionCompatibility.integration.html` for focused coverage of source-backed cell connections, direction, invalid bindings and ranges, deduplication, and KDB reload safety.
+
 Open `/tests/projectPreflight.integration.html` for Makefile simulation-target detection, unsaved Makefile edits, and Debug source-path resolution, including ambiguous basenames.
 
 Open `/tests/consoleRouting.integration.html` to verify the single message Console tab combines Compile, Simulate, toolbar and Debug UART output, while Debug remains run-control UI without a Console tab or pane.

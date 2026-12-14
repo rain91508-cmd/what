@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Diagram connection compatibility integration</title>
+    <style>
+      :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+      body { margin: 2rem; background: #111827; color: #e5e7eb; }
+      #results { white-space: pre-wrap; border: 1px solid #374151; border-radius: .5rem; padding: 1rem; }
+      body[data-status="passed"] #results { color: #86efac; }
+      body[data-status="failed"] #results { color: #fca5a5; }
+    </style>
+  </head>
+  <body>
+    <h1>Diagram connection compatibility integration</h1>
+    <pre id="results">Running…</pre>
+    <script type="module" src="/src/tests/diagramConnectionCompatibility.integration.ts"></script>
+  </body>
+</html>

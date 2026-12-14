@@ -23,6 +23,7 @@ import {
   type DiagramLinePattern,
 } from './diagramTypes';
 import { diagramSymbolForModule, resolveDiagramSymbols } from './diagramSymbols';
+import { getCompatibleSignalConnections } from './diagramConnectionCompatibility';
 
 export const BLOCK_W = 236;
 export const HEADER_H = 42;
@@ -162,6 +163,10 @@ export async function extensionTargets(
   };
   for (const m of pin.members) {
     if (m.direction !== knobDir) continue;
+    // Older browser-produced KDBs can omit indexed CMOS port bindings.
+    // Recover them only on explicit expansion, keeping ordinary diagram
+    // construction independent of source parsing for large designs.
+    cache.set(m.gid, await getCompatibleSignalConnections(m.gid));
     const cl = await classify(block.moduleId, m.gid, m.direction, cache);
     const map = side === 'inner' ? cl.inner : cl.outer;
     for (const t of map.keys()) targets.add(t);
@@ -177,7 +182,8 @@ export async function extensionTargets(
       // One transparent hop through a parent-side net to the sibling
       // ports behind it.
       for (const netGid of cl.outerNets) {
-        const nc = await getConnections(netGid, cache);
+        const nc = await getCompatibleSignalConnections(netGid);
+        cache.set(netGid, nc);
         for (const c2 of [...nc.drivers, ...nc.loads]) {
           if (c2.signalGlobalId === 0) continue;
           const o2 = c2.moduleId;
