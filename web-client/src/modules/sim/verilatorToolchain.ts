@@ -21,7 +21,7 @@ export type { KdbStats } from './verilatorKdb';
 export const VERILATOR_WASM_VERSION = '1.1.1';
 export const CLANG_VERSION = '22.0.0-git20695-13';
 /** Vendored runtime + harness revision; part of the model cache key. */
-export const VERILATOR_RUNTIME_VERSION = '1';
+export const VERILATOR_RUNTIME_VERSION = '2';
 export const HARNESS_VERSION = '1';
 
 export const TOOLCHAIN_CDN_BASE = 'https://cdn.jsdelivr.net/npm/';
@@ -565,6 +565,59 @@ function runtimeIncludedCpps(trace: boolean): string[] {
     : [];
 }
 
+/**
+ * Fetch one vendored runtime file, refusing HTML. A missing file under
+ * public/verilator/ is answered by the SPA fallback with index.html and
+ * HTTP 200; seeding that as a header/source turns a packaging bug into
+ * baffling clang errors. Name it at fetch time instead.
+ */
+async function fetchRuntimeFile(
+  base: string,
+  path: string,
+  signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const response = await fetch(`${base}${path}`, { signal });
+  if (!response.ok) {
+    throw new VerilatorCompileError(
+      'fetch-runtime',
+      `Verilator runtime fetch failed: ${response.status} ${base}${path}`,
+    );
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const contentType = response.headers.get('content-type') ?? '';
+  const head = new TextDecoder().decode(bytes.subarray(0, 64)).trimStart().toLowerCase();
+  if (
+    contentType.includes('text/html') ||
+    head.startsWith('<!doctype html') ||
+    head.startsWith('<html')
+  ) {
+    throw new VerilatorCompileError(
+      'fetch-runtime',
+      `Verilator runtime file ${path} returned HTML (SPA fallback?) instead of the vendored file at ${base}${path}; refusing to seed it`,
+    );
+  }
+  return bytes;
+}
+
+async function fetchRuntimeManifest(
+  base: string,
+  signal?: AbortSignal,
+): Promise<string[]> {
+  const bytes = await fetchRuntimeFile(base, 'runtime-files.json', signal);
+  let manifest: string[] | { files?: string[] };
+  try {
+    manifest = JSON.parse(new TextDecoder().decode(bytes)) as
+      | string[]
+      | { files?: string[] };
+  } catch {
+    throw new VerilatorCompileError(
+      'fetch-runtime',
+      `Verilator runtime manifest is not valid JSON: ${base}runtime-files.json`,
+    );
+  }
+  return Array.isArray(manifest) ? manifest : (manifest.files ?? []);
+}
+
 async function fetchRuntime(
   runtimeBase: string | undefined,
   trace: boolean,
@@ -572,15 +625,7 @@ async function fetchRuntime(
   signal?: AbortSignal,
 ): Promise<Record<string, Uint8Array>> {
   const base = normalizeRuntimeBase(runtimeBase);
-  const manifestResponse = await fetch(`${base}runtime-files.json`, { signal });
-  if (!manifestResponse.ok) {
-    throw new VerilatorCompileError(
-      'fetch-runtime',
-      `Verilator runtime manifest fetch failed: ${manifestResponse.status} ${base}runtime-files.json`,
-    );
-  }
-  const manifest = (await manifestResponse.json()) as string[] | { files?: string[] };
-  const listed = Array.isArray(manifest) ? manifest : (manifest.files ?? []);
+  const listed = await fetchRuntimeManifest(base, signal);
   const tus = new Set([...runtimeTus(trace), ...runtimeIncludedCpps(trace)]);
   // Seed only what clang needs: headers + the runtime TUs we compile.
   const wanted = listed.filter(
@@ -605,14 +650,7 @@ async function fetchRuntime(
     for (;;) {
       const path = queue.shift();
       if (!path) return;
-      const response = await fetch(`${base}${path}`, { signal });
-      if (!response.ok) {
-        throw new VerilatorCompileError(
-          'fetch-runtime',
-          `Verilator runtime fetch failed: ${response.status} ${base}${path}`,
-        );
-      }
-      out[path] = new Uint8Array(await response.arrayBuffer());
+      out[path] = await fetchRuntimeFile(base, path, signal);
       done++;
       callbacks.onProgress?.({ stage: 'fetch-runtime', done, total: paths.length });
     }
@@ -644,15 +682,7 @@ export async function fetchVerilatorSeed(
   signal?: AbortSignal,
 ): Promise<Record<string, Uint8Array>> {
   const base = normalizeRuntimeBase(runtimeBase);
-  const manifestResponse = await fetch(`${base}runtime-files.json`, { signal });
-  if (!manifestResponse.ok) {
-    throw new VerilatorCompileError(
-      'fetch-runtime',
-      `Verilator runtime manifest fetch failed: ${manifestResponse.status} ${base}runtime-files.json`,
-    );
-  }
-  const manifest = (await manifestResponse.json()) as string[] | { files?: string[] };
-  const listed = Array.isArray(manifest) ? manifest : (manifest.files ?? []);
+  const listed = await fetchRuntimeManifest(base, signal);
   const wanted = listed.filter(
     (path) =>
       !path.startsWith('/') &&
@@ -666,14 +696,7 @@ export async function fetchVerilatorSeed(
     for (;;) {
       const path = queue.shift();
       if (!path) return;
-      const response = await fetch(`${base}${path}`, { signal });
-      if (!response.ok) {
-        throw new VerilatorCompileError(
-          'fetch-runtime',
-          `Verilator runtime fetch failed: ${response.status} ${base}${path}`,
-        );
-      }
-      out[`${VERILATOR_SEED_PREFIX}${path}`] = new Uint8Array(await response.arrayBuffer());
+      out[`${VERILATOR_SEED_PREFIX}${path}`] = await fetchRuntimeFile(base, path, signal);
     }
   };
   await Promise.all(Array.from({ length: Math.min(8, paths.length) }, fetchOne));
