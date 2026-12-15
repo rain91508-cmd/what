@@ -404,6 +404,11 @@ export interface Translations {
     backend: string;
     backendHint: string;
     backendMakefileHint: string;
+    verilatorTemplate: string;
+    verilatorTemplateNone: string;
+    verilatorFirmware: string;
+    verilatorFirmwareHint: string;
+    verilatorTrace: string;
     defines: string;
     includeDirs: string;
     definesHint: string;

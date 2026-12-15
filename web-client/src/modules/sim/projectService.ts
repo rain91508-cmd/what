@@ -176,16 +176,48 @@ async function readLastBuild(name: string): Promise<LastBuild | null> {
   }
 }
 
+export const VERILATOR_TOOL_VERSION = 'verilator-what-1';
+
+function expectedToolVersion(proj: OpenProject): string {
+  return proj.manifest.backend === 'verilator' &&
+    !proj.tree.some((e) => e.path === 'Makefile' || e.path === 'makefile')
+    ? VERILATOR_TOOL_VERSION
+    : TOOL_VERSION;
+}
+
 export async function isStale(): Promise<boolean> {
   if (!current) return false;
   const lb = await readLastBuild(current.name);
   if (!lb) return true;
-  if (lb.toolVersion !== TOOL_VERSION) return true;
+  if (lb.toolVersion !== expectedToolVersion(current)) return true;
   if (lb.manifestHash !== manifestHash(current.manifest)) return true;
   for (const f of current.files) {
     if (lb.fileHashes[f.name] !== hashText(f.content)) return true;
   }
-  return Object.keys(lb.fileHashes).length !== current.files.length;
+  // Include files are compile inputs too (Verilator consumes them
+  // directly; Icarus via `include), so their contents hash as well.
+  for (const inc of current.manifest.includeFiles) {
+    const text = await store.readProjectFile(
+      current.name, store.includeRelPath(inc.dir, inc.name));
+    if (lb.fileHashes[`include/${inc.dir}/${inc.name}`] !== hashText(text ?? '')) return true;
+  }
+  return Object.keys(lb.fileHashes).length !==
+    current.files.length + current.manifest.includeFiles.length;
+}
+
+async function makeLastBuild(proj: OpenProject): Promise<LastBuild> {
+  const fileHashes: Record<string, string> = Object.fromEntries(
+    proj.files.map((f) => [f.name, hashText(f.content)]));
+  for (const inc of proj.manifest.includeFiles) {
+    const text = await store.readProjectFile(
+      proj.name, store.includeRelPath(inc.dir, inc.name));
+    fileHashes[`include/${inc.dir}/${inc.name}`] = hashText(text ?? '');
+  }
+  return {
+    toolVersion: expectedToolVersion(proj),
+    manifestHash: manifestHash(proj.manifest),
+    fileHashes,
+  };
 }
 
 // ---------- open / close ----------
@@ -720,6 +752,7 @@ export async function updateSettings(patch: Partial<{
   defines: string[];
   includeDirs: string[];
   backend: string;
+  verilator: ProjectManifest['verilator'];
 }>): Promise<void> {
   if (!current || current.readOnly) return;
   Object.assign(current.manifest, patch);
@@ -752,6 +785,28 @@ async function checkQuota(): Promise<void> {
 export interface RunResult {
   ok: boolean;
   error?: string;
+}
+
+
+/** G6: Makefile projects always follow the Makefile; the backend
+ * selector only applies to projects without one. */
+function hasMakefileFile(proj: OpenProject): boolean {
+  // Root Makefile/makefile in the project tree (makeRunner reads those
+  // two names); manifest src files never include it.
+  return proj.tree.some((e) => e.path === 'Makefile' || e.path === 'makefile');
+}
+
+function useVerilatorBackend(proj: OpenProject): boolean {
+  return proj.manifest.backend === 'verilator' && !hasMakefileFile(proj);
+}
+
+async function readIncludeFilesText(proj: OpenProject) {
+  const out: Array<{ dir: string; name: string; content: string }> = [];
+  for (const inc of proj.manifest.includeFiles) {
+    const text = await store.readProjectFile(proj.name, store.includeRelPath(inc.dir, inc.name));
+    if (text !== null) out.push({ dir: inc.dir, name: inc.name, content: text });
+  }
+  return out;
 }
 
 export async function compile(): Promise<RunResult> {
@@ -794,6 +849,72 @@ export async function compile(): Promise<RunResult> {
         return { ok: viaMake.ok, error: viaMake.ok ? undefined : 'make failed' };
       }
     }
+    if (useVerilatorBackend(proj)) {
+      const { compileProjectVerilator } = await import('./verilatorProject');
+      proj.compileLog.push({
+        stream: 'stdout',
+        text: '— verilator backend (cycle-based, no #delay timing, 2-state) —',
+      });
+      notify();
+      const result = await compileProjectVerilator(
+        proj.manifest,
+        proj.files.map((f) => ({ name: f.name, content: f.content })),
+        await readIncludeFilesText(proj),
+        (stream, text) => {
+          proj.compileLog.push({ stream, text });
+          notify();
+        },
+        abort.signal
+      );
+      await store.writeArtifact(proj.name, 'sim.wasm', result.wasm);
+      // Best-effort Icarus KDB/vvp so diagram/source-map/debug keep
+      // working on Verilog projects; SystemVerilog designs Verilator
+      // accepts may not elaborate in Icarus — that is a named warning,
+      // not a compile failure (the Verilator model is the artifact).
+      let kdbReady: Uint8Array | null = null;
+      if (proj.files.every((f) => !/\.sv$/i.test(f.name))) {
+        try {
+          const inc = await readIncludeFilesText(proj);
+          const built = await runBuild(
+            proj.files.map((f) => ({ name: f.name, content: new TextEncoder().encode(f.content) })),
+            inc.map((x) => ({
+              dir: x.dir,
+              file: { name: x.name, content: new TextEncoder().encode(x.content) },
+            })),
+            {
+              top: proj.manifest.top,
+              generation: proj.manifest.generation,
+              defines: proj.manifest.defines,
+              includeDirs: proj.manifest.includeDirs,
+            },
+            undefined,
+            abort.signal
+          );
+          await store.writeArtifact(proj.name, 'design.kdb', built.kdb);
+          await store.writeArtifact(proj.name, 'sim.vvp', built.vvp);
+          kdbReady = built.kdb;
+        } catch (e: any) {
+          if (e?.name === 'AbortError') throw e;
+          proj.compileLog.push({
+            stream: 'stderr',
+            text: `— KDB unavailable (Icarus): ${e?.message ?? e} —`,
+          });
+        }
+      } else {
+        proj.compileLog.push({
+          stream: 'stdout',
+          text: '— KDB skipped: SystemVerilog sources (diagram/debug need Icarus KDB) —',
+        });
+      }
+      await store.writeArtifact(proj.name, 'last-build.json',
+        JSON.stringify(await makeLastBuild(proj), null, 2));
+      proj.compileLog.push({ stream: 'stdout', text: '— compile ok (verilator) —' });
+      finishProjectRun(proj, 'compile', true);
+      await persistLogs();
+      notify();
+      if (kdbReady) emit({ type: 'kdbReady', kdb: kdbReady });
+      return { ok: true };
+    }
     const includeFiles: Array<{ dir: string; file: { name: string; content: Uint8Array } }> = [];
     for (const inc of proj.manifest.includeFiles) {
       const text = await store.readProjectFile(proj.name, store.includeRelPath(inc.dir, inc.name));
@@ -821,12 +942,8 @@ export async function compile(): Promise<RunResult> {
     );
     await store.writeArtifact(proj.name, 'design.kdb', result.kdb);
     await store.writeArtifact(proj.name, 'sim.vvp', result.vvp);
-    const lb: LastBuild = {
-      toolVersion: TOOL_VERSION,
-      manifestHash: manifestHash(proj.manifest),
-      fileHashes: Object.fromEntries(proj.files.map((f) => [f.name, hashText(f.content)])),
-    };
-    await store.writeArtifact(proj.name, 'last-build.json', JSON.stringify(lb, null, 2));
+    await store.writeArtifact(proj.name, 'last-build.json',
+      JSON.stringify(await makeLastBuild(proj), null, 2));
     proj.compileLog.push({ stream: 'stdout', text: '— compile ok —' });
     finishProjectRun(proj, 'compile', true);
     await persistLogs();
@@ -943,6 +1060,64 @@ export async function simulate(): Promise<RunResult> {
   abort = new AbortController();
   try {
     await persistState();
+    if (useVerilatorBackend(proj)) {
+      const { runProjectVerilator } = await import('./verilatorProject');
+      const wasm = await store.readArtifact(proj.name, 'sim.wasm');
+      if (!wasm) throw new Error('no verilator model — compile first');
+      // Firmware: explicit manifest path, else Tier A default
+      // build/hello.elf with build/firmware.hex fallback (debug flow
+      // conventions). Explicit-but-missing is an honest error below.
+      let fwPath = proj.manifest.verilator.firmware;
+      let firmwareBytes = fwPath
+        ? await store.readProjectFileBytes(proj.name, fwPath)
+        : null;
+      if (!fwPath && proj.manifest.verilator.template) {
+        fwPath = 'build/hello.elf';
+        firmwareBytes = await store.readProjectFileBytes(proj.name, fwPath);
+        if (!firmwareBytes) {
+          fwPath = 'build/firmware.hex';
+          firmwareBytes = await store.readProjectFileBytes(proj.name, fwPath);
+        }
+        if (!firmwareBytes) {
+          throw new Error(
+            'no firmware at build/hello.elf or build/firmware.hex — build it first');
+        }
+      }
+      const result = await runProjectVerilator(
+        proj.manifest,
+        wasm,
+        firmwareBytes,
+        (stream, text) => {
+          proj.simulateLog.push({ stream, text });
+          notify();
+        },
+        abort.signal,
+        fwPath || undefined
+      );
+      if (result.error) throw new Error(result.error);
+      if (result.fst) {
+        await store.writeArtifact(proj.name, 'dump.fst', result.fst);
+      } else if (!proj.manifest.verilator.trace) {
+        proj.simulateLog.push({
+          stream: 'stdout',
+          text: '— waveform trace off (verilator.trace=false) —',
+        });
+      }
+      const ok = result.done && !result.timeout;
+      proj.simulateLog.push({
+        stream: ok ? 'stdout' : 'stderr',
+        text: result.timeout
+          ? `— simulate timeout after ${result.cycles} cycles (verilator) —`
+          : ok
+            ? `— simulate ok (verilator, ${result.cycles} cycles) —`
+            : '— simulate ended without done (verilator) —',
+      });
+      finishProjectRun(proj, 'simulate', ok);
+      await persistLogs();
+      notify();
+      if (result.fst) emit({ type: 'waveReady', fst: result.fst, fstName: 'dump.fst' });
+      return { ok, error: ok ? undefined : result.timeout ? 'timeout' : 'no done' };
+    }
     const vvp = await store.readArtifact(proj.name, 'sim.vvp');
     if (!vvp) throw new Error('no sim image — compile first');
     const result = await runSimulation(
@@ -1001,14 +1176,8 @@ export async function noteShellArtifacts(input: {
   if (input.kdb) {
     await store.writeArtifact(current.name, 'design.kdb', input.kdb);
     if (input.simVvpPresent) {
-      const lb: LastBuild = {
-        toolVersion: TOOL_VERSION,
-        manifestHash: manifestHash(current.manifest),
-        fileHashes: Object.fromEntries(
-          current.files.map((f) => [f.name, hashText(f.content)]),
-        ),
-      };
-      await store.writeArtifact(current.name, 'last-build.json', JSON.stringify(lb, null, 2));
+      await store.writeArtifact(current.name, 'last-build.json',
+        JSON.stringify(await makeLastBuild(current), null, 2));
     }
     emit({ type: 'kdbReady', kdb: input.kdb });
   }

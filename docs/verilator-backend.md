@@ -1,7 +1,8 @@
 # Verilator backend (cycle-based WASM toolchain)
 
-Status: phase 1 (toolchain worker + vendoring). Simulate-flow
-integration is phase 2; debug is phase 4. Icarus remains the default
+Status: phase 2 (simulate flow wired: Compile/Simulate branch in
+projectService, Tier A templates, waveform FST registration).
+Debug is phase 4. Icarus remains the default
 backend; Verilator is selected per project in project settings.
 Projects with a Makefile always follow the Makefile settings.
 
@@ -51,9 +52,20 @@ UART bytes go to the Simulate console. The run ends on `done`,
 10,000,000), and reports `WHAT_DONE cycles=<n>` or
 `WHAT_TIMEOUT cycles=<n>`.
 
-- **Tier A (generic SoC wrapper)**: WHAT template shape — core +
-  RAM + UART/done MMIO, firmware image derived from the ELF as in
-  the Icarus flow. (Template packaging lands with phase 2.)
+- **Tier A (generic SoC wrapper)**: templates in
+  `web-client/public/verilator/templates/`, selected by
+  `verilator.template`: `picorv32` (RAM at 0, `WHAT_RAM_SIZE`,
+  UART 0x1000_0000, done 0x2000_0000, `firmware.hex`) and `cva6`
+  (AXI RAM 1 MiB at 0x8000_0000, same UART/done, `firmware64.hex`,
+  debug ROM park at 0x800; note the core store buffer coalesces
+  back-to-back byte stores to the UART, so firmware should delay
+  or fence between characters — the demo firmware does). Core sources are project files; the
+  template is injected at compile time and is in the model cache
+  key. Firmware is seeded per run (ELF derives hex/bin images at
+  `verilator.ramBase`/`ramSize`; explicit `verilator.firmware` path,
+  else Tier A defaults `build/hello.elf` then `build/firmware.hex`),
+  so firmware-only changes never invalidate the model. Boot address
+  is the ELF entry by contract (no trampoline).
 - **Tier B (user wrapper)**: write your own cycle-based top with
   the ports above and verilate it as-is. This is the general
   escape hatch for arbitrary designs.
@@ -67,10 +79,22 @@ UART bytes go to the Simulate console. The run ends on `done`,
     "trace": true,
     "traceDepth": 1,
     "timeoutCycles": 10000000,
-    "resetCycles": 10
+    "resetCycles": 10,
+    "template": "",
+    "firmware": "",
+    "ramBase": 0,
+    "ramSize": 131072
   }
 }
 ```
 
 Absent fields default to Icarus / the values above; old projects
 and zips are unchanged.
+
+Compile also best-effort builds the Icarus KDB/vvp for Verilog
+projects (diagram/source-map/debug keep working); SystemVerilog
+projects skip it with a named log line. Simulate registers the
+trace FST as `dump.fst` in the wave viewer (trace depth from
+settings, default 1); timeout still registers the FST and reports
+`ok:false`. Toolchain packages come from the pinned CDN; a mirror
+can be set via localStorage `what:toolchainBase` (same layout).

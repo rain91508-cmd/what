@@ -20,7 +20,15 @@ export interface ProjectManifest {
    *  WASM toolchain). Makefile projects always follow the Makefile. */
   backend: string;
   /** Verilator backend options (additive; absent = defaults). */
-  verilator: { trace: boolean; traceDepth: number; timeoutCycles: number; resetCycles: number };
+  verilator: {
+    trace: boolean; traceDepth: number; timeoutCycles: number; resetCycles: number;
+    /** Tier A template name ('' = Tier B user wrapper top). */
+    template: string;
+    /** Firmware ELF/hex project-relative path seeded at run ('' = none). */
+    firmware: string;
+    /** Tier A RAM base/size for ELF->hex derivation. */
+    ramBase: number; ramSize: number;
+  };
   defines: string[];
   includeDirs: string[];
   /** Source files (src/), in compile order = panel order. */
@@ -143,7 +151,7 @@ export function emptyManifest(name: string, createdWith: string): ProjectManifes
     top: '',
     generation: '2005',
     backend: 'icarus',
-    verilator: { trace: true, traceDepth: 1, timeoutCycles: 10000000, resetCycles: 10 },
+    verilator: { trace: true, traceDepth: 1, timeoutCycles: 10000000, resetCycles: 10, template: '', firmware: '', ramBase: 0, ramSize: 131072 },
     defines: [],
     includeDirs: [],
     files: [],
@@ -177,6 +185,10 @@ function manifestFromRaw(raw: Record<string, unknown>): ProjectManifest {
         traceDepth: num(v.traceDepth, 1),
         timeoutCycles: num(v.timeoutCycles, 10000000),
         resetCycles: num(v.resetCycles, 10),
+        template: typeof v.template === 'string' ? v.template : '',
+        firmware: typeof v.firmware === 'string' ? v.firmware : '',
+        ramBase: typeof v.ramBase === 'number' && Number.isFinite(v.ramBase) && v.ramBase >= 0 ? Math.floor(v.ramBase) : 0,
+        ramSize: num(v.ramSize, 131072),
       };
     })(),
     defines: strArr(raw.defines),
@@ -273,6 +285,15 @@ export async function readProjectFile(
   const parts = relPath.split('/');
   const dir = await subDir(await projectDir(project), parts.slice(0, -1));
   return readTextFile(dir, parts[parts.length - 1]);
+}
+
+export async function readProjectFileBytes(
+  project: string,
+  relPath: string
+): Promise<Uint8Array | null> {
+  const parts = relPath.split('/');
+  const dir = await subDir(await projectDir(project), parts.slice(0, -1));
+  return readBytesFile(dir, parts[parts.length - 1]);
 }
 
 export async function writeProjectFile(

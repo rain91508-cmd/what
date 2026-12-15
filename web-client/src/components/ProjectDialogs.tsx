@@ -162,6 +162,7 @@ export function ProjectSettingsDialog({
   top,
   generation,
   backend,
+  verilator,
   hasMakefile,
   defines,
   includeDirs,
@@ -172,17 +173,21 @@ export function ProjectSettingsDialog({
   top: string;
   generation: string;
   backend: string;
+  verilator: { trace: boolean; traceDepth: number; timeoutCycles: number; resetCycles: number; template: string; firmware: string; ramBase: number; ramSize: number };
   hasMakefile: boolean;
   defines: string[];
   includeDirs: string[];
   moduleNames: string[];
-  onSave: (patch: { top: string; generation: string; backend: string; defines: string[]; includeDirs: string[] }) => void;
+  onSave: (patch: { top: string; generation: string; backend: string; verilator: { trace: boolean; traceDepth: number; timeoutCycles: number; resetCycles: number; template: string; firmware: string; ramBase: number; ramSize: number }; defines: string[]; includeDirs: string[] }) => void;
   onCancel: () => void;
 }) {
   const { t } = useT();
   const [topV, setTopV] = useState(top);
   const [genV, setGenV] = useState(generation || '2005');
   const [backendV, setBackendV] = useState(backend || 'icarus');
+  const [templateV, setTemplateV] = useState(verilator?.template ?? '');
+  const [firmwareV, setFirmwareV] = useState(verilator?.firmware ?? '');
+  const [traceV, setTraceV] = useState(verilator?.trace !== false);
   const [definesV, setDefinesV] = useState(defines.join('\n'));
   const [incV, setIncV] = useState(includeDirs.join('\n'));
   const lines = (s: string) => s.split('\n').map((x) => x.trim()).filter((x) => x.length > 0);
@@ -213,6 +218,23 @@ export function ProjectSettingsDialog({
             <option value="verilator">Verilator (WASM)</option>
           </select>
           <div style={{ color: '#888', fontSize: '11px' }}>{hasMakefile ? t('project.backendMakefileHint') : t('project.backendHint')}</div>
+          {backendV === 'verilator' && !hasMakefile && (
+            <>
+              <label style={labelStyle}>{t('project.verilatorTemplate')}</label>
+              <select value={templateV} onChange={(e) => setTemplateV(e.target.value)} style={inputStyle}>
+                <option value="">{t('project.verilatorTemplateNone')}</option>
+                <option value="picorv32">PicoRV32 SoC (RAM/UART/done)</option>
+                <option value="cva6">CVA6 SoC (AXI RAM/UART/done)</option>
+              </select>
+              <label style={labelStyle}>{t('project.verilatorFirmware')}</label>
+              <input type="text" value={firmwareV} onChange={(e) => setFirmwareV(e.target.value)} style={inputStyle} placeholder="build/hello.elf" />
+              <div style={{ color: '#888', fontSize: '11px' }}>{t('project.verilatorFirmwareHint')}</div>
+              <label style={{ ...labelStyle, display: 'flex', alignItems: 'center', gap: '6px' }}>
+                <input type="checkbox" checked={traceV} onChange={(e) => setTraceV(e.target.checked)} />
+                {t('project.verilatorTrace')}
+              </label>
+            </>
+          )}
           <label style={labelStyle}>{t('project.defines')}</label>
           <textarea value={definesV} onChange={(e) => setDefinesV(e.target.value)} rows={4} style={inputStyle} />
           <div style={{ color: '#888', fontSize: '11px' }}>{t('project.definesHint')}</div>
@@ -224,7 +246,7 @@ export function ProjectSettingsDialog({
           <button
             type="button"
             className="primary"
-            onClick={() => onSave({ top: topV.trim(), generation: genV, backend: backendV, defines: lines(definesV), includeDirs: lines(incV) })}
+            onClick={() => onSave({ top: topV.trim(), generation: genV, backend: backendV, verilator: { ...verilator, template: templateV, firmware: firmwareV.trim(), trace: traceV }, defines: lines(definesV), includeDirs: lines(incV) })}
           >
             {t('project.save')}
           </button>

@@ -3065,7 +3065,8 @@ function App() {
     if (!proj) return
     const makefileDriven = await shellService.hasMakeSimulationTarget()
     if (projectService.getCurrent() !== proj) return
-    if (!makefileDriven && !projectService.hasDumpfile()) {
+    const verilatorBackend = proj.manifest.backend === 'verilator' && !makefileDriven
+    if (!makefileDriven && !verilatorBackend && !projectService.hasDumpfile()) {
       setShowDumpBlockDialog(true)
       return
     }
@@ -7015,7 +7016,7 @@ function App() {
               consoleFocusNonce={consoleFocusNonce}
               onConsoleLineClick={(kind, text) => {
                 if (kind === 'toolbar' || kind === 'debug') return
-                const m = text.match(/^\/src\/([^\s:]+):(\d+):/)
+                const m = text.match(/^\/?(?:src|include\/[^/\s:]+)\/([^\s:]+):(\d+):/)
                 if (!m) return
                 const name = m[1]
                 const line = parseInt(m[2], 10)
@@ -7532,7 +7533,8 @@ function App() {
           top={proj.manifest.top}
           generation={proj.manifest.generation}
           backend={proj.manifest.backend}
-          hasMakefile={proj.files.some(f => /^(Makefile|makefile|GNUmakefile)$/.test(f.name))}
+          verilator={proj.manifest.verilator}
+          hasMakefile={proj.tree.some(e => e.path === 'Makefile' || e.path === 'makefile')}
           defines={proj.manifest.defines}
           includeDirs={proj.manifest.includeDirs}
           moduleNames={Array.from(new Set(proj.files.flatMap(f => Array.from(f.content.matchAll(/^\s*module\s+([A-Za-z_]\w*)/gm)).map(m => m[1]))))}
