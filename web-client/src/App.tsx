@@ -3044,6 +3044,10 @@ function App() {
         const current = projectService.getCurrent()
         const gateKdb = current ? await projectStore.readArtifact(current.name, 'gates.kdb') : null
         if (!gateKdb) throw new Error('build/gates.kdb was not produced by compile-gates')
+        // Project reopen restores build/design.kdb. Keep that artifact in
+        // sync with the KDB currently shown in the project so gate diagrams
+        // still point at the same module graph after close/reopen.
+        await projectStore.writeArtifact(current!.name, 'design.kdb', gateKdb)
         if (!await registerProjectKdb(gateKdb)) throw new Error('the generated gate-level KDB failed to load')
       },
     ).finally(() => {

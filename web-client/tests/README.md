@@ -10,6 +10,8 @@ For the slower real-demo regression, open `/tests/diagramSymbols.pico.integratio
 
 Open `/tests/diagramSymbols.clock.integration.html` to synthesize and compile the checked-in digital-clock demo, then expand the DUT's `sec` output in the browser. It checks the six `DFFSR.Q` drivers in the generated netlist against the diagram's recovered connections and verifies that the gate symbols and wires are drawn. Its temporary project and KDB are removed afterward. The current KDB compiler can omit indexed cell-port edges, so this test exercises the diagram's source-backed compatibility recovery rather than asserting that those raw edges were serialized.
 
+Run `WHAT_URL=http://127.0.0.1:3000/ python3 tests/checkers/check_gate_diagram_reopen.py` with the WHAT client available at that URL to verify the digital-clock toolbar synthesis flow, DUT gate expansion, and gate-symbol/wire rendering after closing and reopening the project.
+
 Open `/tests/diagramConnectionCompatibility.integration.html` for focused coverage of source-backed cell connections, direction, invalid bindings and ranges, deduplication, and KDB reload safety.
 
 Open `/tests/projectPreflight.integration.html` for Makefile simulation-target detection, unsaved Makefile edits, and Debug source-path resolution, including ambiguous basenames.
