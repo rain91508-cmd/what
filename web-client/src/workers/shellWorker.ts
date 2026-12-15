@@ -21,7 +21,7 @@
 import { serve } from 'wasi-sh/worker';
 import { persistentFs } from 'wasi-sh/fs';
 import { WebAccess } from '@zenfs/dom';
-import { elfToHex } from '../modules/sim/elfToHex';
+import { elfToHex, elfToHexAt } from '../modules/sim/elfToHex';
 
 let dirResolve: (h: FileSystemDirectoryHandle) => void = () => {};
 const dirPromise = new Promise<FileSystemDirectoryHandle>((r) => { dirResolve = r; });
@@ -942,25 +942,44 @@ function elf2hexBuiltin(ctx: HostCtx): number {
     return 1;
   };
   let size = 0;
+  let base: number | null = null;
+  let wide = false;
+  const usage =
+    'usage: elf2hex [--size bytes] [--base addr] [--64] in.elf out.hex\n' +
+    '  default: word image at address 0 with entry trampoline.\n' +
+    '  --base addr: image for RAM based at addr (no trampoline;\n' +
+    '    --size is the RAM size, required with --base).\n' +
+    '  --64: emit 64-bit $readmemh lines (pairs of words, hi first).\n';
   const files: string[] = [];
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
     if (a === '--size') size = parseInt(args[++i] ?? '0', 0) || 0;
     else if (a.startsWith('--size=')) size = parseInt(a.slice(7), 0) || 0;
+    else if (a === '--base') base = parseInt(args[++i] ?? '', 0);
+    else if (a.startsWith('--base=')) base = parseInt(a.slice(7), 0);
+    else if (a === '--64') wide = true;
     else if (a === '-h' || a === '--help') {
-      ctx.stdout(ENC.encode('usage: elf2hex [--size bytes] in.elf out.hex\n'));
+      ctx.stdout(ENC.encode(usage));
       return 0;
     } else if (a.startsWith('-')) return fail(`unknown option ${a}`);
     else files.push(a);
   }
-  if (files.length !== 2) {
-    ctx.stderr(ENC.encode('usage: elf2hex [--size bytes] in.elf out.hex\n'));
+  if (files.length !== 2 || (base !== null && (!Number.isFinite(base) || size <= 0))) {
+    ctx.stderr(ENC.encode(usage));
     return 1;
   }
   const data = ctx.fs.read(files[0]);
   if (!data) return fail(`${files[0]}: no such file`);
   try {
-    const hex = elfToHex(data, size);
+    let hex = base !== null ? elfToHexAt(data, base, size) : elfToHex(data, size);
+    if (wide) {
+      const words = hex.split('\n').filter((l) => /^[0-9a-f]{8}$/.test(l));
+      const lines: string[] = [];
+      for (let i = 0; i < words.length; i += 2) {
+        lines.push((words[i + 1] ?? '00000000') + words[i]);
+      }
+      hex = lines.join('\n') + '\n';
+    }
     if (!ctx.fs.write(files[1], ENC.encode(hex))) {
       return fail(`cannot write ${files[1]}`);
     }

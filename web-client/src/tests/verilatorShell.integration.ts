@@ -97,6 +97,60 @@ async function run(): Promise<void> {
     assert(make.code === 0, `make lint exited ${make.code}: ${make.output}`);
     cases.push('PASS verilator works in a Makefile recipe');
 
+    // Seeded runtime: compile generated C++ with shell clang++ using
+    // what-verilator/ paths, glob expansion and the vendored harness.
+    await store.writeProjectFile(projectName, 'src/soc.sv', [
+      'module soc(input logic clk, input logic rst,',
+      '           output logic uart_valid, output logic [7:0] uart_data,',
+      '           output logic done);',
+      '  assign uart_valid = !rst;',
+      "  assign uart_data = 8'h58;",
+      '  assign done = !rst;',
+      'endmodule',
+      '',
+    ].join('\n'));
+    const socCc = await shell('verilator --cc --top-module soc -O3 -Wno-fatal -Mdir build/obj src/soc.sv');
+    assert(socCc.code === 0, `verilator --cc soc exited ${socCc.code}: ${socCc.output}`);
+    const topH = await shell(
+      `printf '#pragma once\\n#define WHAT_TOP_HEADER "Vsoc.h"\\n#define WHAT_TOP_CLASS Vsoc\\n#include WHAT_TOP_HEADER\\n' > build/what_top.h`,
+    );
+    assert(topH.code === 0, `printf what_top.h exited ${topH.code}: ${topH.output}`);
+    const simBuild = await shell(
+      'clang++ -O2 -std=c++17 -fno-exceptions -fno-threadsafe-statics ' +
+      '-DVL_IGNORE_UNKNOWN_ARCH -DVM_TRACE=0 -include cstdint ' +
+      '-Ibuild/obj -Ibuild -Iwhat-verilator/runtime -Iwhat-verilator/runtime/vltstd ' +
+      'build/obj/*.cpp what-verilator/runtime/verilated.cpp ' +
+      'what-verilator/runtime/verilated_threads.cpp ' +
+      'what-verilator/harness/harness.cpp -o build/sim.wasm',
+    );
+    assert(simBuild.code === 0, `clang++ seeded build exited ${simBuild.code}: ${simBuild.output}`);
+    assert(await projectFileSize(projectName, 'build/sim.wasm') > 0, 'sim.wasm not written');
+    const simRun = await shell('wasirun build/sim.wasm');
+    assert(simRun.code === 0 && simRun.output.includes('WHAT_DONE'), `wasirun sim: ${simRun.code} ${simRun.output}`);
+    cases.push('PASS clang++ compiles generated C++ with seeded what-verilator runtime; wasirun WHAT_DONE');
+
+    const jsonOnly = await shell('verilator --json-only --top-module soc -Wno-fatal -Mdir build/obj src/soc.sv');
+    assert(jsonOnly.code === 0, `verilator --json-only exited ${jsonOnly.code}: ${jsonOnly.output}`);
+    const kdb = await shell(
+      'what-kdb --top soc build/obj/Vsoc.tree.json build/obj/Vsoc.tree.meta.json -o build/design.kdb',
+    );
+    assert(kdb.code === 0, `what-kdb exited ${kdb.code}: ${kdb.output}`);
+    assert(await projectFileSize(projectName, 'build/design.kdb') > 0, 'design.kdb not written');
+    cases.push('PASS what-kdb converts --json-only AST to build/design.kdb');
+
+    // elf2hex --base/--64 (cva6-hello Makefile firmware image route;
+    // the ELF there is prebuilt: tcc64 cannot build the startup).
+    await store.writeProjectFile(projectName, 'include/firmware/hello.c',
+      'int main(void) { return 0; }\nvoid _start(void) { main(); for (;;) {} }\n');
+    const fw = await shell(
+      'tcc64 -nostdlib -Wl,-Ttext=0x80000000 include/firmware/hello.c -o build/hello.elf',
+    );
+    assert(fw.code === 0, `tcc64 firmware exited ${fw.code}: ${fw.output}`);
+    const hex = await shell('elf2hex --base 0x80000000 --size 1048576 --64 build/hello.elf build/firmware64.hex');
+    assert(hex.code === 0, `elf2hex exited ${hex.code}: ${hex.output}`);
+    assert(await projectFileSize(projectName, 'build/firmware64.hex') > 0, 'firmware64.hex not written');
+    cases.push('PASS tcc64 ELF + elf2hex --base/--64 firmware image');
+
     const states = shellService.getToolStates();
     assert(states.find((t) => t.id === 'verilator')?.status === 'ready', 'verilator tool state not ready');
     assert(states.find((t) => t.id === 'clang')?.status === 'ready', 'clang tool state not ready');

@@ -37,7 +37,7 @@ const DEFAULT_TRACE_DEPTH = 2;
 // Worker protocol (implemented by src/workers/verilatorWorker.ts)
 // ---------------------------------------------------------------------------
 
-export type VerilatorWorkerTask = 'verilate' | 'clang' | 'runSim' | 'kdb';
+export type VerilatorWorkerTask = 'verilate' | 'clang' | 'runSim' | 'kdb' | 'kdbConvert';
 
 export interface VerilatorWorkerRequest {
   id: number;
@@ -621,6 +621,65 @@ async function fetchRuntime(
   return out;
 }
 
+/**
+ * VFS prefix under which the vendored runtime/harness/templates are
+ * seeded for shell verilator/clang commands that reference it, e.g.
+ * `-Iwhat-verilator/runtime what-verilator/harness/harness.cpp`.
+ * Seeded files are inputs only; they are never written back to the
+ * project. Single pin source: the same public/verilator tree (and
+ * PIN.json) the Compile pipeline uses.
+ */
+export const VERILATOR_SEED_PREFIX = 'what-verilator/';
+
+const SEED_TEMPLATES = ['templates/what_tier_a_picorv32.sv', 'templates/what_tier_a_cva6.sv'];
+
+/**
+ * Fetch the full vendored seed tree (runtime headers+sources, deps,
+ * harness, Tier A templates) keyed by VERILATOR_SEED_PREFIX paths.
+ * Unlike fetchRuntime (compile pipeline, trace-filtered), this seeds
+ * everything a Makefile might reference, trace or not.
+ */
+export async function fetchVerilatorSeed(
+  runtimeBase?: string,
+  signal?: AbortSignal,
+): Promise<Record<string, Uint8Array>> {
+  const base = normalizeRuntimeBase(runtimeBase);
+  const manifestResponse = await fetch(`${base}runtime-files.json`, { signal });
+  if (!manifestResponse.ok) {
+    throw new VerilatorCompileError(
+      'fetch-runtime',
+      `Verilator runtime manifest fetch failed: ${manifestResponse.status} ${base}runtime-files.json`,
+    );
+  }
+  const manifest = (await manifestResponse.json()) as string[] | { files?: string[] };
+  const listed = Array.isArray(manifest) ? manifest : (manifest.files ?? []);
+  const wanted = listed.filter(
+    (path) =>
+      !path.startsWith('/') &&
+      !path.split('/').includes('..') &&
+      /\.(h|hpp|cpp)$/.test(path),
+  );
+  const paths = [...wanted, 'harness/harness.cpp', ...SEED_TEMPLATES];
+  const out: Record<string, Uint8Array> = {};
+  const queue = [...paths];
+  const fetchOne = async (): Promise<void> => {
+    for (;;) {
+      const path = queue.shift();
+      if (!path) return;
+      const response = await fetch(`${base}${path}`, { signal });
+      if (!response.ok) {
+        throw new VerilatorCompileError(
+          'fetch-runtime',
+          `Verilator runtime fetch failed: ${response.status} ${base}${path}`,
+        );
+      }
+      out[`${VERILATOR_SEED_PREFIX}${path}`] = new Uint8Array(await response.arrayBuffer());
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(8, paths.length) }, fetchOne));
+  return out;
+}
+
 // ---------------------------------------------------------------------------
 // Compile orchestration
 // ---------------------------------------------------------------------------
@@ -1140,6 +1199,43 @@ export async function runVerilatorToolTask(
     const exitCode = (error as { exitCode?: unknown })?.exitCode;
     if (typeof exitCode === 'number') return { exitCode, files: {} };
     throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    worker.terminate();
+  }
+}
+
+/**
+ * Convert a verilator --json-only AST (tree + meta) to a KDB in an
+ * isolated worker (shell `what-kdb` command). Sources are embedded
+ * by path/basename match, same converter and caps as compile-time
+ * KDB generation. Throws on failure (the shell reports it; unlike
+ * compile-time generation this is an explicit user command).
+ */
+export async function convertKdbViaWorker(
+  tree: Uint8Array,
+  meta: Uint8Array,
+  top: string,
+  sources: Record<string, Uint8Array>,
+  signal?: AbortSignal,
+): Promise<{ kdb: Uint8Array; stats?: KdbStats }> {
+  throwIfAborted(signal);
+  const worker = new ToolchainWorker();
+  const onAbort = () => worker.terminate();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const seed = toTransferableFiles({
+      ...sources,
+      '__what_tree.json': tree,
+      '__what_meta.json': meta,
+    });
+    const result = await worker.call(
+      { type: 'kdbConvert', files: seed.files, top },
+      seed.transfer,
+    );
+    const kdb = fromTransferableFiles(result.files)['design.kdb'];
+    if (!kdb) throw new Error('KDB converter returned no design.kdb');
+    return { kdb, stats: result.kdbStats };
   } finally {
     signal?.removeEventListener('abort', onAbort);
     worker.terminate();

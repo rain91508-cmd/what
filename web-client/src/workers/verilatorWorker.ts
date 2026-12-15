@@ -763,6 +763,17 @@ async function runKdb(
         `(got: ${Object.keys(result.filesBytes).join(', ')})`,
     );
   }
+  await convertAndPost(request, post, tree, meta, top, inputs);
+}
+
+async function convertAndPost(
+  request: VerilatorWorkerRequest,
+  post: (event: VerilatorWorkerEvent, transfer?: Transferable[]) => void,
+  tree: Uint8Array,
+  meta: Uint8Array,
+  top: string,
+  inputs: Record<string, Uint8Array>,
+): Promise<void> {
   const zstd = await loadZstd();
   const sources = Object.entries(inputs).map(([path, content]) => ({ path, content }));
   const { kdb, stats } = await convertVerilatorJsonToKdb(
@@ -786,13 +797,34 @@ async function runKdb(
   );
 }
 
+/**
+ * Shell `what-kdb`: convert an existing --json-only AST (tree/meta
+ * passed as __what_tree.json/__what_meta.json, remaining files are
+ * sources to embed) without re-running verilator.
+ */
+async function runKdbConvert(
+  request: VerilatorWorkerRequest,
+  post: (event: VerilatorWorkerEvent, transfer?: Transferable[]) => void,
+): Promise<void> {
+  const inputs: Record<string, Uint8Array> = {};
+  for (const [path, buffer] of Object.entries(request.files ?? {})) {
+    inputs[path] = new Uint8Array(buffer);
+  }
+  const tree = inputs['__what_tree.json'];
+  const meta = inputs['__what_meta.json'];
+  if (!tree || !meta) throw new Error('kdbConvert: missing tree/meta JSON');
+  delete inputs['__what_tree.json'];
+  delete inputs['__what_meta.json'];
+  await convertAndPost(request, post, tree, meta, request.top ?? '', inputs);
+}
+
 // ---------------------------------------------------------------------------
 // Task dispatch
 // ---------------------------------------------------------------------------
 
 self.addEventListener('message', (event: MessageEvent<VerilatorWorkerRequest>) => {
   const request = event.data;
-  if (!request || !['verilate', 'clang', 'runSim', 'kdb'].includes(request.type)) return;
+  if (!request || !['verilate', 'clang', 'runSim', 'kdb', 'kdbConvert'].includes(request.type)) return;
   const post = (message: VerilatorWorkerEvent, transfer?: Transferable[]) =>
     self.postMessage(message, transfer ?? []);
   void (async () => {
@@ -889,6 +921,7 @@ self.addEventListener('message', (event: MessageEvent<VerilatorWorkerRequest>) =
         return;
       }
       if (request.type === 'kdb') { await runKdb(request, post); return; }
+      if (request.type === 'kdbConvert') { await runKdbConvert(request, post); return; }
       await runSim(request, post);
     } catch (error) {
       post({

@@ -31,7 +31,7 @@ const COMMANDS = [
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
   'iverilog', 'vvp', 'make', 'yosys', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
-  'verilator', 'clang', 'clang++', 'wasirun',
+  'verilator', 'clang', 'clang++', 'wasirun', 'what-kdb',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -781,7 +781,19 @@ const VERILATOR_SHELL_HELP = `[verilator] usage: verilator [options] <sources...
   options. Not supported: --build / --hierarchical (they shell out
   to a C++ compiler; WASI has no subprocesses) — compile the
   generated C++ with the shell clang/clang++ instead, then run the
-  resulting .wasm with wasirun.
+  resulting .wasm with wasirun. Referencing what-verilator/ in the
+  arguments seeds the vendored runtime/harness/templates there
+  (e.g. what-verilator/templates/what_tier_a_cva6.sv,
+  -Iwhat-verilator/runtime, what-verilator/harness/harness.cpp);
+  seeded files are inputs only and are not written back.
+`;
+
+const WHAT_KDB_SHELL_HELP = `[what-kdb] usage: what-kdb --top <module> <V<top>.tree.json> <V<top>.tree.meta.json> -o <out.kdb>
+  Converts a verilator --json-only AST to a WHAT KDB (design viewer
+  database), embedding project sources. Same converter and caps as
+  Compile-time KDB generation. Example:
+    verilator --json-only --top-module soc -Mdir build/obj src/*.sv
+    what-kdb --top soc build/obj/Vsoc.tree.json build/obj/Vsoc.tree.meta.json -o build/design.kdb
 `;
 
 const WASIRUN_SHELL_HELP = `[wasirun] usage: wasirun <file.wasm> [args...]
@@ -844,7 +856,28 @@ function rewriteToolArgs(
       );
       continue;
     }
-    out.push(resolveToolArg(arg, files));
+    // Shell glob expansion against the project tree (the intercepted
+    // command never reaches busybox ash, so e.g. build/obj/*.cpp in a
+    // Makefile recipe expands here, at execution time).
+    const resolved = resolveToolArg(arg, files);
+    if (/[*?[]/.test(resolved) && !resolved.startsWith('-')) {
+      const re = new RegExp(
+        '^' +
+          resolved
+            .split('')
+            .map((c) =>
+              c === '*' ? '[^/]*' : c === '?' ? '[^/]' : c.replace(/[.+^${}()|\\]/g, '\\$&'),
+            )
+            .join('') +
+          '$',
+      );
+      const matches = Object.keys(files).filter((p) => re.test(p)).sort();
+      if (matches.length) {
+        out.push(...matches);
+        continue;
+      }
+    }
+    out.push(resolved);
   }
   // Verilator's default obj_dir is VFS-root-relative; keep generated
   // C++ under the shell cwd like a native run would.
@@ -857,8 +890,10 @@ function rewriteToolArgs(
   return out;
 }
 
+type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'wasirun' | 'what-kdb';
+
 async function runToolchainCommand(
-  command: 'verilator' | 'clang' | 'clang++' | 'wasirun',
+  command: ToolchainCommand,
   argv: string[],
   active: ActiveRun,
   capture?: (text: string) => void,
@@ -878,6 +913,10 @@ async function runToolchainCommand(
     report(WASIRUN_SHELL_HELP, capture);
     return argv.length ? 0 : 1;
   }
+  if (command === 'what-kdb' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
+    report(WHAT_KDB_SHELL_HELP, capture);
+    return argv.length ? 0 : 1;
+  }
   if (command === 'verilator') {
     const unsupported = argv.find((a) => a === '--build' || a === '--hierarchical');
     if (unsupported) {
@@ -891,14 +930,26 @@ async function runToolchainCommand(
       return 1;
     }
   }
-  const toolId = command === 'verilator' ? 'verilator' : command === 'wasirun' ? null : 'clang';
+  const toolId =
+    command === 'verilator' ? 'verilator'
+    : command === 'wasirun' || command === 'what-kdb' ? null
+    : 'clang';
   try {
     const project = projectService.getCurrent();
     if (project) await projectService.saveAllFiles();
     if (signal?.aborted || active.cancelled) return 130;
     const root = await rootHandle();
     const files = await readShellToolFiles(root, TOOLCHAIN_IGNORED_FILE_RE);
-    const { runVerilatorToolTask } = await import('../sim/verilatorToolchain');
+    const { runVerilatorToolTask, fetchVerilatorSeed, convertKdbViaWorker, VERILATOR_SEED_PREFIX } =
+      await import('../sim/verilatorToolchain');
+    // Seed the vendored runtime/harness/templates when referenced, so
+    // a Makefile can compile generated C++ with standard commands.
+    if (
+      (command === 'verilator' || command === 'clang' || command === 'clang++') &&
+      argv.some((a) => a.includes(VERILATOR_SEED_PREFIX))
+    ) {
+      Object.assign(files, await fetchVerilatorSeed(undefined, signal));
+    }
     if (toolId && toolStates.get(toolId)!.status !== 'ready') {
       setToolState(toolId, { status: 'downloading', loaded: 0, total: 0 });
     }
@@ -923,7 +974,50 @@ async function runToolchainCommand(
     };
 
     let result;
-    if (command === 'wasirun') {
+    if (command === 'what-kdb') {
+      // what-kdb --top <module> <tree.json> <meta.json> -o <out.kdb>
+      let top = '';
+      let out = '';
+      const positional: string[] = [];
+      for (let i = 0; i < argv.length; i++) {
+        const a = argv[i];
+        if (a === '--top' || a === '--top-module') top = argv[++i] ?? '';
+        else if (a.startsWith('--top=')) top = a.slice('--top='.length);
+        else if (a === '-o') out = argv[++i] ?? '';
+        else if (a.startsWith('-o')) out = a.slice(2);
+        else if (a.startsWith('-')) return fail(`unknown option ${a}\n${WHAT_KDB_SHELL_HELP}`);
+        else positional.push(a);
+      }
+      if (!top || positional.length !== 2 || !out) {
+        report(WHAT_KDB_SHELL_HELP, capture);
+        return 1;
+      }
+      const treePath = resolveToolArg(positional[0].replace(/^\//, ''), files);
+      const metaPath = resolveToolArg(positional[1].replace(/^\//, ''), files);
+      const tree = files[treePath];
+      const meta = files[metaPath];
+      if (!tree) return fail(`no such file: ${positional[0]}`);
+      if (!meta) return fail(`no such file: ${positional[1]}`);
+      const rel = cwd.replace(/^\//, '');
+      const outPath = rel && !out.startsWith('/') ? `${rel}/${out.replace(/^\.\//, '')}` : out;
+      const sources: Record<string, Uint8Array> = {};
+      for (const [path, data] of Object.entries(files)) {
+        if (/\.(?:v|sv|svh|vh)$/i.test(path)) sources[path] = data;
+      }
+      const converted = await convertKdbViaWorker(tree, meta, top, sources, signal);
+      const stats = converted.stats;
+      report(
+        `[what-kdb] ${outPath}: ${converted.kdb.byteLength} bytes` +
+          (stats
+            ? `, ${stats.defs} defs, ${stats.instances} instances, ` +
+              `${stats.sigdefs} signal defs, ${stats.drivers} drivers` +
+              (stats.driversDropped ? ' (drivers dropped: over cap)' : '')
+            : '') +
+          '\n',
+        capture,
+      );
+      result = { exitCode: 0, files: { [outPath]: converted.kdb } };
+    } else if (command === 'wasirun') {
       const wasmPath = resolveToolArg(argv[0].replace(/^\//, ''), files);
       const wasm = files[wasmPath];
       if (!wasm) return fail(`no such file: ${argv[0]}`);
@@ -963,6 +1057,7 @@ async function runToolchainCommand(
 
     const outputs = Object.entries(result.files).filter(
       ([path, data]) => !path.endsWith('/.what-keep') &&
+        !path.startsWith(VERILATOR_SEED_PREFIX) &&
         (!files[path] || files[path].byteLength !== data.byteLength ||
           files[path].some((byte, i) => byte !== data[i])),
     );
@@ -997,7 +1092,7 @@ async function runToolchainCommand(
   }
 }
 
-const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|wasirun)(?:\s+(.*))?$/;
+const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|wasirun|what-kdb)(?:\s+(.*))?$/;
 
 async function runMakeCommand(
   line: string,
@@ -1032,7 +1127,7 @@ async function runMakeCommand(
       code = await runYosysCommand(shellWords(yosysCommand[1] ?? ''), active, capture, signal);
     } else if (toolchainCommand) {
       code = await runToolchainCommand(
-        toolchainCommand[1] as 'verilator' | 'clang' | 'clang++' | 'wasirun',
+        toolchainCommand[1] as ToolchainCommand,
         shellWords(toolchainCommand[2] ?? ''),
         active, capture, signal,
       );
@@ -1083,7 +1178,7 @@ export async function runLine(
     const toolchainCommand = line.trim().match(TOOLCHAIN_COMMAND_RE);
     if (toolchainCommand) {
       return await runToolchainCommand(
-        toolchainCommand[1] as 'verilator' | 'clang' | 'clang++' | 'wasirun',
+        toolchainCommand[1] as ToolchainCommand,
         shellWords(toolchainCommand[2] ?? ''),
         active, capture, signal,
       );

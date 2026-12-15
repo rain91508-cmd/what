@@ -109,18 +109,43 @@ can be set via localStorage `what:toolchainBase` (same layout).
 
 ## Shell tab commands
 
-`verilator`, `clang`, `clang++` and `wasirun` are shell commands
-(intercepted like `yosys`, including in Makefile recipes), running
-the same pinned packages in the toolchain worker; first use
+`verilator`, `clang`, `clang++`, `wasirun` and `what-kdb` are shell
+commands (intercepted like `yosys`, including in Makefile recipes),
+running the same pinned packages in the toolchain worker; first use
 downloads silently. The project tree is the tools' filesystem:
 paths are project-relative, inputs under the shell cwd resolve
-there, explicit outputs (`-o`, `-Mdir`) land under the cwd, and
-generated files are written back to the project. `verilator
---lint-only/--cc/--json-only` work; `--build`/`--hierarchical` are
-refused by name (they shell out to a C++ compiler; WASI has no
-subprocesses) — compile generated C++ with shell `clang++`
-(vendored runtime headers are not seeded; add them to the project
-or use the Compile button pipeline), then `wasirun <file.wasm>
-[args...]` executes a WASI program with the project tree as its
-working directory, writing back files it creates. Compound lines
+there, explicit outputs (`-o`, `-Mdir`) land under the cwd, globs
+expand against the project tree, and generated files are written
+back to the project. `verilator --lint-only/--cc/--json-only` work;
+`--build`/`--hierarchical` are refused by name (they shell out to a
+C++ compiler; WASI has no subprocesses).
+
+Referencing `what-verilator/` in a `verilator`/`clang++` command
+seeds the vendored runtime, deps, harness and Tier A templates
+under that prefix (inputs only, never written back), so a Makefile
+can build a simulator with standard commands:
+
+```make
+verilator --cc --top-module soc -Mdir build/obj -f design.f \
+  what-verilator/templates/what_tier_a_cva6.sv
+clang++ -O2 -std=c++17 -fno-exceptions -DVL_IGNORE_UNKNOWN_ARCH \
+  -Ibuild/obj -Iwhat-verilator/runtime \
+  -Iwhat-verilator/runtime/vltstd build/obj/*.cpp \
+  what-verilator/runtime/verilated.cpp \
+  what-verilator/runtime/verilated_threads.cpp \
+  what-verilator/harness/harness.cpp -o build/sim.wasm
+wasirun build/sim.wasm
+```
+
+(the harness needs a `what_top.h` defining `WHAT_TOP_HEADER` /
+`WHAT_TOP_CLASS`; trace builds add `--trace-fst` at verilate time
+and `-DVM_TRACE=1 -DVM_TRACE_FST=1 -DWHAT_TRACE_FST=1
+-Iwhat-verilator/deps` plus `verilated_fst_c.cpp` and
+`deps/compress_shim.cpp` at compile time; the cva6-hello example
+Makefile is the worked example). `what-kdb --top <module>
+<V<top>.tree.json> <V<top>.tree.meta.json> -o build/design.kdb`
+converts a `--json-only` AST to a KDB with the same converter and
+caps as Compile-time generation. `wasirun <file.wasm> [args...]`
+executes a WASI program with the project tree as its working
+directory, writing back files it creates. Compound lines
 (`verilator ... && ...`) are not intercepted, same as `yosys`.
