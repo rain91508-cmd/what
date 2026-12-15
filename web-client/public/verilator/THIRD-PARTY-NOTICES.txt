@@ -1,0 +1,25 @@
+WHAT Verilator backend — third-party notices
+============================================
+
+Verilator runtime (runtime/, vendored, patched — see README.md)
+  Copyright 2001-2026 Wilson Snyder and contributors.
+  SPDX-License-Identifier: LGPL-3.0-only OR Artistic-2.0
+  WHAT elects the Artistic License 2.0 option.
+  Source: https://verilator.org (revisions pinned in PIN.json;
+  local modifications in patches/).
+
+verilator-wasm (fetched at runtime from CDN, pinned in PIN.json)
+  MIT (JS runtime) AND (LGPL-3.0-only OR Artistic-2.0) (compiled
+  verilator_bin). WHAT elects Artistic-2.0.
+  Source: https://github.com/wavedrom/verilator-wasm
+
+@yowasp/clang (fetched at runtime from CDN, pinned in PIN.json)
+  ISC (YoWASP packaging); LLVM/Clang/LLD under
+  Apache-2.0 WITH LLVM-exception.
+  Source: https://github.com/YoWASP/clang
+
+fstcpp (inside runtime/fstcpp, part of Verilator distribution)
+  Same dual license as the Verilator runtime above.
+
+Generated simulation models are compiled from the user's own RTL
+in the browser and remain under that RTL's license.

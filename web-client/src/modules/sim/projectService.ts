@@ -162,7 +162,7 @@ function hashText(s: string): string {
 
 function manifestHash(m: ProjectManifest): string {
   return hashText(
-    JSON.stringify([m.top, m.generation, m.defines, m.includeDirs, m.files, m.includeFiles])
+    JSON.stringify([m.top, m.generation, m.backend, m.verilator, m.defines, m.includeDirs, m.files, m.includeFiles])
   );
 }
 
@@ -719,6 +719,7 @@ export async function updateSettings(patch: Partial<{
   generation: string;
   defines: string[];
   includeDirs: string[];
+  backend: string;
 }>): Promise<void> {
   if (!current || current.readOnly) return;
   Object.assign(current.manifest, patch);

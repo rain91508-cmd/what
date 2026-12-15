@@ -401,6 +401,9 @@ export interface Translations {
     deleteConfirm: string;
     topModule: string;
     generation: string;
+    backend: string;
+    backendHint: string;
+    backendMakefileHint: string;
     defines: string;
     includeDirs: string;
     definesHint: string;

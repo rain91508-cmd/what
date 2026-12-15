@@ -7531,6 +7531,8 @@ function App() {
         <ProjectSettingsDialog
           top={proj.manifest.top}
           generation={proj.manifest.generation}
+          backend={proj.manifest.backend}
+          hasMakefile={proj.files.some(f => /^(Makefile|makefile|GNUmakefile)$/.test(f.name))}
           defines={proj.manifest.defines}
           includeDirs={proj.manifest.includeDirs}
           moduleNames={Array.from(new Set(proj.files.flatMap(f => Array.from(f.content.matchAll(/^\s*module\s+([A-Za-z_]\w*)/gm)).map(m => m[1]))))}

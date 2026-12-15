@@ -16,6 +16,11 @@ export interface ProjectManifest {
   name: string;
   top: string;
   generation: string; // "2005" default
+  /** Simulate backend: "icarus" (default) or "verilator" (cycle-based
+   *  WASM toolchain). Makefile projects always follow the Makefile. */
+  backend: string;
+  /** Verilator backend options (additive; absent = defaults). */
+  verilator: { trace: boolean; traceDepth: number; timeoutCycles: number; resetCycles: number };
   defines: string[];
   includeDirs: string[];
   /** Source files (src/), in compile order = panel order. */
@@ -137,6 +142,8 @@ export function emptyManifest(name: string, createdWith: string): ProjectManifes
     name,
     top: '',
     generation: '2005',
+    backend: 'icarus',
+    verilator: { trace: true, traceDepth: 1, timeoutCycles: 10000000, resetCycles: 10 },
     defines: [],
     includeDirs: [],
     files: [],
@@ -161,6 +168,17 @@ function manifestFromRaw(raw: Record<string, unknown>): ProjectManifest {
     name: str(raw.name, ''),
     top: str(raw.top, ''),
     generation: str(raw.generation, '2005'),
+    backend: raw.backend === 'verilator' ? 'verilator' : 'icarus',
+    verilator: (() => {
+      const v = (raw.verilator && typeof raw.verilator === 'object' ? raw.verilator : {}) as Record<string, unknown>;
+      const num = (x: unknown, d: number) => (typeof x === 'number' && Number.isFinite(x) && x > 0 ? Math.floor(x) : d);
+      return {
+        trace: v.trace !== false,
+        traceDepth: num(v.traceDepth, 1),
+        timeoutCycles: num(v.timeoutCycles, 10000000),
+        resetCycles: num(v.resetCycles, 10),
+      };
+    })(),
     defines: strArr(raw.defines),
     includeDirs: strArr(raw.includeDirs),
     files: strArr(raw.files),
@@ -177,6 +195,8 @@ export async function saveManifest(name: string, m: ProjectManifest): Promise<vo
     name: m.name,
     top: m.top,
     generation: m.generation,
+    backend: m.backend,
+    verilator: m.verilator,
     defines: m.defines,
     includeDirs: m.includeDirs,
     files: m.files,

@@ -161,6 +161,8 @@ export function OpenProjectDialog({
 export function ProjectSettingsDialog({
   top,
   generation,
+  backend,
+  hasMakefile,
   defines,
   includeDirs,
   moduleNames,
@@ -169,15 +171,18 @@ export function ProjectSettingsDialog({
 }: {
   top: string;
   generation: string;
+  backend: string;
+  hasMakefile: boolean;
   defines: string[];
   includeDirs: string[];
   moduleNames: string[];
-  onSave: (patch: { top: string; generation: string; defines: string[]; includeDirs: string[] }) => void;
+  onSave: (patch: { top: string; generation: string; backend: string; defines: string[]; includeDirs: string[] }) => void;
   onCancel: () => void;
 }) {
   const { t } = useT();
   const [topV, setTopV] = useState(top);
   const [genV, setGenV] = useState(generation || '2005');
+  const [backendV, setBackendV] = useState(backend || 'icarus');
   const [definesV, setDefinesV] = useState(defines.join('\n'));
   const [incV, setIncV] = useState(includeDirs.join('\n'));
   const lines = (s: string) => s.split('\n').map((x) => x.trim()).filter((x) => x.length > 0);
@@ -202,6 +207,12 @@ export function ProjectSettingsDialog({
             <option value="2005">Verilog-2005</option>
             <option value="2012">SystemVerilog-2012</option>
           </select>
+          <label style={labelStyle}>{t('project.backend')}</label>
+          <select value={backendV} onChange={(e) => setBackendV(e.target.value)} style={inputStyle} disabled={hasMakefile}>
+            <option value="icarus">Icarus Verilog</option>
+            <option value="verilator">Verilator (WASM)</option>
+          </select>
+          <div style={{ color: '#888', fontSize: '11px' }}>{hasMakefile ? t('project.backendMakefileHint') : t('project.backendHint')}</div>
           <label style={labelStyle}>{t('project.defines')}</label>
           <textarea value={definesV} onChange={(e) => setDefinesV(e.target.value)} rows={4} style={inputStyle} />
           <div style={{ color: '#888', fontSize: '11px' }}>{t('project.definesHint')}</div>
@@ -213,7 +224,7 @@ export function ProjectSettingsDialog({
           <button
             type="button"
             className="primary"
-            onClick={() => onSave({ top: topV.trim(), generation: genV, defines: lines(definesV), includeDirs: lines(incV) })}
+            onClick={() => onSave({ top: topV.trim(), generation: genV, backend: backendV, defines: lines(definesV), includeDirs: lines(incV) })}
           >
             {t('project.save')}
           </button>

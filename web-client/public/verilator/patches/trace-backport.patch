@@ -1,0 +1,3770 @@
+diff -ruN runtime-orig/fstcpp/fstcpp.h runtime/fstcpp/fstcpp.h
+--- runtime-orig/fstcpp/fstcpp.h	2026-12-15 16:06:53.990790192 +0000
++++ runtime/fstcpp/fstcpp.h	2026-12-15 18:15:26.183791497 +0000
+@@ -90,7 +90,7 @@
+ [[maybe_unused]]
+ static const char* kEncodedBitToCharTable = (
+ 	"01" // Binary
+-	"zxhu" // Verilog
++	"xzhu" // Verilog
+ 	"wl-?    " // Vhdl (padded with ' ')
+ );
+ 
+diff -ruN runtime-orig/fstcpp/fstcpp_variable_info.h runtime/fstcpp/fstcpp_variable_info.h
+--- runtime-orig/fstcpp/fstcpp_variable_info.h	2026-12-15 16:06:54.002790191 +0000
++++ runtime/fstcpp/fstcpp_variable_info.h	2026-12-15 18:15:26.221620425 +0000
+@@ -206,11 +206,9 @@
+ 	void add_size(size_t added_size) { resize(size() + added_size); }
+ 	uint8_t *data_ptr() { return m_data; }
+ };
+-static_assert(
+-	sizeof(VariableInfo) != 12,
+-	"We don't support 32-bit architecture, comment out the assertions and take the risk"
+-);
+-static_assert(sizeof(VariableInfo) == 16, "VariableInfo should be small");
++// Adapted for wasm32: VariableInfo is 12 bytes with 32-bit pointers.
++static_assert(sizeof(VariableInfo) == 12 || sizeof(VariableInfo) == 16,
++              "VariableInfo should be small");
+ 
+ namespace detail {
+ 
+@@ -413,7 +411,7 @@
+ 	void construct() {
+ 		info.resize(computeBytesNeeded(EncodingType::VERILOG));
+ 		EmitWriterHelper wh(info.data_ptr());
+-		wh.writeTimeIndexAndEncoding(0, EncodingType::VERILOG).write(T(-1)).write(T(-1));
++		wh.writeTimeIndexAndEncoding(0, EncodingType::VERILOG).write(T(0)).write(T(-1));
+ 	}
+ 
+ 	void emitValueChange(uint64_t current_time_index, const uint64_t val) {
+@@ -423,26 +421,18 @@
+ 
+ 	void emitValueChange(uint64_t current_time_index, const uint32_t *val, EncodingType encoding) {
+ 		auto wh = emitValueChangeCommonPart(current_time_index, encoding);
+-		// C++17: replace this with if constexpr
+-		if (sizeof(T) == 8 && info.bitwidth() > 32) {
+-			if (encoding == EncodingType::VERILOG) {
+-				uint64_t v = val[2];  // high bits
+-				v <<= 32;
+-				v |= val[0];  // low bits
+-				wh.template write<uint64_t>(v);
+-				v = val[3];  // high bits
+-				v <<= 32;
+-				v |= val[1];  // low bits
+-				wh.template write<uint64_t>(v);
+-			} else {
++		for (unsigned i = 0; i < bitPerEncodedBit(encoding); ++i) {
++			// C++17: replace this with if constexpr
++			if (sizeof(T) == 8) {
+ 				uint64_t v = val[1];  // high bits
+ 				v <<= 32;
+ 				v |= val[0];  // low bits
+ 				wh.template write<uint64_t>(v);
++				val += 2;
++			} else {
++				wh.template write<T>(val[0]);
++				val += 1;
+ 			}
+-		} else {
+-			wh.template write<T>(val[0]);
+-			if (encoding == EncodingType::VERILOG) wh.template write<T>(val[1]);
+ 		}
+ 	}
+ 
+@@ -525,7 +515,7 @@
+ 				} else {
+ 					unsigned val = 0;
+ 					for (unsigned i = 0; i < num_element; ++i) {
+-						val |= rh.peek<T>(i) << i;
++						val |= rh.peek<T>(i);
+ 					}
+ 					uint64_t delta_time_index = time_index - prev_time_index;
+ 					prev_time_index = time_index;
+@@ -533,8 +523,8 @@
+ 						// clang-format off
+ 					case 0: delta_time_index = (delta_time_index<<2) | (0<<1) | 0; break; // '0'
+ 					case 1: delta_time_index = (delta_time_index<<2) | (1<<1) | 0; break; // '1'
+-					case 2: delta_time_index = (delta_time_index<<4) | (1<<1) | 1; break; // 'Z'
+-					case 3: delta_time_index = (delta_time_index<<4) | (0<<1) | 1; break; // 'X'
++					case 2: delta_time_index = (delta_time_index<<4) | (0<<1) | 1; break; // 'X'
++					case 3: delta_time_index = (delta_time_index<<4) | (1<<1) | 1; break; // 'Z'
+ 					// Not supporting VHDL now
+ 					// LCOV_EXCL_START
+ 					case 4: delta_time_index = (delta_time_index<<4) | (2<<1) | 1; break; // 'H'
+@@ -564,29 +554,13 @@
+ 				if (first) {
+ 					first = false;
+ 				} else {
++					FST_CHECK(enc == EncodingType::BINARY);  // TODO
++					const bool has_non_binary = enc != EncodingType::BINARY;
+ 					const uint64_t delta_time_index = time_index - prev_time_index;
+ 					prev_time_index = time_index;
+-					switch (enc) {
+-					case EncodingType::BINARY: {
+-						h  //
+-							.writeLEB128(delta_time_index << 1)
+-							.writeUIntPartialForValueChange(rh.peek<T>(), bitwidth);
+-					} break;
+-					case EncodingType::VERILOG: {
+-						h.writeLEB128((delta_time_index << 1) | 1);
+-						const T val = rh.peek<T>();
+-						const T xz = rh.peek<T>(1);
+-						for (int j = bitwidth; j > 0;) {
+-							--j;
+-							h.writeUIntBE(
+-								kEncodedBitToCharTable[(((xz >> j) << 1) & 2) | ((val >> j) & 1)]
+-							);
+-						}
+-					} break;
+-					[[unlikely]] case EncodingType::VHDL: {
+-						FST_FAIL_STRING("VHDL format is unsupported with wide values");
+-					} break;
+-					}
++					h  //
++						.writeLEB128((delta_time_index << 1) | has_non_binary)
++						.writeUIntPartialForValueChange(rh.peek<T>(), bitwidth);
+ 				}
+ 				rh.skip(num_byte);
+ 			}
+@@ -597,26 +571,16 @@
+ class VariableInfoLongInt {
+ 	VariableInfo &info;
+ 	unsigned num_words() const { return (info.bitwidth() + 63) / 64; }
+-	unsigned num_words32() const { return (info.bitwidth() + 31) / 32; }
+ 
+ public:
+ 	VariableInfoLongInt(VariableInfo &info_) : info(info_) {}
+ 
+ public:
+-	size_t computeBytesNeededNoHeader(EncodingType encoding) const {
+-		switch (encoding) {
+-		case EncodingType::BINARY:
+-			return num_words() * sizeof(uint64_t);
+-		case EncodingType::VERILOG:
+-			return num_words32() * sizeof(uint32_t) * 2;
+-		[[unlikely]] case EncodingType::VHDL:
+-			FST_FAIL_STRING("VHDL format is unsupported with wide values");
+-		}
+-		FST_UNREACHABLE;
+-	}
+-
+ 	size_t computeBytesNeeded(EncodingType encoding) const {
+-		return kEmitTimeIndexAndEncodingSize + computeBytesNeededNoHeader(encoding);
++		return (
++			kEmitTimeIndexAndEncodingSize +
++			num_words() * sizeof(uint64_t) * bitPerEncodedBit(encoding)
++		);
+ 	}
+ 
+ 	EmitWriterHelper emitValueChangeCommonPart(uint64_t current_time_index, EncodingType encoding) {
+@@ -634,12 +598,13 @@
+ 
+ public:
+ 	void construct() {
+-		const size_t nw = num_words32();
++		const size_t nw = num_words();
+ 		info.resize(computeBytesNeeded(EncodingType::VERILOG));
+ 		EmitWriterHelper wh(info.data_ptr());
+ 		wh  //
+ 			.writeTimeIndexAndEncoding(0, EncodingType::VERILOG)
+-			.fill(std::numeric_limits<uint64_t>::max(), nw);
++			.fill(uint64_t(0), nw)
++			.fill(uint64_t(-1), nw);
+ 	}
+ 
+ 	void emitValueChange(uint64_t current_time_index, const uint64_t val) {
+@@ -649,12 +614,12 @@
+ 	}
+ 
+ 	void emitValueChange(uint64_t current_time_index, const uint32_t *val, EncodingType encoding) {
+-		const unsigned nw32 = num_words32();
++		const unsigned nw32 = (info.bitwidth() + 31) / 32;
++		const unsigned bpb = bitPerEncodedBit(encoding);
+ 
+ 		auto wh = emitValueChangeCommonPart(current_time_index, encoding);
+ 
+-		switch (encoding) {
+-		case EncodingType::BINARY: {
++		for (unsigned i = 0; i < bpb; ++i) {
+ 			for (unsigned j = 0; j < nw32 / 2; ++j) {
+ 				uint64_t v = val[1];  // high bits
+ 				v <<= 32;
+@@ -667,33 +632,13 @@
+ 				wh.write(v);
+ 				val += 1;
+ 			}
+-		} break;
+-		case EncodingType::VERILOG: {
+-			for (unsigned j = 0; j < nw32; ++j) {
+-				uint64_t v = val[1];  // high bits
+-				v <<= 32;
+-				v |= val[0];  // low bits
+-				wh.write(v);
+-				val += 2;
+-			}
+-		} break;
+-		[[unlikely]] case EncodingType::VHDL:
+-			FST_FAIL_STRING("VHDL format is unsupported with wide values");
+ 		}
+ 	}
+ 
+ 	void emitValueChange(uint64_t current_time_index, const uint64_t *val, EncodingType encoding) {
++		const unsigned nw_encoded = num_words() * bitPerEncodedBit(encoding);
+ 		auto wh = emitValueChangeCommonPart(current_time_index, encoding);
+-		if (encoding == EncodingType::BINARY) {
+-			wh.write(val, num_words());
+-			return;
+-		}
+-		FST_CHECK(encoding == EncodingType::VERILOG);
+-		for (unsigned i = 0; i < num_words32(); ++i) {
+-			const uint64_t word = val[(i / 2) * 2] >> ((i % 2) * 32);
+-			const uint64_t xz = val[(i / 2) * 2 + 1] >> ((i % 2) * 32);
+-			wh.write((xz << 32) | static_cast<uint32_t>(word));
+-		}
++		wh.write(val, nw_encoded);
+ 	}
+ 
+ 	void dumpInitialBits(std::vector<uint8_t> &buf) const {
+@@ -716,16 +661,15 @@
+ 			break;
+ 		}
+ 		case EncodingType::VERILOG: {
+-			for (unsigned word_index = num_words32(); word_index-- > 0;) {
+-				const uint64_t val = rh.peek<uint64_t>(word_index);
+-				const uint32_t aval = static_cast<uint32_t>(val);
+-				const uint32_t bval = static_cast<uint32_t>(val >> 32);
++			for (unsigned word_index = nw; word_index-- > 0;) {
++				const uint64_t v0 = rh.peek<uint64_t>(nw * 0 + word_index);
++				const uint64_t v1 = rh.peek<uint64_t>(nw * 1 + word_index);
+ 				const unsigned num_bit =
+-					(word_index * 32 + 32 > info.bitwidth()) ? (info.bitwidth() % 32) : 32;
++					(word_index * 64 + 64 > info.bitwidth()) ? (info.bitwidth() % 64) : 64;
+ 				for (unsigned bit_index = num_bit; bit_index-- > 0;) {
+-					const bool a = ((aval >> bit_index) & 1);
+-					const bool b = ((bval >> bit_index) & 1);
+-					const char c = kEncodedBitToCharTable[(b << 1) | a];
++					const bool b0 = ((v0 >> bit_index) & uint64_t(1));
++					const bool b1 = ((v1 >> bit_index) & uint64_t(1));
++					const char c = kEncodedBitToCharTable[(b1 << 1) | b0];
+ 					buf.push_back(c);
+ 				}
+ 			}
+@@ -771,58 +715,33 @@
+ 			FST_DCHECK_GT(tail, rh.ptr);
+ 			const auto time_index = rh.read<uint64_t>();
+ 			const auto enc = rh.read<EncodingType>();
+-			const auto num_byte = computeBytesNeededNoHeader(enc);
++			const auto num_element = bitPerEncodedBit(enc);
++			const auto num_byte = num_element * nw * sizeof(uint64_t);
+ 			if (first) {
+ 				// Note: [0] is initial value, which is already dumped in dumpInitialBits()
+ 				first = false;
+ 			} else {
++				FST_CHECK(enc == EncodingType::BINARY);  // TODO
++				const bool has_non_binary = enc != EncodingType::BINARY;
+ 				const uint64_t delta_time_index = time_index - prev_time_index;
+ 				prev_time_index = time_index;
+-				switch (enc) {
+-				case EncodingType::BINARY: {
+-					h.writeLEB128((delta_time_index << 1));
+-					if (bitwidth % 64 != 0) {
+-						const unsigned remaining = bitwidth % 64;
+-						uint64_t hi64 = rh.peek<uint64_t>(nw - 1);
+-						// write from nw-1 to 1
+-						for (unsigned j = nw - 1; j > 0; --j) {
+-							uint64_t lo64 = rh.peek<uint64_t>(j - 1);
+-							h.writeUIntBE((hi64 << (64 - remaining)) | (lo64 >> remaining));
+-							hi64 = lo64;
+-						}
+-						// write 0
+-						h.writeUIntPartialForValueChange(hi64, remaining);
+-					} else {
+-						// write from nw-1 to 0
+-						for (unsigned j = nw; j-- > 0;) {
+-							h.writeUIntBE(rh.peek<uint64_t>(j));
+-						}
++				h.writeLEB128((delta_time_index << 1) | has_non_binary);
++				if (bitwidth % 64 != 0) {
++					const unsigned remaining = bitwidth % 64;
++					uint64_t hi64 = rh.peek<uint64_t>(nw - 1);
++					// write from nw-1 to 1
++					for (unsigned j = nw - 1; j > 0; --j) {
++						uint64_t lo64 = rh.peek<uint64_t>(j - 1);
++						h.writeUIntBE((hi64 << (64 - remaining)) | (lo64 >> remaining));
++						hi64 = lo64;
+ 					}
+-				} break;
+-				case EncodingType::VERILOG: {
+-					h.writeLEB128((delta_time_index << 1) | 1);
+-					const int fullWords = (bitwidth / 32);
+-					if (int j = bitwidth % 32) {
+-						const uint64_t val = rh.peek<uint64_t>(fullWords);
+-						while (j > 0) {
+-							--j;
+-							const uint64_t v = val >> j;
+-							h.writeUIntBE(kEncodedBitToCharTable[((v >> 31) & 2) | (v & 1)]);
+-						}
+-					}
+-					for (size_t i = fullWords; i > 0;) {
+-						--i;
+-						const uint64_t val = rh.peek<uint64_t>(i);
+-						for (int j = 32; j > 0;) {
+-							--j;
+-							const uint64_t v = val >> j;
+-							h.writeUIntBE(kEncodedBitToCharTable[((v >> 31) & 2) | (v & 1)]);
+-						}
++					// write 0
++					h.writeUIntPartialForValueChange(hi64, remaining);
++				} else {
++					// write from nw-1 to 0
++					for (unsigned j = nw; j-- > 0;) {
++						h.writeUIntBE(rh.peek<uint64_t>(j));
+ 					}
+-				} break;
+-				[[unlikely]] case EncodingType::VHDL: {
+-					FST_FAIL_STRING("VHDL format is unsupported with wide values");
+-				} break;
+ 				}
+ 			}
+ 			rh.skip(num_byte);
+@@ -865,7 +784,7 @@
+ 	platform::write_field(m_misc, bitwidth_, kBitwidthWidth, kBitwidthOffset);
+ 	platform::write_field(m_misc, is_real_, kIsRealWidth, kIsRealOffset);
+ 	dispatchHelper([](auto obj) { obj.construct(); });
+-	last_written_encode_type(is_real_ ? EncodingType::BINARY : EncodingType::VERILOG);
++	last_written_encode_type(EncodingType::BINARY);
+ }
+ 
+ inline uint32_t VariableInfo::emitValueChange(uint64_t current_time_index, const uint64_t val) {
+diff -ruN runtime-orig/fstcpp/fstcpp_writer.cpp runtime/fstcpp/fstcpp_writer.cpp
+--- runtime-orig/fstcpp/fstcpp_writer.cpp	2026-12-15 16:06:54.007790191 +0000
++++ runtime/fstcpp/fstcpp_writer.cpp	2026-12-15 18:17:31.321953680 +0000
+@@ -62,9 +62,9 @@
+ void Writer::open(const string_view_pair name) {
+ 	FST_CHECK(!m_main_fst_file_.is_open());
+ 	m_main_fst_file_.open(std::string(name.m_data, name.m_size), std::ios::binary);
+-	FST_CHECK(m_main_fst_file_.is_open());
+-	// Materialize the header so appending metadata cannot overwrite its reserved space.
+-	writeHeader_(m_header_, m_main_fst_file_);
++	// reserve space for header, we will write it at Close(), append geometry and hierarchy at the
++	// end wave data will be flushed in between
++	m_main_fst_file_.seekp(kSharedBlockHeaderSize + HeaderInfo::total_size, std::ios_base::beg);
+ }
+ 
+ void Writer::close() {
+@@ -77,8 +77,9 @@
+ 	if (m_header_.m_start_time == kInvalidTime) {
+ 		m_header_.m_start_time = 0;
+ 	}
+-	finalizeHierarchy_();
+ 	flushValueChangeData_(m_value_change_data_, m_main_fst_file_);
++	appendGeometry_(m_main_fst_file_);
++	appendHierarchy_(m_main_fst_file_);
+ 	appendBlackout_(m_main_fst_file_);
+ 	// Note: write header seek to 0, so we need to do
+ 	// this after all append operations
+@@ -267,55 +268,26 @@
+ 
+ 	// For normal integer handles, const char* is "01xz..." (1B per bit)
+ 	const uint32_t bitwidth{var_info.bitwidth()};
+-	const bool hasXZ =  // Detects A-Z and a-z but not 0-9 and NOT `-` `?`
+-		(std::accumulate(val, val + bitwidth, 0, [](int a, char b) { return a | b; }) & (1 << 6)) !=
+-		0;
+ 	FST_DCHECK_NE(bitwidth, 0);
+ 
+ 	val += bitwidth;
+ 	const unsigned num_words{(bitwidth + 63) / 64};
+-	m_packed_value_buffer_.assign(num_words << (hasXZ ? 1 : 0), 0);
++	m_packed_value_buffer_.assign(num_words, 0);
+ 	for (unsigned i = 0; i < num_words; ++i) {
+ 		const char *start{val - std::min((i + 1) * 64, bitwidth)};
+ 		const char *end{val - 64 * i};
++		m_packed_value_buffer_[i] = 0;
+ 		for (const char *p = start; p < end; ++p) {
+ 			// No checking for invalid characters, follow original C implementation
+-			if (hasXZ) {
+-				const size_t j = i << 1;
+-				m_packed_value_buffer_[j] <<= 1;
+-				m_packed_value_buffer_[j | 1] <<= 1;
+-				switch (*p) {
+-				case '0':
+-					break;
+-				case '1': {
+-					m_packed_value_buffer_[j] |= 1;
+-				} break;
+-				case 'X':
+-				case 'x': {
+-					m_packed_value_buffer_[j] |= 1;
+-					[[fallthrough]];
+-				}  // FALLTHROUGH
+-				case 'Z':
+-				case 'z': {
+-					m_packed_value_buffer_[j | 1] |= 1;
+-				} break;
+-				[[unlikely]] default: { FST_FAIL_STRING("Unexpected char"); } break;
+-				}
+-			} else {
+-				m_packed_value_buffer_[i] <<= 1;
+-				m_packed_value_buffer_[i] |= static_cast<uint64_t>(*p - '0');
+-			}
++			m_packed_value_buffer_[i] <<= 1;
++			m_packed_value_buffer_[i] |= static_cast<uint64_t>(*p - '0');
+ 		}
+ 	}
+ 
+-	if (bitwidth <= 64 && !hasXZ) {
++	if (bitwidth <= 64) {
+ 		emitValueChange(handle, m_packed_value_buffer_.front());
+ 	} else {
+-		emitValueChange(
+-			handle,
+-			m_packed_value_buffer_.data(),
+-			hasXZ ? EncodingType::VERILOG : EncodingType::BINARY
+-		);
++		emitValueChange(handle, m_packed_value_buffer_.data(), EncodingType::BINARY);
+ 	}
+ }
+ 
+@@ -633,7 +605,7 @@
+ 			}
+ 
+ 			// encode as signed (value << 1) | 1 and write as signed LEB128
+-			h.writeLEB128Signed((static_cast<uint64_t>(value_to_encode) << 1) | 1);
++			h.writeLEB128Signed((value_to_encode << 1) | 1);
+ 
+ 			++i;
+ 		}
+@@ -723,7 +695,7 @@
+ 		(void)count;
+ 		return std::make_pair(positions, memory_usage);
+ 	}();
+-	const std::vector<int64_t> positions{std::move(p_tmp2.first)};
++	const std::vector<int64_t> positions{p_tmp2.first};
+ 	const size_t memory_usage{p_tmp2.second};
+ 
+ 	// 4. Position Section
+@@ -753,8 +725,8 @@
+ 		}
+ 		h                                                   //
+ 			.write(selected_data, selected_size)            // time data
+-			.writeUInt(time_data.size())                    // uncompressed len
+-			.writeUInt(selected_size)                       // compressed len
++			.writeUInt(uint64_t(time_data.size()))  // wasm32: size_t is 4B                    // uncompressed len
++			.writeUInt(uint64_t(selected_size))  // wasm32: size_t is 4B                       // compressed len
+ 			.writeUInt(uint64_t(vcd.m_timestamps.size()));  // count
+ 	}
+ 
+diff -ruN runtime-orig/fstcpp/fstcpp_writer.h runtime/fstcpp/fstcpp_writer.h
+--- runtime-orig/fstcpp/fstcpp_writer.h	2026-12-15 16:06:54.011790191 +0000
++++ runtime/fstcpp/fstcpp_writer.h	2026-12-15 18:15:26.184310607 +0000
+@@ -261,8 +261,6 @@
+ 		// Original FST code comments: as a default, use 128MB and increment when
+ 		// every 1M signals are defined.
+ 		m_value_change_data_flush_threshold_ = (((m_header_.m_num_handles - 1) >> 20) + 1) << 27;
+-		appendGeometry_(m_main_fst_file_);
+-		appendHierarchy_(m_main_fst_file_);
+ 	}
+ 	template <typename... T>
+ 	void emitValueChangeHelper_(Handle handle, T &&...val);
+diff -ruN runtime-orig/verilated.cpp runtime/verilated.cpp
+--- runtime-orig/verilated.cpp	2026-12-15 16:06:54.253482359 +0000
++++ runtime/verilated.cpp	2026-12-15 18:10:51.018209449 +0000
+@@ -3978,20 +3978,25 @@
+ 
+ void VerilatedContext::trace(VerilatedTraceBaseC* tfp, int levels, int options) {
+     VL_DEBUG_IF(VL_DBG_MSGF("+ VerilatedContext::trace\n"););
+-    (void)levels;  // Unused
+-    (void)options;  // Unused
+     if (tfp->isOpen()) {
+         VL_FATAL_MT("", 0, "",
+                     "Testbench C call to 'VerilatedContext::trace()' must not be called"
+                     " after 'VerilatedTrace*::open()'\n");
+     }
+-    if (tfp->contextp() && tfp->contextp() != this) {
+-        VL_FATAL_MT(
+-            "", 0, "",
+-            "Testbench C call to 'VerilatedContext::trace()' must not be called"
+-            " with a different VerilatedContext than the one used to create the trace file");
++    {
++        // Legacy usage may call {modela}->trace(...) then {modelb}->trace(...)
++        if (tfp->modelConnected()) return;
++        tfp->modelConnected(true);
+     }
+-    tfp->contextp(this);
++    if (m_ns.m_traceBaseModelCbs.empty())
++        VL_FATAL_MT("", 0, "",
++                    "Testbench C call to 'VerilatedContext::trace()' requires model(s) Verilated"
++                    " with --trace-fst or --trace-vcd option");
++    for (const auto& cbr : m_ns.m_traceBaseModelCbs) cbr(tfp, levels, options);
++}
++void VerilatedContext::traceBaseModelCbAdd(traceBaseModelCb_t cb) VL_MT_SAFE {
++    const VerilatedLockGuard lock{m_mutex};
++    m_ns.m_traceBaseModelCbs.push_back(cb);
+ }
+ 
+ //======================================================================
+@@ -4355,6 +4360,8 @@
+     VL_DO_DANGLING(delete m_rtmdp, m_rtmdp);
+ }
+ 
++std::unique_ptr<VerilatedTraceConfig> VerilatedModel::traceConfig() const { return nullptr; }
++
+ //======================================================================
+ // VerilatedVar:: Methods
+ 
+diff -ruN runtime-orig/verilated.h runtime/verilated.h
+--- runtime-orig/verilated.h	2026-12-15 16:06:54.193790189 +0000
++++ runtime/verilated.h	2026-12-15 18:16:59.226940163 +0000
+@@ -54,6 +54,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <deque>
++#include <functional>  // backported traceBaseModelCb_t
+ #include <limits>
+ #include <map>
+ #include <memory>
+@@ -104,6 +105,7 @@
+ template <typename, typename>
+ class VerilatedTrace;
+ class VerilatedTraceBaseC;
++class VerilatedTraceConfig;
+ class VerilatedVar;
+ class VerilatedVarNameMap;
+ class VerilatedVcd;
+@@ -397,6 +399,8 @@
+     friend class VerilatedTrace;
+     friend class VerilatedContext;
+     friend class VerilatedEvalLoop;
++    // Run-time trace configuration requested by this model (backported v5.050)
++    virtual std::unique_ptr<VerilatedTraceConfig> traceConfig() const;
+ 
+     // Entry points called by VerilatedEvalLoop
+     virtual void evalBegin() = 0;
+@@ -542,6 +546,10 @@
+     static constexpr uint64_t TIME_UNSET = ~0ULL;
+ 
+ protected:
++    // TYPES
++    using traceBaseModelCb_t
++        = std::function<void(VerilatedTraceBaseC*, int, int)>;  // traceBaseModel callbacks
++
+     // MEMBERS
+     // Slow path variables
+     mutable VerilatedMutex m_mutex;  // Mutex for most s_s/s_ns members
+@@ -612,6 +620,7 @@
+         bool m_warnUnsatConstr = true;  // Warn on unsatisfied constraints
+         VlOs::DeltaCpuTime m_cpuTimeStart{false};  // CPU time, starts when create first model
+         VlOs::DeltaWallTime m_wallTimeStart{false};  // Wall time, starts when create first model
++        std::vector<traceBaseModelCb_t> m_traceBaseModelCbs;  // Callbacks to traceRegisterModel
+         int m_stdoutFD;  // Duplicated stdout file descriptor
+         int m_stderrFD;  // Duplicated stderr file descriptor
+         int m_logFD;  // Log file descriptor
+@@ -828,6 +837,8 @@
+     void traceEverOn(bool flag) VL_MT_SAFE {
+         if (flag) calcUnusedSigs(true);
+     }
++    // Internal: trace registration (backported v5.050)
++    void traceBaseModelCbAdd(traceBaseModelCb_t cb) VL_MT_SAFE;
+ 
+     /// For debugging, print much of the Verilator internal state.
+     /// The output of this function may change in future
+diff -ruN runtime-orig/verilated_fst_c.cpp runtime/verilated_fst_c.cpp
+--- runtime-orig/verilated_fst_c.cpp	2026-12-15 16:06:54.056790191 +0000
++++ runtime/verilated_fst_c.cpp	2026-12-15 18:10:50.940876134 +0000
+@@ -33,6 +33,7 @@
+ #include <algorithm>
+ #include <cstdint>
+ #include <iterator>
++#include <sstream>
+ #include <type_traits>
+ #include <vector>
+ 
+@@ -66,34 +67,44 @@
+ 
+ VerilatedFst::~VerilatedFst() {
+     if (m_fst) VL_DO_CLEAR(delete m_fst, m_fst = nullptr);  // LCOV_EXCL_BR_LINE
++    if (m_symbolp) VL_DO_CLEAR(delete[] m_symbolp, m_symbolp = nullptr);  // LCOV_EXCL_BR_LINE
++    if (m_strbufp) VL_DO_CLEAR(delete[] m_strbufp, m_strbufp = nullptr);  // LCOV_EXCL_BR_LINE
+ }
+ 
+ void VerilatedFst::open(const char* filename) VL_MT_SAFE_EXCLUDES(m_mutex) {
+     const VerilatedLockGuard lock{m_mutex};
+-    m_fst = new fst::Writer{expandFilename(filename, "fst")};  // LCOV_EXCL_BR_LINE
++    m_fst = new fst::Writer{filename};  // LCOV_EXCL_BR_LINE
+     m_fst->setWriterPackType(fst::WriterPackType::LZ4);
+     m_fst->setTimecale(int8_t(round(log10(timeRes()))));
+     // if (m_useFstWriterThread) fstWriterSetParallelMode(m_fst, 1);
+     m_fst->setWriter("Generated by VerilatedFst");
++    constDump(true);  // First dump must contain the const signals
+     fullDump(true);  // First dump must be full for fst
+ 
+-    // The variables and enums of this file are created when the signals are declared
+-    m_code2symbol.clear();
+-    m_enumHandles.clear();
+     Super::traceInit();
++
++    // convert m_code2symbol into an array for fast lookup
++    if (!m_symbolp) {
++        m_symbolp = new fst::Handle[nextCode()]{0};  // LCOV_EXCL_BR_LINE
++        for (const auto& i : m_code2symbol) m_symbolp[i.first] = i.second;
++    }
++    m_code2symbol.clear();
++
++    // Allocate string buffer for arrays
++    if (!m_strbufp) m_strbufp = new char[maxBits() + 32];
+ }
+ 
+ void VerilatedFst::close() VL_MT_SAFE_EXCLUDES(m_mutex) {
+     const VerilatedLockGuard lock{m_mutex};
++    Super::closeBase();
+     emitTimeChangeMaybe();
+-    if (m_fst) {
+-        m_fst->close();
+-        VL_DO_CLEAR(delete m_fst, m_fst = nullptr);
+-    }
++    if (m_fst) m_fst->close();  // LCOV_EXCL_BR_LINE
++    m_fst = nullptr;
+ }
+ 
+ void VerilatedFst::flush() VL_MT_SAFE_EXCLUDES(m_mutex) {
+     const VerilatedLockGuard lock{m_mutex};
++    Super::flushBase();
+     emitTimeChangeMaybe();
+     if (m_fst) m_fst->flushValueChangeData();  // LCOV_EXCL_BR_LINE
+ }
+@@ -114,231 +125,237 @@
+ //=============================================================================
+ // Decl
+ 
+-void VerilatedFst::declareEnum(const VlRtmdDataType& dtype) {
+-    std::vector<std::pair<const char*, const char*>> items;
+-    items.reserve(dtype.enumItemCount());
+-    for (uint32_t i = 0; i < dtype.enumItemCount(); ++i) {
+-        const VlRtmdDataTypeRow::EnumItem& item = dtype.enumItem(i);
+-        items.emplace_back(item.m_namep, item.m_valuep);
++void VerilatedFst::declDTypeEnum(int dtypenum, const char* name, uint32_t elements,
++                                 unsigned int minValbits, const char** itemNamesp,
++                                 const char** itemValuesp) {
++    std::vector<std::pair<const char*, const char*>> itemNameValuesp{elements};
++    for (uint32_t i = 0; i < elements; ++i) {
++        itemNameValuesp[i].first = itemNamesp[i];
++        itemNameValuesp[i].second = itemValuesp[i];
++    }
++    const fst::EnumHandle enumNum = m_fst->createEnumTable(name, minValbits, itemNameValuesp);
++    const bool newEntry = m_local2fstdtype[initUserp()].emplace(dtypenum, enumNum).second;
++    assert(newEntry);
++    (void)newEntry;  // Prevent unused variable warning when asserts are disabled
++}
++
++void VerilatedFst::pushPrefix(const char* namep, VerilatedTracePrefixType type, int left,
++                              int right) {
++    assert(!m_prefixStack.empty());  // Constructor makes an empty entry
++    const std::string name{namep};
++    // An empty name means this is the root of a model created with
++    // name()=="".  The tools get upset if we try to pass this as empty, so
++    // we put the signals under a new $rootio scope, but the signals
++    // further down will be peers, not children (as usual for name()!="").
++    const std::string prevPrefix = m_prefixStack.back().first;
++    if (name == "$rootio" && !prevPrefix.empty()) {
++        // Upper has name, we can suppress inserting $rootio, but still push so popPrefix works
++        m_prefixStack.emplace_back(prevPrefix, VerilatedTracePrefixType::ROOTIO_WRAPPER);
++        return;
++    }
++    if (name.empty()) {
++        m_prefixStack.emplace_back(prevPrefix, VerilatedTracePrefixType::ROOTIO_WRAPPER);
++        return;
+     }
+-    const fst::EnumHandle enumNum = m_fst->createEnumTable(dtype.enumName(), dtype.width(), items);
+-    m_enumHandles.emplace(dtype, enumNum);
+-}
+-
+-// Open a scope of the given type
+-static void vlFstBeginScope(fst::Writer* fstp, fst::Hierarchy::ScopeType type, const char* namep) {
+-    fstp->setScope(type, std::string{namep}, std::string{});
+-}
+-
+-// Open a scope of the given type, after an attribute holding 'value'
+-static void vlFstBeginScope(fst::Writer* fstp, fst::Hierarchy::ScopeType type, const char* namep,
+-                            fst::Hierarchy::AttrType attrType,
+-                            fst::Hierarchy::AttrSubType attrSubType, const char* attrNamep,
+-                            uint64_t value) {
+-    fstp->setAttrBegin(attrType, attrSubType, attrNamep, value);
+-    vlFstBeginScope(fstp, type, namep);
+-}
+-
+-void VerilatedFst::endScope() {
+-    m_fst->upscope();
+-    m_elemPrefixes.pop_back();
+-}
+-
+-// The bounds attribute of an array
+-static uint64_t vlFstBounds(int left, int right) {
+-    return static_cast<uint64_t>(static_cast<uint32_t>(left)) << 32
+-           | static_cast<uint64_t>(static_cast<uint32_t>(right));
+-}
+-
+-void VerilatedFst::ifaceRefOpen(const char* namep, const char*) {
+-    beginOtherScope();
+-    vlFstBeginScope(m_fst, fst::Hierarchy::ScopeType::VCD_INTERFACE, namep);
+-}
+-
+-void VerilatedFst::ifaceRefClose() { endScope(); }
+-
+-void VerilatedFst::instanceOpen(InstanceKind kind, const char* namep, const char*) {
+-    beginOtherScope();
+-    vlFstBeginScope(m_fst,
+-                    kind == InstanceKind::INTERFACE ? fst::Hierarchy::ScopeType::VCD_INTERFACE
+-                    : kind == InstanceKind::PACKAGE ? fst::Hierarchy::ScopeType::VCD_PACKAGE
+-                                                    : fst::Hierarchy::ScopeType::VCD_MODULE,
+-                    namep);
+-}
+-
+-void VerilatedFst::instanceClose() { endScope(); }
+-
+-void VerilatedFst::packedArrayOpen(const char* namep, int left, int right) {
+-    beginArrayScope(namep);
+-    vlFstBeginScope(m_fst, fst::Hierarchy::ScopeType::SV_ARRAY, namep,
+-                    fst::Hierarchy::AttrType::ARRAY, fst::Hierarchy::AttrSubType::ARRAY_PACKED,
+-                    "bounds", vlFstBounds(left, right));
+-}
+-
+-void VerilatedFst::packedArrayClose() { endScope(); }
+-
+-void VerilatedFst::packedStructOpen(const char* namep, uint32_t memberCount) {
+-    beginOtherScope();
+-    vlFstBeginScope(m_fst, fst::Hierarchy::ScopeType::VCD_STRUCT, namep,
+-                    fst::Hierarchy::AttrType::PACK, fst::Hierarchy::AttrSubType::PACK_PACKED,
+-                    "members", memberCount);
+-}
+-
+-void VerilatedFst::packedStructClose() { endScope(); }
+-
+-void VerilatedFst::packedUnionOpen(const char* namep, uint32_t memberCount) {
+-    beginOtherScope();
+-    vlFstBeginScope(m_fst, fst::Hierarchy::ScopeType::VCD_UNION, namep,
+-                    fst::Hierarchy::AttrType::PACK, fst::Hierarchy::AttrSubType::PACK_PACKED,
+-                    "members", memberCount);
+-}
+-
+-void VerilatedFst::packedUnionClose() { endScope(); }
+-
+-void VerilatedFst::rootOpen(const char* namep) {
+-    beginOtherScope();
+-    vlFstBeginScope(m_fst, fst::Hierarchy::ScopeType::VCD_MODULE, namep);
+-}
+ 
+-void VerilatedFst::rootClose() { endScope(); }
++    bool isProperScope = true;
++    switch (type) {
++    case VerilatedTracePrefixType::ARRAY_PACKED:
++    case VerilatedTracePrefixType::ARRAY_UNPACKED: isProperScope = false; break;
++    default: break;
++    }
+ 
+-void VerilatedFst::scopeOpen(ScopeKind kind, const char* namep) {
+-    beginOtherScope();
+-    // Other scopes are presented as modules, as before function and task scopes were traced
+-    const fst::Hierarchy::ScopeType type
+-        = kind == ScopeKind::CLASS      ? fst::Hierarchy::ScopeType::VCD_CLASS
+-          : kind == ScopeKind::FUNCTION ? fst::Hierarchy::ScopeType::VCD_FUNCTION
+-          : kind == ScopeKind::TASK     ? fst::Hierarchy::ScopeType::VCD_TASK
+-                                        : fst::Hierarchy::ScopeType::VCD_MODULE;
+-    vlFstBeginScope(m_fst, type, namep);
++    // This code assumes a signal at a given prefix level is declared before
++    // any pushPrefix are done at that same level.
++    const std::string newPrefix = prevPrefix + name;
++    m_prefixStack.emplace_back(newPrefix + (isProperScope ? " " : ""), type);
++
++    const uint32_t l = static_cast<uint32_t>(left);
++    const uint32_t r = static_cast<uint32_t>(right);
++    const uint64_t lr = static_cast<uint64_t>(l) << 32 | static_cast<uint64_t>(r);
++
++    switch (type) {
++    case VerilatedTracePrefixType::SCOPE_MODULE:
++        m_fst->setScope(fst::Hierarchy::ScopeType::VCD_MODULE, name, std::string{});
++        break;
++    case VerilatedTracePrefixType::SCOPE_INTERFACE:
++        m_fst->setScope(fst::Hierarchy::ScopeType::VCD_INTERFACE, name, std::string{});
++        break;
++    case VerilatedTracePrefixType::STRUCT_PACKED:
++        m_fst->setAttrBegin(fst::Hierarchy::AttrType::PACK,
++                            fst::Hierarchy::AttrSubType::PACK_PACKED, "members", l);
++        m_fst->setScope(fst::Hierarchy::ScopeType::VCD_STRUCT, name, std::string{});
++        break;
++    case VerilatedTracePrefixType::STRUCT_UNPACKED:
++        m_fst->setAttrBegin(fst::Hierarchy::AttrType::PACK,
++                            fst::Hierarchy::AttrSubType::PACK_UNPACKED, "members", l);
++        m_fst->setScope(fst::Hierarchy::ScopeType::VCD_STRUCT, name, std::string{});
++        break;
++    case VerilatedTracePrefixType::UNION_PACKED:
++        m_fst->setAttrBegin(fst::Hierarchy::AttrType::PACK,
++                            fst::Hierarchy::AttrSubType::PACK_PACKED, "members", l);
++        m_fst->setScope(fst::Hierarchy::ScopeType::VCD_UNION, name, std::string{});
++        break;
++    case VerilatedTracePrefixType::ARRAY_PACKED:
++        m_fst->setAttrBegin(fst::Hierarchy::AttrType::ARRAY,
++                            fst::Hierarchy::AttrSubType::ARRAY_PACKED, "bounds", lr);
++        m_fst->setScope(fst::Hierarchy::ScopeType::SV_ARRAY, name, std::string{});
++        break;
++    case VerilatedTracePrefixType::ARRAY_UNPACKED:
++        m_fst->setAttrBegin(fst::Hierarchy::AttrType::ARRAY,
++                            fst::Hierarchy::AttrSubType::ARRAY_UNPACKED, "bounds", lr);
++        m_fst->setScope(fst::Hierarchy::ScopeType::SV_ARRAY, name, std::string{});
++        break;
++    default: break;
++    }
+ }
+ 
+-void VerilatedFst::scopeClose() { endScope(); }
+-
+-void VerilatedFst::unpackedArrayOpen(const char* namep, int left, int right) {
+-    beginArrayScope(namep);
+-    vlFstBeginScope(m_fst, fst::Hierarchy::ScopeType::SV_ARRAY, namep,
+-                    fst::Hierarchy::AttrType::ARRAY, fst::Hierarchy::AttrSubType::ARRAY_UNPACKED,
+-                    "bounds", vlFstBounds(left, right));
++void VerilatedFst::popPrefix() {
++    assert(!m_prefixStack.empty());
++    if (m_prefixStack.back().second != VerilatedTracePrefixType::ROOTIO_WRAPPER) {
++        m_fst->upscope();
++    }
++    m_prefixStack.pop_back();
++    assert(!m_prefixStack.empty());  // Always one left, the constructor's initial one
+ }
+ 
+-void VerilatedFst::unpackedArrayClose() { endScope(); }
++void VerilatedFst::declare(uint32_t code, const char* name, int dtypenum,
++                           VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                           VerilatedTraceSigType type, bool array, int arraynum, bool bussed,
++                           int msb, int lsb) {
++    const int bits = ((msb > lsb) ? (msb - lsb) : (lsb - msb)) + 1;
+ 
+-void VerilatedFst::unpackedStructOpen(const char* namep, uint32_t memberCount) {
+-    beginOtherScope();
+-    vlFstBeginScope(m_fst, fst::Hierarchy::ScopeType::VCD_STRUCT, namep,
+-                    fst::Hierarchy::AttrType::PACK, fst::Hierarchy::AttrSubType::PACK_UNPACKED,
+-                    "members", memberCount);
+-}
++    const std::string hierarchicalName = m_prefixStack.back().first + name;
+ 
+-void VerilatedFst::unpackedStructClose() { endScope(); }
++    const bool enabled = Super::declCode(code, hierarchicalName, bits);
++    if (!enabled) return;
+ 
+-// The builtin type of a value: that of the base of an enum, or of the elements of a packed array.
+-// Packed structs and unions, traced whole without --trace-structs, are 'logic' if any of their
+-// members are four-state, otherwise 'bit'.
+-static VlRtmdDataType::AtomKind vlFstAtomKind(const VlRtmdDataType& dtype) {
+-    using AtomKind = VlRtmdDataType::AtomKind;
+-    if (dtype.isAtom()) return dtype.atomKind();
+-    if (dtype.isEnum()) return vlFstAtomKind(dtype.enumBase());
+-    if (dtype.isPackedArray()) return vlFstAtomKind(dtype.elemType());
+-    for (uint32_t i = 0; i < dtype.memberCount(); ++i) {
+-        switch (vlFstAtomKind(dtype.memberType(i))) {
+-        case AtomKind::INTEGER:
+-        case AtomKind::LOGIC:
+-        case AtomKind::TIME: return AtomKind::LOGIC;
+-        default: break;
+-        }
+-    }
+-    return AtomKind::BIT;
+-}
+-
+-void VerilatedFst::declareSignal(uint32_t code, const char* namep, const VlRtmdVarType& varType,
+-                                 const VlRtmdDataType& dtype) {
+-    int msb;
+-    int lsb;
+-    const bool bussed = vlTraceRange(dtype, msb, lsb);
+-    const uint32_t bits = dtype.width();
++    assert(hierarchicalName.rfind(' ') != std::string::npos);
++    std::stringstream name_ss;
++    name_ss << lastWord(hierarchicalName);
++    if (array) name_ss << "[" << arraynum << "]";
++    if (bussed) name_ss << " [" << msb << ":" << lsb << "]";
++    const std::string name_str = name_ss.str();
+ 
+-    // An element of an array is named by its array, and its index
+-    std::string name_str = m_elemPrefixes.back() + namep;
+-    if (bussed) name_str += " ["s + std::to_string(msb) + ":" + std::to_string(lsb) + "]";
++    if (dtypenum > 0) { m_fst->emitEnumTableRef(m_local2fstdtype.at(initUserp()).at(dtypenum)); }
+ 
+-    if (dtype.isEnum()) m_fst->emitEnumTableRef(m_enumHandles.at(dtype));
+-
+-    using Direction = VlRtmdVarType::Direction;
+     fst::Hierarchy::VarDirection varDir = fst::Hierarchy::VarDirection::IMPLICIT;
+-    switch (varType.direction()) {
+-    case Direction::INPUT:
+-    case Direction::CONSTREF: varDir = fst::Hierarchy::VarDirection::INPUT; break;
+-    case Direction::OUTPUT:
+-    case Direction::REF: varDir = fst::Hierarchy::VarDirection::OUTPUT; break;
+-    case Direction::INOUT: varDir = fst::Hierarchy::VarDirection::INOUT; break;
+-    case Direction::NONE: break;
+-    }
+-
+-    // Nets by their kind, parameters, and variables by the type of their value
+-    using Kind = VlRtmdVarType::Kind;
+-    using AtomKind = VlRtmdDataType::AtomKind;
+-    const AtomKind atomKind = vlFstAtomKind(dtype);
+-    bool isParam = false;
+-    fst::Hierarchy::VarType fstVarType = fst::Hierarchy::VarType::SV_LOGIC;
+-    switch (varType.kind()) {
+-    case Kind::GPARAM:
+-    case Kind::LPARAM:
+-    case Kind::SPECPARAM:
+-    case Kind::GENVAR:
+-        isParam = true;
+-        fstVarType = fst::Hierarchy::VarType::VCD_PARAMETER;
+-        break;
+-    case Kind::WIRE:
+-    case Kind::WREAL: fstVarType = fst::Hierarchy::VarType::VCD_WIRE; break;
+-    case Kind::TRI: fstVarType = fst::Hierarchy::VarType::VCD_TRI; break;
+-    case Kind::TRI0: fstVarType = fst::Hierarchy::VarType::VCD_TRI0; break;
+-    case Kind::TRI1: fstVarType = fst::Hierarchy::VarType::VCD_TRI1; break;
+-    case Kind::TRIAND: fstVarType = fst::Hierarchy::VarType::VCD_TRIAND; break;
+-    case Kind::TRIOR: fstVarType = fst::Hierarchy::VarType::VCD_TRIOR; break;
+-    case Kind::SUPPLY0: fstVarType = fst::Hierarchy::VarType::VCD_SUPPLY0; break;
+-    case Kind::SUPPLY1: fstVarType = fst::Hierarchy::VarType::VCD_SUPPLY1; break;
+-    case Kind::VAR:
+-        switch (atomKind) {
+-        case AtomKind::INTEGER: fstVarType = fst::Hierarchy::VarType::VCD_INTEGER; break;
+-        case AtomKind::BIT: fstVarType = fst::Hierarchy::VarType::SV_BIT; break;
+-        case AtomKind::INT: fstVarType = fst::Hierarchy::VarType::SV_INT; break;
+-        case AtomKind::SHORTINT: fstVarType = fst::Hierarchy::VarType::SV_SHORTINT; break;
+-        // A chandle is traced as its 64 bit value
+-        case AtomKind::CHANDLE:
+-        case AtomKind::LONGINT: fstVarType = fst::Hierarchy::VarType::SV_LONGINT; break;
+-        case AtomKind::BYTE: fstVarType = fst::Hierarchy::VarType::SV_BYTE; break;
+-        case AtomKind::EVENT: fstVarType = fst::Hierarchy::VarType::VCD_EVENT; break;
+-        case AtomKind::TIME: fstVarType = fst::Hierarchy::VarType::VCD_TIME; break;
+-        case AtomKind::DOUBLE:
+-        case AtomKind::LOGIC: break;
+-        case AtomKind::STRING:  // LCOV_EXCL_START
+-            VL_FATAL_MT(__FILE__, __LINE__, "", "VerilatedFst::declareSignal of a string");
+-            break;  // LCOV_EXCL_STOP
+-        }
+-        break;
++    switch (direction) {
++    case VerilatedTraceSigDirection::INOUT: varDir = fst::Hierarchy::VarDirection::INOUT; break;
++    case VerilatedTraceSigDirection::OUTPUT: varDir = fst::Hierarchy::VarDirection::OUTPUT; break;
++    case VerilatedTraceSigDirection::INPUT: varDir = fst::Hierarchy::VarDirection::INPUT; break;
++    case VerilatedTraceSigDirection::NONE: varDir = fst::Hierarchy::VarDirection::IMPLICIT; break;
+     }
++
++    fst::Hierarchy::VarType varType;
+     // Doubles have special decoding properties, so must indicate if a double
+-    if (atomKind == AtomKind::DOUBLE) {
+-        fstVarType = isParam ? fst::Hierarchy::VarType::VCD_REAL_PARAMETER
+-                             : fst::Hierarchy::VarType::VCD_REAL;
++    if (type == VerilatedTraceSigType::DOUBLE) {
++        if (kind == VerilatedTraceSigKind::PARAMETER) {
++            varType = fst::Hierarchy::VarType::VCD_REAL_PARAMETER;
++        } else {
++            varType = fst::Hierarchy::VarType::VCD_REAL;
++        }
+     }
+-
+-    // Room for the handle of this code, doubling the table if needed
+-    if (m_code2symbol.size() <= code) m_code2symbol.resize((code + 1) * 2, 0);
+-    vlFstHandle& handle = m_code2symbol[code];
+-    if (!handle) {  // New
+-        handle = m_fst->createVar(fstVarType, varDir, bits, name_str.c_str(), 0);
++    // clang-format off
++    else if (kind == VerilatedTraceSigKind::PARAMETER) varType = fst::Hierarchy::VarType::VCD_PARAMETER;
++    else if (kind == VerilatedTraceSigKind::SUPPLY0) varType = fst::Hierarchy::VarType::VCD_SUPPLY0;
++    else if (kind == VerilatedTraceSigKind::SUPPLY1) varType = fst::Hierarchy::VarType::VCD_SUPPLY1;
++    else if (kind == VerilatedTraceSigKind::TRI) varType = fst::Hierarchy::VarType::VCD_TRI;
++    else if (kind == VerilatedTraceSigKind::TRI0) varType = fst::Hierarchy::VarType::VCD_TRI0;
++    else if (kind == VerilatedTraceSigKind::TRI1) varType = fst::Hierarchy::VarType::VCD_TRI1;
++    else if (kind == VerilatedTraceSigKind::TRIAND) varType = fst::Hierarchy::VarType::VCD_TRIAND;
++    else if (kind == VerilatedTraceSigKind::TRIOR) varType = fst::Hierarchy::VarType::VCD_TRIOR;
++    else if (kind == VerilatedTraceSigKind::TRIREG) varType = fst::Hierarchy::VarType::VCD_TRIREG; // LCOV_EXCL_BR_LINE
++    else if (kind == VerilatedTraceSigKind::WIRE) varType = fst::Hierarchy::VarType::VCD_WIRE;
++    //
++    else if (type == VerilatedTraceSigType::INTEGER) varType = fst::Hierarchy::VarType::VCD_INTEGER;
++    else if (type == VerilatedTraceSigType::BIT) varType = fst::Hierarchy::VarType::SV_BIT;
++    else if (type == VerilatedTraceSigType::LOGIC) varType = fst::Hierarchy::VarType::SV_LOGIC;
++    else if (type == VerilatedTraceSigType::INT) varType = fst::Hierarchy::VarType::SV_INT;
++    else if (type == VerilatedTraceSigType::SHORTINT) varType = fst::Hierarchy::VarType::SV_SHORTINT;
++    else if (type == VerilatedTraceSigType::LONGINT) varType = fst::Hierarchy::VarType::SV_LONGINT;
++    else if (type == VerilatedTraceSigType::BYTE) varType = fst::Hierarchy::VarType::SV_BYTE;
++    else if (type == VerilatedTraceSigType::EVENT) varType = fst::Hierarchy::VarType::VCD_EVENT;
++    else if (type == VerilatedTraceSigType::TIME) varType = fst::Hierarchy::VarType::VCD_TIME; // LCOV_EXCL_BR_LINE
++    else { assert(0); /* Unreachable */ }
++    // clang-format on
++
++    const auto it = vlstd::as_const(m_code2symbol).find(code);
++    if (it == m_code2symbol.end()) {  // New
++        m_code2symbol[code] = m_fst->createVar(varType, varDir, bits, name_str.c_str(), 0);
+     } else {  // Alias
+-        m_fst->createVar(fstVarType, varDir, bits, name_str.c_str(), handle);
++        m_fst->createVar(varType, varDir, bits, name_str.c_str(), it->second);
+     }
+ }
+ 
++// versions to call when the sig is not array member
++void VerilatedFst::declEvent(uint32_t code, const char* name, int dtypenum,
++                             VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                             VerilatedTraceSigType type) {
++    declare(code, name, dtypenum, direction, kind, type, false, -1, false, 0, 0);
++}
++void VerilatedFst::declBit(uint32_t code, const char* name, int dtypenum,
++                           VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                           VerilatedTraceSigType type) {
++    declare(code, name, dtypenum, direction, kind, type, false, -1, false, 0, 0);
++}
++void VerilatedFst::declBus(uint32_t code, const char* name, int dtypenum,
++                           VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                           VerilatedTraceSigType type, int msb, int lsb) {
++    declare(code, name, dtypenum, direction, kind, type, false, -1, true, msb, lsb);
++}
++void VerilatedFst::declQuad(uint32_t code, const char* name, int dtypenum,
++                            VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                            VerilatedTraceSigType type, int msb, int lsb) {
++    declare(code, name, dtypenum, direction, kind, type, false, -1, true, msb, lsb);
++}
++void VerilatedFst::declWide(uint32_t code, const char* name, int dtypenum,
++                            VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                            VerilatedTraceSigType type, int msb, int lsb) {
++    declare(code, name, dtypenum, direction, kind, type, false, -1, true, msb, lsb);
++}
++void VerilatedFst::declDouble(uint32_t code, const char* name, int dtypenum,
++                              VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                              VerilatedTraceSigType type) {
++    declare(code, name, dtypenum, direction, kind, type, false, -1, false, 63, 0);
++}
++
++// versions to call when the sig is array member
++void VerilatedFst::declEventArray(uint32_t code, const char* name, int dtypenum,
++                                  VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                                  VerilatedTraceSigType type, int arraynum) {
++    declare(code, name, dtypenum, direction, kind, type, true, arraynum, false, 0, 0);
++}
++void VerilatedFst::declBitArray(uint32_t code, const char* name, int dtypenum,
++                                VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                                VerilatedTraceSigType type, int arraynum) {
++    declare(code, name, dtypenum, direction, kind, type, true, arraynum, false, 0, 0);
++}
++void VerilatedFst::declBusArray(uint32_t code, const char* name, int dtypenum,
++                                VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                                VerilatedTraceSigType type, int arraynum, int msb, int lsb) {
++    declare(code, name, dtypenum, direction, kind, type, true, arraynum, true, msb, lsb);
++}
++void VerilatedFst::declQuadArray(uint32_t code, const char* name, int dtypenum,
++                                 VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                                 VerilatedTraceSigType type, int arraynum, int msb, int lsb) {
++    declare(code, name, dtypenum, direction, kind, type, true, arraynum, true, msb, lsb);
++}
++void VerilatedFst::declWideArray(uint32_t code, const char* name, int dtypenum,
++                                 VerilatedTraceSigDirection direction, VerilatedTraceSigKind kind,
++                                 VerilatedTraceSigType type, int arraynum, int msb, int lsb) {
++    declare(code, name, dtypenum, direction, kind, type, true, arraynum, true, msb, lsb);
++}
++void VerilatedFst::declDoubleArray(uint32_t code, const char* name, int dtypenum,
++                                   VerilatedTraceSigDirection direction,
++                                   VerilatedTraceSigKind kind, VerilatedTraceSigType type,
++                                   int arraynum) {
++    declare(code, name, dtypenum, direction, kind, type, true, arraynum, false, 63, 0);
++}
+ //=============================================================================
+ // Get/commit trace buffer
+ 
+-VerilatedFst::Buffer* VerilatedFst::getTraceBuffer() { return new Buffer{*this}; }
++VerilatedFst::Buffer* VerilatedFst::getTraceBuffer(uint32_t /*fidx*/) { return new Buffer{*this}; }
+ 
+ void VerilatedFst::commitTraceBuffer(VerilatedFst::Buffer* bufp) { delete bufp; }
+ 
+@@ -409,11 +426,3 @@
+     std::memcpy(&newval_u64, &newval, sizeof(newval_u64));
+     m_fst->emitValueChange(m_symbolp[code], newval_u64);
+ }
+-
+-VL_ATTR_ALWINLINE
+-void VerilatedFstBuffer::emitX(uint32_t code, int bits) {
+-    VL_DEBUG_IFDEF(assert(m_symbolp[code]););  // LCOV_EXCL_BR_LINE
+-    m_owner.emitTimeChangeMaybe();
+-    if (m_xs.size() < static_cast<size_t>(bits)) m_xs.assign(bits, 'x');
+-    m_fst->emitValueChange(m_symbolp[code], m_xs.c_str());
+-}
+diff -ruN runtime-orig/verilated_fst_c.h runtime/verilated_fst_c.h
+--- runtime-orig/verilated_fst_c.h	2026-12-15 16:06:54.060790191 +0000
++++ runtime/verilated_fst_c.h	2026-12-15 18:10:50.939194516 +0000
+@@ -49,31 +49,26 @@
+ 
+ private:
+     friend VerilatedFstBuffer;  // Give the buffer access to the private bits
+-    friend Super;  // Calls 'declareSignal' and 'declareEnum' through 'self()'
+ 
+     //=========================================================================
+     // FST-specific internals
+ 
+-    fst::Writer* m_fst = nullptr;  // FST writer, null if not open
+-    // The FST handle of each code, 0 if none
+-    std::vector<vlFstHandle> m_code2symbol;
+-    std::map<VlRtmdDataType, vlFstEnumHandle> m_enumHandles;  // FST handle of each enum type
++    fst::Writer* m_fst = nullptr;
++    std::map<uint32_t, vlFstHandle> m_code2symbol;
++    std::map<void*, std::map<int, vlFstEnumHandle>> m_local2fstdtype;
++    vlFstHandle* m_symbolp = nullptr;  // same as m_code2symbol, but as an array
++    char* m_strbufp = nullptr;  // String buffer long enough to hold maxBits() chars
+     uint64_t m_timeui = 0;  // Time to emit, 0 = not needed
+-    // For each open scope, the prefix of the names of the elements of an array, which is the name
+-    // of the outermost of the directly nested arrays and their indices, or empty if not an array
+-    std::vector<std::string> m_elemPrefixes;
+-
+-    // Open the scope of an array, and of something else
+-    void beginArrayScope(const char* namep) {
+-        const bool nested = !m_elemPrefixes.back().empty();
+-        m_elemPrefixes.push_back(nested ? m_elemPrefixes.back() + namep : namep);
+-    }
+-    void beginOtherScope() { m_elemPrefixes.emplace_back(); }
+-    // Close the innermost scope
+-    void endScope();
++
++    // Prefixes to add to signal names/scope types
++    std::vector<std::pair<std::string, VerilatedTracePrefixType>> m_prefixStack{
++        {"", VerilatedTracePrefixType::SCOPE_MODULE}};
+ 
+     // CONSTRUCTORS
+     VL_UNCOPYABLE(VerilatedFst);
++    void declare(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                 VerilatedTraceSigKind, VerilatedTraceSigType, bool array, int arraynum,
++                 bool bussed, int msb, int lsb);
+ 
+ protected:
+     //=========================================================================
+@@ -88,42 +83,18 @@
+     bool preChangeDump() override { return isOpen(); }
+ 
+     // Trace buffer management
+-    Buffer* getTraceBuffer() override;
++    Buffer* getTraceBuffer(uint32_t fidx) override;
+     void commitTraceBuffer(Buffer*) override;
+ 
+-    //=========================================================================
+-    // Implementation of VerilatedTrace interface - declarations
+-
+-    void ifaceRefOpen(const char* namep, const char*) override final;
+-    void ifaceRefClose() override final;
+-    void instanceOpen(InstanceKind kind, const char* namep, const char*) override final;
+-    void instanceClose() override final;
+-    void packedArrayOpen(const char* namep, int left, int right) override final;
+-    void packedArrayClose() override final;
+-    void packedStructOpen(const char* namep, uint32_t memberCount) override final;
+-    void packedStructClose() override final;
+-    void packedUnionOpen(const char* namep, uint32_t memberCount) override final;
+-    void packedUnionClose() override final;
+-    void rootOpen(const char* namep) override final;
+-    void rootClose() override final;
+-    void scopeOpen(ScopeKind, const char* namep) override final;
+-    void scopeClose() override final;
+-    void unpackedArrayOpen(const char* namep, int left, int right) override final;
+-    void unpackedArrayClose() override final;
+-    void unpackedStructOpen(const char* namep, uint32_t memberCount) override final;
+-    void unpackedStructClose() override final;
+-
+-    void declareSignal(uint32_t code, const char* namep, const VlRtmdVarType& varType,
+-                       const VlRtmdDataType& dtype) override final;
+-
+-    void declareEnum(const VlRtmdDataType& dtype) override final;
++    // Configure sub-class
++    void configure(const VerilatedTraceConfig&) override {}
+ 
+ public:
+     //=========================================================================
+     // External interface to client code
+ 
+     // CONSTRUCTOR
+-    explicit VerilatedFst(void* fstp = nullptr);
++    explicit VerilatedFst(void* fst = nullptr);
+     ~VerilatedFst();
+ 
+     // METHODS - All must be thread safe
+@@ -135,8 +106,82 @@
+     void flush() VL_MT_SAFE_EXCLUDES(m_mutex);
+     // Return if file is open
+     bool isOpen() const VL_MT_SAFE { return m_fst != nullptr; }
++
++    //=========================================================================
++    // Internal interface to Verilator generated code
++
++    void pushPrefix(const char*, VerilatedTracePrefixType, int left = 0, int right = 0);
++    void popPrefix();
++
++    // versions to call when the sig is not array member
++    void declEvent(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                   VerilatedTraceSigKind, VerilatedTraceSigType);
++    void declBit(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                 VerilatedTraceSigKind, VerilatedTraceSigType);
++    void declBus(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                 VerilatedTraceSigKind, VerilatedTraceSigType, int msb, int lsb);
++    void declQuad(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                  VerilatedTraceSigKind, VerilatedTraceSigType, int msb, int lsb);
++    void declWide(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                  VerilatedTraceSigKind, VerilatedTraceSigType, int msb, int lsb);
++    void declDouble(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                    VerilatedTraceSigKind, VerilatedTraceSigType);
++
++    // versions to call when the sig is array member
++    void declEventArray(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                        VerilatedTraceSigKind, VerilatedTraceSigType, int arraynum);
++    void declBitArray(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                      VerilatedTraceSigKind, VerilatedTraceSigType, int arraynum);
++    void declBusArray(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                      VerilatedTraceSigKind, VerilatedTraceSigType, int arraynum, int msb,
++                      int lsb);
++    void declQuadArray(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                       VerilatedTraceSigKind, VerilatedTraceSigType, int arraynum, int msb,
++                       int lsb);
++    void declWideArray(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                       VerilatedTraceSigKind, VerilatedTraceSigType, int arraynum, int msb,
++                       int lsb);
++    void declDoubleArray(uint32_t code, const char* name, int dtypenum, VerilatedTraceSigDirection,
++                         VerilatedTraceSigKind, VerilatedTraceSigType, int arraynum);
++
++    void declDTypeEnum(int dtypenum, const char* name, uint32_t elements, unsigned int minValbits,
++                       const char** itemNamesp, const char** itemValuesp);
+ };
+ 
++// We use macros to drop unused arguments at compile time. This saves code size.
++#define VL_TRACE_PUSH_PREFIX(tracep, name, type, left, right) \
++    tracep->pushPrefix(name, type, left, right);
++#define VL_TRACE_POP_PREFIX(tracep) tracep->popPrefix();
++
++#define VL_TRACE_DECL_EVENT(tracep, code, fidx, name, dtypenum, dir, kind, type) \
++    tracep->declEvent(code, name, dtypenum, dir, kind, type)
++#define VL_TRACE_DECL_BIT(tracep, code, fidx, name, dtypenum, dir, kind, type) \
++    tracep->declBit(code, name, dtypenum, dir, kind, type)
++#define VL_TRACE_DECL_BUS(tracep, code, fidx, name, dtypenum, dir, kind, type, msb, lsb) \
++    tracep->declBus(code, name, dtypenum, dir, kind, type, msb, lsb)
++#define VL_TRACE_DECL_QUAD(tracep, code, fidx, name, dtypenum, dir, kind, type, msb, lsb) \
++    tracep->declQuad(code, name, dtypenum, dir, kind, type, msb, lsb)
++#define VL_TRACE_DECL_WIDE(tracep, code, fidx, name, dtypenum, dir, kind, type, msb, lsb) \
++    tracep->declWide(code, name, dtypenum, dir, kind, type, msb, lsb)
++#define VL_TRACE_DECL_DOUBLE(tracep, code, fidx, name, dtypenum, dir, kind, type) \
++    tracep->declDouble(code, name, dtypenum, dir, kind, type)
++
++#define VL_TRACE_DECL_EVENT_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum) \
++    tracep->declEventArray(code, name, dtypenum, dir, kind, type, arraynum)
++#define VL_TRACE_DECL_BIT_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum) \
++    tracep->declBitArray(code, name, dtypenum, dir, kind, type, arraynum)
++#define VL_TRACE_DECL_BUS_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum, \
++                                msb, lsb) \
++    tracep->declBusArray(code, name, dtypenum, dir, kind, type, arraynum, msb, lsb)
++#define VL_TRACE_DECL_QUAD_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum, \
++                                 msb, lsb) \
++    tracep->declQuadArray(code, name, dtypenum, dir, kind, type, arraynum, msb, lsb)
++#define VL_TRACE_DECL_WIDE_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum, \
++                                 msb, lsb) \
++    tracep->declWideArray(code, name, dtypenum, dir, kind, type, arraynum, msb, lsb)
++#define VL_TRACE_DECL_DOUBLE_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum) \
++    tracep->declDoubleArray(code, name, dtypenum, dir, kind, type, arraynum)
++
+ #ifndef DOXYGEN
+ // Declare specialization here as it's used in VerilatedFstC just below
+ template <>
+@@ -166,10 +211,10 @@
+ 
+     // The FST file handle
+     fst::Writer* const m_fst = m_owner.m_fst;
+-    // The FST handle of each code
+-    const vlFstHandle* const m_symbolp = m_owner.m_code2symbol.data();
+-    // An 'x' for each bit of the widest value dumped as x so far
+-    std::string m_xs;
++    // code to fstHande map, as an array
++    const vlFstHandle* const m_symbolp = m_owner.m_symbolp;
++    // String buffer long enough to hold maxBits() chars
++    char* const m_strbufp = m_owner.m_strbufp;
+ 
+     // CONSTRUCTOR
+     explicit VerilatedFstBuffer(VerilatedFst& owner)
+@@ -189,7 +234,6 @@
+     VL_ATTR_ALWINLINE void emitQData(uint32_t code, QData newval, int);
+     VL_ATTR_ALWINLINE void emitWData(uint32_t code, WDataInP newval, int);
+     VL_ATTR_ALWINLINE void emitDouble(uint32_t code, double newval);
+-    VL_ATTR_ALWINLINE void emitX(uint32_t code, int bits);
+ };
+ 
+ //=============================================================================
+@@ -214,13 +258,13 @@
+ 
+     /// Return if file is open
+     bool isOpen() const override VL_MT_SAFE { return m_sptrace.isOpen(); }
+-    // The context being traced
+-    VerilatedContext* contextp() const override { return m_sptrace.contextp(); }
+-    void contextp(VerilatedContext* contextp) override { m_sptrace.contextp(contextp); }
+     /// Open a new FST file
+     virtual void open(const char* filename) VL_MT_SAFE { m_sptrace.open(filename); }
+     /// Close dump
+-    void close() VL_MT_SAFE { m_sptrace.close(); }
++    void close() VL_MT_SAFE {
++        m_sptrace.close();
++        modelConnected(false);
++    }
+     /// Flush dump
+     void flush() VL_MT_SAFE { m_sptrace.flush(); }
+     /// Write one cycle of dump data
+@@ -236,7 +280,9 @@
+     // METHODS - Internal/backward compatible
+     // \protectedsection
+ 
+-    // Set time units (s/ms, defaults to ns). Ignored, the time resolution is used for the trace.
++    // Set time units (s/ms, defaults to ns)
++    // Users should not need to call this, as for Verilated models, these
++    // propagate from the Verilated default timeunit
+     void set_time_unit(const char* unitp) VL_MT_SAFE { m_sptrace.set_time_unit(unitp); }
+     void set_time_unit(const std::string& unit) VL_MT_SAFE { m_sptrace.set_time_unit(unit); }
+     // Set time resolution (s/ms, defaults to ns)
+@@ -253,10 +299,6 @@
+     void dumpvars(int level, const std::string& hier) VL_MT_SAFE {
+         m_sptrace.dumpvars(level, hier);
+     }
+-    // Stop dumping from the next call to dump, which shows all values as x, as $dumpoff
+-    void dumpOff() VL_MT_SAFE { m_sptrace.dumpOff(); }
+-    // Resume dumping from the next call to dump, as $dumpon
+-    void dumpOn() VL_MT_SAFE { m_sptrace.dumpOn(); }
+ 
+     // Internal class access
+     VerilatedFst* spTrace() { return &m_sptrace; }
+diff -ruN runtime-orig/verilated_trace.h runtime/verilated_trace.h
+--- runtime-orig/verilated_trace.h	2026-12-15 16:06:54.147790190 +0000
++++ runtime/verilated_trace.h	2026-12-15 18:12:03.367493576 +0000
+@@ -26,82 +26,101 @@
+ 
+ #include "verilated.h"
+ 
+-#include "verilated_rtmd.h"
+-
+-#include <atomic>
++#include <bitset>
+ #include <condition_variable>
+-#include <map>
+ #include <memory>
+ #include <string>
+-#include <tuple>
+ #include <type_traits>
++#include <map>
++#include <set>
+ #include <vector>
+ 
++#include <deque>
++#include <thread>
++
+ // clang-format on
+ 
++class VlThreadPool;
+ template <typename T_Buffer>
+ class VerilatedTraceBuffer;
+ 
+ //=============================================================================
+-// Helpers for the formats
++// Common enumerations
+ 
+-// The number of bits in a value of the type, for --trace-max-width
+-inline uint64_t vlTraceTotalWidth(const VlRtmdDataType& dtype) {
+-    if (dtype.isUnpackedArray()) return dtype.elements() * vlTraceTotalWidth(dtype.elemType());
+-    if (dtype.isUnpackedStruct()) {
+-        uint64_t width = 0;
+-        for (uint32_t i = 0; i < dtype.memberCount(); ++i) {
+-            width += vlTraceTotalWidth(dtype.memberType(i));
+-        }
+-        return width;
+-    }
+-    return dtype.width();
+-}
++enum class VerilatedTracePrefixType : uint8_t {
++    // Note: Entries must match VTracePrefixType (by name, not necessarily by value)
++    ARRAY_PACKED,
++    ARRAY_UNPACKED,
++    ROOTIO_WRAPPER,  // $rootio suppressed due to name()!=""
++    SCOPE_MODULE,
++    SCOPE_INTERFACE,
++    STRUCT_PACKED,
++    STRUCT_UNPACKED,
++    UNION_PACKED
++};
+ 
+-// Whether a type is a one dimensional packed array of single bits, e.g. 'logic [7:0]'
+-inline bool vlTraceIsBitVector(const VlRtmdDataType& dtype) {
+-    if (!dtype.isPackedArray()) return false;
+-    const VlRtmdDataType elemType = dtype.elemType();
+-    return elemType.isAtom() && elemType.width() == 1;
+-}
+-
+-// The range of a traced value as [msb:lsb]: the declared range of a vector of bits, otherwise
+-// [width-1:0]. Return whether to show it, i.e. false for a scalar, an event or a real.
+-inline bool vlTraceRange(const VlRtmdDataType& dtype, int& msb, int& lsb) {
+-    const VlRtmdDataType::StorageKind storage = dtype.storageKind();
+-    if (storage == VlRtmdDataType::StorageKind::EVENT) {
+-        msb = 0;
+-        lsb = 0;
+-        return false;
+-    }
+-    if (storage == VlRtmdDataType::StorageKind::DOUBLE) {
+-        msb = 63;
+-        lsb = 0;
+-        return false;
+-    }
+-    const VlRtmdDataType base = dtype.isEnum() ? dtype.enumBase() : dtype;
+-    if (vlTraceIsBitVector(base)) {
+-        msb = base.left();
+-        lsb = base.right();
+-        return true;
+-    }
+-    msb = static_cast<int>(dtype.width()) - 1;
+-    lsb = 0;
+-    return msb != 0;
+-}
++// Direction attribute for ports
++enum class VerilatedTraceSigDirection : uint8_t {
++    NONE,
++    INPUT,
++    OUTPUT,
++    INOUT,
++};
++
++// Kind of signal. Similar to nettype but with a few more alternatives
++enum class VerilatedTraceSigKind : uint8_t {
++    PARAMETER,
++    SUPPLY0,
++    SUPPLY1,
++    TRI,
++    TRI0,
++    TRI1,
++    TRIAND,
++    TRIOR,
++    TRIREG,
++    WIRE,
++    VAR,
++};
++
++// Base data type of signal
++enum class VerilatedTraceSigType : uint8_t {
++    DOUBLE,
++    INTEGER,
++    BIT,
++    LOGIC,
++    INT,
++    SHORTINT,
++    LONGINT,
++    BYTE,
++    EVENT,
++    TIME,
++};
++
++//=============================================================================
++// VerilatedTraceConfig
++
++// Simple data representing trace configuration required by generated models.
++class VerilatedTraceConfig final {
++public:
++    const bool m_useParallel;  // Use parallel tracing
++
++    VerilatedTraceConfig(bool useParallel)
++        : m_useParallel{useParallel} {}
++};
+ 
+ //=============================================================================
+ // VerilatedTraceBaseC - base class of all Verilated*C trace classes
+ // Internal use only
+ 
+ class VerilatedTraceBaseC VL_NOT_FINAL {
++    bool m_modelConnected = false;  // Model connected by calling Verilated::trace()
+ public:
+     /// True if file currently open
+     virtual bool isOpen() const VL_MT_SAFE = 0;
+ 
+-    // The context being traced, held by the trace file
+-    virtual VerilatedContext* contextp() const = 0;
+-    virtual void contextp(VerilatedContext* contextp) = 0;
++    // internal use only
++    bool modelConnected() const VL_MT_SAFE { return m_modelConnected; }
++    void modelConnected(bool flag) VL_MT_SAFE { m_modelConnected = flag; }
+ };
+ 
+ //=============================================================================
+@@ -110,49 +129,65 @@
+ // T_Trace is the format-specific subclass of VerilatedTrace.
+ // T_Buffer is the format-specific base class of VerilatedTraceBuffer.
+ template <typename T_Trace, typename T_Buffer>
+-class VerilatedTrace VL_NOT_FINAL : public VlRtmdHierListener {
++class VerilatedTrace VL_NOT_FINAL {
+ public:
+     using Buffer = VerilatedTraceBuffer<T_Buffer>;
+-    using StorageKind = VlRtmdDataType::StorageKind;
++
++    //=========================================================================
++    // Generic tracing internals
++
++    using initCb_t = void (*)(void*, T_Trace*, uint32_t);  // Type of init callbacks
++    using dumpCb_t = void (*)(void*, Buffer*);  // Type of dump callbacks
++    using cleanupCb_t = void (*)(void*, T_Trace*);  // Type of cleanup callbacks
+ 
+ private:
+     // Give the buffer (both base and derived) access to the private bits
+     friend T_Buffer;
+     friend Buffer;
+ 
+-    // One whole value to dump
+-    struct Whole final {
+-        const void* m_datap;  // Address of the value
+-        uint32_t m_code;  // Trace code
+-        uint32_t m_bits;  // Width of the value
++    struct CallbackRecord final {
++        union {  // The callback
++            const initCb_t m_initCb;
++            const dumpCb_t m_dumpCb;
++            const cleanupCb_t m_cleanupCb;
++        };
++        const uint32_t m_fidx;  // The index of the tracing function
++        void* const m_userp;  // The user pointer to pass to the callback (the symbol table)
++        const bool m_isLibInstance;  // Whether the callback is for a --lib-create instance
++        const std::string m_name;  // The name of the instance callback is for
++        const uint32_t m_nTraceCodes;  // The number of trace codes used by callback
++        CallbackRecord(initCb_t cb, void* userp, bool isLibInstance, const std::string& name,
++                       uint32_t nTraceCodes)
++            : m_initCb{cb}
++            , m_fidx{0}
++            , m_userp{userp}
++            , m_isLibInstance{isLibInstance}
++            , m_name{name}
++            , m_nTraceCodes{nTraceCodes} {}
++        CallbackRecord(dumpCb_t cb, uint32_t fidx, void* userp)
++            : m_dumpCb{cb}
++            , m_fidx{fidx}
++            , m_userp{userp}
++            , m_isLibInstance{false}  // Don't care
++            , m_name{}  // Don't care
++            , m_nTraceCodes{0}  // Don't care
++        {}
++        CallbackRecord(cleanupCb_t cb, void* userp)
++            : m_cleanupCb{cb}
++            , m_fidx{0}
++            , m_userp{userp}
++            , m_isLibInstance{false}  // Don't care
++            , m_name{}  // Don't care
++            , m_nTraceCodes{0}  // Don't care
++        {}
+     };
+-    // One slice of a packed value to dump
+-    struct Slice final {
+-        const void* m_datap;  // Address of the packed value it is a slice of
+-        uint32_t m_code;  // Trace code
+-        uint32_t m_bits;  // Width of the slice
+-        uint32_t m_lsb;  // Bit offset of the slice within the packed value
+-        uint32_t m_valueBits;  // Width of the packed value
+-    };
+-    // The values of a group
+-    struct Group final {
+-        StorageKind m_storage;  // How the values are stored
+-        StorageKind m_valueStorage;  // How the packed values of its slices are stored
+-        std::vector<Whole> m_wholes;  // The whole values
+-        std::vector<Slice> m_slices;  // The slices of packed values
+-    };
+-    // A contiguous range of 'm_groupVec', dumped by one thread, see 'dump'
+-    struct Shard final {
+-        size_t m_begin = 0;  // Index of its first group
+-        size_t m_end = 0;  // Index after its last group
+-        std::vector<EData> m_wideSlice;  // Wide slices are extracted here when dumped
+-    };
+-    // Dumping a shard on a worker thread
++
++    bool m_parallel = false;  // Use parallel tracing
++
+     struct ParallelWorkerData final {
+-        VerilatedTrace& m_trace;  // The trace file being dumped
+-        Shard& m_shard;  // The shard to dump
+-        Buffer* const m_bufp;  // The buffer to dump it into
+-        const bool m_full;  // Dump all values, not only the changed ones
++        const dumpCb_t m_cb;  // The callback
++        void* const m_userp;  // The use pointer to pass to the callback
++        Buffer* const m_bufp;  // The buffer pointer to pass to the callback
+         std::atomic<bool> m_ready{false};  // The ready flag
+         mutable VerilatedMutex m_mutex;  // Mutex for suspension until ready
+         std::condition_variable_any m_cv;  // Condition variable for suspension
+@@ -160,68 +195,58 @@
+ 
+         void wait();
+ 
+-        ParallelWorkerData(VerilatedTrace& trace, Shard& shard, Buffer* bufp, bool full)
+-            : m_trace{trace}
+-            , m_shard{shard}
+-            , m_bufp{bufp}
+-            , m_full{full} {}
++        ParallelWorkerData(dumpCb_t cb, void* userp, Buffer* bufp)
++            : m_cb{cb}
++            , m_userp{userp}
++            , m_bufp{bufp} {}
+     };
+ 
+-    // Passed a ParallelWorkerData*
+-    static void parallelWorkerTask(void*);
++    // Passed a ParallelWorkerData*, second argument is ignored
++    static void parallelWorkerTask(void*);  // adapted: new VlExecFnp is 1-arg
+ 
++protected:
+     uint32_t* m_sigs_oldvalp = nullptr;  // Previous value store
++    EData* m_sigs_enabledp = nullptr;  // Bit vector of enabled codes (nullptr = all on)
++private:
++    std::vector<bool> m_sigs_enabledVec;  // Staging for m_sigs_enabledp
++    std::vector<CallbackRecord> m_initCbs;  // Routines to initialize tracing
++    std::vector<bool> m_initCbsCalled;  // Init callbacks already run for this open
++    std::vector<CallbackRecord> m_constCbs;  // Routines to perform const dump
++    std::vector<CallbackRecord> m_fullCbs;  // Routines to perform full dump
++    std::vector<CallbackRecord> m_chgCbs;  // Routines to perform incremental dump
++    std::vector<CallbackRecord> m_cleanupCbs;  // Routines to call at the end of dump
++    bool m_constDump = true;  // Whether a const dump is required on the next call to 'dump'
+     bool m_fullDump = true;  // Whether a full dump is required on the next call to 'dump'
+     uint32_t m_nextCode = 0;  // Next code number to assign
++    uint32_t m_numSignals = 0;  // Number of distinct signals
+     uint32_t m_maxBits = 0;  // Number of bits in the widest signal
++    void* m_initUserp = nullptr;  // The callback userp of the instance currently being initialized
++    bool m_rootInit = true;  // Whether the current init callback was reached from the root
+     // TODO: Should keep this as a Trie, that is how it's accessed all the time.
+     std::vector<std::pair<int, std::string>> m_dumpvars;  // dumpvar() entries
+     double m_timeRes = 1e-9;  // Time resolution (ns/ms etc)
++    double m_timeUnit = 1e-0;  // Time units (ns/ms etc)
+     uint64_t m_timeLastDump = 0;  // Last time we did a dump
+     bool m_didSomeDump = false;  // Did at least one dump (i.e.: m_timeLastDump is valid)
+-    // Values are being dumped, false from $dumpoff until $dumpon
+-    bool m_dumpOn VL_GUARDED_BY(m_mutex) = true;
+-    // Latest $dumpon or $dumpoff, applied by the next call to 'dump'
+-    bool m_dumpOnReq VL_GUARDED_BY(m_mutex) = true;
+-    VerilatedContext* m_contextp = nullptr;  // The context being traced
+-    std::vector<VerilatedModel*> m_modelps;  // The traced models
+-
+-    // The values to dump, grouped by activity set and how to dump them, in that order
+-    std::vector<std::pair<VlRtmdActSet, Group>> m_groupVec;
+-    // The groups dumped by each thread, a single one unless dumping in parallel
+-    std::vector<Shard> m_shards;
+-
+-    // State while declaring the signals
+-    // The values to dump, grouped by activity set and how to dump them, moved to 'm_groupVec'
+-    // when all declared. Keyed by how the values, and the packed values of slices, are stored.
+-    std::map<VlRtmdActSet, std::map<std::pair<StorageKind, StorageKind>, Group>> m_groupMap;
+-    // Trace code of each (address, bit offset, width), shared by aliases of the same value. The
+-    // width is only needed for packed unions, whose members split differently share an address
+-    // and bit offset, e.g. a vector member and the lowest member of a struct member.
+-    std::map<std::tuple<const void*, uint32_t, uint32_t>, uint32_t> m_codes;
+-    bool m_namedRoot = false;  // The root model being declared has a name
+-    uint32_t m_packedBits = 0;  // Width of the outermost packed value being split
+-    // The trace options the root model being declared was built with, see VlRtmd
+-    bool m_traceStructs = false;
+-    bool m_traceUnderscore = false;
+-    uint32_t m_traceMaxArray = 0;
+-    uint32_t m_traceMaxWidth = 0;
++    VerilatedContext* m_contextp = nullptr;  // The context used by the traced models
++    std::set<const VerilatedModel*> m_models;  // The collection of models being traced
++
++    void addCallbackRecord(std::vector<CallbackRecord>& cbVec, CallbackRecord&& cbRec)
++        VL_MT_SAFE_EXCLUDES(m_mutex);
+ 
+     // Equivalent to 'this' but is of the sub-type 'T_Trace*'. Use 'self()->'
+     // to access duck-typed functions to avoid a virtual function call.
+     T_Trace* self() { return static_cast<T_Trace*>(this); }
+ 
+-    // Flush any remaining data for this file. This calls 'flush' on the derived class, which must
+-    // then get any mutex. 'selfp' is 'this', so the destructor can unregister it.
+-    static void onFlush(void* selfp) VL_MT_UNSAFE_ONE {
+-        static_cast<VerilatedTrace*>(selfp)->self()->flush();
+-    }
+-    // Close the file on termination. This calls 'close' on the derived class, which must then get
+-    // any mutex.
+-    static void onExit(void* selfp) VL_MT_UNSAFE_ONE {
+-        static_cast<VerilatedTrace*>(selfp)->self()->close();
+-    }
++    void runInitCallback(size_t index, bool rootInit) VL_MT_UNSAFE;
++    void runCallbacks(const std::vector<CallbackRecord>& cbVec);
++
++    // Flush any remaining data for this file
++    static void onFlush(void* selfp) VL_MT_UNSAFE_ONE;
++    // Close the file on termination
++    static void onExit(void* selfp) VL_MT_UNSAFE_ONE;
+ 
++private:
+     // CONSTRUCTORS
+     VL_UNCOPYABLE(VerilatedTrace);
+ 
+@@ -231,237 +256,36 @@
+ 
+     mutable VerilatedMutex m_mutex;  // Ensure dump() etc only called from single thread
+ 
++    uint32_t nextCode() const { return m_nextCode; }
++    uint32_t numSignals() const { return m_numSignals; }
++    uint32_t maxBits() const { return m_maxBits; }
++    void* initUserp() const { return m_initUserp; }
++    void constDump(bool value) { m_constDump = value; }
+     void fullDump(bool value) { m_fullDump = value; }
+ 
+     double timeRes() const { return m_timeRes; }
++    double timeUnit() const { return m_timeUnit; }
+     std::string timeResStr() const;
+ 
+     void traceInit() VL_MT_UNSAFE;
+ 
+-    bool parallel() const { return m_shards.size() > 1; }
++    // Declare new signal and return true if enabled
++    bool declCode(uint32_t code, const std::string& declName, uint32_t bits);
+ 
+-private:
+-    //=========================================================================
+-    // Non-hot path internals
+-
+-    // Whether a signal or hierarchy level is not traced, as it has a leading underscore, unless
+-    // --trace-underscore
+-    bool hidden(const char* namep) const { return !m_traceUnderscore && namep[0] == '_'; }
+-
+-    // Whether an unpacked array has more elements than --trace-max-array allows, counting the
+-    // directly nested unpacked arrays as one array, so it is not traced
+-    bool tooManyElements(const VlRtmdDataType& dtype) const {
+-        if (!m_traceMaxArray || !dtype.isUnpackedArray()) return false;
+-        uint64_t elements = 1;
+-        for (VlRtmdDataType arrayType = dtype;; arrayType = arrayType.elemType()) {
+-            elements *= arrayType.elements();
+-            if (!arrayType.elemType().isUnpackedArray()) break;
+-        }
+-        return elements > m_traceMaxArray;
+-    }
+-    // Whether to trace a value by its components. Unpacked arrays and structs always are. Packed
+-    // values only with --trace-structs, except vectors of bits, which are traced whole.
+-    bool splitSignal(const VlRtmdDataType& dtype) const {
+-        if (dtype.isUnpackedArray() || dtype.isUnpackedStruct()) return true;
+-        if (!m_traceStructs) return false;
+-        if (dtype.isPackedArray()) return !vlTraceIsBitVector(dtype);
+-        return dtype.isPackedStruct() || dtype.isPackedUnion();
+-    }
++    void closeBase();
++    void flushBase();
+ 
+-    // Whether the signal 'namep' in the current hierarchy level is selected by 'dumpvars'
+-    bool dumpvarsSelected(const char* namep) const;
+-    // Declare a value reported by 'onVar' or 'onComponent', which is not split further
+-    void addSignal(const char* namep, const VlRtmdVarType& varType, const VlRtmdDataType& dtype,
+-                   const VlRtmdActSet& actSet, const void* datap, uint32_t lsb) VL_MT_UNSAFE;
+-
+-    //=========================================================================
+-    // Hot path internals
+-
+-    // Dump all values as x
+-    void dumpX(Buffer* bufp) VL_MT_UNSAFE;
+-    // Dump the groups of a shard, in full, or only those that might have changed
+-    template <bool T_Full>
+-    void dumpShard(Buffer* bufp, Shard& shard) VL_MT_UNSAFE;
+-    // Dump the values of a group, in full, or only if changed, dispatching on how they are stored.
+-    // Wide slices are extracted into 'wideSlicep'.
+-    template <bool T_Full>
+-    void dumpGroupDispatch(Buffer* bufp, const Group& group, EData* wideSlicep) VL_MT_UNSAFE;
+-    // Dump the whole values of a group, stored as 'T_Storage', in full, or only if changed
+-    template <bool T_Full, StorageKind T_Storage>
+-    void dumpGroupWholes(Buffer* bufp, const Group& group) VL_MT_UNSAFE;
+-    // Dump the slices of a group, stored as 'T_Storage', in full, or only if changed,
+-    // dispatching on how their packed values are stored
+-    template <bool T_Full, StorageKind T_Storage>
+-    void dumpGroupSlices(Buffer* bufp, const Group& group, EData* wideSlicep) VL_MT_UNSAFE;
+-    // Dump the slices of a group, of packed values stored as 'T_Value'
+-    template <bool T_Full, StorageKind T_Storage, StorageKind T_Value>
+-    void dumpSlices(Buffer* bufp, const Group& group, EData* wideSlicep) VL_MT_UNSAFE;
+-    // The wider of two storage kinds. A slice is never wider than its packed value.
+-    static constexpr StorageKind wider(StorageKind a, StorageKind b) { return a < b ? b : a; }
+-    // Dump one value at 'datap', stored as 'T_Storage', in full, or only if changed
+-    template <bool T_Full, StorageKind T_Storage>
+-    void dumpValue(Buffer* bufp, uint32_t code, const void* datap, int bits) VL_MT_UNSAFE;
+-
+-    //=========================================================================
+-    // VlRtmdHierListener callbacks, building the hierarchy
++    bool parallel() const { return m_parallel; }
+ 
+-    bool enterRoot(const VerilatedModel& model) override final {
+-        // Only add root scope if the model has a name
+-        m_namedRoot = *model.hierName();
+-        // Partitions are built with the same trace options as their root
+-        const VlRtmd* const rtmdp = model.rtmd();
+-        m_traceStructs = rtmdp->m_opt.m_traceStructs;
+-        m_traceUnderscore = rtmdp->m_opt.m_traceUnderscore;
+-        m_traceMaxArray = rtmdp->m_opt.m_traceMaxArray;
+-        m_traceMaxWidth = rtmdp->m_opt.m_traceMaxWidth;
+-        if (m_namedRoot) rootOpen(model.hierName());
+-        return true;
++    // Return last ' ' separated word. Assumes string does not end in ' '.
++    static std::string lastWord(const std::string& str) {
++        const size_t idx = str.rfind(' ');
++        if (idx == std::string::npos) return str;
++        return str.substr(idx + 1);
+     }
+-    void exitRoot(const VerilatedModel&) override final {
+-        if (m_namedRoot) rootClose();
+-    }
+-    bool enterInstance(InstanceKind kind, const char* namep, const char* modNamep,
+-                       HierFlags flags) override final {
+-        if (!flags.hasTracedVars()) return false;  // Nothing to trace in it
+-        if (hidden(namep)) return false;
+-        instanceOpen(kind, namep, modNamep);
+-        return true;
+-    }
+-    void exitInstance(InstanceKind, const char*, const char*, HierFlags) override final {
+-        instanceClose();
+-    }
+-    bool enterIfaceRef(const char* namep, const char* modNamep, HierFlags flags) override final {
+-        if (!flags.hasTracedVars()) return false;  // Nothing to trace in it
+-        if (hidden(namep)) return false;
+-        ifaceRefOpen(namep, modNamep);
+-        return true;
+-    }
+-    void exitIfaceRef(const char*, const char*, HierFlags) override final {  //
+-        ifaceRefClose();
+-    }
+-    bool enterScope(ScopeKind kind, const char* namep, HierFlags flags) override final {
+-        if (!flags.hasTracedVars()) return false;  // Nothing to trace in it
+-        if (hidden(namep)) return false;
+-        // The root IO of a named model is in the root scope, otherwise in a scope of its own
+-        if (kind == ScopeKind::ROOTIO && m_namedRoot) return true;
+-        scopeOpen(kind, namep);
+-        return true;
+-    }
+-    void exitScope(ScopeKind kind, const char*, HierFlags) override final {
+-        if (kind == ScopeKind::ROOTIO && m_namedRoot) return;
+-        scopeClose();
+-    }
+-
+-    bool onVar(const char* namep, const VlRtmdVarType& varType, const VlRtmdDataType& dtype,
+-               const VlRtmdActSet& actSet, const void* datap, VarFlags flags) override final {
+-        if (!flags.isTraced()) return false;
+-        if (hidden(namep)) return false;
+-        if (m_traceMaxWidth && vlTraceTotalWidth(dtype) > m_traceMaxWidth) return false;
+-        if (tooManyElements(dtype)) return false;
+-        if (!dumpvarsSelected(namep)) return false;
+-        if (splitSignal(dtype)) {
+-            // The components of a packed value are slices of it
+-            if (!dtype.isUnpackedArray() && !dtype.isUnpackedStruct()) {
+-                m_packedBits = dtype.width();
+-            }
+-            return true;
+-        }
+-        addSignal(namep, varType, dtype, actSet, datap, NOLSB);
+-        return false;
+-    }
+-
+-    void enterUnpackedArray(const char* namep, const VlRtmdDataType& dtype) override final {
+-        unpackedArrayOpen(namep, dtype.left(), dtype.right());
+-    }
+-    void exitUnpackedArray(const char*, const VlRtmdDataType&) override final {
+-        unpackedArrayClose();
+-    }
+-    void enterUnpackedStruct(const char* namep, const VlRtmdDataType& dtype) override final {
+-        unpackedStructOpen(namep, dtype.memberCount());
+-    }
+-    void exitUnpackedStruct(const char*, const VlRtmdDataType&) override final {
+-        unpackedStructClose();
+-    }
+-    void enterPackedArray(const char* namep, const VlRtmdDataType& dtype) override final {
+-        packedArrayOpen(namep, dtype.left(), dtype.right());
+-    }
+-    void exitPackedArray(const char*, const VlRtmdDataType&) override final {  //
+-        packedArrayClose();
+-    }
+-    void enterPackedStruct(const char* namep, const VlRtmdDataType& dtype) override final {
+-        packedStructOpen(namep, dtype.memberCount());
+-    }
+-    void exitPackedStruct(const char*, const VlRtmdDataType&) override final {
+-        packedStructClose();
+-    }
+-    void enterPackedUnion(const char* namep, const VlRtmdDataType& dtype) override final {
+-        packedUnionOpen(namep, dtype.memberCount());
+-    }
+-    void exitPackedUnion(const char*, const VlRtmdDataType&) override final {  //
+-        packedUnionClose();
+-    }
+-
+-    bool onComponent(const char* namep, const VlRtmdVarType& varType, const VlRtmdDataType& dtype,
+-                     const VlRtmdActSet& actSet, const void* datap, uint32_t lsb) override final {
+-        if (tooManyElements(dtype)) return false;
+-        if (splitSignal(dtype)) {
+-            // The components of the outermost packed value are slices of it
+-            if (lsb == NOLSB && !dtype.isUnpackedArray() && !dtype.isUnpackedStruct()) {
+-                m_packedBits = dtype.width();
+-            }
+-            return true;
+-        }
+-        addSignal(namep, varType, dtype, actSet, datap, lsb);
+-        return false;
+-    }
+-
+-protected:
+-    //=========================================================================
+-    // Virtual functions to be provided by the format - declarations
+-
+-    // Declare a hierarchy level, the signals within it, and enums. The open and close hooks are
+-    // called virtually. 'declareEnum' and 'declareSignal' are called through 'self()', and the
+-    // overrides are final, so these calls are resolved statically.
+-    // Open and close an interface reference, to an instance of interface 'modNamep'
+-    virtual void ifaceRefOpen(const char* namep, const char* modNamep) = 0;
+-    virtual void ifaceRefClose() = 0;
+-    // Open and close an instance of module 'modNamep'
+-    virtual void instanceOpen(InstanceKind kind, const char* namep, const char* modNamep) = 0;
+-    virtual void instanceClose() = 0;
+-    // Open and close a packed array, holding the elements declared within
+-    virtual void packedArrayOpen(const char* namep, int left, int right) = 0;
+-    virtual void packedArrayClose() = 0;
+-    // Open and close a packed struct, holding the members declared within
+-    virtual void packedStructOpen(const char* namep, uint32_t memberCount) = 0;
+-    virtual void packedStructClose() = 0;
+-    // Open and close a packed union, holding the members declared within
+-    virtual void packedUnionOpen(const char* namep, uint32_t memberCount) = 0;
+-    virtual void packedUnionClose() = 0;
+-    // Open and close the root of a model. Not called for a model with an empty name, whose
+-    // contents are at the top level.
+-    virtual void rootOpen(const char* namep) = 0;
+-    virtual void rootClose() = 0;
+-    // Open and close a scope within an instance
+-    virtual void scopeOpen(ScopeKind kind, const char* namep) = 0;
+-    virtual void scopeClose() = 0;
+-    // Open and close an unpacked array, holding the elements declared within
+-    virtual void unpackedArrayOpen(const char* namep, int left, int right) = 0;
+-    virtual void unpackedArrayClose() = 0;
+-    // Open and close an unpacked struct, holding the members declared within
+-    virtual void unpackedStructOpen(const char* namep, uint32_t memberCount) = 0;
+-    virtual void unpackedStructClose() = 0;
+-
+-    // Declare an enum type, given by its data type handle
+-    virtual void declareEnum(const VlRtmdDataType& dtype) = 0;
+-    // Declare a signal or a component of one, traced with the codes from 'code', one per word.
+-    // 'varType' is the signal's declaration, 'dtype' the type of the value. An enum type was
+-    // declared with 'declareEnum' already.
+-    virtual void declareSignal(uint32_t code, const char* namep, const VlRtmdVarType& varType,
+-                               const VlRtmdDataType& dtype)
+-        = 0;
+ 
+     //=========================================================================
+-    // Virtual functions to be provided by the format - dumping
++    // Virtual functions to be provided by the format-specific implementation
+ 
+     // Called when the trace moves forward to a new time point
+     virtual void emitTimeChange(uint64_t timeui) = 0;
+@@ -472,30 +296,20 @@
+     virtual bool preChangeDump() = 0;
+ 
+     // Trace buffer management
+-    virtual Buffer* getTraceBuffer() = 0;
++    virtual Buffer* getTraceBuffer(uint32_t fidx) = 0;
+     virtual void commitTraceBuffer(Buffer*) = 0;
+ 
+-    // Whether the format can dump in parallel, into separate buffers committed in order
+-    virtual bool parallelCapable() const { return false; }
++    // Configure sub-class
++    virtual void configure(const VerilatedTraceConfig&) = 0;
+ 
+ public:
+     //=========================================================================
+     // External interface to client code
+ 
+-    explicit VerilatedTrace() {
+-        set_time_resolution(Verilated::threadContextp()->timeprecisionString());
+-    }
+-    ~VerilatedTrace() {
+-        if (m_sigs_oldvalp) VL_DO_CLEAR(delete[] m_sigs_oldvalp, m_sigs_oldvalp = nullptr);
+-        Verilated::removeFlushCb(onFlush, this);
+-        Verilated::removeExitCb(onExit, this);
+-    }
+-
+-    // The context being traced, see VerilatedTraceBaseC
+-    VerilatedContext* contextp() const { return m_contextp; }
+-    void contextp(VerilatedContext* contextp) { m_contextp = contextp; }
++    explicit VerilatedTrace();
++    ~VerilatedTrace();
+ 
+-    // Set time units (s/ms, defaults to ns). Ignored, the time resolution is used for the trace.
++    // Set time units (s/ms, defaults to ns)
+     void set_time_unit(const char* unitp) VL_MT_SAFE;
+     void set_time_unit(const std::string& unit) VL_MT_SAFE;
+     // Set time resolution (s/ms, defaults to ns)
+@@ -505,19 +319,24 @@
+     // If level = 0, dump everything and hier is then ignored
+     void dumpvars(int level, const std::string& hier) VL_MT_SAFE;
+ 
+-    // Stop dumping from the next call to 'dump', which shows all values as x, as $dumpoff
+-    void dumpOff() VL_MT_SAFE_EXCLUDES(m_mutex) {
+-        const VerilatedLockGuard lock{m_mutex};
+-        m_dumpOnReq = false;
+-    }
+-    // Resume dumping from the next call to 'dump', which shows all values, as $dumpon
+-    void dumpOn() VL_MT_SAFE_EXCLUDES(m_mutex) {
+-        const VerilatedLockGuard lock{m_mutex};
+-        m_dumpOnReq = true;
+-    }
+-
+     // Call
+     void dump(uint64_t timeui) VL_MT_SAFE_EXCLUDES(m_mutex);
++
++    //=========================================================================
++    // Internal interface to Verilator generated code
++
++    //=========================================================================
++    // Non-hot path internal interface to Verilator generated code
++
++    bool rootInit() const VL_MT_UNSAFE { return m_rootInit; }
++    void addModel(VerilatedModel*) VL_MT_SAFE_EXCLUDES(m_mutex);
++    void addInitCb(initCb_t cb, void* userp, const std::string& name, bool isLibInstance,
++                   uint32_t nTraceCodes) VL_MT_SAFE;
++    void addConstCb(dumpCb_t cb, uint32_t fidx, void* userp) VL_MT_SAFE;
++    void addFullCb(dumpCb_t cb, uint32_t fidx, void* userp) VL_MT_SAFE;
++    void addChgCb(dumpCb_t cb, uint32_t fidx, void* userp) VL_MT_SAFE;
++    void addCleanupCb(cleanupCb_t cb, void* userp) VL_MT_SAFE;
++    void initLib(const std::string& name) VL_MT_UNSAFE;
+ };
+ 
+ //=============================================================================
+@@ -536,16 +355,17 @@
+     static_assert(std::is_base_of<VerilatedTrace<Trace, T_Buffer>, Trace>::value, "");
+ 
+     friend Trace;  // Give the trace file access to the private bits
+-    friend VerilatedTrace<Trace, T_Buffer>;  // Calls full* and chg* from dumpValue
+     friend std::default_delete<VerilatedTraceBuffer<T_Buffer>>;
+ 
+     uint32_t* const m_sigs_oldvalp;  // Previous value store
++    EData* const m_sigs_enabledp;  // Bit vector of enabled codes (nullptr = all on)
+ 
+     explicit VerilatedTraceBuffer(Trace& owner);
+     ~VerilatedTraceBuffer() override = default;
+ 
++public:
+     //=========================================================================
+-    // Hot path internal interface to VerilatedTrace::dumpValue
++    // Hot path internal interface to Verilator generated code
+ 
+     // Implementation note: We rely on the following duck-typed implementations
+     // in the derived class T_Derived. These emit* functions record a format-
+@@ -560,57 +380,59 @@
+     // duck-typed void emitQData(uint32_t code, QData newval, int bits) = 0;
+     // duck-typed void emitWData(uint32_t code, WDataInP newval, int bits) = 0;
+     // duck-typed void emitDouble(uint32_t code, double newval) = 0;
+-    // duck-typed void emitX(uint32_t code, int bits) = 0;
++
++    VL_ATTR_ALWINLINE uint32_t* oldp(uint32_t code) { return m_sigs_oldvalp + code; }
+ 
+     // Write to previous value buffer value and emit trace entry.
+-    void fullBit(uint32_t code, CData newval);
+-    void fullCData(uint32_t code, CData newval, int bits);
+-    void fullSData(uint32_t code, SData newval, int bits);
+-    void fullIData(uint32_t code, IData newval, int bits);
+-    void fullQData(uint32_t code, QData newval, int bits);
+-    void fullWData(uint32_t code, WDataInP newval, int bits);
+-    void fullDouble(uint32_t code, double newval);
+-    void fullEvent(uint32_t code, const VlEventBase* newvalp);
++    void fullBit(uint32_t* oldp, CData newval);
++    void fullCData(uint32_t* oldp, CData newval, int bits);
++    void fullSData(uint32_t* oldp, SData newval, int bits);
++    void fullIData(uint32_t* oldp, IData newval, int bits);
++    void fullQData(uint32_t* oldp, QData newval, int bits);
++    void fullWData(uint32_t* oldp, WDataInP newval, int bits);
++    void fullDouble(uint32_t* oldp, double newval);
++    void fullEvent(uint32_t* oldp, const VlEventBase* newvalp);
++    void fullEventTriggered(uint32_t* oldp);
+ 
+     // Check previous dumped value of signal. If changed, then emit trace entry
+-    VL_ATTR_ALWINLINE void chgBit(uint32_t code, CData newval) {
+-        const uint32_t diff = m_sigs_oldvalp[code] ^ newval;
+-        if (VL_UNLIKELY(diff)) fullBit(code, newval);
+-    }
+-    VL_ATTR_ALWINLINE void chgCData(uint32_t code, CData newval, int bits) {
+-        const uint32_t diff = m_sigs_oldvalp[code] ^ newval;
+-        if (VL_UNLIKELY(diff)) fullCData(code, newval, bits);
+-    }
+-    VL_ATTR_ALWINLINE void chgSData(uint32_t code, SData newval, int bits) {
+-        const uint32_t diff = m_sigs_oldvalp[code] ^ newval;
+-        if (VL_UNLIKELY(diff)) fullSData(code, newval, bits);
+-    }
+-    VL_ATTR_ALWINLINE void chgIData(uint32_t code, IData newval, int bits) {
+-        const uint32_t diff = m_sigs_oldvalp[code] ^ newval;
+-        if (VL_UNLIKELY(diff)) fullIData(code, newval, bits);
++    VL_ATTR_ALWINLINE void chgBit(uint32_t* oldp, CData newval) {
++        const uint32_t diff = *oldp ^ newval;
++        if (VL_UNLIKELY(diff)) fullBit(oldp, newval);
++    }
++    VL_ATTR_ALWINLINE void chgCData(uint32_t* oldp, CData newval, int bits) {
++        const uint32_t diff = *oldp ^ newval;
++        if (VL_UNLIKELY(diff)) fullCData(oldp, newval, bits);
++    }
++    VL_ATTR_ALWINLINE void chgSData(uint32_t* oldp, SData newval, int bits) {
++        const uint32_t diff = *oldp ^ newval;
++        if (VL_UNLIKELY(diff)) fullSData(oldp, newval, bits);
++    }
++    VL_ATTR_ALWINLINE void chgIData(uint32_t* oldp, IData newval, int bits) {
++        const uint32_t diff = *oldp ^ newval;
++        if (VL_UNLIKELY(diff)) fullIData(oldp, newval, bits);
+     }
+-    VL_ATTR_ALWINLINE void chgQData(uint32_t code, QData newval, int bits) {
++    VL_ATTR_ALWINLINE void chgQData(uint32_t* oldp, QData newval, int bits) {
+         QData old;
+-        std::memcpy(&old, m_sigs_oldvalp + code, sizeof(old));
++        std::memcpy(&old, oldp, sizeof(old));
+         const uint64_t diff = old ^ newval;
+-        if (VL_UNLIKELY(diff)) fullQData(code, newval, bits);
++        if (VL_UNLIKELY(diff)) fullQData(oldp, newval, bits);
+     }
+-    VL_ATTR_ALWINLINE void chgWData(uint32_t code, WDataInP newval, int bits) {
+-        const uint32_t* const oldp = m_sigs_oldvalp + code;
++    VL_ATTR_ALWINLINE void chgWData(uint32_t* oldp, WDataInP newval, int bits) {
+         for (int i = 0; i < (bits + 31) / 32; ++i) {
+             if (VL_UNLIKELY(oldp[i] ^ newval[i])) {
+-                fullWData(code, newval, bits);
++                fullWData(oldp, newval, bits);
+                 return;
+             }
+         }
+     }
+-    VL_ATTR_ALWINLINE void chgEvent(uint32_t code, const VlEventBase* newvalp) {
+-        if (newvalp->isTriggered()) fullEvent(code, newvalp);
++    VL_ATTR_ALWINLINE void chgEvent(uint32_t* oldp, const VlEventBase* newvalp) {
++        if (newvalp->isTriggered()) fullEvent(oldp, newvalp);
+     }
+-    VL_ATTR_ALWINLINE void chgDouble(uint32_t code, double newval) {
++    VL_ATTR_ALWINLINE void chgEventTriggered(uint32_t* oldp) { fullEventTriggered(oldp); }
++    VL_ATTR_ALWINLINE void chgDouble(uint32_t* oldp, double newval) {
+         double old;  // LCOV_EXCL_LINE  // lcov bug
+-        std::memcpy(&old, m_sigs_oldvalp + code, sizeof(old));
+-        if (VL_UNLIKELY(old != newval)) fullDouble(code, newval);
++        std::memcpy(&old, oldp, sizeof(old));
++        if (VL_UNLIKELY(old != newval)) fullDouble(oldp, newval);
+     }
+ };
+ 
+diff -ruN runtime-orig/verilated_trace_imp.h runtime/verilated_trace_imp.h
+--- runtime-orig/verilated_trace_imp.h	2026-12-15 16:06:54.206969081 +0000
++++ runtime/verilated_trace_imp.h	2026-12-15 18:12:03.368036402 +0000
+@@ -20,49 +20,20 @@
+ // clang-format off
+ 
+ #ifndef VL_CPPCHECK
+-// Calling .h files must define before including this:
+-//  VL_SUB_T as the sub-class e.g. VerilatedVcd
+-//  VL_BUF_T as the buffer class e.g. VerilatedVcdBuffer
+ #if !defined(VL_SUB_T) || !defined(VL_BUF_T)
+ # error "This file should be included in trace format implementations"
+ #endif
+ 
+ #include "verilated_intrinsics.h"
+-#include "verilated_threads.h"
+ #include "verilated_trace.h"
+-#include <algorithm>
+-#include <cstring>
++#include "verilated_threads.h"
+ #include <list>
+ 
+ // clang-format on
+ 
+-// Values, and slices of packed values, are located assuming a little endian host
+-#if defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__)
+-static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Tracing requires a little endian host");
+-#endif
+-
+ //=============================================================================
+ // Static utility functions
+ 
+-// Return filename with each "$VERILATOR_FORMAT" replaced by the trace format name.
+-static std::string expandFilename(const char* filenamep, const char* formatp) VL_PURE {
+-    static constexpr const char* const FMT = "$VERILATOR_FORMAT";
+-    std::string filename = filenamep;
+-    size_t pos = 0;
+-    while ((pos = filename.find(FMT, pos)) != std::string::npos) {
+-        const size_t endPos = pos + std::strlen(FMT);
+-        if (endPos < filename.size()
+-            && (std::isalnum(static_cast<unsigned char>(filename[endPos]))
+-                || filename[endPos] == '_')) {
+-            pos = endPos;
+-        } else {
+-            filename.replace(pos, std::strlen(FMT), formatp);
+-            pos += std::strlen(formatp);
+-        }
+-    }
+-    return filename;
+-}
+-
+ static double timescaleToDouble(const char* unitp) VL_PURE {
+     char* endp = nullptr;
+     double value = std::strtod(unitp, &endp);
+@@ -82,231 +53,153 @@
+     return value;
+ }
+ 
+-//=========================================================================
+-// Hierarchy building
++//=============================================================================
++// Life cycle
+ 
+ template <>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::addSignal(const char* namep, const VlRtmdVarType& varType,
+-                                                   const VlRtmdDataType& dtype,
+-                                                   const VlRtmdActSet& actSet, const void* datap,
+-                                                   uint32_t lsb) VL_MT_UNSAFE {
+-    const uint32_t bits = dtype.width();
+-
+-    // Aliases of the same value share the same code
+-    const auto pair = m_codes.emplace(std::make_tuple(datap, lsb, bits), m_nextCode);
+-    const uint32_t code = pair.first->second;
+-
+-    // If the value is not already in the map, it is a new signal, allocate it
+-    if (pair.second) {
+-        // Need one code per word
+-        m_nextCode += VL_WORDS_I(bits);
+-        // Need to know max bits for buffer sizing
+-        m_maxBits = std::max(m_maxBits, bits);
+-        // Record the value to dump, with the others of the same activity set, stored the same
+-        // way. A slice also with the others of packed values stored the same way.
+-        const StorageKind storage = dtype.storageKind();
+-        const auto groupOf = [&](StorageKind valueStorage) -> Group& {
+-            return m_groupMap[actSet][{storage, valueStorage}];
+-        };
+-        // If a slice exactly fills its storage, which is aligned, then extraction is pointer math
+-        const auto sliceIsWhole = [bits, lsb]() {
+-            // A wide slice of whole words, starting on a word
+-            if (bits > VL_QUADSIZE) return (bits % VL_EDATASIZE == 0) && (lsb % VL_EDATASIZE == 0);
+-            // A narrow slice exactly filling its storage, starting on a byte. Loaded unaligned.
+-            const bool fills = bits == VL_BYTESIZE || bits == VL_SHORTSIZE || bits == VL_IDATASIZE
+-                               || bits == VL_QUADSIZE;
+-            return fills && lsb % VL_BYTESIZE == 0;
+-        };
+-        if (lsb == NOLSB) {
+-            groupOf(storage).m_wholes.push_back({datap, code, bits});
+-        } else if (sliceIsWhole()) {
+-            // Dumped as the whole value at the byte holding its lowest bit (little endian)
+-            const uint8_t* const bytep = static_cast<const uint8_t*>(datap) + lsb / VL_BYTESIZE;
+-            groupOf(storage).m_wholes.push_back({bytep, code, bits});
+-        } else {
+-            const StorageKind valueStorage = VlRtmdDataType::storageKind(m_packedBits);
+-            groupOf(valueStorage).m_slices.push_back({datap, code, bits, lsb, m_packedBits});
+-        }
+-    }
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::closeBase() {}
++
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::flushBase() {}
++
++//=============================================================================
++// Callbacks to run on global events
+ 
+-    self()->declareSignal(code, namep, varType, dtype);
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::onFlush(void* selfp) {
++    // This calls 'flush' on the derived class (which must then get any mutex)
++    reinterpret_cast<VL_SUB_T*>(selfp)->flush();
+ }
+ 
+ template <>
+-bool VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpvarsSelected(const char* namep) const {
+-    if (m_dumpvars.empty()) return true;  // Everything is selected
+-    const std::string path = pathName();
+-    const std::string name = path.empty() ? namep : path + '.' + namep;
+-    // To keep it simple, this is O(dumpvars * signals), but we expect few dumpvars
+-    for (const auto& item : m_dumpvars) {
+-        const int dumpvarsLevel = item.first;
+-        const std::string& hier = item.second;
+-        // Must match a whole prefix of hierarchy levels, e.g. "t" does not match "top"
+-        if (name.compare(0, hier.size(), hier) != 0) continue;
+-        if (name.size() > hier.size() && name[hier.size()] != '.') continue;
+-        // Must not be too deep below it
+-        const int levels = std::count(name.begin() + hier.size(), name.end(), '.');
+-        if (levels > dumpvarsLevel) continue;
+-        return true;
+-    }
+-    return false;
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::onExit(void* selfp) {
++    // This calls 'close' on the derived class (which must then get any mutex)
++    reinterpret_cast<VL_SUB_T*>(selfp)->close();
+ }
+ 
++//=============================================================================
++// VerilatedTrace
++
+ template <>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::traceInit() VL_MT_UNSAFE {
+-    // Without VerilatedContext::trace, trace the context of the opening thread
+-    if (!m_contextp) m_contextp = Verilated::threadContextp();
++VerilatedTrace<VL_SUB_T, VL_BUF_T>::VerilatedTrace() {
++    set_time_unit(Verilated::threadContextp()->timeunitString());
++    set_time_resolution(Verilated::threadContextp()->timeprecisionString());
++}
+ 
+-    // Context needs to be set to calculate unused signals
+-    if (!m_contextp->calcUnusedSigs()) {
+-        VL_FATAL_MT("", 0, "",
+-                    "Turning on wave traces requires VerilatedContext::traceEverOn(true) call "
+-                    "before time 0.");
+-    }
++template <>
++VerilatedTrace<VL_SUB_T, VL_BUF_T>::~VerilatedTrace() {
++    if (m_sigs_oldvalp) VL_DO_CLEAR(delete[] m_sigs_oldvalp, m_sigs_oldvalp = nullptr);
++    if (m_sigs_enabledp) VL_DO_CLEAR(delete[] m_sigs_enabledp, m_sigs_enabledp = nullptr);
++    Verilated::removeFlushCb(VerilatedTrace<VL_SUB_T, VL_BUF_T>::onFlush, this);
++    Verilated::removeExitCb(VerilatedTrace<VL_SUB_T, VL_BUF_T>::onExit, this);
++}
++
++//=========================================================================
++// Internals available to format-specific implementations
++
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::runInitCallback(size_t index,
++                                                         bool rootInit) VL_MT_UNSAFE {
++    if (m_initCbsCalled[index]) return;
++
++    const CallbackRecord& cbr = m_initCbs[index];
++    const uint32_t baseCode = nextCode();
++    m_nextCode += cbr.m_nTraceCodes;
++
++    void* const prevInitUserp = m_initUserp;
++    const bool prevRootInit = m_rootInit;
++    m_initUserp = cbr.m_userp;
++    m_rootInit = rootInit;
++    cbr.m_initCb(cbr.m_userp, self(), baseCode);
++    m_initUserp = prevInitUserp;
++    m_rootInit = prevRootInit;
++    m_initCbsCalled[index] = true;
++}
+ 
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::traceInit() VL_MT_UNSAFE {
+     // Note: It is possible to re-open a trace file (VCD in particular),
+     // so we must reset the next code here, but it must have the same number
+     // of codes on re-open
+-    const uint32_t expectedCodes = m_nextCode;
++    const uint32_t expectedCodes = nextCode();
+     m_nextCode = 1;
++    m_numSignals = 0;
+     m_maxBits = 0;
++    m_sigs_enabledVec.clear();
++    m_initCbsCalled.assign(m_initCbs.size(), false);
+ 
+-    m_groupVec.clear();
+-    m_modelps.clear();
+-
+-    // Declare all enum types, in all models, before the signals that reference them
+-    bool anyTraced = false;
+-    bool anyParallel = false;
+-    for (const std::pair<const std::string, VerilatedModel*>& pair : m_contextp->models()) {
+-        const VlRtmd* const rtmdp = pair.second->rtmd();
+-        if (!rtmdp) continue;
+-        anyTraced |= rtmdp->m_opt.m_trace;
+-        anyParallel |= rtmdp->m_opt.m_traceParallel;
+-        m_modelps.push_back(pair.second);
+-        for (uint32_t i = 0;; ++i) {
+-            const VlRtmdDataTypeRow& typeRow = rtmdp->dataTypeRow(i);
+-            if (typeRow.isEnd()) break;
+-            if (typeRow.enump()) self()->declareEnum(rtmdp->dataType(i));
+-        }
+-    }
+-    // At least one model must be Verilated for tracing (though technically could still trace
+-    // whatever is available via the RTMD at this point, if present). If at least one model
+-    // requests parallel tracing, then use it, if the format can.
+-    if (!anyTraced) {
+-        VL_FATAL_MT("", 0, "",
+-                    "Testbench C call to 'VerilatedContext::trace()' requires model(s) "
+-                    "Verilated with a '--trace-*' option");
+-    }
++    // Call all initialize callbacks for root instances, which will:
++    // - Call decl* for each signal (these eventually call ::declCode)
++    // - Call the initialize callbacks of library instances underneath
++    // - Store the base code
++    for (size_t i = 0; i < m_initCbs.size(); ++i) runInitCallback(i, true);
+ 
+-    // Declare the hierarchy of all models, see the VlRtmdHierListener methods in verilated_trace.h
+-    walkContext(*m_contextp);
+-    m_codes.clear();
+-
+-    // If reopen, check that the number of codes is the same as the previous dump
+-    if (expectedCodes && m_nextCode != expectedCodes) {
++    if (expectedCodes && nextCode() != expectedCodes) {
+         VL_FATAL_MT(__FILE__, __LINE__, "",
+                     "Reopening trace file with different number of signals");
+     }
+ 
+-    // Keep the groups in the order of their activity sets, then how they are dumped
+-    for (auto& actSetPair : m_groupMap) {
+-        for (auto& storagePair : actSetPair.second) {
+-            Group& group = storagePair.second;
+-            group.m_storage = storagePair.first.first;
+-            group.m_valueStorage = storagePair.first.second;
+-            m_groupVec.emplace_back(actSetPair.first, std::move(group));
+-        }
+-    }
+-    m_groupMap.clear();
+-
+-    // Dump the values of a group in address order, for better locality
+-    for (auto& group : m_groupVec) {
+-        std::vector<Whole>& wholes = group.second.m_wholes;
+-        std::sort(wholes.begin(), wholes.end(), [](const Whole& a, const Whole& b) {  //
+-            return a.m_datap < b.m_datap;
+-        });
+-        std::vector<Slice>& slices = group.second.m_slices;
+-        std::sort(slices.begin(), slices.end(), [](const Slice& a, const Slice& b) {
+-            if (a.m_datap != b.m_datap) return a.m_datap < b.m_datap;
+-            return a.m_lsb < b.m_lsb;
+-        });
+-    }
+-
+-    // Dump in parallel using each thread of the context, one shard each
+-    const uint32_t nShards
+-        = anyParallel && parallelCapable()
+-              ? static_cast<uint32_t>(
+-                    static_cast<VlThreadPool*>(m_contextp->threadPoolp())->numThreads())
+-                    + 1
+-              : 1;
+-
+-    // Split the groups into contiguous shards of about the same number of codes, splitting
+-    // groups at shard boundaries. Committing the shards in order gives the same output as
+-    // dumping serially. Codes start from 1.
+-    const uint32_t maxCodes = std::max((m_nextCode - 1 + nShards - 1) / nShards, 1U);
+-    // Codes of the value 'i' of a group, the whole values first, then the slices
+-    const auto valueCodes = [](const Group& group, size_t i) -> uint32_t {
+-        const size_t nWholes = group.m_wholes.size();
+-        return VL_WORDS_I(i < nWholes ? group.m_wholes[i].m_bits
+-                                      : group.m_slices[i - nWholes].m_bits);
+-    };
+-    std::vector<std::pair<VlRtmdActSet, Group>> groupVec;
+-    m_shards.clear();
+-    m_shards.emplace_back();
+-    uint32_t shardCodes = 0;  // Codes in the last shard
+-    for (std::pair<VlRtmdActSet, Group>& pair : m_groupVec) {
+-        Group& group = pair.second;
+-        while (true) {
+-            // The number of values of the group that fit in the last shard, which holds at
+-            // least one value, or all of them if no more shards can be added
+-            const size_t nValues = group.m_wholes.size() + group.m_slices.size();
+-            size_t n = 0;
+-            if (m_shards.size() == nShards) {
+-                n = nValues;
+-            } else {
+-                for (; n < nValues; ++n) {
+-                    const uint32_t codes = valueCodes(group, n);
+-                    if (shardCodes && shardCodes + codes > maxCodes) break;
+-                    shardCodes += codes;
+-                }
+-            }
+-            // All fit, continue with the next group
+-            if (n == nValues) {
+-                groupVec.emplace_back(pair.first, std::move(group));
+-                break;
+-            }
+-            // Move the values that fit to a group of their own, in the last shard
+-            if (n) {
+-                const size_t nWholes = std::min(n, group.m_wholes.size());
+-                const auto wholesEnd = group.m_wholes.begin() + nWholes;
+-                const auto slicesEnd = group.m_slices.begin() + (n - nWholes);
+-                Group first{group.m_storage, group.m_valueStorage, {}, {}};
+-                first.m_wholes.assign(group.m_wholes.begin(), wholesEnd);
+-                first.m_slices.assign(group.m_slices.begin(), slicesEnd);
+-                groupVec.emplace_back(pair.first, std::move(first));
+-                group.m_wholes.erase(group.m_wholes.begin(), wholesEnd);
+-                group.m_slices.erase(group.m_slices.begin(), slicesEnd);
++    // Now that we know the number of codes, allocate space for the buffer
++    // holding previous signal values.
++    if (!m_sigs_oldvalp) m_sigs_oldvalp = new uint32_t[nextCode()];
++
++    // Apply enables
++    if (m_sigs_enabledp) VL_DO_CLEAR(delete[] m_sigs_enabledp, m_sigs_enabledp = nullptr);
++    if (!m_sigs_enabledVec.empty()) {
++        // Else if was empty, m_sigs_enabledp = nullptr to short circuit tests
++        // But it isn't, so alloc one bit for each code to indicate enablement
++        // We don't want to still use m_signs_enabledVec as std::vector<bool> is not
++        // guaranteed to be fast
++        m_sigs_enabledp = new uint32_t[1 + VL_WORDS_I(nextCode())]{0};
++        m_sigs_enabledVec.reserve(nextCode());
++        for (size_t code = 0; code < nextCode(); ++code) {
++            if (m_sigs_enabledVec[code]) {
++                m_sigs_enabledp[VL_BITWORD_I(code)] |= 1U << VL_BITBIT_I(code);
+             }
+-            // Start the next shard
+-            m_shards.back().m_end = groupVec.size();
+-            m_shards.emplace_back();
+-            m_shards.back().m_begin = groupVec.size();
+-            shardCodes = 0;
+         }
++        m_sigs_enabledVec.clear();
+     }
+-    m_shards.back().m_end = groupVec.size();
+-    m_groupVec = std::move(groupVec);
+ 
+-    // Room in each shard for extracting a wide slice, no wider than the widest signal
+-    for (Shard& shard : m_shards) shard.m_wideSlice.resize(VL_WORDS_I(m_maxBits));
++    // Set callback so flush/abort will flush this file
++    Verilated::addFlushCb(VerilatedTrace<VL_SUB_T, VL_BUF_T>::onFlush, this);
++    Verilated::addExitCb(VerilatedTrace<VL_SUB_T, VL_BUF_T>::onExit, this);
++}
+ 
+-    // Now that we know the number of codes, allocate space for the buffer holding
+-    // previous signal values.
+-    if (!m_sigs_oldvalp) m_sigs_oldvalp = new uint32_t[m_nextCode];
++template <>
++bool VerilatedTrace<VL_SUB_T, VL_BUF_T>::declCode(uint32_t code, const std::string& declName,
++                                                  uint32_t bits) {
++    if (VL_UNCOVERABLE(!code)) {
++        VL_FATAL_MT(__FILE__, __LINE__, "", "Internal: internal trace problem, code 0 is illegal");
++    }
++    // To keep it simple, this is O(enables * signals), but we expect few enables
++    bool enabled = false;
++    if (m_dumpvars.empty()) enabled = true;
++    for (const auto& item : m_dumpvars) {
++        const int dumpvarsLevel = item.first;
++        const char* dvp = item.second.c_str();
++        const char* np = declName.c_str();
++        while (*dvp && *dvp == *np) {
++            ++dvp;
++            ++np;
++        }
++        if (*dvp) continue;  // Didn't match dumpvar item
++        if (*np && *np != ' ') continue;  // e.g. "t" isn't a match for "top"
++        int levels = 0;
++        while (*np) {
++            if (*np++ == ' ') ++levels;
++        }
++        if (levels > dumpvarsLevel) continue;  // Too deep
++        // We only need to set first code word if it's a multicode signal
++        // as that's all we'll check for later
++        if (m_sigs_enabledVec.size() <= code) m_sigs_enabledVec.resize((code + 1024) * 2);
++        m_sigs_enabledVec[code] = true;
++        enabled = true;
++        break;
++    }
+ 
+-    // Set callback so flush/abort will flush this file
+-    Verilated::addFlushCb(onFlush, this);
+-    Verilated::addExitCb(onExit, this);
++    ++m_numSignals;
++    m_maxBits = std::max(m_maxBits, bits);
++    return enabled;
+ }
+ 
+ //=========================================================================
+@@ -321,9 +214,13 @@
+ // External interface to client code
+ 
+ template <>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::set_time_unit(const char*) VL_MT_SAFE {}
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::set_time_unit(const char* unitp) VL_MT_SAFE {
++    m_timeUnit = timescaleToDouble(unitp);
++}
+ template <>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::set_time_unit(const std::string&) VL_MT_SAFE {}
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::set_time_unit(const std::string& unit) VL_MT_SAFE {
++    set_time_unit(unit.c_str());
++}
+ template <>
+ void VerilatedTrace<VL_SUB_T, VL_BUF_T>::set_time_resolution(const char* unitp) VL_MT_SAFE {
+     m_timeRes = timescaleToDouble(unitp);
+@@ -337,7 +234,212 @@
+     if (level == 0) {
+         m_dumpvars.clear();  // empty = everything on
+     } else {
+-        m_dumpvars.emplace_back(level, hier);
++        // Convert Verilog . separators to trace space separators
++        std::string hierSpaced = hier;
++        for (auto& i : hierSpaced) {
++            if (i == '.') i = ' ';
++        }
++        m_dumpvars.emplace_back(level, hierSpaced);
++    }
++}
++
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::parallelWorkerTask(void* datap) {  // adapted signature
++    ParallelWorkerData* const wdp = reinterpret_cast<ParallelWorkerData*>(datap);
++    // Run the task
++    wdp->m_cb(wdp->m_userp, wdp->m_bufp);
++    // Mark buffer as ready
++    const VerilatedLockGuard lock{wdp->m_mutex};
++    wdp->m_ready.store(true);
++    if (wdp->m_waiting) wdp->m_cv.notify_one();
++}
++
++template <>
++VL_ATTR_NOINLINE void VerilatedTrace<VL_SUB_T, VL_BUF_T>::ParallelWorkerData::wait() {
++    // Spin for a while, waiting for the buffer to become ready
++    for (int i = 0; i < VL_LOCK_SPINS; ++i) {
++        if (VL_LIKELY(m_ready.load(std::memory_order_relaxed))) return;
++        VL_CPU_RELAX();
++    }
++    // We have been spinning for a while, so yield the thread
++    VerilatedLockGuard lock{m_mutex};
++    m_waiting = true;
++    m_cv.wait(m_mutex, [this] { return m_ready.load(std::memory_order_relaxed); });
++    m_waiting = false;
++}
++
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::runCallbacks(const std::vector<CallbackRecord>& cbVec) {
++    if (parallel()) {
++        // If tracing in parallel, dispatch to the thread pool
++        VlThreadPool* threadPoolp = static_cast<VlThreadPool*>(m_contextp->threadPoolp());
++        // List of work items for thread (std::list, as ParallelWorkerData is not movable)
++        std::list<ParallelWorkerData> workerData;
++        // We use the whole pool + the main thread
++        const unsigned threads = threadPoolp->numThreads() + 1;
++        // Main thread executes all jobs with index % threads == 0
++        std::vector<ParallelWorkerData*> mainThreadWorkerData;
++        // Enqueue all the jobs
++        for (const CallbackRecord& cbr : cbVec) {
++            // Always get the trace buffer on the main thread
++            Buffer* const bufp = getTraceBuffer(cbr.m_fidx);
++            // Create new work item
++            workerData.emplace_back(cbr.m_dumpCb, cbr.m_userp, bufp);
++            // Grab the new work item
++            ParallelWorkerData* const itemp = &workerData.back();
++            // Enqueue task to thread pool, or main thread
++            if (unsigned rem = cbr.m_fidx % threads) {
++                threadPoolp->workerp(rem - 1)->addTask(parallelWorkerTask, itemp);
++            } else {
++                mainThreadWorkerData.push_back(itemp);
++            }
++        }
++        // Execute main thread jobs
++        for (ParallelWorkerData* const itemp : mainThreadWorkerData) {
++            parallelWorkerTask(itemp);
++        }
++        // Commit all trace buffers in order
++        for (ParallelWorkerData& item : workerData) {
++            // Wait until ready
++            item.wait();
++            // Commit the buffer
++            commitTraceBuffer(item.m_bufp);
++        }
++
++        // Done
++        return;
++    }
++    // Fall back on sequential execution
++    for (const CallbackRecord& cbr : cbVec) {
++        Buffer* const traceBufferp = getTraceBuffer(cbr.m_fidx);
++        cbr.m_dumpCb(cbr.m_userp, traceBufferp);
++        commitTraceBuffer(traceBufferp);
++    }
++}
++
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dump(uint64_t timeui) VL_MT_SAFE_EXCLUDES(m_mutex) {
++    // Not really VL_MT_SAFE but more VL_MT_UNSAFE_ONE.
++    // This does get the mutex, but if multiple threads are trying to dump
++    // chances are the data being dumped will have other problems
++    const VerilatedLockGuard lock{m_mutex};
++    if (VL_UNCOVERABLE(m_didSomeDump && timeui <= m_timeLastDump)) {  // LCOV_EXCL_START
++        VL_PRINTF_MT("%%Warning: previous dump at t=%" PRIu64 ", requesting t=%" PRIu64
++                     ", dump call ignored\n",
++                     m_timeLastDump, timeui);
++        return;
++    }  // LCOV_EXCL_STOP
++    m_timeLastDump = timeui;
++    m_didSomeDump = true;
++
++    Verilated::quiesce();
++
++    // Call hook for format-specific behaviour
++    if (VL_UNLIKELY(m_fullDump)) {
++        if (!preFullDump()) return;
++    } else {
++        if (!preChangeDump()) return;
++    }
++
++    // Update time point
++    emitTimeChange(timeui);
++
++    // Run the callbacks
++    if (VL_UNLIKELY(m_fullDump)) {
++        m_fullDump = false;  // No more need for next dump to be full
++        runCallbacks(m_fullCbs);
++    } else {
++        runCallbacks(m_chgCbs);
++    }
++
++    if (VL_UNLIKELY(m_constDump)) {
++        m_constDump = false;
++        runCallbacks(m_constCbs);
++    }
++
++    for (const CallbackRecord& cbr : m_cleanupCbs) cbr.m_cleanupCb(cbr.m_userp, self());
++}
++
++//=============================================================================
++// Non-hot path internal interface to Verilator generated code
++
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::addModel(VerilatedModel* modelp)
++    VL_MT_SAFE_EXCLUDES(m_mutex) {
++    const VerilatedLockGuard lock{m_mutex};
++
++    const bool newModel = m_models.insert(modelp).second;
++    VerilatedContext* const contextp = modelp->contextp();
++
++    // Validate
++    if (!newModel) {  // LCOV_EXCL_START
++        VL_FATAL_MT(
++            __FILE__, __LINE__, "",
++            "The same model has already been added to this trace file or VerilatedContext");
++    }
++    if (VL_UNCOVERABLE(m_contextp && contextp != m_contextp)) {
++        VL_FATAL_MT(__FILE__, __LINE__, "",
++                    "A trace file instance can only handle models from the same VerilatedContext");
++    }
++    if (VL_UNCOVERABLE(m_didSomeDump)) {
++        VL_FATAL_MT(__FILE__, __LINE__, "",
++                    "Cannot add models to a trace file if 'dump' has already been called");
++    }  // LCOV_EXCL_STOP
++
++    // Keep hold of the context
++    m_contextp = contextp;
++
++    // Get the desired trace config from the model
++    const std::unique_ptr<VerilatedTraceConfig> configp = modelp->traceConfig();
++
++    // Configure trace base class
++    // If at least one model requests parallel tracing, then use it
++    m_parallel |= configp->m_useParallel;
++
++    // Configure format-specific sub class
++    configure(*(configp.get()));
++}
++
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::addCallbackRecord(std::vector<CallbackRecord>& cbVec,
++                                                           CallbackRecord&& cbRec)
++    VL_MT_SAFE_EXCLUDES(m_mutex) {
++    const VerilatedLockGuard lock{m_mutex};
++    cbVec.push_back(cbRec);
++}
++
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::addInitCb(initCb_t cb, void* userp,
++                                                   const std::string& name, bool isLibInstance,
++                                                   uint32_t nTraceCodes) VL_MT_SAFE {
++    addCallbackRecord(m_initCbs, CallbackRecord{cb, userp, isLibInstance, name, nTraceCodes});
++}
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::addConstCb(dumpCb_t cb, uint32_t fidx,
++                                                    void* userp) VL_MT_SAFE {
++    addCallbackRecord(m_constCbs, CallbackRecord{cb, fidx, userp});
++}
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::addFullCb(dumpCb_t cb, uint32_t fidx,
++                                                   void* userp) VL_MT_SAFE {
++    addCallbackRecord(m_fullCbs, CallbackRecord{cb, fidx, userp});
++}
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::addChgCb(dumpCb_t cb, uint32_t fidx,
++                                                  void* userp) VL_MT_SAFE {
++    addCallbackRecord(m_chgCbs, CallbackRecord{cb, fidx, userp});
++}
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::addCleanupCb(cleanupCb_t cb, void* userp) VL_MT_SAFE {
++    addCallbackRecord(m_cleanupCbs, CallbackRecord{cb, userp});
++}
++
++template <>
++void VerilatedTrace<VL_SUB_T, VL_BUF_T>::initLib(const std::string& name) VL_MT_SAFE {
++    // Note it's possible the instance doesn't exist if the lib was compiled without tracing
++    for (size_t i = 0; i < m_initCbs.size(); ++i) {
++        if (m_initCbs[i].m_name != name) continue;
++        runInitCallback(i, false);
+     }
+ }
+ 
+@@ -347,7 +449,7 @@
+ // All of these take a destination pointer where the string will be emitted,
+ // and a value to convert. There are a couple of variants for efficiency.
+ 
+-inline void cvtCDataToStr(char* dstp, CData value) {
++static inline void cvtCDataToStr(char* dstp, CData value) {
+ #ifdef VL_HAVE_SSE2
+     // Similar to cvtSDataToStr but only the bottom 8 byte lanes are used
+     const __m128i a = _mm_cvtsi32_si128(value);
+@@ -369,7 +471,7 @@
+ #endif
+ }
+ 
+-inline void cvtSDataToStr(char* dstp, SData value) {
++static inline void cvtSDataToStr(char* dstp, SData value) {
+ #ifdef VL_HAVE_SSE2
+     // We want each bit in the 16-bit input value to end up in a byte lane
+     // within the 128-bit XMM register. Note that x86 is little-endian and we
+@@ -405,7 +507,7 @@
+ #endif
+ }
+ 
+-inline void cvtIDataToStr(char* dstp, IData value) {
++static inline void cvtIDataToStr(char* dstp, IData value) {
+ #ifdef VL_HAVE_AVX2
+     // Similar to cvtSDataToStr but the bottom 16-bits are processed in the
+     // top half of the YMM registers
+@@ -424,7 +526,7 @@
+ #endif
+ }
+ 
+-inline void cvtQDataToStr(char* dstp, QData value) {
++static inline void cvtQDataToStr(char* dstp, QData value) {
+     cvtIDataToStr(dstp, value >> 32);
+     cvtIDataToStr(dstp + 32, value);
+ }
+@@ -437,7 +539,8 @@
+ template <>
+ VerilatedTraceBuffer<VL_BUF_T>::VerilatedTraceBuffer(Trace& owner)
+     : VL_BUF_T{owner}
+-    , m_sigs_oldvalp{owner.m_sigs_oldvalp} {}
++    , m_sigs_oldvalp{owner.m_sigs_oldvalp}
++    , m_sigs_enabledp{owner.m_sigs_enabledp} {}
+ 
+ // These functions must write the new value back into the old value store,
+ // and subsequently call the format-specific emit* implementations. Note
+@@ -445,401 +548,74 @@
+ // the emit* functions can be inlined for performance.
+ 
+ template <>
+-void VerilatedTraceBuffer<VL_BUF_T>::fullBit(uint32_t code, CData newval) {
+-    m_sigs_oldvalp[code] = newval;  // Still copy even if not tracing so chg doesn't call full
++void VerilatedTraceBuffer<VL_BUF_T>::fullBit(uint32_t* oldp, CData newval) {
++    const uint32_t code = oldp - m_sigs_oldvalp;
++    *oldp = newval;  // Still copy even if not tracing so chg doesn't call full
++    if (VL_UNLIKELY(m_sigs_enabledp && !(VL_BITISSET_W(m_sigs_enabledp, code)))) return;
+     emitBit(code, newval);
+ }
+ 
+ template <>
+-void VerilatedTraceBuffer<VL_BUF_T>::fullEvent(uint32_t code, const VlEventBase* newvalp) {
+-    // No need to update the previous value
++void VerilatedTraceBuffer<VL_BUF_T>::fullEvent(uint32_t* oldp, const VlEventBase* newvalp) {
++    const uint32_t code = oldp - m_sigs_oldvalp;
++    // No need to update *oldp
+     if (newvalp->isTriggered()) emitEvent(code);
+ }
+ 
+ template <>
+-void VerilatedTraceBuffer<VL_BUF_T>::fullCData(uint32_t code, CData newval, int bits) {
+-    m_sigs_oldvalp[code] = newval;  // Still copy even if not tracing so chg doesn't call full
++void VerilatedTraceBuffer<VL_BUF_T>::fullEventTriggered(uint32_t* oldp) {
++    const uint32_t code = oldp - m_sigs_oldvalp;
++    // No need to update *oldp
++    emitEvent(code);
++}
++
++template <>
++void VerilatedTraceBuffer<VL_BUF_T>::fullCData(uint32_t* oldp, CData newval, int bits) {
++    const uint32_t code = oldp - m_sigs_oldvalp;
++    *oldp = newval;  // Still copy even if not tracing so chg doesn't call full
++    if (VL_UNLIKELY(m_sigs_enabledp && !(VL_BITISSET_W(m_sigs_enabledp, code)))) return;
+     emitCData(code, newval, bits);
+ }
+ 
+ template <>
+-void VerilatedTraceBuffer<VL_BUF_T>::fullSData(uint32_t code, SData newval, int bits) {
+-    m_sigs_oldvalp[code] = newval;  // Still copy even if not tracing so chg doesn't call full
++void VerilatedTraceBuffer<VL_BUF_T>::fullSData(uint32_t* oldp, SData newval, int bits) {
++    const uint32_t code = oldp - m_sigs_oldvalp;
++    *oldp = newval;  // Still copy even if not tracing so chg doesn't call full
++    if (VL_UNLIKELY(m_sigs_enabledp && !(VL_BITISSET_W(m_sigs_enabledp, code)))) return;
+     emitSData(code, newval, bits);
+ }
+ 
+ template <>
+-void VerilatedTraceBuffer<VL_BUF_T>::fullIData(uint32_t code, IData newval, int bits) {
+-    m_sigs_oldvalp[code] = newval;  // Still copy even if not tracing so chg doesn't call full
++void VerilatedTraceBuffer<VL_BUF_T>::fullIData(uint32_t* oldp, IData newval, int bits) {
++    const uint32_t code = oldp - m_sigs_oldvalp;
++    *oldp = newval;  // Still copy even if not tracing so chg doesn't call full
++    if (VL_UNLIKELY(m_sigs_enabledp && !(VL_BITISSET_W(m_sigs_enabledp, code)))) return;
+     emitIData(code, newval, bits);
+ }
+ 
+ template <>
+-void VerilatedTraceBuffer<VL_BUF_T>::fullQData(uint32_t code, QData newval, int bits) {
+-    std::memcpy(m_sigs_oldvalp + code, &newval, sizeof(newval));
++void VerilatedTraceBuffer<VL_BUF_T>::fullQData(uint32_t* oldp, QData newval, int bits) {
++    const uint32_t code = oldp - m_sigs_oldvalp;
++    std::memcpy(oldp, &newval, sizeof(newval));
++    if (VL_UNLIKELY(m_sigs_enabledp && !(VL_BITISSET_W(m_sigs_enabledp, code)))) return;
+     emitQData(code, newval, bits);
+ }
+ 
+ template <>
+-void VerilatedTraceBuffer<VL_BUF_T>::fullWData(uint32_t code, WDataInP newval, int bits) {
+-    uint32_t* const oldp = m_sigs_oldvalp + code;
++void VerilatedTraceBuffer<VL_BUF_T>::fullWData(uint32_t* oldp, WDataInP newval, int bits) {
++    const uint32_t code = oldp - m_sigs_oldvalp;
+     for (int i = 0; i < VL_WORDS_I(bits); ++i) oldp[i] = newval[i];
++    if (VL_UNLIKELY(m_sigs_enabledp && !(VL_BITISSET_W(m_sigs_enabledp, code)))) return;
+     emitWData(code, newval, bits);
+ }
+ 
+ template <>
+-void VerilatedTraceBuffer<VL_BUF_T>::fullDouble(uint32_t code, double newval) {
+-    std::memcpy(m_sigs_oldvalp + code, &newval, sizeof(newval));
++void VerilatedTraceBuffer<VL_BUF_T>::fullDouble(uint32_t* oldp, double newval) {
++    const uint32_t code = oldp - m_sigs_oldvalp;
++    std::memcpy(oldp, &newval, sizeof(newval));
++    if (VL_UNLIKELY(m_sigs_enabledp && !(VL_BITISSET_W(m_sigs_enabledp, code)))) return;
+     // cppcheck-suppress invalidPointerCast
+     emitDouble(code, newval);
+ }
+ 
+-//=========================================================================
+-// Dumping
+-
+-template <>
+-template <bool T_Full, VlRtmdDataType::StorageKind T_Storage>
+-VL_ATTR_ALWINLINE void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpValue(Buffer* bufp, uint32_t code,
+-                                                                     const void* datap,
+-                                                                     int bits) VL_MT_UNSAFE {
+-    switch (T_Storage) {
+-    case StorageKind::CDATA: {
+-        const CData val = *static_cast<const CData*>(datap);
+-        // Single bits are dumped as scalars
+-        if (bits == 1) {
+-            if VL_CONSTEXPR_CXX17 (T_Full) {
+-                bufp->fullBit(code, val);
+-            } else {
+-                bufp->chgBit(code, val);
+-            }
+-        } else {
+-            if VL_CONSTEXPR_CXX17 (T_Full) {
+-                bufp->fullCData(code, val, bits);
+-            } else {
+-                bufp->chgCData(code, val, bits);
+-            }
+-        }
+-        break;
+-    }
+-    case StorageKind::SDATA: {
+-        SData val;
+-        std::memcpy(&val, datap, sizeof(val));  // Might be unaligned, see addSignal
+-        if VL_CONSTEXPR_CXX17 (T_Full) {
+-            bufp->fullSData(code, val, bits);
+-        } else {
+-            bufp->chgSData(code, val, bits);
+-        }
+-        break;
+-    }
+-    case StorageKind::IDATA: {
+-        IData val;
+-        std::memcpy(&val, datap, sizeof(val));  // Might be unaligned, see addSignal
+-        if VL_CONSTEXPR_CXX17 (T_Full) {
+-            bufp->fullIData(code, val, bits);
+-        } else {
+-            bufp->chgIData(code, val, bits);
+-        }
+-        break;
+-    }
+-    case StorageKind::QDATA: {
+-        QData val;
+-        std::memcpy(&val, datap, sizeof(val));  // Might be unaligned, see addSignal
+-        if VL_CONSTEXPR_CXX17 (T_Full) {
+-            bufp->fullQData(code, val, bits);
+-        } else {
+-            bufp->chgQData(code, val, bits);
+-        }
+-        break;
+-    }
+-    case StorageKind::WDATA: {
+-        const WDataInP valp = WDataInP::external(static_cast<const EData*>(datap));
+-        if VL_CONSTEXPR_CXX17 (T_Full) {
+-            bufp->fullWData(code, valp, bits);
+-        } else {
+-            bufp->chgWData(code, valp, bits);
+-        }
+-        break;
+-    }
+-    case StorageKind::DOUBLE: {
+-        const double val = *static_cast<const double*>(datap);
+-        if VL_CONSTEXPR_CXX17 (T_Full) {
+-            bufp->fullDouble(code, val);
+-        } else {
+-            bufp->chgDouble(code, val);
+-        }
+-        break;
+-    }
+-    case StorageKind::EVENT: {
+-        const VlEventBase* const valp = static_cast<const VlEventBase*>(datap);
+-        if VL_CONSTEXPR_CXX17 (T_Full) {
+-            bufp->fullEvent(code, valp);
+-        } else {
+-            bufp->chgEvent(code, valp);
+-        }
+-        break;
+-    }
+-    }
+-}
+-
+-template <>
+-template <bool T_Full, VlRtmdDataType::StorageKind T_Storage, VlRtmdDataType::StorageKind T_Value>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpSlices(Buffer* bufp, const Group& group,
+-                                                    EData* wideSlicep) VL_MT_UNSAFE {
+-    // Only the packed value is read: whole by its own type if it fits in a quadword, otherwise
+-    // the words holding the slice. A narrow slice is extracted into a quadword, which is read
+-    // back as a value of its width, so the low bytes, as the host is little endian.
+-    for (const Slice& slice : group.m_slices) {
+-        const int bits = static_cast<int>(slice.m_bits);
+-        if VL_CONSTEXPR_CXX17 (T_Storage == StorageKind::WDATA) {
+-            // A wide slice is of a wide value
+-            const WDataInP valuep = WDataInP::external(static_cast<const EData*>(slice.m_datap));
+-            VL_SEL_WWII(bits, static_cast<int>(slice.m_valueBits), WDataOutP::external(wideSlicep),
+-                        valuep, slice.m_lsb, slice.m_bits);
+-            // Clear the bits above the slice
+-            if (VL_BITBIT_E(bits)) wideSlicep[VL_WORDS_I(bits) - 1] &= VL_MASK_E(bits);
+-            dumpValue<T_Full, T_Storage>(bufp, slice.m_code, wideSlicep, bits);
+-        } else {
+-            QData value;
+-            if VL_CONSTEXPR_CXX17 (T_Value == StorageKind::CDATA) {
+-                value = *static_cast<const CData*>(slice.m_datap) >> slice.m_lsb;
+-            } else if VL_CONSTEXPR_CXX17 (T_Value == StorageKind::SDATA) {
+-                value = *static_cast<const SData*>(slice.m_datap) >> slice.m_lsb;
+-            } else if VL_CONSTEXPR_CXX17 (T_Value == StorageKind::IDATA) {
+-                value = *static_cast<const IData*>(slice.m_datap) >> slice.m_lsb;
+-            } else if VL_CONSTEXPR_CXX17 (T_Value == StorageKind::QDATA) {
+-                value = *static_cast<const QData*>(slice.m_datap) >> slice.m_lsb;
+-            } else {
+-                const WDataInP valuep
+-                    = WDataInP::external(static_cast<const EData*>(slice.m_datap));
+-                value = VL_SEL_QWII(static_cast<int>(slice.m_valueBits), valuep, slice.m_lsb,
+-                                    slice.m_bits);
+-            }
+-            value &= VL_MASK_Q(bits);
+-            dumpValue<T_Full, T_Storage>(bufp, slice.m_code, &value, bits);
+-        }
+-    }
+-}
+-
+-template <>
+-template <bool T_Full, VlRtmdDataType::StorageKind T_Storage>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpGroupSlices(Buffer* bufp, const Group& group,
+-                                                         EData* wideSlicep) VL_MT_UNSAFE {
+-    // Dispatch on how the packed values are stored once for the whole group
+-    switch (group.m_valueStorage) {
+-    case StorageKind::CDATA:
+-        dumpSlices<T_Full, T_Storage, wider(T_Storage, StorageKind::CDATA)>(bufp, group,
+-                                                                            wideSlicep);
+-        break;
+-    case StorageKind::SDATA:
+-        dumpSlices<T_Full, T_Storage, wider(T_Storage, StorageKind::SDATA)>(bufp, group,
+-                                                                            wideSlicep);
+-        break;
+-    case StorageKind::IDATA:
+-        dumpSlices<T_Full, T_Storage, wider(T_Storage, StorageKind::IDATA)>(bufp, group,
+-                                                                            wideSlicep);
+-        break;
+-    case StorageKind::QDATA:
+-        dumpSlices<T_Full, T_Storage, wider(T_Storage, StorageKind::QDATA)>(bufp, group,
+-                                                                            wideSlicep);
+-        break;
+-    case StorageKind::WDATA:
+-        dumpSlices<T_Full, T_Storage, StorageKind::WDATA>(bufp, group, wideSlicep);
+-        break;
+-    case StorageKind::DOUBLE:
+-    case StorageKind::EVENT: break;  // LCOV_EXCL_LINE
+-    }
+-}
+-
+-template <>
+-template <bool T_Full, VlRtmdDataType::StorageKind T_Storage>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpGroupWholes(Buffer* bufp,
+-                                                         const Group& group) VL_MT_UNSAFE {
+-    for (const Whole& whole : group.m_wholes) {
+-        dumpValue<T_Full, T_Storage>(bufp, whole.m_code, whole.m_datap,
+-                                     static_cast<int>(whole.m_bits));
+-    }
+-}
+-
+-template <>
+-template <bool T_Full>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpGroupDispatch(Buffer* bufp, const Group& group,
+-                                                           EData* wideSlicep) VL_MT_UNSAFE {
+-    // Dispatch on how the values are stored once for the whole group. Events and reals have no
+-    // slices.
+-    switch (group.m_storage) {
+-    case StorageKind::CDATA:
+-        dumpGroupWholes<T_Full, StorageKind::CDATA>(bufp, group);
+-        dumpGroupSlices<T_Full, StorageKind::CDATA>(bufp, group, wideSlicep);
+-        break;
+-    case StorageKind::SDATA:
+-        dumpGroupWholes<T_Full, StorageKind::SDATA>(bufp, group);
+-        dumpGroupSlices<T_Full, StorageKind::SDATA>(bufp, group, wideSlicep);
+-        break;
+-    case StorageKind::IDATA:
+-        dumpGroupWholes<T_Full, StorageKind::IDATA>(bufp, group);
+-        dumpGroupSlices<T_Full, StorageKind::IDATA>(bufp, group, wideSlicep);
+-        break;
+-    case StorageKind::QDATA:
+-        dumpGroupWholes<T_Full, StorageKind::QDATA>(bufp, group);
+-        dumpGroupSlices<T_Full, StorageKind::QDATA>(bufp, group, wideSlicep);
+-        break;
+-    case StorageKind::WDATA:
+-        dumpGroupWholes<T_Full, StorageKind::WDATA>(bufp, group);
+-        dumpGroupSlices<T_Full, StorageKind::WDATA>(bufp, group, wideSlicep);
+-        break;
+-    case StorageKind::DOUBLE: dumpGroupWholes<T_Full, StorageKind::DOUBLE>(bufp, group); break;
+-    case StorageKind::EVENT: dumpGroupWholes<T_Full, StorageKind::EVENT>(bufp, group); break;
+-    }
+-}
+-
+-template <>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpX(Buffer* bufp) VL_MT_UNSAFE {
+-    for (const std::pair<VlRtmdActSet, Group>& pair : m_groupVec) {
+-        const Group& group = pair.second;
+-        if (group.m_storage == StorageKind::DOUBLE || group.m_storage == StorageKind::EVENT) {
+-            continue;  // Has no unknown value
+-        }
+-        for (const Whole& whole : group.m_wholes) {
+-            bufp->emitX(whole.m_code, static_cast<int>(whole.m_bits));
+-        }
+-        for (const Slice& slice : group.m_slices) {
+-            bufp->emitX(slice.m_code, static_cast<int>(slice.m_bits));
+-        }
+-    }
+-}
+-
+-template <>
+-template <bool T_Full>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpShard(Buffer* bufp, Shard& shard) VL_MT_UNSAFE {
+-    EData* const wideSlicep = shard.m_wideSlice.data();
+-    if VL_CONSTEXPR_CXX17 (T_Full) {
+-        // Dump all values
+-        for (size_t i = shard.m_begin; i < shard.m_end; ++i) {
+-            dumpGroupDispatch<true>(bufp, m_groupVec[i].second, wideSlicep);
+-        }
+-        return;
+-    }
+-    // Dump the changed values, skipping those that have not changed since the last dump.
+-    // The groups of an activity set are adjacent, so check each set only once.
+-    const VlRtmdActSet* lastActSetp = nullptr;
+-    bool active = false;
+-    for (size_t i = shard.m_begin; i < shard.m_end; ++i) {
+-        const VlRtmdActSet& actSet = m_groupVec[i].first;
+-        if (!lastActSetp || !(actSet == *lastActSetp)) {
+-            lastActSetp = &actSet;
+-            active = actSet.active();
+-        }
+-        if (!active) continue;
+-        dumpGroupDispatch<false>(bufp, m_groupVec[i].second, wideSlicep);
+-    }
+-}
+-
+-template <>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::parallelWorkerTask(void* datap) {
+-    ParallelWorkerData* const wdp = reinterpret_cast<ParallelWorkerData*>(datap);
+-    // Dump the shard
+-    if (wdp->m_full) {
+-        wdp->m_trace.dumpShard<true>(wdp->m_bufp, wdp->m_shard);
+-    } else {
+-        wdp->m_trace.dumpShard<false>(wdp->m_bufp, wdp->m_shard);
+-    }
+-    // Mark buffer as ready
+-    const VerilatedLockGuard lock{wdp->m_mutex};
+-    wdp->m_ready.store(true);
+-    if (wdp->m_waiting) wdp->m_cv.notify_one();
+-}
+-
+-template <>
+-VL_ATTR_NOINLINE void VerilatedTrace<VL_SUB_T, VL_BUF_T>::ParallelWorkerData::wait() {
+-    // Spin for a while, waiting for the buffer to become ready
+-    for (int i = 0; i < VL_LOCK_SPINS; ++i) {
+-        if (VL_LIKELY(m_ready.load(std::memory_order_relaxed))) return;
+-        VL_CPU_RELAX();
+-    }
+-    // We have been spinning for a while, so yield the thread
+-    VerilatedLockGuard lock{m_mutex};
+-    m_waiting = true;
+-    m_cv.wait(m_mutex, [this] { return m_ready.load(std::memory_order_relaxed); });
+-    m_waiting = false;
+-}
+-
+-template <>
+-void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dump(uint64_t timeui) VL_MT_SAFE_EXCLUDES(m_mutex) {
+-    // Not really VL_MT_SAFE but more VL_MT_UNSAFE_ONE.
+-    // This does get the mutex, but if multiple threads are trying to dump
+-    // chances are the data being dumped will have other problems
+-    const VerilatedLockGuard lock{m_mutex};
+-    if (VL_UNCOVERABLE(m_didSomeDump && timeui <= m_timeLastDump)) {  // LCOV_EXCL_START
+-        VL_PRINTF_MT("%%Warning: previous dump at t=%" PRIu64 ", requesting t=%" PRIu64
+-                     ", dump call ignored\n",
+-                     m_timeLastDump, timeui);
+-        return;
+-    }  // LCOV_EXCL_STOP
+-    m_timeLastDump = timeui;
+-    m_didSomeDump = true;
+-
+-    // $dumpoff and $dumpon take effect at the end of the time they were executed
+-    const bool suspend = m_dumpOn && !m_dumpOnReq;
+-    if (VL_UNLIKELY(!m_dumpOn && !m_dumpOnReq)) return;
+-    m_dumpOn = m_dumpOnReq;
+-
+-    Verilated::quiesce();
+-
+-    // Call hook for format-specific behaviour
+-    if (VL_UNLIKELY(m_fullDump)) {
+-        if (!preFullDump()) return;
+-    } else {
+-        if (!preChangeDump()) return;
+-    }
+-
+-    // Update time point
+-    emitTimeChange(timeui);
+-
+-    if (VL_UNLIKELY(suspend)) {
+-        Buffer* const bufp = getTraceBuffer();
+-        dumpX(bufp);
+-        commitTraceBuffer(bufp);
+-        // Resume with a full dump, as changes while suspended are not tracked
+-        m_fullDump = true;
+-        return;
+-    }
+-
+-    // Dump the described models
+-    const bool full = m_fullDump;
+-    m_fullDump = false;
+-    if (!parallel()) {
+-        Buffer* const bufp = getTraceBuffer();
+-        if (VL_UNLIKELY(full)) {
+-            dumpShard<true>(bufp, m_shards.front());
+-        } else {
+-            dumpShard<false>(bufp, m_shards.front());
+-        }
+-        commitTraceBuffer(bufp);
+-    } else {
+-        // Dump each shard on its own thread, the first on this one
+-        VlThreadPool* const threadPoolp = static_cast<VlThreadPool*>(m_contextp->threadPoolp());
+-        // List of work items for threads (std::list, as ParallelWorkerData is not movable)
+-        std::list<ParallelWorkerData> workerData;
+-        for (size_t i = 0; i < m_shards.size(); ++i) {
+-            // Always get the trace buffer on the main thread
+-            workerData.emplace_back(*this, m_shards[i], getTraceBuffer(), full);
+-            if (i) {
+-                threadPoolp->workerp(static_cast<int>(i - 1))
+-                    ->addTask(parallelWorkerTask, &workerData.back());
+-            }
+-        }
+-        parallelWorkerTask(&workerData.front());
+-        // Commit all trace buffers in order
+-        for (ParallelWorkerData& item : workerData) {
+-            // Wait until ready
+-            item.wait();
+-            // Commit the buffer
+-            commitTraceBuffer(item.m_bufp);
+-        }
+-    }
+-
+-    // The models clear their activity flags at their next evaluation
+-    for (VerilatedModel* const modelp : m_modelps) modelp->m_didDump = true;
+-}
+-
+ #endif  // VL_CPPCHECK
+diff -ruN runtime-orig/verilated_vcd_c.cpp runtime/verilated_vcd_c.cpp
+--- runtime-orig/verilated_vcd_c.cpp	2026-12-15 16:06:54.152790190 +0000
++++ runtime/verilated_vcd_c.cpp	2026-12-15 18:10:50.944207092 +0000
+@@ -109,7 +109,7 @@
+     if (isOpen()) return;
+ 
+     // Set member variables
+-    m_filename = expandFilename(filename, "vcd");  // "" is ok, as someone may overload open
++    m_filename = filename;  // "" is ok, as someone may overload open
+ 
+     openNextImp(m_rolloverSize != 0);
+     if (!isOpen()) return;
+@@ -178,6 +178,7 @@
+         }
+     }
+     m_isOpen = true;
++    constDump(true);  // First dump must contain the const signals
+     fullDump(true);  // First dump must be full
+     m_wroteBytes = 0;
+ }
+@@ -217,6 +218,7 @@
+     // This function is on the flush() call path
+     if (!isOpen()) return;
+ 
++    Super::flushBase();
+     bufferFlush();
+     m_isOpen = false;
+     m_filep->close();
+@@ -236,11 +238,16 @@
+ void VerilatedVcd::close() VL_MT_SAFE_EXCLUDES(m_mutex) {
+     // This function is on the flush() call path
+     const VerilatedLockGuard lock{m_mutex};
++    if (!isOpen()) return;
+     closePrev();
++    // closePrev() called Super::flush(), so we just
++    // need to shut down the tracing thread here.
++    Super::closeBase();
+ }
+ 
+ void VerilatedVcd::flush() VL_MT_SAFE_EXCLUDES(m_mutex) {
+     const VerilatedLockGuard lock{m_mutex};
++    Super::flushBase();
+     bufferFlush();
+ }
+ 
+@@ -313,44 +320,83 @@
+     if (level_change > 0) m_indent += level_change;
+ }
+ 
+-void VerilatedVcd::beginScope(const char* namep, const char* typep) {
+-    printIndent(1);
+-    printStr("$scope ");
+-    printStr(typep);
+-    printStr(" ");
+-    printStr((m_namePrefixes.back() + namep).c_str());
+-    printStr(" $end\n");
+-    m_namePrefixes.emplace_back();
+-}
++void VerilatedVcd::pushPrefix(const char* namep, VerilatedTracePrefixType type) {
++    assert(!m_prefixStack.empty());  // Constructor makes an empty entry
++    const std::string name{namep};
++    // An empty name means this is the root of a model created with
++    // name()=="".  The tools get upset if we try to pass this as empty, so
++    // we put the signals under a new $rootio scope, but the signals
++    // further down will be peers, not children (as usual for name()!="").
++    const std::string prevPrefix = m_prefixStack.back().first;
++    if (name == "$rootio" && !prevPrefix.empty()) {
++        // Upper has name, we can suppress inserting $rootio, but still push so popPrefix works
++        m_prefixStack.emplace_back(prevPrefix, VerilatedTracePrefixType::ROOTIO_WRAPPER);
++        return;
++    }
++    if (name.empty()) {
++        m_prefixStack.emplace_back(prevPrefix, VerilatedTracePrefixType::ROOTIO_WRAPPER);
++        return;
++    }
++
++    const std::string newPrefix = prevPrefix + name;
++    bool properScope = false;
++    switch (type) {
++    case VerilatedTracePrefixType::SCOPE_MODULE:
++    case VerilatedTracePrefixType::SCOPE_INTERFACE:
++    case VerilatedTracePrefixType::STRUCT_PACKED:
++    case VerilatedTracePrefixType::STRUCT_UNPACKED:
++    case VerilatedTracePrefixType::UNION_PACKED: {
++        properScope = true;
++        break;
++    }
++    default: break;
++    }
++    if (properScope) {
++        printIndent(1);
++        printStr("$scope module ");
++        const std::string n = lastWord(newPrefix);
++        printStr(n.c_str());
++        printStr(" $end\n");
++    }
++    m_prefixStack.emplace_back(newPrefix + (properScope ? " " : ""), type);
++}
++
++void VerilatedVcd::popPrefix() {
++    assert(!m_prefixStack.empty());
++    switch (m_prefixStack.back().second) {
++    case VerilatedTracePrefixType::SCOPE_MODULE:
++    case VerilatedTracePrefixType::SCOPE_INTERFACE:
++    case VerilatedTracePrefixType::STRUCT_PACKED:
++    case VerilatedTracePrefixType::STRUCT_UNPACKED:
++    case VerilatedTracePrefixType::UNION_PACKED:
++        printIndent(-1);
++        printStr("$upscope $end\n");
++        break;
++    default: break;
++    }
++    m_prefixStack.pop_back();
++    assert(!m_prefixStack.empty());  // Always one left, the constructor's initial one
++}
++
++void VerilatedVcd::declare(uint32_t code, const char* name, const char* wirep, bool array,
++                           int arraynum, bool bussed, int msb, int lsb) {
++    const int bits = ((msb > lsb) ? (msb - lsb) : (lsb - msb)) + 1;
++
++    const std::string hierarchicalName = m_prefixStack.back().first + name;
+ 
+-void VerilatedVcd::endScope() {
+-    m_namePrefixes.pop_back();
+-    printIndent(-1);
+-    printStr("$upscope $end\n");
+-}
+-
+-void VerilatedVcd::declareSignal(uint32_t code, const char* namep, const VlRtmdVarType&,
+-                                 const VlRtmdDataType& dtype) {
+-    const VlRtmdDataType::StorageKind storage = dtype.storageKind();
+-    const char* const wirep = storage == VlRtmdDataType::StorageKind::EVENT    ? "event"
+-                              : storage == VlRtmdDataType::StorageKind::DOUBLE ? "real"
+-                                                                               : "wire";
+-    int msb;
+-    int lsb;
+-    const bool bussed = vlTraceRange(dtype, msb, lsb);
+-    const uint32_t bits = dtype.width();
+-
+-    const std::string name = m_namePrefixes.back() + namep;
+-
+-    // Room for the suffix entry of this code, doubling the table if needed
+-    const size_t entryEnd = (code + 1) * VL_TRACE_SUFFIX_ENTRY_SIZE;
+-    if (m_suffixes.size() < entryEnd) m_suffixes.resize(entryEnd * 2, 0);
++    const bool enabled = Super::declCode(code, hierarchicalName, bits);
++
++    if (m_suffixes.size() <= nextCode() * VL_TRACE_SUFFIX_ENTRY_SIZE) {
++        m_suffixes.resize(nextCode() * VL_TRACE_SUFFIX_ENTRY_SIZE * 2, 0);
++    }
+ 
+     // Keep upper bound on bytes a single signal can emit into the buffer
+     m_maxSignalBytes = std::max<size_t>(m_maxSignalBytes, bits + 32);
+     // Make sure write buffer is large enough, plus header
+     bufferResize(m_maxSignalBytes + 1024);
+ 
++    if (!enabled) return;
++
+     // Create the VCD code and build the suffix array entry
+     char vcdCode[VL_TRACE_SUFFIX_ENTRY_SIZE];
+     {
+@@ -387,7 +433,12 @@
+     decl += ' ';
+     decl += vcdCode;
+     decl += ' ';
+-    decl += name;
++    decl += lastWord(hierarchicalName);
++    if (array) {
++        decl += '[';
++        decl += std::to_string(arraynum);
++        decl += ']';
++    }
+     if (bussed) {
+         decl += " [";
+         decl += std::to_string(msb);
+@@ -400,10 +451,50 @@
+     printStr(decl.c_str());
+ }
+ 
++// versions to call when the sig is not array member
++void VerilatedVcd::declEvent(uint32_t code, const char* name) {
++    declare(code, name, "event", false, -1, false, 0, 0);
++}
++void VerilatedVcd::declBit(uint32_t code, const char* name) {
++    declare(code, name, "wire", false, -1, false, 0, 0);
++}
++void VerilatedVcd::declBus(uint32_t code, const char* name, int msb, int lsb) {
++    declare(code, name, "wire", false, -1, true, msb, lsb);
++}
++void VerilatedVcd::declQuad(uint32_t code, const char* name, int msb, int lsb) {
++    declare(code, name, "wire", false, -1, true, msb, lsb);
++}
++void VerilatedVcd::declWide(uint32_t code, const char* name, int msb, int lsb) {
++    declare(code, name, "wire", false, -1, true, msb, lsb);
++}
++void VerilatedVcd::declDouble(uint32_t code, const char* name) {
++    declare(code, name, "real", false, -1, false, 63, 0);
++}
++
++// versions to call when the sig is array member
++void VerilatedVcd::declEventArray(uint32_t code, const char* name, int arraynum) {
++    declare(code, name, "event", true, arraynum, false, 0, 0);
++}
++void VerilatedVcd::declBitArray(uint32_t code, const char* name, int arraynum) {
++    declare(code, name, "wire", true, arraynum, false, 0, 0);
++}
++void VerilatedVcd::declBusArray(uint32_t code, const char* name, int arraynum, int msb, int lsb) {
++    declare(code, name, "wire", true, arraynum, true, msb, lsb);
++}
++void VerilatedVcd::declQuadArray(uint32_t code, const char* name, int arraynum, int msb, int lsb) {
++    declare(code, name, "wire", true, arraynum, true, msb, lsb);
++}
++void VerilatedVcd::declWideArray(uint32_t code, const char* name, int arraynum, int msb, int lsb) {
++    declare(code, name, "wire", true, arraynum, true, msb, lsb);
++}
++void VerilatedVcd::declDoubleArray(uint32_t code, const char* name, int arraynum) {
++    declare(code, name, "real", true, arraynum, false, 63, 0);
++}
++
+ //=============================================================================
+ // Get/commit trace buffer
+ 
+-VerilatedVcd::Buffer* VerilatedVcd::getTraceBuffer() {
++VerilatedVcd::Buffer* VerilatedVcd::getTraceBuffer(uint32_t /*fidx*/) {
+     VerilatedVcd::Buffer* const bufp = new Buffer{*this};
+     if (parallel()) {
+         // Note: This is called from VerilatedVcd::dump, which already holds the lock
+@@ -544,51 +635,36 @@
+     finishLine(code, wp);
+ }
+ 
+-// Omit redundant leading zeros for smaller files.
+-// compute the number of significant digits from the value, shift the value up
+-// so the digits are left aligned, convert the whole value, then advance the
+-// write pointer by only the significant digits. The unused trailing digits are
+-// overwritten by the suffix or later output. 'value | 1' keeps the count at
+-// one digit for zero.
+-
+ VL_ATTR_ALWINLINE
+ void VerilatedVcdBuffer::emitCData(uint32_t code, CData newval, int bits) {
+     char* wp = m_writep;
+     *wp++ = 'b';
+-    const IData value = newval & VL_MASK_I(bits);
+-    const int sig = VL_MOSTSETBITP1_I(value | 1);
+-    cvtCDataToStr(wp, value << (VL_BYTESIZE - sig));
+-    finishLine(code, wp + sig);
++    cvtCDataToStr(wp, newval << (VL_BYTESIZE - bits));
++    finishLine(code, wp + bits);
+ }
+ 
+ VL_ATTR_ALWINLINE
+ void VerilatedVcdBuffer::emitSData(uint32_t code, SData newval, int bits) {
+     char* wp = m_writep;
+     *wp++ = 'b';
+-    const IData value = newval & VL_MASK_I(bits);
+-    const int sig = VL_MOSTSETBITP1_I(value | 1);
+-    cvtSDataToStr(wp, value << (VL_SHORTSIZE - sig));
+-    finishLine(code, wp + sig);
++    cvtSDataToStr(wp, newval << (VL_SHORTSIZE - bits));
++    finishLine(code, wp + bits);
+ }
+ 
+ VL_ATTR_ALWINLINE
+ void VerilatedVcdBuffer::emitIData(uint32_t code, IData newval, int bits) {
+     char* wp = m_writep;
+     *wp++ = 'b';
+-    const IData value = newval & VL_MASK_I(bits);
+-    const int sig = VL_MOSTSETBITP1_I(value | 1);
+-    cvtIDataToStr(wp, value << (VL_IDATASIZE - sig));
+-    finishLine(code, wp + sig);
++    cvtIDataToStr(wp, newval << (VL_IDATASIZE - bits));
++    finishLine(code, wp + bits);
+ }
+ 
+ VL_ATTR_ALWINLINE
+ void VerilatedVcdBuffer::emitQData(uint32_t code, QData newval, int bits) {
+     char* wp = m_writep;
+     *wp++ = 'b';
+-    const QData value = newval & VL_MASK_Q(bits);
+-    const int sig = VL_MOSTSETBITP1_Q(value | 1);
+-    cvtQDataToStr(wp, value << (VL_QUADSIZE - sig));
+-    finishLine(code, wp + sig);
++    cvtQDataToStr(wp, newval << (VL_QUADSIZE - bits));
++    finishLine(code, wp + bits);
+ }
+ 
+ VL_ATTR_ALWINLINE
+@@ -596,14 +672,10 @@
+     int words = VL_WORDS_I(bits);
+     char* wp = m_writep;
+     *wp++ = 'b';
+-    // Only the most significant word can hold bits above 'bits', so only it is
+-    // masked. Skip leading zero words; the first non-zero word is the most
+-    // significant digits (or the least significant word if all are zero).
+-    EData value = newval[--words] & VL_MASK_E(bits);
+-    while (!value && words > 0) value = newval[--words];
+-    const int sig = VL_MOSTSETBITP1_I(value | 1);
+-    cvtEDataToStr(wp, value << (VL_EDATASIZE - sig));
+-    wp += sig;
++    // Handle the most significant word
++    const int bitsInMSW = VL_BITBIT_E(bits) ? VL_BITBIT_E(bits) : VL_EDATASIZE;
++    cvtEDataToStr(wp, newval[--words] << (VL_EDATASIZE - bitsInMSW));
++    wp += bitsInMSW;
+     // Handle the remaining words
+     while (words > 0) {
+         cvtEDataToStr(wp, newval[--words]);
+@@ -620,12 +692,3 @@
+     wp += std::strlen(wp);
+     finishLine(code, wp);
+ }
+-
+-VL_ATTR_ALWINLINE
+-void VerilatedVcdBuffer::emitX(uint32_t code, int bits) {
+-    char* wp = m_writep;
+-    // Single bits are scalars, which have no 'b'
+-    if (bits > 1) *wp++ = 'b';
+-    *wp++ = 'x';
+-    finishLine(code, wp);
+-}
+diff -ruN runtime-orig/verilated_vcd_c.h runtime/verilated_vcd_c.h
+--- runtime-orig/verilated_vcd_c.h	2026-12-15 16:06:54.156790190 +0000
++++ runtime/verilated_vcd_c.h	2026-12-15 18:10:50.942499665 +0000
+@@ -41,7 +41,6 @@
+ 
+ private:
+     friend VerilatedVcdBuffer;  // Give the buffer access to the private bits
+-    friend Super;  // Calls 'declareSignal' and 'declareEnum' through 'self()'
+ 
+     //=========================================================================
+     // VCD-specific internals
+@@ -64,9 +63,9 @@
+ 
+     std::vector<char> m_suffixes;  // VCD line end string codes + metadata
+ 
+-    // For each open level, the prefix of the names declared in it: the names of the arrays
+-    // enclosing it within the innermost scope, as arrays are not scopes, e.g. 'mem[3]'
+-    std::vector<std::string> m_namePrefixes{""};
++    // Prefixes to add to signal names/scope types
++    std::vector<std::pair<std::string, VerilatedTracePrefixType>> m_prefixStack{
++        {"", VerilatedTracePrefixType::SCOPE_MODULE}};
+ 
+     // Vector of free trace buffers as (pointer, size) pairs.
+     std::vector<std::pair<char*, size_t>> m_freeBuffers;
+@@ -84,13 +83,8 @@
+     void closeErr();
+     void printIndent(int level_change);
+     void printStr(const char* str);
+-
+-    // Open and close a scope
+-    void beginScope(const char* namep, const char* typep = "module");
+-    void endScope();
+-    // Open and close an array, whose name prefixes the names within it
+-    void beginArray(const char* namep) { m_namePrefixes.push_back(m_namePrefixes.back() + namep); }
+-    void endArray() { m_namePrefixes.pop_back(); }
++    void declare(uint32_t code, const char* name, const char* wirep, bool array, int arraynum,
++                 bool bussed, int msb, int lsb);
+ 
+     // CONSTRUCTORS
+     VL_UNCOPYABLE(VerilatedVcd);
+@@ -107,44 +101,11 @@
+     bool preChangeDump() override;
+ 
+     // Trace buffer management
+-    Buffer* getTraceBuffer() override;
++    Buffer* getTraceBuffer(uint32_t fidx) override;
+     void commitTraceBuffer(Buffer*) override;
+-    bool parallelCapable() const override { return true; }
+-
+-    //=========================================================================
+-    // Implementation of VerilatedTrace interface - declarations
+-
+-    void ifaceRefOpen(const char* namep, const char*) override final { beginScope(namep); }
+-    void ifaceRefClose() override final { endScope(); }
+-    void instanceOpen(InstanceKind, const char* namep, const char*) override final {
+-        beginScope(namep);
+-    }
+-    void instanceClose() override final { endScope(); }
+-    void packedArrayOpen(const char* namep, int, int) override final { beginArray(namep); }
+-    void packedArrayClose() override final { endArray(); }
+-    void packedStructOpen(const char* namep, uint32_t) override final { beginScope(namep); }
+-    void packedStructClose() override final { endScope(); }
+-    void packedUnionOpen(const char* namep, uint32_t) override final { beginScope(namep); }
+-    void packedUnionClose() override final { endScope(); }
+-    void rootOpen(const char* namep) override final { beginScope(namep); }
+-    void rootClose() override final { endScope(); }
+-    void scopeOpen(ScopeKind kind, const char* namep) override final {
+-        // Other scopes are presented as modules, as before function and task scopes were traced
+-        beginScope(namep, kind == ScopeKind::FUNCTION ? "function"
+-                          : kind == ScopeKind::TASK   ? "task"
+-                                                      : "module");
+-    }
+-    void scopeClose() override final { endScope(); }
+-    void unpackedArrayOpen(const char* namep, int, int) override final { beginArray(namep); }
+-    void unpackedArrayClose() override final { endArray(); }
+-    void unpackedStructOpen(const char* namep, uint32_t) override final { beginScope(namep); }
+-    void unpackedStructClose() override final { endScope(); }
+-
+-    void declareSignal(uint32_t code, const char* namep, const VlRtmdVarType& varType,
+-                       const VlRtmdDataType& dtype) override final;
+ 
+-    // This format does not show enums
+-    void declareEnum(const VlRtmdDataType&) override final {}
++    // Configure sub-class
++    void configure(const VerilatedTraceConfig&) override {};
+ 
+ public:
+     //=========================================================================
+@@ -169,8 +130,63 @@
+     void flush() VL_MT_SAFE_EXCLUDES(m_mutex);
+     // Return if file is open
+     bool isOpen() const VL_MT_SAFE { return m_isOpen; }
++
++    //=========================================================================
++    // Internal interface to Verilator generated code
++
++    void pushPrefix(const char*, VerilatedTracePrefixType);
++    void popPrefix();
++
++    // versions to call when the sig is not array member
++    void declEvent(uint32_t code, const char* name);
++    void declBit(uint32_t code, const char* name);
++    void declBus(uint32_t code, const char* name, int msb, int lsb);
++    void declQuad(uint32_t code, const char* name, int msb, int lsb);
++    void declWide(uint32_t code, const char* name, int msb, int lsb);
++    void declDouble(uint32_t code, const char* name);
++
++    // versions to call when the sig is array member
++    void declEventArray(uint32_t code, const char* name, int arraynum);
++    void declBitArray(uint32_t code, const char* name, int arraynum);
++    void declBusArray(uint32_t code, const char* name, int arraynum, int msb, int lsb);
++    void declQuadArray(uint32_t code, const char* name, int arraynum, int msb, int lsb);
++    void declWideArray(uint32_t code, const char* name, int arraynum, int msb, int lsb);
++    void declDoubleArray(uint32_t code, const char* name, int arraynum);
+ };
+ 
++// We use macros to drop unused arguments at compile time. This saves code size.
++#define VL_TRACE_PUSH_PREFIX(tracep, name, type, left, right) tracep->pushPrefix(name, type);
++#define VL_TRACE_POP_PREFIX(tracep) tracep->popPrefix();
++
++#define VL_TRACE_DECL_EVENT(tracep, code, fidx, name, dtypenum, dir, kind, type) \
++    tracep->declEvent(code, name)
++#define VL_TRACE_DECL_BIT(tracep, code, fidx, name, dtypenum, dir, kind, type) \
++    tracep->declBit(code, name)
++#define VL_TRACE_DECL_BUS(tracep, code, fidx, name, dtypenum, dir, kind, type, msb, lsb) \
++    tracep->declBus(code, name, msb, lsb)
++#define VL_TRACE_DECL_QUAD(tracep, code, fidx, name, dtypenum, dir, kind, type, msb, lsb) \
++    tracep->declQuad(code, name, msb, lsb)
++#define VL_TRACE_DECL_WIDE(tracep, code, fidx, name, dtypenum, dir, kind, type, msb, lsb) \
++    tracep->declWide(code, name, msb, lsb)
++#define VL_TRACE_DECL_DOUBLE(tracep, code, fidx, name, dtypenum, dir, kind, type) \
++    tracep->declDouble(code, name)
++
++#define VL_TRACE_DECL_EVENT_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum) \
++    tracep->declEventArray(code, name, arraynum)
++#define VL_TRACE_DECL_BIT_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum) \
++    tracep->declBitArray(code, name, arraynum)
++#define VL_TRACE_DECL_BUS_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum, \
++                                msb, lsb) \
++    tracep->declBusArray(code, name, arraynum, msb, lsb)
++#define VL_TRACE_DECL_QUAD_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum, \
++                                 msb, lsb) \
++    tracep->declQuadArray(code, name, arraynum, msb, lsb)
++#define VL_TRACE_DECL_WIDE_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum, \
++                                 msb, lsb) \
++    tracep->declWideArray(code, name, arraynum, msb, lsb)
++#define VL_TRACE_DECL_DOUBLE_ARRAY(tracep, code, fidx, name, dtypenum, dir, kind, type, arraynum) \
++    tracep->declDoubleArray(code, name, arraynum)
++
+ #ifndef DOXYGEN
+ // Declare specialization here as it's used in VerilatedFstC just below
+ template <>
+@@ -237,7 +253,6 @@
+     VL_ATTR_ALWINLINE void emitQData(uint32_t code, QData newval, int bits);
+     VL_ATTR_ALWINLINE void emitWData(uint32_t code, WDataInP newval, int bits);
+     VL_ATTR_ALWINLINE void emitDouble(uint32_t code, double newval);
+-    VL_ATTR_ALWINLINE void emitX(uint32_t code, int bits);
+ };
+ 
+ //=============================================================================
+@@ -284,9 +299,6 @@
+ 
+     /// Return if file is open
+     bool isOpen() const override VL_MT_SAFE { return m_sptrace.isOpen(); }
+-    // The context being traced
+-    VerilatedContext* contextp() const override { return m_sptrace.contextp(); }
+-    void contextp(VerilatedContext* contextp) override { m_sptrace.contextp(contextp); }
+     /// Open a new VCD file
+     /// This includes a complete header dump each time it is called,
+     /// just as if this object was deleted and reconstructed.
+@@ -302,7 +314,10 @@
+     /// first may be removed.  Cat files together to create viewable vcd.
+     void rolloverSize(size_t size) VL_MT_SAFE { m_sptrace.rolloverSize(size); }
+     /// Close dump
+-    void close() VL_MT_SAFE { m_sptrace.close(); }
++    void close() VL_MT_SAFE {
++        m_sptrace.close();
++        modelConnected(false);
++    }
+     /// Flush dump
+     void flush() VL_MT_SAFE { m_sptrace.flush(); }
+     /// Write one cycle of dump data
+@@ -318,7 +333,9 @@
+     // METHODS - Internal/backward compatible
+     // \protectedsection
+ 
+-    // Set time units (s/ms, defaults to ns). Ignored, the time resolution is used for the trace.
++    // Set time units (s/ms, defaults to ns)
++    // Users should not need to call this, as for Verilated models, these
++    // propagate from the Verilated default timeunit
+     void set_time_unit(const char* unit) VL_MT_SAFE { m_sptrace.set_time_unit(unit); }
+     void set_time_unit(const std::string& unit) VL_MT_SAFE { m_sptrace.set_time_unit(unit); }
+     // Set time resolution (s/ms, defaults to ns)
+@@ -333,10 +350,6 @@
+     void dumpvars(int level, const std::string& hier) VL_MT_SAFE {
+         m_sptrace.dumpvars(level, hier);
+     }
+-    // Stop dumping from the next call to dump, which shows all values as x, as $dumpoff
+-    void dumpOff() VL_MT_SAFE { m_sptrace.dumpOff(); }
+-    // Resume dumping from the next call to dump, as $dumpon
+-    void dumpOn() VL_MT_SAFE { m_sptrace.dumpOn(); }
+ 
+     // Internal class access
+     VerilatedVcd* spTrace() { return &m_sptrace; }
