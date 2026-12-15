@@ -1236,7 +1236,12 @@ async function readCurrentMakefile(): Promise<string | null> {
   if (!cur) return null;
   for (const path of ['Makefile', 'makefile']) {
     const open = cur.explorerFiles.find((f) => f.path === path);
-    const content = open?.content ?? await store.readProjectFile(cur.name, path);
+    // An explorer entry with empty content must not mask the
+    // on-disk Makefile: '' would parse to no targets and make
+    // delegation would decline, falling through to Icarus.
+    const content = open?.content
+      ? open.content
+      : await store.readProjectFile(cur.name, path);
     if (content !== null) return content;
   }
   return null;
@@ -1258,13 +1263,23 @@ async function runMakeForButton(
   const makefile = await readCurrentMakefile();
   if (makefile === null) return { handled: false, ok: false, lines: [] };
   const goal = makeGoalForButton(makefile, kind);
-  if (!goal) return { handled: false, ok: false, lines: [] };
+  if (!goal) {
+    return {
+      handled: true, ok: false,
+      lines: [{ stream: 'stderr', text: `Makefile has no ${kind === 'compile' ? 'compile/default' : 'sim/simulate'} target` }],
+    };
+  }
   // Wait for any interactive shell command to finish first.
   for (let i = 0; i < 120 && running && !signal?.aborted; i++) {
     await new Promise((r) => setTimeout(r, 500));
   }
   if (signal?.aborted) return { handled: true, ok: false, cancelled: true, lines: [] };
-  if (running) return { handled: false, ok: false, lines: [] };
+  if (running) {
+    return {
+      handled: true, ok: false,
+      lines: [{ stream: 'stderr', text: 'project shell is busy; finish its current command first' }],
+    };
+  }
   const chunks: string[] = [];
   const lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> = [];
   let carry = '';

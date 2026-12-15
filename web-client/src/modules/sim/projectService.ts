@@ -822,12 +822,14 @@ export async function compile(): Promise<RunResult> {
     await checkQuota();
     if (makeRunner) {
       let streamed = 0;
+      let makeError: string | null = null;
       const viaMake = await makeRunner('compile', (l) => {
         streamed++;
         proj.compileLog.push(l);
         notify();
       }, abort.signal).catch((error) => {
         if ((error as Error)?.name === 'AbortError') throw error;
+        makeError = String((error as Error)?.message ?? error);
         return null;
       });
       if (viaMake?.handled) {
@@ -847,6 +849,22 @@ export async function compile(): Promise<RunResult> {
         await persistLogs();
         notify();
         return { ok: viaMake.ok, error: viaMake.ok ? undefined : 'make failed' };
+      }
+      // G6: a Makefile project must never fall through to the
+      // built-in Icarus pipeline when make delegation declines or
+      // errors — that silently compiles SystemVerilog with ivlpp
+      // using the manifest defines/includeDirs (cva6-hello live bug).
+      await refreshTree();
+      if (hasMakefileFile(proj)) {
+        const reason = makeError ?? 'make delegation declined (no compile target, or shell busy)';
+        proj.compileLog.push({
+          stream: 'stderr',
+          text: `— compile failed: project has a Makefile but make did not run: ${reason} —`,
+        });
+        finishProjectRun(proj, 'compile', false);
+        await persistLogs();
+        notify();
+        return { ok: false, error: `make did not run: ${reason}` };
       }
     }
     if (useVerilatorBackend(proj)) {
@@ -1053,6 +1071,20 @@ export async function simulate(): Promise<RunResult> {
       proj.simulating = false;
       notify();
       return { ok: false, error: 'stopped' };
+    }
+    // G6, as in compile(): never fall through to Icarus for a
+    // Makefile project when make delegation declines.
+    await refreshTree();
+    if (hasMakefileFile(proj)) {
+      proj.simulateLog.push({
+        stream: 'stderr',
+        text: '— simulate failed: project has a Makefile but make did not run (no sim target, or shell busy) —',
+      });
+      finishProjectRun(proj, 'simulate', false);
+      await persistLogs();
+      proj.simulating = false;
+      notify();
+      return { ok: false, error: 'make did not run' };
     }
   }
   if (await isStale()) {
