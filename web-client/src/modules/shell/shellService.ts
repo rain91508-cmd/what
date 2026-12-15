@@ -13,6 +13,7 @@ import {
   YOSYS_VERSION,
   type YosysGateSettings,
 } from '../sim/yosysGates';
+import { toolchainBaseOverride } from '../sim/verilatorProject';
 
 const BUSYBOX_URL = `${import.meta.env.BASE_URL}shell/busybox.wasm`;
 const SCROLLBACK_CAP = 512 * 1024;
@@ -30,6 +31,7 @@ const COMMANDS = [
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
   'iverilog', 'vvp', 'make', 'yosys', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
+  'verilator', 'clang', 'clang++', 'wasirun',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -299,6 +301,12 @@ interface ToolDef {
   label: string;
   commands: string[];
   assets: string[];
+  /**
+   * Downloaded by the toolchain worker from the pinned CDN on first
+   * use (silent, grill G7), not prefetched: no assets to fetch here,
+   * state is driven by the command runner instead.
+   */
+  lazy?: boolean;
 }
 
 const TOOLS: ToolDef[] = [
@@ -313,6 +321,14 @@ const TOOLS: ToolDef[] = [
   {
     id: 'tcc32', label: 'TCC (RISC-V 32)', commands: ['tcc32'],
     assets: ['tcc/tcc32.wasm'],
+  },
+  {
+    id: 'verilator', label: 'Verilator', commands: ['verilator'],
+    assets: [], lazy: true,
+  },
+  {
+    id: 'clang', label: 'Clang (WASI)', commands: ['clang', 'clang++'],
+    assets: [], lazy: true,
   },
 ];
 
@@ -343,6 +359,8 @@ function setToolState(id: string, patch: Partial<ToolState>) {
 function ensureTool(id: string): Promise<void> {
   const st = toolStates.get(id)!;
   if (st.status === 'ready') return Promise.resolve();
+  // Lazy CDN tools download inside their worker on first command.
+  if (TOOLS.find((t) => t.id === id)?.lazy) return Promise.resolve();
   const existing = toolPromises.get(id);
   if (existing) return existing;
   const def = TOOLS.find((t) => t.id === id)!;
@@ -459,7 +477,9 @@ async function runWorkerLine(
   if (active.cancelled || signal?.aborted) return 130;
   const needed = await toolsNeededFor(line);
   if (active.cancelled || signal?.aborted) return 130;
-  const pending = [...needed].filter((id) => toolStates.get(id)!.status !== 'ready');
+  const pending = [...needed].filter(
+    (id) => toolStates.get(id)!.status !== 'ready' && !TOOLS.find((t) => t.id === id)?.lazy,
+  );
   if (pending.length) {
     report(`[shell] waiting for tool download: ${pending.map((id) => toolStates.get(id)!.label).join(', ')}…\n`, capture);
   }
@@ -642,7 +662,10 @@ async function runYosysSynthesis(
 
 const YOSYS_IGNORED_FILE_RE = /\.(?:kdb|fst|vvp|vcd|wasm|zip|tar|gz|png|jpe?g|gif|webp|pdf)$/i;
 
-async function readYosysFiles(root: FileSystemDirectoryHandle): Promise<Record<string, Uint8Array>> {
+async function readShellToolFiles(
+  root: FileSystemDirectoryHandle,
+  ignored: RegExp,
+): Promise<Record<string, Uint8Array>> {
   const files: Record<string, Uint8Array> = {};
   const walk = async (dir: FileSystemDirectoryHandle, prefix: string): Promise<void> => {
     for await (const entry of (dir as unknown as { values(): AsyncIterable<FileSystemHandle> }).values()) {
@@ -652,7 +675,7 @@ async function readYosysFiles(root: FileSystemDirectoryHandle): Promise<Record<s
         await walk(entry as FileSystemDirectoryHandle, path);
         continue;
       }
-      if (path === 'what-state.json' || path === '.make-plan' || YOSYS_IGNORED_FILE_RE.test(path)) continue;
+      if (path === 'what-state.json' || path === '.make-plan' || ignored.test(path)) continue;
       const file = await (entry as FileSystemFileHandle).getFile();
       files[path] = new Uint8Array(await file.arrayBuffer());
     }
@@ -668,14 +691,15 @@ function isSafeYosysOutputPath(path: string): boolean {
     !parts.some(part => !part || part === '.' || part === '..');
 }
 
-async function writeShellYosysFile(
+async function writeShellToolFile(
   root: FileSystemDirectoryHandle,
   path: string,
   data: Uint8Array,
+  label = 'Yosys',
 ): Promise<void> {
   const parts = path.split('/');
   if (!isSafeYosysOutputPath(path)) {
-    throw new Error(`Yosys output is not a project-relative path: ${path}`);
+    throw new Error(`${label} output is not a project-relative path: ${path}`);
   }
   let dir = root;
   for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part, { create: true });
@@ -703,7 +727,7 @@ async function runYosysCommand(
     if (project) await projectService.saveAllFiles();
     if (signal?.aborted || active.cancelled) return 130;
     const root = await rootHandle();
-    const files = await readYosysFiles(root);
+    const files = await readShellToolFiles(root, YOSYS_IGNORED_FILE_RE);
     report(`[yosys] Yosys ${YOSYS_VERSION} — ${argv.join(' ')}\n`, capture);
     const result = await runYosysCommandWorker(
       { argv, files },
@@ -718,7 +742,7 @@ async function runYosysCommand(
     if (unsafeOutput) return fail(`refusing unsafe output path: ${unsafeOutput[0]}`);
     for (const [path, data] of outputs) {
       if (project) await store.writeProjectBytes(project.name, path, data);
-      else await writeShellYosysFile(root, path, data);
+      else await writeShellToolFile(root, path, data);
     }
     if (outputs.length) {
       report(`[yosys] wrote ${outputs.length} project file${outputs.length === 1 ? '' : 's'}: ${outputs.map(([path]) => path).join(', ')}\n`, capture);
@@ -736,6 +760,244 @@ async function runYosysCommand(
     active.cancelCurrent = undefined;
   }
 }
+
+// ------------------------------------------------------------------
+// Verilator / Clang shell commands: intercepted like yosys, run in
+// the toolchain worker against the pinned CDN packages (silent
+// first-use download, grill G7). The project tree is the VFS; paths
+// are project-relative, with cwd-relative inputs resolved when they
+// exist under the shell cwd. Outputs are written back to the
+// project. wasirun executes a WASI .wasm (e.g. clang's output or a
+// compiled sim model) under the same WASI shim as Simulate, with
+// the project tree as its preopen.
+// ------------------------------------------------------------------
+
+const TOOLCHAIN_IGNORED_FILE_RE = /\.(?:kdb|fst|vvp|vcd|zip|tar|gz|png|jpe?g|gif|webp|pdf)$/i;
+
+const VERILATOR_SHELL_HELP = `[verilator] usage: verilator [options] <sources...>
+  Runs verilator-wasm (pinned, docs/verilator-backend.md) over the
+  project files; generated files are written back to the project.
+  Supported: --lint-only, --cc, --json-only and other frontend
+  options. Not supported: --build / --hierarchical (they shell out
+  to a C++ compiler; WASI has no subprocesses) — compile the
+  generated C++ with the shell clang/clang++ instead, then run the
+  resulting .wasm with wasirun.
+`;
+
+const WASIRUN_SHELL_HELP = `[wasirun] usage: wasirun <file.wasm> [args...]
+  Runs a WASI preview1 program (clang output, compiled sim model)
+  with the project tree as its working directory; files it writes
+  are written back to the project. No stdin.
+`;
+
+/** Resolve a path argument against the shell cwd when it exists there. */
+function resolveToolArg(
+  arg: string,
+  files: Record<string, Uint8Array>,
+): string {
+  if (!arg || arg.startsWith('/') || arg.startsWith('-')) return arg;
+  const rel = cwd.replace(/^\//, '');
+  if (!rel) return arg;
+  const candidate = `${rel}/${arg.replace(/^\.\//, '')}`;
+  const isDir = Object.keys(files).some((p) => p.startsWith(`${candidate}/`));
+  return files[candidate] || isDir ? candidate : arg;
+}
+
+/**
+ * Rewrite path arguments for the project-root VFS: existing inputs
+ * under the shell cwd resolve there; explicit outputs (-o, -Mdir)
+ * land under the cwd.
+ */
+function rewriteToolArgs(
+  command: string,
+  argv: string[],
+  files: Record<string, Uint8Array>,
+): string[] {
+  const rel = cwd.replace(/^\//, '');
+  const out: string[] = [];
+  let sawMdir = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    const outputFlag = arg === '-o' || arg === '-Mdir' || arg === '--Mdir';
+    const includeFlag = ['-I', '-y', '-f', '-F', '-L'].includes(arg);
+    if ((outputFlag || includeFlag) && i + 1 < argv.length) {
+      const value = argv[++i];
+      if (arg === '-Mdir' || arg === '--Mdir') sawMdir = true;
+      out.push(
+        arg,
+        outputFlag && rel && !value.startsWith('/')
+          ? `${rel}/${value.replace(/^\.\//, '')}`
+          : resolveToolArg(value, files),
+      );
+      continue;
+    }
+    const attached = /^(-Mdir|--Mdir=|-o|-I|-y|-L)(.+)$/.exec(arg);
+    if (attached) {
+      const [, flag, value] = attached;
+      if (flag.includes('Mdir')) sawMdir = true;
+      const isOutput = flag.includes('Mdir') || flag === '-o';
+      out.push(
+        flag +
+          (isOutput && rel && !value.startsWith('/')
+            ? `${rel}/${value.replace(/^\.\//, '')}`
+            : resolveToolArg(value, files)),
+      );
+      continue;
+    }
+    out.push(resolveToolArg(arg, files));
+  }
+  // Verilator's default obj_dir is VFS-root-relative; keep generated
+  // C++ under the shell cwd like a native run would.
+  if (
+    command === 'verilator' && rel && !sawMdir &&
+    argv.some((a) => a === '--cc' || a === '--json-only' || a === '--sc')
+  ) {
+    out.unshift('-Mdir', `${rel}/obj_dir`);
+  }
+  return out;
+}
+
+async function runToolchainCommand(
+  command: 'verilator' | 'clang' | 'clang++' | 'wasirun',
+  argv: string[],
+  active: ActiveRun,
+  capture?: (text: string) => void,
+  signal?: AbortSignal,
+): Promise<number> {
+  const label = command;
+  const fail = (message: string) => {
+    report(`[${label}] ${message}\n`, capture);
+    return 1;
+  };
+  if (signal?.aborted || active.cancelled) return 130;
+  if (command === 'verilator' && argv.length === 1 && ['-h', '--help'].includes(argv[0])) {
+    report(VERILATOR_SHELL_HELP, capture);
+    return 0;
+  }
+  if (command === 'wasirun' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
+    report(WASIRUN_SHELL_HELP, capture);
+    return argv.length ? 0 : 1;
+  }
+  if (command === 'verilator') {
+    const unsupported = argv.find((a) => a === '--build' || a === '--hierarchical');
+    if (unsupported) {
+      return fail(
+        `${unsupported} is not supported in the browser (it shells out to a C++ ` +
+          'compiler; WASI has no subprocesses). Use --cc, then clang/clang++, then wasirun.',
+      );
+    }
+    if (!argv.length) {
+      report(VERILATOR_SHELL_HELP, capture);
+      return 1;
+    }
+  }
+  const toolId = command === 'verilator' ? 'verilator' : command === 'wasirun' ? null : 'clang';
+  try {
+    const project = projectService.getCurrent();
+    if (project) await projectService.saveAllFiles();
+    if (signal?.aborted || active.cancelled) return 130;
+    const root = await rootHandle();
+    const files = await readShellToolFiles(root, TOOLCHAIN_IGNORED_FILE_RE);
+    const { runVerilatorToolTask } = await import('../sim/verilatorToolchain');
+    if (toolId && toolStates.get(toolId)!.status !== 'ready') {
+      setToolState(toolId, { status: 'downloading', loaded: 0, total: 0 });
+    }
+    const onLog = (_stream: 'stdout' | 'stderr', text: string) => report(text, capture);
+    const onProgress = toolId
+      ? (done: number, total: number) => setToolState(toolId, { loaded: done, total })
+      : undefined;
+    const base = toolchainBaseOverride();
+
+    // The tool VFS creates output dirs but not their parents; seed a
+    // placeholder so -Mdir build/obj and -o build/x.wasm work.
+    const seedOutputDirs = (args: string[]) => {
+      for (let i = 0; i < args.length; i++) {
+        const m = /^(?:-Mdir|--Mdir=|-o)(.+)$/.exec(args[i]);
+        const value = m ? m[1] : ['-Mdir', '--Mdir', '-o'].includes(args[i]) ? args[i + 1] : undefined;
+        if (!value || !value.includes('/')) continue;
+        const dir = value.slice(0, value.lastIndexOf('/'));
+        if (dir && !Object.keys(files).some((p) => p.startsWith(`${dir}/`))) {
+          files[`${dir}/.what-keep`] = new Uint8Array();
+        }
+      }
+    };
+
+    let result;
+    if (command === 'wasirun') {
+      const wasmPath = resolveToolArg(argv[0].replace(/^\//, ''), files);
+      const wasm = files[wasmPath];
+      if (!wasm) return fail(`no such file: ${argv[0]}`);
+      const seed = { ...files };
+      delete seed[wasmPath];
+      result = await runVerilatorToolTask(
+        'runSim',
+        { args: argv.slice(1), files: seed, wasm, toolchainBase: base, onLog },
+        signal,
+      );
+      if (result.error) report(`[wasirun] trap: ${result.error}\n`, capture);
+    } else if (command === 'verilator') {
+      const args = rewriteToolArgs(command, argv, files);
+      seedOutputDirs(args);
+      result = await runVerilatorToolTask(
+        'verilate',
+        { args, files, toolchainBase: base, onLog },
+        signal,
+      );
+    } else {
+      const args = rewriteToolArgs(command, argv, files);
+      seedOutputDirs(args);
+      result = await runVerilatorToolTask(
+        'clang',
+        {
+          args: [command, ...args],
+          files,
+          toolchainBase: base,
+          onLog,
+          onProgress,
+        },
+        signal,
+      );
+    }
+    if (toolId) setToolState(toolId, { status: 'ready' });
+    if (signal?.aborted || active.cancelled) return 130;
+
+    const outputs = Object.entries(result.files).filter(
+      ([path, data]) => !path.endsWith('/.what-keep') &&
+        (!files[path] || files[path].byteLength !== data.byteLength ||
+          files[path].some((byte, i) => byte !== data[i])),
+    );
+    const unsafeOutput = outputs.find(([path]) => !isSafeYosysOutputPath(path));
+    if (unsafeOutput) return fail(`refusing unsafe output path: ${unsafeOutput[0]}`);
+    for (const [path, data] of outputs) {
+      if (project) await store.writeProjectBytes(project.name, path, data);
+      else await writeShellToolFile(root, path, data, label);
+    }
+    if (outputs.length) {
+      report(
+        `[${label}] wrote ${outputs.length} project file${outputs.length === 1 ? '' : 's'}: ` +
+          `${outputs.map(([path]) => path).join(', ')}\n`,
+        capture,
+      );
+    }
+    if (project) {
+      await projectService.refreshCleanFilesFromDisk();
+      await projectService.refreshTree();
+    }
+    await refreshPathCache();
+    return result.exitCode >= 0 && result.exitCode <= 255 ? result.exitCode : 1;
+  } catch (error) {
+    if ((error as Error)?.name === 'AbortError' || active.cancelled || signal?.aborted) {
+      if (toolId && toolStates.get(toolId)!.status === 'downloading') {
+        setToolState(toolId, { status: 'idle', loaded: 0, total: 0 });
+      }
+      return 130;
+    }
+    if (toolId) setToolState(toolId, { status: 'error' });
+    return fail((error as Error)?.message || String(error));
+  }
+}
+
+const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|wasirun)(?:\s+(.*))?$/;
 
 async function runMakeCommand(
   line: string,
@@ -761,12 +1023,19 @@ async function runMakeCommand(
     if (!flags.includes('s')) report(`${command}\n`, capture);
     const asyncSynthesis = command.match(/^__what_yosys_synth_gates(?:\s+(.*))?$/);
     const yosysCommand = command.trim().match(/^yosys(?:\s+(.*))?$/);
+    const toolchainCommand = command.trim().match(TOOLCHAIN_COMMAND_RE);
     const nestedMake = isMakeCommand(command);
     let code: number;
     if (asyncSynthesis) {
       code = await runYosysSynthesis(shellWords(asyncSynthesis[1] ?? ''), active, capture, signal);
     } else if (yosysCommand) {
       code = await runYosysCommand(shellWords(yosysCommand[1] ?? ''), active, capture, signal);
+    } else if (toolchainCommand) {
+      code = await runToolchainCommand(
+        toolchainCommand[1] as 'verilator' | 'clang' | 'clang++' | 'wasirun',
+        shellWords(toolchainCommand[2] ?? ''),
+        active, capture, signal,
+      );
     } else if (nestedMake) {
       code = await runMakeCommand(command, active, capture, signal);
     } else {
@@ -810,6 +1079,14 @@ export async function runLine(
     const yosysCommand = line.trim().match(/^yosys(?:\s+(.*))?$/);
     if (yosysCommand) {
       return await runYosysCommand(shellWords(yosysCommand[1] ?? ''), active, capture, signal);
+    }
+    const toolchainCommand = line.trim().match(TOOLCHAIN_COMMAND_RE);
+    if (toolchainCommand) {
+      return await runToolchainCommand(
+        toolchainCommand[1] as 'verilator' | 'clang' | 'clang++' | 'wasirun',
+        shellWords(toolchainCommand[2] ?? ''),
+        active, capture, signal,
+      );
     }
     const asyncSynthesis = line.trim().match(/^__what_yosys_synth_gates(?:\s+(.*))?$/);
     if (asyncSynthesis && projectService.getCurrent()) {
@@ -927,6 +1204,7 @@ projectService.setMakeRunner(runMakeForButton);
 setTimeout(() => {
   void (async () => {
     for (const t of TOOLS) {
+      if (t.lazy) continue; // first use downloads, silently (G7)
       try {
         await ensureTool(t.id);
       } catch {

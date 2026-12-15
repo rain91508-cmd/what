@@ -803,12 +803,16 @@ self.addEventListener('message', (event: MessageEvent<VerilatorWorkerRequest>) =
         for (const [path, buffer] of Object.entries(request.files ?? {})) {
           inputs[path] = new Uint8Array(buffer);
         }
+        // --lint-only writes /dev/null; the package VFS has none, so
+        // seed it (filtered back out of the outputs below).
+        inputs['dev/null'] ??= new Uint8Array();
         const result = await verilator.run({
           args: request.args ?? [],
           files: inputs,
           onStdout: (text) => post({ id: request.id, type: 'log', stream: 'stdout', text }),
           onStderr: (text) => post({ id: request.id, type: 'log', stream: 'stderr', text }),
         });
+        delete result.filesBytes['dev/null'];
         const packed = toTransferable(result.filesBytes);
         post(
           {

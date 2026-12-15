@@ -1062,6 +1062,90 @@ export async function runVerilatorSim(
   }
 }
 
+// ---------------------------------------------------------------------------
+// Generic single-tool task (shell tab): one verilate / clang / runSim call
+// in a fresh worker, same pinned packages and protocol as the pipeline.
+// ---------------------------------------------------------------------------
+
+export interface VerilatorToolTaskOptions {
+  /** verilate/clang argv (clang argv[0] is 'clang' or 'clang++'); runSim argv. */
+  args: string[];
+  /** Input VFS (verilate/clang) or WASI preopen seed (runSim). */
+  files?: Record<string, Uint8Array>;
+  /** runSim model bytes. */
+  wasm?: Uint8Array;
+  toolchainBase?: string;
+  onLog?: (stream: 'stdout' | 'stderr', text: string) => void;
+  /** Toolchain package download progress (clang fetch). */
+  onProgress?: (done: number, total: number) => void;
+}
+
+export interface VerilatorToolTaskResult {
+  /** verilate exit code; clang 0 on success; runSim guest exit code. */
+  exitCode: number;
+  /** New/changed files (verilate: generated; clang: outputs; runSim: dirty preopen). */
+  files: Record<string, Uint8Array>;
+  /** runSim trap message, when exitCode is -1. */
+  error?: string;
+}
+
+/**
+ * Run one toolchain task. Tool-level failure (verilator/clang non-zero
+ * exit) is a result, not a throw; package/worker failure throws, abort
+ * throws AbortError. Log output streams via onLog and is not repeated
+ * in the result.
+ */
+export async function runVerilatorToolTask(
+  task: 'verilate' | 'clang' | 'runSim',
+  opts: VerilatorToolTaskOptions,
+  signal?: AbortSignal,
+): Promise<VerilatorToolTaskResult> {
+  throwIfAborted(signal);
+  const worker = new ToolchainWorker();
+  const onAbort = () => worker.terminate();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const seed = toTransferableFiles(opts.files ?? {});
+    const transfer = [...seed.transfer];
+    let wasmBuffer: ArrayBuffer | undefined;
+    if (opts.wasm) {
+      wasmBuffer = opts.wasm.buffer.slice(
+        opts.wasm.byteOffset,
+        opts.wasm.byteOffset + opts.wasm.byteLength,
+      ) as ArrayBuffer;
+      transfer.push(wasmBuffer);
+    }
+    const result = await worker.call(
+      {
+        type: task,
+        args: opts.args,
+        files: seed.files,
+        wasm: wasmBuffer,
+        toolchainBase: opts.toolchainBase,
+      },
+      transfer,
+      (event) => {
+        if (event.type === 'log') opts.onLog?.(event.stream, event.text);
+        else if (event.type === 'progress') opts.onProgress?.(event.done, event.total);
+      },
+    );
+    return {
+      exitCode: result.exitCode ?? result.code ?? 0,
+      files: fromTransferableFiles(result.files),
+      error: result.error,
+    };
+  } catch (error) {
+    // clang reports a non-zero exit as a worker error carrying exitCode;
+    // that is a tool result, not a package/worker failure.
+    const exitCode = (error as { exitCode?: unknown })?.exitCode;
+    if (typeof exitCode === 'number') return { exitCode, files: {} };
+    throw error;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    worker.terminate();
+  }
+}
+
 // Re-exported so callers need one import for the backend surface.
 export { clearModelCache, modelCacheStats } from './modelCache';
 export type { ModelCacheStats } from './modelCache';

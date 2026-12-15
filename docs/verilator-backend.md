@@ -106,3 +106,21 @@ trace FST as `dump.fst` in the wave viewer (trace depth from
 settings, default 1); timeout still registers the FST and reports
 `ok:false`. Toolchain packages come from the pinned CDN; a mirror
 can be set via localStorage `what:toolchainBase` (same layout).
+
+## Shell tab commands
+
+`verilator`, `clang`, `clang++` and `wasirun` are shell commands
+(intercepted like `yosys`, including in Makefile recipes), running
+the same pinned packages in the toolchain worker; first use
+downloads silently. The project tree is the tools' filesystem:
+paths are project-relative, inputs under the shell cwd resolve
+there, explicit outputs (`-o`, `-Mdir`) land under the cwd, and
+generated files are written back to the project. `verilator
+--lint-only/--cc/--json-only` work; `--build`/`--hierarchical` are
+refused by name (they shell out to a C++ compiler; WASI has no
+subprocesses) — compile generated C++ with shell `clang++`
+(vendored runtime headers are not seeded; add them to the project
+or use the Compile button pipeline), then `wasirun <file.wasm>
+[args...]` executes a WASI program with the project tree as its
+working directory, writing back files it creates. Compound lines
+(`verilator ... && ...`) are not intercepted, same as `yosys`.
