@@ -867,12 +867,15 @@ export async function compile(): Promise<RunResult> {
         abort.signal
       );
       await store.writeArtifact(proj.name, 'sim.wasm', result.wasm);
-      // Best-effort Icarus KDB/vvp so diagram/source-map/debug keep
-      // working on Verilog projects; SystemVerilog designs Verilator
-      // accepts may not elaborate in Icarus — that is a named warning,
-      // not a compile failure (the Verilator model is the artifact).
+      // KDB from the Verilator frontend (K1, G-K1 always, non-fatal):
+      // design.kdb artifact + kdbReady registration (per-project id
+      // local-<proj>.kdb downstream, G-K7). Only when generation
+      // failed do we fall back to the best-effort Icarus KDB/vvp.
       let kdbReady: Uint8Array | null = null;
-      if (proj.files.every((f) => !/\.sv$/i.test(f.name))) {
+      if (result.kdb) {
+        await store.writeArtifact(proj.name, 'design.kdb', result.kdb);
+        kdbReady = result.kdb;
+      } else if (proj.files.every((f) => !/\.sv$/i.test(f.name))) {
         try {
           const inc = await readIncludeFilesText(proj);
           const built = await runBuild(
@@ -903,7 +906,7 @@ export async function compile(): Promise<RunResult> {
       } else {
         proj.compileLog.push({
           stream: 'stdout',
-          text: '— KDB skipped: SystemVerilog sources (diagram/debug need Icarus KDB) —',
+          text: '— KDB unavailable: Verilator generation failed, SystemVerilog sources —',
         });
       }
       await store.writeArtifact(proj.name, 'last-build.json',

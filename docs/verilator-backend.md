@@ -91,9 +91,17 @@ UART bytes go to the Simulate console. The run ends on `done`,
 Absent fields default to Icarus / the values above; old projects
 and zips are unchanged.
 
-Compile also best-effort builds the Icarus KDB/vvp for Verilog
-projects (diagram/source-map/debug keep working); SystemVerilog
-projects skip it with a named log line. Simulate registers the
+Compile also generates the design KDB from the Verilator frontend
+(K1): a `--json-only` second run in an isolated worker, streaming
+conversion to the existing CWDK protobuf (header version
+`verilator-json-1`, sources embedded, elaborated-only definitions,
+drivers included), cached in OPFS beside `sim.wasm` under the same
+hash and registered per project (`local-<project>.kdb`) as
+`design.kdb`. Generation failure is non-fatal and named in the log;
+only then does compile fall back to the best-effort Icarus KDB/vvp
+for Verilog projects. AST JSON over 64 MiB is refused honestly
+(C910-scale designs keep simulate, lose KDB); drivers are dropped
+above 400k edges, stated in the log. Simulate registers the
 trace FST as `dump.fst` in the wave viewer (trace depth from
 settings, default 1); timeout still registers the FST and reports
 `ok:false`. Toolchain packages come from the pinned CDN; a mirror

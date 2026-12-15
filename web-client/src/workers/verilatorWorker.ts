@@ -12,6 +12,7 @@ import {
   type VerilatorWorkerRequest,
   type VerilatorWorkerResult,
 } from '../modules/sim/verilatorToolchain';
+import { convertVerilatorJsonToKdb } from '../modules/sim/verilatorKdb';
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -715,13 +716,83 @@ async function runSim(
   return result;
 }
 
+
+// ---------------------------------------------------------------------------
+// KDB generation (K1): --json-only second run + streaming conversion.
+// Isolated in its own worker instance by the caller; failure is reported
+// as a worker error and treated non-fatally upstream (grill G-K1).
+// ---------------------------------------------------------------------------
+
+let zstdPromise: Promise<import('zstd-codec').ZstdApi> | null = null;
+function loadZstd(): Promise<import('zstd-codec').ZstdApi> {
+  if (!zstdPromise) {
+    zstdPromise = (async () => {
+      const mod = (await import('zstd-codec')) as any;
+      const ZstdCodec = mod.ZstdCodec ?? mod.default?.ZstdCodec;
+      return new Promise<import('zstd-codec').ZstdApi>((resolve) => ZstdCodec.run(resolve));
+    })();
+  }
+  return zstdPromise;
+}
+
+async function runKdb(
+  request: VerilatorWorkerRequest,
+  post: (event: VerilatorWorkerEvent, transfer?: Transferable[]) => void,
+): Promise<void> {
+  const verilator = await loadVerilator(request.toolchainBase);
+  const inputs: Record<string, Uint8Array> = {};
+  for (const [path, buffer] of Object.entries(request.files ?? {})) {
+    inputs[path] = new Uint8Array(buffer);
+  }
+  let stderr = '';
+  const result = await verilator.run({
+    args: request.args ?? [],
+    files: inputs,
+    onStdout: () => undefined,
+    onStderr: (text) => { stderr += text; },
+  });
+  if (result.exitCode !== 0) {
+    throw new Error(`verilator --json-only failed (exit ${result.exitCode}): ${stderr.slice(-500)}`);
+  }
+  const top = request.top ?? '';
+  const tree = result.filesBytes[`obj/V${top}.tree.json`];
+  const meta = result.filesBytes[`obj/V${top}.tree.meta.json`];
+  if (!tree || !meta) {
+    throw new Error(
+      `verilator --json-only produced no AST JSON for top ${top} ` +
+        `(got: ${Object.keys(result.filesBytes).join(', ')})`,
+    );
+  }
+  const zstd = await loadZstd();
+  const sources = Object.entries(inputs).map(([path, content]) => ({ path, content }));
+  const { kdb, stats } = await convertVerilatorJsonToKdb(
+    tree,
+    meta,
+    top,
+    sources,
+    async (chunks) => {
+      // Level 3: level 19 OOMs the zstd-codec wasm heap on CVA6-scale.
+      const compressed = new zstd.Streaming().compressChunks(chunks, 1 << 20, 3);
+      if (!compressed) throw new Error('zstd compression failed');
+      return compressed;
+    },
+    // Viewer live-jump maps /src/<name> to project files.
+    (path) => (path.startsWith('/') ? path : `/${path}`),
+  );
+  const packed = toTransferable({ 'design.kdb': kdb });
+  post(
+    { id: request.id, type: 'done', result: { files: packed.files, kdbStats: stats } },
+    packed.transfer,
+  );
+}
+
 // ---------------------------------------------------------------------------
 // Task dispatch
 // ---------------------------------------------------------------------------
 
 self.addEventListener('message', (event: MessageEvent<VerilatorWorkerRequest>) => {
   const request = event.data;
-  if (!request || !['verilate', 'clang', 'runSim'].includes(request.type)) return;
+  if (!request || !['verilate', 'clang', 'runSim', 'kdb'].includes(request.type)) return;
   const post = (message: VerilatorWorkerEvent, transfer?: Transferable[]) =>
     self.postMessage(message, transfer ?? []);
   void (async () => {
@@ -813,6 +884,7 @@ self.addEventListener('message', (event: MessageEvent<VerilatorWorkerRequest>) =
         );
         return;
       }
+      if (request.type === 'kdb') { await runKdb(request, post); return; }
       await runSim(request, post);
     } catch (error) {
       post({

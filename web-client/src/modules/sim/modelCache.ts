@@ -12,6 +12,9 @@
 export const MODEL_CACHE_ROOT = 'model-cache';
 export const MODEL_CACHE_CAP_BYTES = 256 * 1024 * 1024;
 const WASM_FILE = 'sim.wasm';
+const KDB_FILE = 'design.kdb';
+/** Converter revision; a mismatch regenerates the KDB only (K1). */
+export const KDB_CACHE_VERSION = 'verilator-json-1';
 const META_FILE = 'meta.json';
 const KEY_RE = /^[a-f0-9]{64}$/;
 
@@ -81,7 +84,7 @@ async function listEntries(
   for await (const entry of (dir as any).values()) {
     if (entry.kind !== 'directory' || !KEY_RE.test(entry.name)) continue;
     const meta = await readMeta(entry as FileSystemDirectoryHandle);
-    let bytes = meta?.bytes ?? 0;
+    let bytes = (meta?.bytes ?? 0) + (typeof meta?.kdbBytes === 'number' ? meta.kdbBytes : 0);
     if (!meta) {
       // Corrupt/partial entry: size it from the wasm file so eviction can
       // still account for (and eventually reclaim) it.
@@ -208,5 +211,44 @@ export async function modelCacheStats(
     };
   } catch {
     return { entries: 0, bytes: 0, capBytes };
+  }
+}
+
+/** KDB generated alongside the model (K1), same cache entry/hash. */
+export async function getCachedKdb(key: string): Promise<Uint8Array | null> {
+  if (!KEY_RE.test(key)) return null;
+  try {
+    const dir = await cacheDir(false);
+    if (!dir) return null;
+    const entryDir = await dir.getDirectoryHandle(key, { create: false });
+    const meta = await readMeta(entryDir);
+    if (!meta || meta.kdbVersion !== KDB_CACHE_VERSION) return null;
+    const fh = await entryDir.getFileHandle(KDB_FILE);
+    const kdb = new Uint8Array(await (await fh.getFile()).arrayBuffer());
+    if (!kdb.byteLength || meta.kdbBytes !== kdb.byteLength) return null;
+    return kdb;
+  } catch {
+    return null;
+  }
+}
+
+/** Store the KDB beside sim.wasm; meta updated last. Non-fatal. */
+export async function putCachedKdb(key: string, kdb: Uint8Array): Promise<boolean> {
+  if (!KEY_RE.test(key) || !kdb.byteLength) return false;
+  try {
+    const dir = await cacheDir(true);
+    if (!dir) return false;
+    const entryDir = await dir.getDirectoryHandle(key, { create: true });
+    await writeFileAtomic(entryDir, KDB_FILE, kdb);
+    const meta = (await readMeta(entryDir)) ?? {
+      key, bytes: 0, createdAt: Date.now(), lastUsed: Date.now(),
+    };
+    meta.kdbBytes = kdb.byteLength;
+    meta.kdbVersion = KDB_CACHE_VERSION;
+    meta.lastUsed = Date.now();
+    await writeFileAtomic(entryDir, META_FILE, JSON.stringify(meta));
+    return true;
+  } catch {
+    return false;
   }
 }

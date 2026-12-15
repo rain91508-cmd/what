@@ -6,6 +6,9 @@
 import * as store from '../modules/sim/projectStore';
 import * as projectService from '../modules/sim/projectService';
 import { clearModelCache } from '../modules/sim/modelCache';
+import { kdbManager } from '../modules/knowledge/kdbManager';
+import { convertVerilatorJsonToKdb } from '../modules/sim/verilatorKdb';
+import { indexedDBManager } from '../core/storage/indexedDB';
 
 const output = document.querySelector<HTMLElement>('#results')!;
 const cases: string[] = [];
@@ -32,9 +35,46 @@ async function fetchBytes(path: string): Promise<Uint8Array> {
 }
 
 let waveEvents: Array<{ fstName: string; bytes: number }> = [];
+let kdbEvents: Array<{ bytes: number; magic: string }> = [];
 projectService.onEvent((e) => {
   if (e.type === 'waveReady') waveEvents.push({ fstName: e.fstName, bytes: e.fst.byteLength });
+  if (e.type === 'kdbReady') {
+    kdbEvents.push({
+      bytes: e.kdb.byteLength,
+      magic: new TextDecoder().decode(e.kdb.subarray(0, 4)),
+    });
+  }
 });
+
+async function assertViewerOpens(
+  projName: string,
+  kdbBytes: Uint8Array,
+  expectedTop: string,
+): Promise<{ modules: number; topSignals: number; sourcePaths: string[] }> {
+  const ok = await kdbManager.loadKdbFromLocalFile(
+    new File([kdbBytes as BlobPart], `local-${projName}.kdb`),
+    undefined,
+    { projectOriginated: true },
+  );
+  assert(ok && kdbManager.isLoaded(), `viewer KDB load failed for ${projName}`);
+  assert(
+    kdbManager.getCurrentKdbId() === `local-${projName}.kdb`,
+    `kdbId wrong: ${kdbManager.getCurrentKdbId()}`,
+  );
+  const tops = await kdbManager.getTopLevelModules();
+  assert(
+    tops.length === 1 && tops[0].name === expectedTop,
+    `hierarchy top wrong: ${JSON.stringify(tops.map((t) => t.name))}`,
+  );
+  const signals = await kdbManager.getSignalDefs(tops[0].id);
+  assert(signals.length > 0, 'top module has no signal defs in viewer');
+  const infos = await kdbManager.getAllSourceFileInfo();
+  return {
+    modules: kdbManager.getAllModules().length,
+    topSignals: signals.length,
+    sourcePaths: infos.map((i: any) => i.path),
+  };
+}
 
 async function makeProject(
   name: string,
@@ -68,6 +108,7 @@ function logText(lines: Array<{ text: string }>): string {
 }
 
 async function run(): Promise<void> {
+  await indexedDBManager.initialize();
   await clearModelCache();
 
   // --- picorv32 Tier A parity ---
@@ -91,6 +132,25 @@ async function run(): Promise<void> {
   const proj = projectService.getCurrent()!;
   assert(r.ok, `picorv32 compile failed: ${logText(proj.compileLog)}`);
   const compileSecs = ((performance.now() - t0) / 1000).toFixed(1);
+  assert(
+    kdbEvents.length === 1 && kdbEvents[0].magic === 'CWDK' && kdbEvents[0].bytes > 100,
+    `kdbReady event wrong: ${JSON.stringify(kdbEvents)} log: ${logText(proj.compileLog)}`,
+  );
+  const picoKdb = await store.readArtifact(proj.name, 'design.kdb');
+  assert(picoKdb && picoKdb.byteLength === kdbEvents[0].bytes, 'design.kdb artifact mismatch');
+  assert(
+    logText(proj.compileLog).includes('KDB generated'),
+    `KDB generation log missing: ${logText(proj.compileLog)}`,
+  );
+  const picoViewer = await assertViewerOpens(proj.name, picoKdb, 'soc');
+  assert(
+    picoViewer.sourcePaths.includes('/src/picorv32.v'),
+    `KDB source paths wrong: ${JSON.stringify(picoViewer.sourcePaths)}`,
+  );
+  cases.push(
+    `PASS picorv32 KDB generated + viewer opens (kdb ${kdbEvents[0].bytes}B, ` +
+      `modules ${picoViewer.modules}, top signals ${picoViewer.topSignals})`,
+  );
   waveEvents = [];
   r = await projectService.simulate();
   assert(r.ok, `picorv32 simulate failed: ${logText(proj.simulateLog)}`);
@@ -113,9 +173,16 @@ async function run(): Promise<void> {
 
   // --- cache hit rerun: touch a source comment-free (manifest hash same,
   // model cache key same) -> second compile is a model cache hit. ---
+  kdbEvents = [];
   t0 = performance.now();
   r = await projectService.compile();
   assert(r.ok, `picorv32 recompile failed: ${logText(proj.compileLog)}`);
+  assert(
+    logText(proj.compileLog).includes('KDB cache hit') &&
+      !logText(proj.compileLog).includes('KDB generated'),
+    `cache-hit KDB regenerated or missing: ${logText(proj.compileLog)}`,
+  );
+  assert(kdbEvents.length === 1, `cache-hit kdbReady missing: ${JSON.stringify(kdbEvents)}`);
   assert(
     logText(proj.compileLog).includes('cache hit'),
     `second compile not a cache hit: ${logText(proj.compileLog)}`,
@@ -156,6 +223,29 @@ async function run(): Promise<void> {
   );
   cases.push('PASS cancel during compile stops with named log line');
 
+  // --- KDB failure modes are errors the compile path treats non-fatally ---
+  let capThrew = false;
+  try {
+    await convertVerilatorJsonToKdb(
+      new Uint8Array(65 * 1024 * 1024), new Uint8Array(2), 'soc', [],
+      async () => new Uint8Array(0),
+    );
+  } catch (e) {
+    capThrew = String(e).includes('cap');
+  }
+  assert(capThrew, 'oversize AST JSON not refused by cap');
+  let brokenThrew = false;
+  try {
+    await convertVerilatorJsonToKdb(
+      new TextEncoder().encode('{"type":'), new TextEncoder().encode('{"files":{}}'),
+      'soc', [], async () => new Uint8Array(0),
+    );
+  } catch {
+    brokenThrew = true;
+  }
+  assert(brokenThrew, 'broken AST JSON did not throw');
+  cases.push('PASS KDB oversize cap refusal + broken JSON throw (non-fatal upstream)');
+
   // --- CVA6 Tier A source-compile boot (G1) ---
   const index = JSON.parse(await fetchText('cva6/index.json')) as {
     files: string[];
@@ -195,6 +285,16 @@ async function run(): Promise<void> {
   r = await projectService.compile();
   assert(r.ok, `cva6 compile failed: ${logText(cva6Proj.compileLog).slice(-4000)}`);
   const cva6CompileSecs = ((performance.now() - t0) / 1000).toFixed(1);
+  const cva6KdbLog = logText(cva6Proj.compileLog);
+  const kdbLine = cva6KdbLog.split('\n').find((l) => l.includes('KDB generated')) ?? '';
+  assert(kdbLine, `cva6 KDB generation log missing: ${cva6KdbLog.slice(-2000)}`);
+  const cva6Kdb = await store.readArtifact(cva6Proj.name, 'design.kdb');
+  assert(cva6Kdb && cva6Kdb.byteLength > 10000, 'cva6 design.kdb artifact missing/small');
+  const cva6Viewer = await assertViewerOpens(cva6Proj.name, cva6Kdb, 'soc');
+  cases.push(
+    `PASS cva6 KDB generated + viewer opens (kdb ${cva6Kdb.byteLength}B, ` +
+      `modules ${cva6Viewer.modules}, log: ${kdbLine.trim()})`,
+  );
   waveEvents = [];
   t0 = performance.now();
   r = await projectService.simulate();

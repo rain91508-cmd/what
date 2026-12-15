@@ -48,7 +48,7 @@ export async function compileProjectVerilator(
   includeFiles: Array<{ dir: string; name: string; content: string }>,
   onLog: LogSink,
   signal?: AbortSignal,
-): Promise<{ wasm: Uint8Array; cacheHit: boolean }> {
+): Promise<{ wasm: Uint8Array; cacheHit: boolean; kdb?: Uint8Array }> {
   const { compileVerilator } = await import('./verilatorToolchain');
   const v = manifest.verilator;
   const fileSet: Record<string, Uint8Array> = {};
@@ -140,7 +140,7 @@ export async function compileProjectVerilator(
       `${result.cacheHit ? ' (cache hit)' : ''}, ` +
       `${(result.timings.totalMs / 1000).toFixed(1)}s`,
   );
-  return { wasm: result.wasm, cacheHit: result.cacheHit };
+  return { wasm: result.wasm, cacheHit: result.cacheHit, kdb: result.kdb };
 }
 
 /**

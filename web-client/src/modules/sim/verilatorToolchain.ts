@@ -12,7 +12,9 @@
 // "WHAT_DONE cycles=<n>" or "WHAT_TIMEOUT cycles=<n>"; with trace enabled
 // it also writes wave.fst into the WASI preopen.
 
-import { getCachedModel, putCachedModel } from './modelCache';
+import { getCachedKdb, getCachedModel, putCachedKdb, putCachedModel } from './modelCache';
+import type { KdbStats } from './verilatorKdb';
+export type { KdbStats } from './verilatorKdb';
 
 // Exact pins. verilator-wasm and the vendored runtime move together, one
 // commit, with phase-1 verification re-run (plan §2.3). Never bump one alone.
@@ -35,7 +37,7 @@ const DEFAULT_TRACE_DEPTH = 2;
 // Worker protocol (implemented by src/workers/verilatorWorker.ts)
 // ---------------------------------------------------------------------------
 
-export type VerilatorWorkerTask = 'verilate' | 'clang' | 'runSim';
+export type VerilatorWorkerTask = 'verilate' | 'clang' | 'runSim' | 'kdb';
 
 export interface VerilatorWorkerRequest {
   id: number;
@@ -53,6 +55,8 @@ export interface VerilatorWorkerRequest {
    * E2E and mirrors; the pinned versions are then the mirror's problem.
    */
   toolchainBase?: string;
+  /** kdb task: wrapper top module name. */
+  top?: string;
 }
 
 export type VerilatorWorkerEvent =
@@ -73,6 +77,8 @@ export interface VerilatorWorkerResult {
   /** runSim exit code (-1 on trap, with `error` set). */
   code?: number;
   error?: string;
+  /** kdb task statistics. */
+  kdbStats?: KdbStats;
 }
 
 // ---------------------------------------------------------------------------
@@ -102,6 +108,8 @@ export interface VerilatorCompileOptions {
   runtimeBase?: string;
   /** OPFS model cache, default on (grill G5). */
   cache?: boolean;
+  /** Generate KDB on compile, default on, failure non-fatal (G-K1). */
+  kdb?: boolean;
   /**
    * Generated-C++ size below which compilation is one unity TU (default
    * 2 MiB); above it, per-TU across a pool of up to 4 clang workers.
@@ -116,6 +124,7 @@ export type VerilatorStage =
   | 'verilate'
   | 'compile'
   | 'link'
+  | 'kdb'
   | 'done';
 
 export interface VerilatorProgress {
@@ -148,6 +157,7 @@ export interface VerilatorTimings {
   verilateMs?: number;
   compileMs?: number;
   linkMs?: number;
+  kdbMs?: number;
 }
 
 export interface VerilatorCompileResult {
@@ -158,6 +168,11 @@ export interface VerilatorCompileResult {
   diagnostics: VerilatorDiagnostic[];
   warningCount: number;
   timings: VerilatorTimings;
+  /** Generated KDB bytes (absent when generation failed; see kdbError). */
+  kdb?: Uint8Array;
+  kdbStats?: KdbStats;
+  /** Non-fatal KDB generation failure (grill G-K1). */
+  kdbError?: string;
 }
 
 export class VerilatorCompileError extends Error {
@@ -352,6 +367,18 @@ function verilatorArgs(o: NormalizedOptions): string[] {
     '-Wno-fatal',
     '--Mdir', 'obj',
     ...(o.trace ? ['--trace-fst', '--trace-depth', String(o.traceDepth)] : []),
+    ...o.defines.map((d) => `-D${d}`),
+    ...o.includeDirs.map((d) => `+incdir+${d}`),
+    ...o.sources,
+  ];
+}
+
+function kdbArgs(o: NormalizedOptions): string[] {
+  return [
+    '--json-only',
+    '--top-module', o.top,
+    '-Wno-fatal',
+    '--Mdir', 'obj',
     ...o.defines.map((d) => `-D${d}`),
     ...o.includeDirs.map((d) => `+incdir+${d}`),
     ...o.sources,
@@ -598,6 +625,63 @@ async function fetchRuntime(
 // Compile orchestration
 // ---------------------------------------------------------------------------
 
+
+/**
+ * KDB generation in an isolated worker (G-K1/G-K3): --json-only second
+ * run + streaming conversion. Never throws except AbortError; failure
+ * is returned as kdbError and compile proceeds without a KDB.
+ */
+async function generateKdb(
+  files: Record<string, Uint8Array>,
+  o: NormalizedOptions,
+  opts: VerilatorCompileOptions,
+  callbacks: VerilatorCallbacks,
+  signal?: AbortSignal,
+  registerWorker?: (w: ToolchainWorker) => void,
+): Promise<{ kdb?: Uint8Array; kdbStats?: KdbStats; kdbError?: string; kdbMs: number }> {
+  const start = performance.now();
+  const worker = new ToolchainWorker();
+  registerWorker?.(worker);
+  const onAbort = () => worker.terminate();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    callbacks.onProgress?.({ stage: 'kdb', message: 'Generating KDB (verilator --json-only)' });
+    const input = toTransferableFiles(files);
+    const result = await worker.call(
+      {
+        type: 'kdb',
+        args: kdbArgs(o),
+        files: input.files,
+        top: o.top,
+        toolchainBase: opts.toolchainBase,
+      },
+      input.transfer,
+    );
+    const kdb = fromTransferableFiles(result.files)['design.kdb'];
+    if (!kdb) throw new Error('KDB worker returned no design.kdb');
+    const stats = result.kdbStats;
+    callbacks.onLog?.(
+      'stdout',
+      `[verilator] KDB generated: ${kdb.byteLength} bytes` +
+        (stats
+          ? `, ${stats.defs} defs, ${stats.instances} instances, ` +
+            `${stats.sigdefs} signal defs, ${stats.drivers} drivers` +
+            (stats.driversDropped ? ' (drivers dropped: over cap)' : '')
+          : '') +
+        '\n',
+    );
+    return { kdb, kdbStats: stats, kdbMs: performance.now() - start };
+  } catch (error) {
+    if ((error as Error)?.name === 'AbortError') throw error;
+    const message = (error as Error)?.message ?? String(error);
+    callbacks.onLog?.('stderr', `[verilator] KDB generation failed (non-fatal): ${message}\n`);
+    return { kdbError: message, kdbMs: performance.now() - start };
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    worker.terminate();
+  }
+}
+
 export async function compileVerilator(
   files: Record<string, Uint8Array>,
   opts: VerilatorCompileOptions,
@@ -618,9 +702,28 @@ export async function compileVerilator(
     throwIfAborted(signal);
     if (cached) {
       callbacks.onLog?.('stdout', `[verilator] compiled-model cache hit (${key.slice(0, 12)}…)\n`);
+      let kdb: Uint8Array | undefined;
+      let kdbStats: KdbStats | undefined;
+      let kdbError: string | undefined;
+      if (opts.kdb !== false) {
+        kdb = (await getCachedKdb(key)) ?? undefined;
+        if (kdb) {
+          callbacks.onLog?.('stdout', `[verilator] KDB cache hit (${kdb.byteLength} bytes)\n`);
+        } else {
+          // Entry predates KDB generation (or converter rev changed):
+          // generate once, non-fatally, and store beside the model.
+          const gen = await generateKdb(files, o, opts, callbacks, signal);
+          kdb = gen.kdb; kdbStats = gen.kdbStats; kdbError = gen.kdbError;
+          timings.kdbMs = gen.kdbMs;
+          if (kdb) await putCachedKdb(key, kdb);
+        }
+      }
       callbacks.onProgress?.({ stage: 'done', message: 'Cache hit' });
       timings.totalMs = performance.now() - totalStart;
-      return { wasm: cached, cacheHit: true, key, diagnostics: [], warningCount: 0, timings };
+      return {
+        wasm: cached, cacheHit: true, key, diagnostics: [], warningCount: 0,
+        timings, kdb, kdbStats, kdbError,
+      };
     }
   }
 
@@ -704,6 +807,15 @@ export async function compileVerilator(
         `${Math.round(generatedBytes / 1024)} KiB\n`,
     );
     throwIfAborted(signal);
+
+    // KDB generation runs in its own worker in parallel with clang;
+    // awaited after link. Non-fatal on failure (G-K1).
+    const kdbPromise =
+      opts.kdb === false
+        ? null
+        : generateKdb(files, o, opts, callbacks, signal, (w) => workers.add(w));
+    // Mark handled now; the await after link still observes rejection.
+    void kdbPromise?.catch(() => undefined);
 
     // Assemble the clang file set: generated model + runtime + harness + shim.
     const harness = runtime['harness/harness.cpp'];
@@ -859,6 +971,10 @@ export async function compileVerilator(
     }
     throwIfAborted(signal);
 
+    const kdbResult = kdbPromise ? await kdbPromise : undefined;
+    if (kdbResult) timings.kdbMs = kdbResult.kdbMs;
+    throwIfAborted(signal);
+
     if (opts.cache !== false) {
       // No partial cache on cancel: the store happens only after a complete
       // link, and an abort landing during it still leaves a whole entry
@@ -871,6 +987,7 @@ export async function compileVerilator(
         runtime: VERILATOR_RUNTIME_VERSION,
         harness: HARNESS_VERSION,
       });
+      if (kdbResult?.kdb) await putCachedKdb(key, kdbResult.kdb);
     }
     callbacks.onProgress?.({ stage: 'done', message: 'Compiled' });
     timings.totalMs = performance.now() - totalStart;
@@ -881,6 +998,9 @@ export async function compileVerilator(
       diagnostics,
       warningCount: diagnostics.filter((d) => d.severity === 'warning').length,
       timings,
+      kdb: kdbResult?.kdb,
+      kdbStats: kdbResult?.kdbStats,
+      kdbError: kdbResult?.kdbError,
     };
   } finally {
     signal?.removeEventListener('abort', onAbort);
