@@ -46,7 +46,34 @@ export interface ConnSets {
 
 export type ConnCache = Map<number, ConnSets>;
 
+let defsCacheToken: string | null = null;
+const connectionCacheTokens = new WeakMap<ConnCache, string>();
+
+function currentCacheToken(): string {
+  return `${kdbManager.getCurrentKdbId() ?? ''}:${kdbManager.getModuleGeneration()}`;
+}
+
+function prepareDefsCache(): void {
+  const token = currentCacheToken();
+  if (token !== defsCacheToken) {
+    defsCache.clear();
+    defsCacheToken = token;
+  }
+}
+
+function prepareConnCache(cache: ConnCache): void {
+  const token = currentCacheToken();
+  const previousToken = connectionCacheTokens.get(cache);
+  if (previousToken === undefined) {
+    connectionCacheTokens.set(cache, token);
+  } else if (previousToken !== token) {
+    cache.clear();
+    connectionCacheTokens.set(cache, token);
+  }
+}
+
 export async function getConnections(gid: number, cache: ConnCache): Promise<ConnSets> {
+  prepareConnCache(cache);
   let c = cache.get(gid);
   if (!c) {
     c = await kdbManager.getSignalConnections(gid);
@@ -60,6 +87,7 @@ export async function getConnections(gid: number, cache: ConnCache): Promise<Con
 const defsCache = new Map<number, SignalDef[]>();
 
 export async function defsOf(moduleId: number): Promise<SignalDef[]> {
+  prepareDefsCache();
   let d = defsCache.get(moduleId);
   if (!d) {
     d = await kdbManager.getSignalDefs(moduleId);
@@ -86,6 +114,7 @@ export async function portDirectionOf(ownerModuleId: number, gid: number): Promi
 }
 
 export function signalLeafName(ownerModuleId: number, gid: number): string {
+  prepareDefsCache();
   const m = kdbManager.getModuleById(ownerModuleId);
   if (!m) return '';
   const li = gid - m.signalInstsStartId;
@@ -153,6 +182,7 @@ export async function extensionTargets(
   block: DiagramBlock, pin: DiagramPin, knobDir: PortDirection,
   side: 'inner' | 'outer', cache: ConnCache,
 ): Promise<ExtensionTargets> {
+  prepareConnCache(cache);
   const targets = new Set<number>();
   const parentCandidates = new Set<number>();
   const pairMap = new Map<number, Array<[number, number]>>();

@@ -1,7 +1,8 @@
 import { PortDirection, SignalType, type Module, type SignalDef } from '../types/kdb';
-import { kdbManager } from '../modules/knowledge/kdbManager';
+import { kdbManager, type SignalConnection } from '../modules/knowledge/kdbManager';
 import cmosSource from '../../../examples/synth-gates/cmos_cells.v?raw';
 import { clearCompatibleConnectionCache, getCompatibleSignalConnections, maskVerilog, parseSimpleNamedBindings } from '../modules/diagram/diagramConnectionCompatibility';
+import { defsOf, getConnections, type ConnCache } from '../modules/diagram/diagramModel';
 
 const output = document.querySelector<HTMLElement>('#results')!;
 function assert(value: unknown, message: string): asserts value { if (!value) throw new Error(message); }
@@ -50,17 +51,39 @@ async function run(): Promise<void> {
   let kdbId = 'compat-kdb';
   let includeSerialized = false;
   let wrongOwner = false;
+  let cacheProbeDefs: SignalDef[] = [];
+  let cacheProbeConnections: { drivers: SignalConnection[]; loads: SignalConnection[] } = { drivers: [], loads: [] };
+  let cacheProbeReads = 0;
   kdbManager.getCurrentKdbId = () => kdbId;
   kdbManager.getModuleGeneration = () => generation;
   kdbManager.getModuleById = id => moduleMap.get(id) ?? null;
-  kdbManager.getSignalDefs = async id => id === 4 ? childDefs : rootDefs;
+  kdbManager.getSignalDefs = async id => id === 9000 ? cacheProbeDefs : id === 4 ? childDefs : rootDefs;
   kdbManager.getFileInfo = async id => id === 1 ? { id, path: 'examples/synth-gates/cmos_cells.v', name: 'cmos_cells.v', fullName: 'cmos_cells.v' } : null;
   kdbManager.getSourceFileContent = async id => id === 1 ? cmosSource : id === 2 ? source : null;
-  kdbManager.getSignalConnections = async gid => gid === 12 && includeSerialized
-    ? { drivers: [edge(24, 3, 'own', 999)], loads: [] } : { drivers: [], loads: [] };
+  kdbManager.getSignalConnections = async gid => {
+    if (gid === 9000) { cacheProbeReads++; return cacheProbeConnections; }
+    return gid === 12 && includeSerialized
+      ? { drivers: [edge(24, 3, 'own', 999)], loads: [] } : { drivers: [], loads: [] };
+  };
   kdbManager.getSignalParentModuleId = gid => gid >= 20 && gid < 25 ? 3 : 2;
   kdbManager.getSignalInstByGlobalId = gid => ({ msb: gid === 12 ? 5 : 0, lsb: 0, parentModuleId: wrongOwner && gid === 24 ? 9 : gid >= 20 ? 3 : 2, driverLocations: [] });
   try {
+    cacheProbeDefs = defs(['before_reload']);
+    assert((await defsOf(9000))[0]?.name === 'before_reload', 'signal-definition cache probe did not prime');
+    cacheProbeDefs = defs(['after_reload']);
+    generation++;
+    assert((await defsOf(9000))[0]?.name === 'after_reload', 'signal definitions remained cached across KDB generations');
+    const diagramCache: ConnCache = new Map();
+    cacheProbeConnections = { drivers: [edge(9001, 2)], loads: [] };
+    assert((await getConnections(9000, diagramCache)).drivers[0]?.signalGlobalId === 9001,
+      'connection cache probe did not prime');
+    const readsBeforeReload = cacheProbeReads;
+    cacheProbeConnections = { drivers: [], loads: [edge(9002, 3)] };
+    generation++;
+    const reloadedConnections = await getConnections(9000, diagramCache);
+    assert(cacheProbeReads === readsBeforeReload + 1 && reloadedConnections.loads[0]?.signalGlobalId === 9002,
+      'diagram connections remained cached across KDB generations');
+
     clearCompatibleConnectionCache();
     const parent = await getCompatibleSignalConnections(12);
     assert(parent.drivers.length === 1 && parent.drivers[0].signalGlobalId === 24, 'parent output did not recover a driver');

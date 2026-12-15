@@ -1,9 +1,14 @@
 import demoUrl from '../../../examples/projects/picorv32-hello.zip?url';
 import cmosSource from '../../../examples/synth-gates/cmos_cells.v?raw';
+import React from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { BlockDiagramWindow } from '../components/BlockDiagramWindow';
 import { indexedDBManager } from '../core/storage/indexedDB';
 import { get_source_file_content_by_range } from '../core/storage/kdbStorage';
-import { buildBlock } from '../modules/diagram/diagramModel';
+import { buildBlock, computeRects, extensionTargets, pinPoint, type ConnCache } from '../modules/diagram/diagramModel';
 import { diagramSymbolForModule, resolveDiagramSymbols } from '../modules/diagram/diagramSymbols';
+import { PortDirection } from '../types/kdb';
+import { EMPTY_DIAGRAM, type DiagramState } from '../modules/diagram/diagramTypes';
 import { kdbManager } from '../modules/knowledge/kdbManager';
 import * as project from '../modules/sim/projectService';
 import * as store from '../modules/sim/projectStore';
@@ -16,6 +21,8 @@ let name = `cmos-pico-test-${Date.now()}`;
 let kdbId = '';
 let roundTripName = '';
 let manifestlessName = '';
+let dutDiagramRoot: Root | null = null;
+let dutDiagramMount: HTMLElement | null = null;
 const log = (message: string) => { output.textContent += `\n${message}`; };
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -25,6 +32,9 @@ async function run(): Promise<void> {
   let entered = false;
   let created = false;
   let storedKdb = false;
+  let dutInstanceId = 0;
+  const dutConnectionCache: ConnCache = new Map();
+  let dutDiagramState: DiagramState | null = null;
   let yosysScriptSeen = false;
   const offOutput = shell.onOutput(text => {
     if (text.includes('[yosys]') || text.includes('[synth-gates]') || text.includes('ERROR')) {
@@ -123,6 +133,84 @@ async function run(): Promise<void> {
     assert(cpuGateSourceFound, 'No CPU hierarchy instance resolved to build/synth-gates.v');
     log('PASS CPU hierarchy definitions resolve to the generated gate-level Verilog source');
 
+    const leafName = (moduleName: string) => moduleName.replace(/^work@/, '').split('.').pop() ?? '';
+    for (let id = 1;; ++id) {
+      const module = kdbManager.getModuleById(id);
+      if (!module) break;
+      const definition = module.isInstance ? kdbManager.getModuleById(module.defModuleId) : null;
+      if (module.isInstance && leafName(module.name) === 'cpu'
+          && leafName(definition?.name ?? '') === 'picorv32_gate_top') {
+        dutInstanceId = id;
+        break;
+      }
+    }
+    assert(dutInstanceId > 0, 'Generated gate-level KDB has no PicoRV32 DUT instance');
+    const dutBlock = await buildBlock(dutInstanceId, 80, 60, dutConnectionCache);
+    const clockPin = dutBlock.pins.find(pin => pin.members.some(member =>
+      member.name === 'clk' && member.direction === PortDirection.INPUT));
+    const addressPin = dutBlock.pins.find(pin => pin.members.some(member =>
+      member.name === 'mem_addr' && member.direction === PortDirection.OUTPUT));
+    assert(clockPin && addressPin, 'PicoRV32 DUT is missing its clock input or memory-address output pin');
+    const clockTargets = await extensionTargets(dutBlock, clockPin, PortDirection.INPUT, 'inner', dutConnectionCache);
+    const addressTargets = await extensionTargets(dutBlock, addressPin, PortDirection.OUTPUT, 'inner', dutConnectionCache);
+    const coreTarget = clockTargets.modules.find(id => {
+      const module = kdbManager.getModuleById(id);
+      const definition = module?.isInstance ? kdbManager.getModuleById(module.defModuleId) : null;
+      const definitionName = definition?.name ?? '';
+      return leafName(module?.name ?? '') === 'cpu'
+        && definitionName.includes('picorv32') && !definitionName.includes('picorv32_gate_top');
+    });
+    assert(coreTarget && addressTargets.modules.includes(coreTarget),
+      `DUT clk/mem_addr did not resolve to the nested PicoRV32 core; clk targets=${clockTargets.modules.map(id => kdbManager.getModuleById(id)?.name)}, mem_addr targets=${addressTargets.modules.map(id => kdbManager.getModuleById(id)?.name)}`);
+
+    dutDiagramMount = document.querySelector<HTMLElement>('#dut-diagram-test');
+    assert(dutDiagramMount, 'PicoRV32 DUT diagram test mount is missing');
+    dutDiagramState = { ...EMPTY_DIAGRAM, blocks: [dutBlock], seedModuleId: dutInstanceId };
+    const renderDutDiagram = () => {
+      if (!dutDiagramRoot || !dutDiagramState) return;
+      dutDiagramRoot.render(React.createElement(BlockDiagramWindow, {
+        storeKey: `${kdbId}:dut-io-test`,
+        state: dutDiagramState,
+        onChange: next => { dutDiagramState = next; renderDutDiagram(); },
+        selectedModuleId: dutInstanceId,
+        onReseed: () => {},
+        onMessage: message => log(`DUT diagram message: ${message}`),
+        onBlockDoubleClick: () => {},
+      }));
+    };
+    dutDiagramRoot = createRoot(dutDiagramMount);
+    renderDutDiagram();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const dutRect = computeRects([dutBlock]).get(dutInstanceId);
+    assert(dutRect, 'Could not calculate the PicoRV32 DUT diagram bounds');
+    const clockAnchor = pinPoint(dutRect, clockPin, PortDirection.INPUT);
+    const clockKnob = Array.from(dutDiagramMount.querySelectorAll<SVGCircleElement>('svg circle')).find(circle => {
+      const title = circle.querySelector('title')?.textContent ?? '';
+      return title.includes('input — click to extend')
+        && Math.abs(Number(circle.getAttribute('cx')) - clockAnchor.x) < 0.1
+        && Math.abs(Number(circle.getAttribute('cy')) - clockAnchor.y) < 0.1;
+    });
+    assert(clockKnob, 'Could not find the rendered PicoRV32 DUT clk input knob');
+    clockKnob.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 180, clientY: 160 }));
+    const expectedCpuBlock = () => dutDiagramState?.blocks.some(
+      block => block.moduleId === coreTarget && block.parentId === dutInstanceId,
+    ) ?? false;
+    let cpuMenuItemClicked = false;
+    const expansionDeadline = Date.now() + 30_000;
+    while (!expectedCpuBlock() && Date.now() < expansionDeadline) {
+      const cpuMenuItem = dutDiagramMount.querySelector<HTMLButtonElement>(
+        `.extend-menu-btn[data-side="inner"][data-module="${coreTarget}"]`,
+      );
+      if (cpuMenuItem && !cpuMenuItemClicked) {
+        cpuMenuItem.click();
+        cpuMenuItemClicked = true;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    assert(expectedCpuBlock(),
+      'Clicking the PicoRV32 DUT clk input did not expand its nested CPU core');
+    log('PASS clicking the RISC-V DUT clk input expands the nested CPU core; mem_addr output resolves to the same core');
+
     const navigationMount = document.querySelector<HTMLElement>('#navigation-test');
     assert(navigationMount, 'Pico hierarchy navigation test mount is missing');
     await runPicoGateNavigationRegression(navigationMount, log);
@@ -174,7 +262,18 @@ async function run(): Promise<void> {
     await resolveDiagramSymbols([sample.id]);
     assert(diagramSymbolForModule(sample.id), 'Real symbol did not re-resolve after KDB reload');
     log('PASS real KDB reload refreshes signal definitions and symbol recognition');
+    const reloadedDut = await buildBlock(dutInstanceId, 80, 60, dutConnectionCache);
+    const reloadedClockPin = reloadedDut.pins.find(pin => pin.members.some(member =>
+      member.name === 'clk' && member.direction === PortDirection.INPUT));
+    assert(reloadedClockPin, 'Reopened RISC-V DUT lost its clk input');
+    const reloadedTargets = await extensionTargets(
+      reloadedDut, reloadedClockPin, PortDirection.INPUT, 'inner', dutConnectionCache,
+    );
+    assert(reloadedTargets.modules.includes(coreTarget), 'Reopened RISC-V DUT clk input could not expand to its CPU core');
+    log('PASS reopened RISC-V DUT I/O ports still resolve to the CPU core');
   } finally {
+    dutDiagramRoot?.unmount();
+    dutDiagramMount?.replaceChildren();
     offOutput();
     if (entered) await project.exitProject();
     if (created) await store.deleteProject(name);

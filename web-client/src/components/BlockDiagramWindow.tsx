@@ -142,12 +142,13 @@ const undoStoreFor = (key: string) => {
 // per-instance ref, so every tab switch remounted the diagram with
 // an empty cache and the wires only reappeared once it re-warmed —
 // seconds on c910, which read as the old tab's wires disappearing.
-let sharedConnCache: { kdbId: string | null; map: ConnCache } | null = null;
+let sharedConnCache: { kdbId: string | null; generation: number; map: ConnCache } | null = null;
 const sharedConnCacheRef = {
   get current(): ConnCache {
     const id = kdbManager.getCurrentKdbId();
-    if (!sharedConnCache || sharedConnCache.kdbId !== id) {
-      sharedConnCache = { kdbId: id, map: new Map() };
+    const generation = kdbManager.getModuleGeneration();
+    if (!sharedConnCache || sharedConnCache.kdbId !== id || sharedConnCache.generation !== generation) {
+      sharedConnCache = { kdbId: id, generation, map: new Map() };
     }
     return sharedConnCache.map;
   },

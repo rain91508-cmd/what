@@ -7,12 +7,14 @@ Coverage includes flow option/source ordering, combinational and sequential Libe
 For the diagram symbols suite, start Vite in the same way and open `/tests/diagramSymbols.integration.html`. It covers all six CMOS cell contracts, compact 40×40 shapes with flush edge contacts and no connector stubs, definition/source identity and collision rejection, rebuilt-KDB cache invalidation, fixed named endpoints (including merged saved pins), reload/move stability, routing, SVG/draw.io exports, and browser selection and fixed-port interactions.
 
 For the slower real-demo regression, open `/tests/diagramSymbols.pico.integration.html`. It imports the checked-in PicoRV32 ZIP through the production project importer, verifies `synth-gates.ys` appears in the project tree and survives export, checks that arbitrary binary files and workspace state round-trip while root `build/` files are excluded on import and export, runs the original `make synth-gates` and `make compile-gates` targets, checks real KDB instance recognition and port mappings, verifies CPU hierarchy definitions resolve to `/build/synth-gates.v`, validates source-file boundaries and KDB reload cache invalidation, and removes its test projects and KDB afterward.
+The PicoRV32 browser test also clicks the actual DUT `clk` input, checks that the `mem_addr` output resolves to the CPU core, and repeats the expansion lookup after KDB reload.
 
 Open `/tests/diagramSymbols.clock.integration.html` to synthesize and compile the checked-in digital-clock demo, then expand the DUT's `sec` output in the browser. It checks the six `DFFSR.Q` drivers in the generated netlist against the diagram's recovered connections and verifies that the gate symbols and wires are drawn. Its temporary project and KDB are removed afterward. The current KDB compiler can omit indexed cell-port edges, so this test exercises the diagram's source-backed compatibility recovery rather than asserting that those raw edges were serialized.
 
 Run `WHAT_URL=http://127.0.0.1:3000/ python3 tests/checkers/check_gate_diagram_reopen.py` with the WHAT client available at that URL to verify the digital-clock toolbar synthesis flow, DUT gate expansion, and gate-symbol/wire rendering after closing and reopening the project.
 
 Open `/tests/diagramConnectionCompatibility.integration.html` for focused coverage of source-backed cell connections, direction, invalid bindings and ranges, deduplication, and KDB reload safety.
+The suite also asserts that diagram signal definitions and connection caches refresh when the loaded KDB generation changes.
 
 Open `/tests/projectPreflight.integration.html` for Makefile simulation-target detection, unsaved Makefile edits, and Debug source-path resolution, including ambiguous basenames.
 
