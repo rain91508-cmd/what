@@ -287,6 +287,12 @@ export interface Signal {
   // KDB cannot carry the dimension for variable-declared unpacked arrays —
   // Surelog's UHDM emits them as plain nets and drops the dimension).
   unpackedArray?: boolean;
+  // Resolved waveform (server/FST) path matched when this signal was
+  // added to a waveform tab, e.g. KDB `soc.dut.clk_i` matched FST
+  // `soc.soc.dut.clk_i`. Waveform search must look up THIS name;
+  // rebuilding it from tab prefix settings loses the match whenever
+  // the local prefix is empty but the server prefix is not.
+  waveSignalName?: string;
   members?: SignalDef[];
   enumLiterals?: EnumLiteral[]; // non-empty for ENUM; name<->value mapping
   isSigned?: boolean; // signed type; DEC display sign-extends

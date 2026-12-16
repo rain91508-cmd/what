@@ -5155,7 +5155,11 @@ function App() {
             }
             
             // Auto add signal without confirmation
-            addSignalToWaveform(applyCorrectedBitRange(signal, result.correctedBitRange))
+            addSignalToWaveform(
+              applyCorrectedBitRange(signal, result.correctedBitRange),
+              result.matchedNames?.find(n => tabServerPrefix ? n.startsWith(tabServerPrefix) : true)
+                ?? result.matchedNames?.[0]
+            )
             return
           }
           // If not found with existing prefix, fall through to try finding new prefix
@@ -5324,13 +5328,18 @@ function App() {
     }
   }
   
-  const addSignalToWaveform = (signal: Signal) => {
+  const addSignalToWaveform = (signal: Signal, resolvedWaveName?: string) => {
     // Generate unique_id for this signal instance
     const unique_id = nextWaveformSignalIdRef.current++
-    
-    // Create waveform signal with unique_id
+
+    // Create waveform signal with unique_id. Keep the resolved
+    // waveform path (when prefix discovery matched one) on the
+    // signal so waveform search looks up the name that actually
+    // exists in the FST/server instead of rebuilding it from tab
+    // prefix settings.
     const waveformSignal: Signal & { unique_id: number } = {
       ...signal,
+      ...(resolvedWaveName ? { waveSignalName: resolvedWaveName } : {}),
       unique_id,
     }
     
@@ -5822,20 +5831,23 @@ function App() {
       const serverPrefix = activeTabData.serverPrefix ?? currentWaveSignalServerPrefix;
       const spaceBeforeBracket = activeTabData.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket;
       
-      let serverSignalName = selectedSignal.fullName;
-      if (localPrefix && serverSignalName.startsWith(localPrefix)) {
-        // Remove local prefix and add server prefix
-        const sharedName = serverSignalName.substring(localPrefix.length);
-        serverSignalName = serverPrefix + sharedName;
-      }
+      // Prefer the resolved waveform path stored on the signal when
+      // it was added (prefix discovery matched e.g. KDB
+      // `soc.dut.clk_i` to FST `soc.soc.dut.clk_i`). Otherwise
+      // convert via tab prefixes — server prefix must be prepended
+      // even when the local prefix is empty, which the previous
+      // hand-rolled conversion skipped, so search looked up the
+      // unmatched KDB name and reported signal-not-found.
+      let serverSignalName = selectedSignal.waveSignalName
+        ?? convertSignalNameForServer(selectedSignal.fullName, localPrefix ?? '', serverPrefix ?? '', false);
       
       // Handle space before bracket for multi-bit signals
       // Local name: "pcpi_insn[31:0]" or "pcpi_insn [31:0]"
       // Server name may need space: "testbench.top.uut.pcpi_insn[31:0]" or "testbench.top.uut.pcpi_insn [31:0]"
-      if (spaceBeforeBracket && serverSignalName.includes('[') && !serverSignalName.includes(' [')) {
+      if (!selectedSignal.waveSignalName && spaceBeforeBracket && serverSignalName.includes('[') && !serverSignalName.includes(' [')) {
         // Add space before bracket if needed
         serverSignalName = serverSignalName.replace('[', ' [');
-      } else if (!spaceBeforeBracket && serverSignalName.includes(' [')) {
+      } else if (!selectedSignal.waveSignalName && !spaceBeforeBracket && serverSignalName.includes(' [')) {
         // Remove space before bracket if not needed
         serverSignalName = serverSignalName.replace(' [', '[');
       }
@@ -5862,14 +5874,49 @@ function App() {
         addMessage(`Searching ${direction} for ${waveformFromValue}→${waveformToValue} in ${selectedSignal.name}...`);
       }
 
-      // Perform search
-      const results = await waveformSearchService.search(
-        waveformName,
-        searchParams,
-        cursorPosition,
-        direction,
-        100
-      );
+      // Perform search. If the name does not resolve (signal added
+      // before resolved paths were stored, restored session, stale
+      // prefix settings), run the same prefix discovery used when
+      // adding a signal and retry once with the matched waveform
+      // path, storing it on the tab's signal for later searches.
+      let results;
+      try {
+        results = await waveformSearchService.search(
+          waveformName,
+          searchParams,
+          cursorPosition,
+          direction,
+          100
+        );
+      } catch (searchError) {
+        const msg = searchError instanceof Error ? searchError.message : String(searchError);
+        const notFound = /未找到信号|Signal not found|not found|404/i.test(msg);
+        if (!notFound) throw searchError;
+        const discovered = await tryFindSignalWithPrefixRemoval(waveformName, selectedSignal.fullName);
+        const matched = discovered.found
+          ? (discovered.matchedNames?.find(n => discovered.serverPrefix ? n.startsWith(discovered.serverPrefix) : true)
+            ?? discovered.matchedNames?.[0]
+            ?? discovered.allMatches?.[0]?.matchedNames?.[0])
+          : undefined;
+        if (!matched || matched === searchParams.signalName) throw searchError;
+        searchParams.signalName = matched;
+        setTabs(prev => prev.map(tab =>
+          tab.id === activeTab && tab.type === 'waveform'
+            ? {
+                ...tab,
+                signals: (tab.signals || []).map(s =>
+                  s.fullName === selectedSignal!.fullName ? { ...s, waveSignalName: matched } : s),
+              }
+            : tab
+        ));
+        results = await waveformSearchService.search(
+          waveformName,
+          searchParams,
+          cursorPosition,
+          direction,
+          100
+        );
+      }
 
       if (results.length === 0) {
         addMessage(`No matches found for "${searchPattern}"`);
@@ -7778,7 +7825,7 @@ function App() {
                           if (pendingSignalTabType === 'tableview') {
                             addSignalToTableViewDirect(signalToAdd);
                           } else {
-                            addSignalToWaveform(signalToAdd);
+                            addSignalToWaveform(signalToAdd, selectedMatch.matchedNames[0]);
                           }
                           setPendingSignalToAdd(null);
                           setPendingSignalTabType(null);
@@ -7793,7 +7840,7 @@ function App() {
                         if (pendingSignalTabType === 'tableview') {
                           addSignalToTableViewDirect(signalToAdd);
                         } else {
-                          addSignalToWaveform(signalToAdd);
+                          addSignalToWaveform(signalToAdd, signalNotFoundInfo.matched || undefined);
                         }
                         setPendingSignalToAdd(null);
                         setPendingSignalTabType(null);
