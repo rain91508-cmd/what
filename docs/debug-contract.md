@@ -413,10 +413,18 @@ data.
   store retires, `dpc` at the next instruction, hit address/data
   reported; preventing the store is not possible through these
   signals.
-- **Halt request**: ring slot [41] while running asserts
-  `dbg_debug_req`; the pause is a genuine debug-mode entry, so
-  step from it is an ordinary mailbox step. A halt request
-  raised while paused is consumed by the pause in progress.
+- **Halt request**: ring slot [41] is a sequence counter
+  (host increments per request, never a level). While running
+  an outstanding increment asserts `dbg_debug_req`; the pause
+  is a genuine debug-mode entry, so step from it is an
+  ordinary mailbox step. The harness baselines the counter at
+  pause publish ([119] halt_consumed): a request raised before
+  the publish is satisfied by that pause, and a request raised
+  after it — including a Halt tapped right after Resume, while
+  the harness is still exiting the pause — stays outstanding
+  and lands. A Halt tapped during the initial build (no ring
+  yet) is queued by the session and satisfied by the entry
+  pause.
 - **Step/resume**: mailbox CMD 1/2 with `dbg_debug_req`
   deasserted first (held asserted it would re-halt after
   `dret`). A step pause is reported as step-complete even if the
@@ -476,7 +484,10 @@ hi [73]/[74], readback hi [75], regs hi [80..111]). New slots:
 resume_mode [76] (0 resume, 1 step; DM sets before control=1),
 snapshot_req [77] / snapshot_done_seq [78], xlen [79] and RAM
 base/size [112..115] (DM-published), entry [116]/[117]
-(worker-published), poke size bytes [118]. The BP table SAB is
+(worker-published), poke size bytes [118], halt_consumed
+sequence [119] (harness-published baseline of the [41] halt
+counter; [41] != [119] means a halt is outstanding — unlike
+v1, [41] here is a counter, not a level). The BP table SAB is
 96 Int32: pc lo [0..31] (0 = empty), generation [32], pc hi
 [33..64]. The options SAB is as Icarus: [0] snapshot enable,
 [1] immediate-snapshot counter. Pause time is trace time units

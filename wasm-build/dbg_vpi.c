@@ -85,9 +85,14 @@
  *        maps to 1; shim cause=5 (resethaltreq) maps to 2 (the host
  *        knows it requested a reset halt; dpc=0 confirms it).
  *   [40] hit id: breakpoint index (0..31), -1 if none
- *   [41] halt_req: host sets 1; module clears to 0 on first
- *        observation (watchdog / startup deposit). A stale 1 found
- *        on resume is consumed by the pause in progress.
+ *   [41] halt_req sequence counter: host increments per halt
+ *        request, never a level, never cleared. The module
+ *        baselines it at pause publish and at halt observation
+ *        (mirrored to [54]); a sequence past the baseline is an
+ *        outstanding halt. Generation-latched: a Halt tapped
+ *        right after Resume -- while the pause is still being
+ *        exited -- stays outstanding and lands, instead of being
+ *        consumed as belonging to the pause in progress.
  *   [42..45] legacy breakpoint PCs (first 4 of the BP table,
  *        mirrored by the host for old harnesses; the module reads
  *        the dedicated BP-table SAB when present, see below)
@@ -111,7 +116,9 @@
  *        Mode (a ROM store to the watched address) still pauses
  *        directly, since no new entry can occur.
  *   [53] terminal flags: bit0 = done_seen, bit1 = trap_seen
- *   [54] reg_pc callback invocation count (hist mode)
+ *   [54] halt_consumed sequence mirror (module-published baseline
+ *        of [41]; [41] != [54] means a halt is outstanding).
+ *        Was a hist-mode callback count, never written.
  *   [55] count_instr at the pause
  *   [56] mem_addr callback invocation count (hist mode)
  *   [57] poke_req: 0=none, 1=reg, 2=mem, 3=pc, 4=csr-probe, 5=noop,
@@ -513,6 +520,8 @@ static vpiHandle h_reg_pc = NULL, h_clk = NULL, h_trap = NULL,
 
 /* Shim integration state. */
 static int dbg_halt_deposited = 0; /* dbg_vpi_halt_r is force-held at 1 */
+static int dbg_halt_baseline = 0; /* ring[41] sequence baselined at
+    the last pause publish / halt observation (mirrored to [54]) */
 static int dbg_halt_release_pending = 0; /* cause-5 entry: release the
     halt level on the debug-mode falling edge (dret), not on resume --
     releasing it during reset would clear Debug Mode and undo the
@@ -1016,6 +1025,14 @@ static int dbg_pause(int cause, int hitid, int pc_override, int entry_pause, int
             }
         }
     }
+    /* Baseline the halt counter at publish: requests up to here
+     * are satisfied by this pause; a later increment (Halt tapped
+     * right after Resume, before the resume path below runs)
+     * stays outstanding and the watchdog deposits it. */
+    if (dbg_sab_present_js()) {
+        dbg_halt_baseline = dbg_ring_read_js(41);
+        dbg_ring_write_js(54, dbg_halt_baseline);
+    }
     dbg_ring_write_js(4, dbg_pause_count);
     dbg_last_pause_cause = cause;
     dbg_last_pause_halt_ps =
@@ -1078,11 +1095,10 @@ static int dbg_pause(int cause, int hitid, int pc_override, int entry_pause, int
         for (i = 0; i < DBG_BP_SLOTS; i++) if (dbg_bp[i] == sup) still_armed = 1;
         if (!still_armed) { dbg_suppress_pc = 0; dbg_suppress_fetch_pc = 0; }
     }
-    /* Stale halt request: consumed by the pause in progress. */
-    if (dbg_ring_read_js(41) == 1) {
-        dbg_ring_write_js(41, 0);
-        DBG_PRINTF("DBG_VPI: stale halt_req consumed on resume (pause already stopped the sim)\n");
-    }
+    /* No stale-halt consume on resume: the counter was baselined
+     * at publish, so a sequence past it is a halt requested after
+     * the publish (e.g. tapped right after Resume) and must land
+     * via the watchdog, not be swallowed here. */
     /* Debug-mode entry pause: release the halt level and wake the
      * parked ROM. The release must happen while the sim is still
      * blocked (here) -- after the dret the core samples the level at
@@ -1173,10 +1189,11 @@ static PLI_INT32 dbg_start_cb(p_cb_data cb)
      * Mode with cause=5, dpc=PROGADDR_RESET, first fetch to the ROM.
      * The request is consumed here (ring[41] cleared); the watchdog
      * never sees it. */
-    if (dbg_sab_present_js() && dbg_ring_read_js(41) == 1) {
+    if (dbg_sab_present_js() && dbg_ring_read_js(41) != 0) {
         dbg_ring_write_js(47, 0);
         dbg_wall_write_halt_js();
-        dbg_ring_write_js(41, 0);
+        dbg_halt_baseline = dbg_ring_read_js(41);
+        dbg_ring_write_js(54, dbg_halt_baseline);
         if (h_halt_req && !dbg_halt_deposited) {
             s_vpi_value v; v.format = vpiIntVal; v.value.integer = 1;
             vpi_put_value(h_halt_req, &v, NULL, vpiForceFlag);
@@ -1506,13 +1523,14 @@ static PLI_INT32 dbg_clk_cb(p_cb_data cb)
     if (cb->value) clk = (int)cb->value->value.integer;
     if (clk != 1) return 0; /* posedge only: halves the EM_JS reads */
     if (!dbg_sab_present_js()) return 0;
-    if (dbg_ring_read_js(41) != 1) return 0;
-    /* First sight of the request. */
+    if (dbg_ring_read_js(41) == dbg_halt_baseline) return 0;
+    /* First sight of an outstanding request. */
     t.type = vpiSimTime;
     vpi_get_time(NULL, &t);
     dbg_ring_write_js(47, (int)t.low);
     dbg_wall_write_halt_js();
-    dbg_ring_write_js(41, 0);
+    dbg_halt_baseline = dbg_ring_read_js(41);
+    dbg_ring_write_js(54, dbg_halt_baseline);
     if (h_halt_req && !dbg_halt_deposited) {
         s_vpi_value v; v.format = vpiIntVal; v.value.integer = 1;
         vpi_put_value(h_halt_req, &v, NULL, vpiForceFlag);
@@ -1731,7 +1749,8 @@ static PLI_INT32 dbg_entry_confirm_cb(p_cb_data cb)
     if (cause != CAUSE_BP && dbg_bp_pending_fetch &&
         dbg_bp_pending_slot >= 0 && dpc != dbg_bp_pending_pc &&
         cause_code == 3 && !dbg_wp_pending &&
-        !(dbg_sab_present_js() && dbg_ring_read_js(41) == 1)) {
+        !(dbg_sab_present_js() &&
+          dbg_ring_read_js(41) != dbg_halt_baseline)) {
         DBG_PRINTF("DBG_VPI: fetch match 0x%08x wrong-path (dpc=0x%08x): auto-resume, no pause\n",
                    (unsigned)dbg_bp_pending_pc, (unsigned)dpc);
         dbg_wp_pending = 0;
@@ -1831,30 +1850,27 @@ static PLI_INT32 dbg_watchdog_cb(p_cb_data cb)
         dbg_arm_watchdog();
         return 0;
     }
-    if (dbg_ring_read_js(41) == 1) {
-        /* First sight of the request. Deposit the halt level into
-         * the core's dbg_halt_req input (via the testbench's
-         * dbg_vpi_halt_r reg, force-held) and record the observation
-         * time. Do NOT pause here: the core takes up to 21 cycles
-         * (DEFER) to enter Debug Mode, and dpc is only valid after
-         * the entry. The debug-mode entry callback below pauses.
-         * If the core is already in Debug Mode, the request is
-         * satisfied by the pause in progress -- just consume it. */
+    if (dbg_ring_read_js(41) != dbg_halt_baseline) {
+        /* First sight of an outstanding request. Deposit the halt
+         * level into the core's dbg_halt_req input (via the
+         * testbench's dbg_vpi_halt_r reg, force-held) and record
+         * the observation time. Do NOT pause here: the core takes
+         * up to 21 cycles (DEFER) to enter Debug Mode, and dpc is
+         * only valid after the entry. The debug-mode entry
+         * callback below pauses. Already-in-Debug-Mode is NOT a
+         * consume case any more: the sequence was baselined at
+         * pause publish, so an outstanding sequence was requested
+         * after that publish (Halt tapped right after Resume,
+         * watchdog first firing while the ROM is still exiting)
+         * and must deposit so the core re-halts after dret. If
+         * the level is already force-held, that held level is
+         * the deposit. */
         t.type = vpiSimTime;
         vpi_get_time(NULL, &t);
         dbg_ring_write_js(47, (int)t.low);
         dbg_wall_write_halt_js();
-        dbg_ring_write_js(41, 0);
-        if (h_dbg_mode) {
-            s_vpi_value dv; dv.format = vpiIntVal;
-            vpi_get_value(h_dbg_mode, &dv);
-            if ((int)dv.value.integer == 1) {
-                DBG_PRINTF("DBG_VPI: watchdog saw halt_req while already halted at time=%u (consumed)\n",
-                           (unsigned)t.low);
-                dbg_arm_watchdog();
-                return 0;
-            }
-        }
+        dbg_halt_baseline = dbg_ring_read_js(41);
+        dbg_ring_write_js(54, dbg_halt_baseline);
         if (h_halt_req && !dbg_halt_deposited) {
             s_vpi_value v; v.format = vpiIntVal; v.value.integer = 1;
             vpi_put_value(h_halt_req, &v, NULL, vpiForceFlag);
@@ -2062,6 +2078,15 @@ void dbg_startup(void)
  * request counter (checkbox enabled while paused snapshots the
  * current pause via cmd 6 wait wake); an ABI 2 host/module pair
  * would silently defer that snapshot to the next pause.
+ * Halt sequence counter (2026-12-16): ring[41] becomes a
+ * generation-latched counter (host increments; baseline at
+ * pause publish, mirrored to [54]) on BOTH rings, fixing
+ * Halt-right-after-Resume being consumed by the exiting pause.
+ * ABI stays 4 deliberately: the vvp loader contract (imports,
+ * startup) is unchanged, and host JS + this module ship from
+ * the same origin in the same deploy; a skewed host/module
+ * pair degrades to first-halt-only, never a fatal load. Bump
+ * to 5 with the next vvp rebuild.
  * ABI 4 (2026-12-11): observed signals move to TB-top-level
  * aliases soc_tb.dbg_* (legacy soc_tb.cpu.* fallback kept;
  * cpuregs exception unchanged) and breakpoints grow 4 -> 32 via

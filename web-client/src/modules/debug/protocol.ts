@@ -3,7 +3,11 @@
 //
 // The DM worker blocks in dm_wait_pause (Atomics.wait) while the sim
 // runs, so it cannot receive messages then. Halt and Stop therefore
-// go through the ring from the main thread (halt_req slot [41]);
+// go through the ring from the main thread (halt_req slot [41]:
+// a sequence counter on both rings -- increment per request,
+// baselined by the sim at pause publish so a Halt tapped right
+// after Resume lands instead of being consumed by the exiting
+// pause);
 // Resume/Step/Abort are posted to the DM worker only while paused,
 // when it is idle. See debugSession.ts for the state machine.
 

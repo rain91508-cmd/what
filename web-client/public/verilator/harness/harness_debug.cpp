@@ -52,7 +52,8 @@
 //   [39] cause 0 timed, 1 breakpoint, 2 halt, 3 step, 4 done,
 //        5 timeout, 6 trap, 7 aborted, 8 watchpoint
 //   [40] hit id (BP index 0..31, -1 none)
-//   [41] halt_req (host sets 1; harness clears when consumed)
+//   [41] halt_req sequence counter (host Atomics.adds 1 per halt
+//        request; never cleared -- see [119])
 //   [46] bp generation mirror
 //   [50] watchpoint arm addr lo, [69] hi (0 = disabled)
 //   [51] watchpoint hit data lo, [70] hi
@@ -79,6 +80,9 @@
 //   [118] poke size in bytes (1/2/4/8; REG/MEM/MEMREAD access
 //        width: REG merges the low size bytes, readback is the
 //        full register; MEMREAD returns size bytes zero-extended)
+//   [119] halt_consumed sequence (harness-published: the [41]
+//        value baselined at the last pause publish / halt trigger;
+//        [41] != [119] means a halt request is outstanding)
 // Poke/SBA addresses are absolute (ramBase-based); the wrapper's
 // dbg_ram_* port translates them to RAM/ROM offsets.
 // BP table SAB (96 Int32): [0..31] pc lo (0 = empty), [32]
@@ -108,6 +112,15 @@
 //   re-halt after dret. A step pause is cause 3 even if the landing
 //   PC has a breakpoint (the next resume suppresses its re-match
 //   once, as above).
+// - Halt is generation-latched: [41] is a sequence counter, not a
+//   level. pause_wait baselines the counter at publish ([119]);
+//   a halt raised after that -- including one tapped right after
+//   Resume, while this harness is still exiting the pause --
+//   differs from the baseline and lands in the run loop instead
+//   of being consumed as belonging to the pause in progress. A
+//   halt raised before the publish (the one that caused the
+//   pause, a step-time halt, the entry preset) is in the baseline
+//   and is satisfied by that pause.
 // - Snapshot regs substitute the ROM save slots for s0/t0/t1 (live
 //   cells hold ROM scratch while halted); poking s0/t0/t1 writes
 //   the save slot the ROM restores from. Other pokes write the
@@ -211,6 +224,7 @@ enum {
   R_XLEN = 79, R_REGS_HI = 80, R_RAM_BASE_LO = 112,
   R_RAM_BASE_HI = 113, R_RAM_SIZE_LO = 114, R_RAM_SIZE_HI = 115,
   R_ENTRY_LO = 116, R_ENTRY_HI = 117, R_POKE_SIZE = 118,
+  R_HALT_CONSUMED = 119,
 };
 enum { CAUSE_TIMED = 0, CAUSE_BP = 1, CAUSE_HALT = 2, CAUSE_STEP = 3,
        CAUSE_DONE = 4, CAUSE_TIMEOUT = 5, CAUSE_TRAP = 6,
@@ -238,6 +252,8 @@ struct Harness {
   int last_snapshot_req = 0;
   int last_options_req = 0;
   bool snapshot_req_baselined = false;
+  // Halt sequence baselined at the last pause publish / trigger.
+  int halt_baseline = 0;
   // Breakpoint table cache.
   uint64_t bps[32] = {};
   int bp_gen = -1;
@@ -625,6 +641,12 @@ struct Harness {
       ring_store(R_POKE_REQ, 0);
     }
     ++seq;
+    // Baseline the halt counter at publish: requests up to here
+    // are satisfied by this pause; any later increment (e.g. a
+    // Halt tap landing after Resume but before exit_debug runs)
+    // stays outstanding and lands in the run loop.
+    halt_baseline = ring_load(R_HALT_REQ);
+    ring_store(R_HALT_CONSUMED, halt_baseline);
     write_snapshot(cause, hit_id, hit_addr, pause_time);
     bool forced = false;
     if (!snapshot_req_baselined) {
@@ -683,15 +705,16 @@ struct Harness {
   // Resume/step out of a pause: deassert debug_req first, then the
   // ROM mailbox command, then wait for debug-mode exit. Returns
   // false if the ROM never exits (bounded).
-  bool exit_debug(int resume_mode, bool consume_halt = true) {
+  bool exit_debug(int resume_mode) {
     top->dbg_debug_req = 0;
     top->eval();
-    // A halt request raised while paused is satisfied by the pause
-    // in progress (v1); consume it so it cannot re-halt at once.
-    // Wrong-path auto-resume passes consume_halt=false: no pause
-    // was published, so a pending halt must still land.
-    if (consume_halt && ring_load(R_HALT_REQ) != 0)
-      ring_store(R_HALT_REQ, 0);
+    // The halt counter is never cleared here: pause_wait already
+    // baselined every request that predates the publish, and a
+    // request raised after it (Halt tapped right after Resume,
+    // before this exit ran) must still land in the run loop.
+    // Wrong-path auto-resume publishes no pause, so its baseline
+    // is the previous publish and a pending halt lands the same
+    // way.
     reload_bps_if_changed();
     suppress_pc = top->dbg_dpc;
     wp_suppress = top->dbg_mem_valid != 0;
@@ -761,7 +784,7 @@ int main(int argc, char** argv) {
   }
   uint64_t pause_time = ctx->time();
   h.settle_rom();
-  if (ring_load(R_HALT_REQ) != 0) ring_store(R_HALT_REQ, 0);
+  // Entry preset / queued halt intent: baselined by pause_wait.
   int action = h.pause_wait(CAUSE_HALT, -1, 0, pause_time);
 
   int result = 0;
@@ -823,7 +846,7 @@ int main(int argc, char** argv) {
         if (pending_cause == CAUSE_BP && top->dbg_dpc != pending_addr) {
           // Wrong-path speculative decode: auto-resume and rearm,
           // no pause published.
-          if (!h.exit_debug(0, false)) {
+          if (!h.exit_debug(0)) {
             h.publish_terminal(CAUSE_TIMEOUT, ctx->time(), true);
             final_line = "WHAT_TIMEOUT";
             result = 2;
@@ -885,9 +908,12 @@ int main(int argc, char** argv) {
           top->eval();
         }
       }
-      // Halt request from the main thread.
-      if (pending_cause < 0 && ring_load(R_HALT_REQ) != 0) {
-        ring_store(R_HALT_REQ, 0);
+      // Halt request from the main thread: any sequence past the
+      // pause-publish baseline is outstanding.
+      if (pending_cause < 0 &&
+          ring_load(R_HALT_REQ) != h.halt_baseline) {
+        h.halt_baseline = ring_load(R_HALT_REQ);
+        ring_store(R_HALT_CONSUMED, h.halt_baseline);
         pending_cause = CAUSE_HALT;
         pending_hit = -1;
         pending_addr = 0;

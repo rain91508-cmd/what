@@ -120,11 +120,48 @@ self.addEventListener('message', (event) => {
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 
+// Cross-origin isolation fallback (coi-serviceworker pattern):
+// the deployed _headers already send COOP/COEP, but a stale cached
+// document or a host/proxy stripping them leaves the page
+// non-isolated and SharedArrayBuffer (debug ring) unavailable.
+// Re-assert the headers on same-origin document/worker responses;
+// main.tsx reloads once when this worker takes control of a
+// non-isolated page. This cannot help platforms that deny
+// isolation outright (e.g. Android WebView without site
+// isolation) — debug then refuses by name.
+function withIsolationHeaders(response) {
+  if (!response || response.status === 0 || response.type === 'opaque') {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
+  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+  const nullBody = [101, 204, 205, 304].includes(response.status);
+  return new Response(nullBody ? null : response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 self.addEventListener('fetch', (event) => {
   let url;
   try {
     url = new URL(event.request.url);
   } catch {
+    return;
+  }
+  if (
+    url.origin === self.location.origin &&
+    (event.request.mode === 'navigate' ||
+      ['document', 'worker', 'sharedworker'].includes(event.request.destination))
+  ) {
+    event.respondWith(
+      fetch(event.request).then(withIsolationHeaders, () =>
+        fetch(event.request)
+      )
+    );
     return;
   }
   const match = url.pathname.match(/\/api\/wave\/([^/]+)\/(.+)$/);

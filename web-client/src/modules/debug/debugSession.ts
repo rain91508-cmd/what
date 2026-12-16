@@ -298,6 +298,10 @@ class DebugSessionManager {
   private dmWorker: Worker | null = null;
   private simWorker: Worker | null = null;
   private ring: Int32Array | null = null;
+  /** Halt tapped during 'starting' before the ring existed
+   *  (build window): queued and applied at ring creation, where
+   *  the entry pause satisfies it -- never silently dropped. */
+  private haltIntentQueued = false;
   /** Live debug options SAB shared with the sim worker;
    *  Int32[0] = waveform-snapshot checkbox. The host writes it
    *  on toggle (works while the sim worker is blocked in
@@ -411,6 +415,7 @@ class DebugSessionManager {
     this.disasmAddress = null;
     this.stopReason = null;
     this.stopRequested = false;
+    this.haltIntentQueued = false;
     this.dmTerminal = false;
     this.simDone = false;
     this.waveformSent = false;
@@ -453,13 +458,25 @@ class DebugSessionManager {
 
   private async runStart(gen: number, options: DebugSessionOptions): Promise<void> {
     if (typeof SharedArrayBuffer === 'undefined' || !window.crossOriginIsolated) {
-      throw new Error('SharedArrayBuffer unavailable (page is not cross-origin isolated); debug sessions need COOP/COEP');
+      throw new Error(
+        'SharedArrayBuffer unavailable: this browser did not grant cross-origin isolation, ' +
+        'so debug cannot halt/step. In-app browsers (Android WebView) deny isolation even ' +
+        'with COOP/COEP headers — open this site in Chrome (or another full browser) to debug. ' +
+        'Compile/Simulate/Wave are unaffected.',
+      );
     }
     const designSource = options.designSource ?? { kind: 'project', path: 'build/sim.vvp' } as const;
     const elfSource = options.elfSource ?? { kind: 'project', path: 'build/hello.elf' } as const;
     const hexPath = options.firmwareHexPath ?? 'build/firmware.hex';
+    // Default design = a project compile output: build/sim.vvp
+    // (Icarus) or the Verilator artifacts build/sim-debug.wasm /
+    // build/sim.wasm (picker defaults for Verilator-shaped
+    // projects; sim.wasm pre-dates the first debug build). All
+    // route through the artifact detection below.
     const isDefaultDesign = designSource.kind === 'project' &&
-      designSource.path === 'build/sim.vvp';
+      (designSource.path === 'build/sim.vvp' ||
+        designSource.path === 'build/sim-debug.wasm' ||
+        designSource.path === 'build/sim.wasm');
     const isDefaultElf = elfSource.kind === 'project' &&
       elfSource.path === 'build/hello.elf';
 
@@ -503,6 +520,18 @@ class DebugSessionManager {
           }
         }
       }
+    }
+    if (designSource.kind === 'project' &&
+        (designSource.path === 'build/sim-debug.wasm' ||
+          designSource.path === 'build/sim.wasm')) {
+      // A Verilator artifact was picked but detection above did
+      // not route it (not a supported Verilator shape): refuse
+      // by name, never feed wasm to the Icarus path.
+      throw new Error(
+        `${designSource.path} is a Verilator artifact but this project ` +
+        'is not a supported Verilator debug shape (CVA6 Tier A backend ' +
+        'or a Makefile project with a debug target) — pick a .vvp design ' +
+        'or use Compile/Simulate');
     }
     let design = await readSource(designSource);
     // Compile-if-stale only for the default project outputs: an
@@ -588,6 +617,7 @@ class DebugSessionManager {
 
     const ringSab = new SharedArrayBuffer(64 * 4);
     this.ring = new Int32Array(ringSab);
+    this.applyQueuedHaltIntent();
     // Options SAB: [0] waveform-snapshot opt-in, [1] immediate-
     // snapshot request counter (enable-while-paused).
     const optionsSab = new SharedArrayBuffer(8);
@@ -707,7 +737,9 @@ class DebugSessionManager {
     this.set({
       verilatorDebug: true,
       designPath: 'build/sim-debug.wasm',
-      detail: 'building sim-debug.wasm…',
+      detail: this.haltIntentQueued
+        ? 'building sim-debug.wasm… (halt requested — will pause at entry)'
+        : 'building sim-debug.wasm…',
     });
     const manifest = proj.manifest;
     const elfSource = options.elfSource ?? { kind: 'project', path: 'build/hello.elf' } as const;
@@ -747,7 +779,8 @@ class DebugSessionManager {
       const r = await shell.runMakeDebugTarget((l) => {
         if (gen !== this.generation) return;
         this.appendConsole(l.stream, l.text + '\n');
-        this.set({ detail: l.text });
+        this.set({ detail: this.haltIntentQueued
+          ? `${l.text} (halt requested — will pause at entry)` : l.text });
       }, buildSignal);
       if (gen !== this.generation) return;
       if (!r.ok) {
@@ -784,7 +817,8 @@ class DebugSessionManager {
         (stream, text) => {
           if (gen !== this.generation) return;
           this.appendConsole(stream, text.endsWith('\n') ? text : text + '\n');
-          this.set({ detail: text.trim() });
+          this.set({ detail: this.haltIntentQueued
+            ? `${text.trim()} (halt requested — will pause at entry)` : text.trim() });
         },
         info0.xlen,
         buildSignal,
@@ -865,6 +899,7 @@ class DebugSessionManager {
     // 112..117 ram/entry). BP SAB 96 (0..31 lo, 32 gen, 33..64 hi).
     const ringSab = new SharedArrayBuffer(192 * 4);
     this.ring = new Int32Array(ringSab);
+    this.applyQueuedHaltIntent();
     const optionsSab = new SharedArrayBuffer(8);
     this.options = new Int32Array(optionsSab);
     Atomics.store(this.options, 0, options.fstSnapshotOnHalt ? 1 : 0);
@@ -1269,12 +1304,32 @@ class DebugSessionManager {
 
   halt(): void {
     if (this.state.status !== 'running' && this.state.status !== 'starting') return;
+    if (!this.ring) {
+      // Build window: no ring yet. Queue the intent; it is
+      // applied when the ring is created and satisfied by the
+      // entry pause, instead of being silently dropped.
+      this.haltIntentQueued = true;
+      this.set({ detail: 'halt requested — will pause at entry when the build finishes' });
+      return;
+    }
+    this.requestHalt();
+  }
+
+  private applyQueuedHaltIntent(): void {
+    if (!this.haltIntentQueued) return;
+    this.haltIntentQueued = false;
     this.requestHalt();
   }
 
   private requestHalt(): void {
     if (!this.ring) return;
-    Atomics.store(this.ring, 41, 1);
+    // [41] is a halt sequence counter on both rings (v2 harness
+    // and v1 dbg_vpi). Incrementing (never storing a level) is
+    // what lets a Halt tapped right after Resume survive the
+    // sim exiting the pause: the sim baselines the counter at
+    // pause publish, so this increment stays outstanding and
+    // lands instead of being consumed by the exiting pause.
+    Atomics.add(this.ring, 41, 1);
     Atomics.notify(this.ring, 0, Infinity);
   }
 

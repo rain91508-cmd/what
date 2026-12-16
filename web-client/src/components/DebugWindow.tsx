@@ -435,7 +435,7 @@ export function DebugWindow(props: DebugWindowProps) {
           ref={designUploadRef}
           data-testid="debug-design-upload"
           type="file"
-          accept=".vvp"
+          accept=".vvp,.wasm"
           style={{ display: 'none' }}
           onChange={(e) => {
             const f = e.target.files?.[0];

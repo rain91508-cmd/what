@@ -54,7 +54,15 @@
 //! [77] snapshot_req [78] snapshot_done [79] xlen
 //! [80..111] regs_hi [112..117] ram_base/ram_size/entry lo/hi
 //! [118] poke_size (access size in bytes for poke MEM/MEMREAD/REG;
-//! 0 or 4 = legacy word). BP-table SAB v2 is 96 Int32: [0..31] PC
+//! 0 or 4 = legacy word). [119] halt_consumed sequence: in v2
+//! [41] is a halt sequence counter (producers increment, never
+//! store a level) and the harness baselines it into [119] at
+//! pause publish / halt trigger, so [41] != [119] means a halt
+//! is outstanding. This is what lets a Halt tapped right after
+//! Resume land instead of being consumed by the pause being
+//! exited. V1 has the same counter semantics with the baseline
+//! mirrored to [54] (dbg_vpi); [119] is v2-only.
+//! BP-table SAB v2 is 96 Int32: [0..31] PC
 //! lo, [32] generation, [33..64] PC hi. The width mode is set by
 //! `dm_attach_width`; extended slots are never touched in v1 (the
 //! v1 SABs are exactly 64/33 slots and Atomics OOB would throw).
@@ -94,6 +102,9 @@ pub mod slot {
     pub const RAM_SIZE_HI: i32 = 115;
     pub const ENTRY_LO: i32 = 116;
     pub const ENTRY_HI: i32 = 117;
+    pub const HALT_CONSUMED: i32 = 119;
+    /// V1 halt_consumed mirror (was an unused hist count slot).
+    pub const HALT_CONSUMED_V1: i32 = 54;
 }
 
 /// Control values written to slot [0] / [1].
@@ -134,6 +145,7 @@ const NOTIFY_ALL: i32 = i32::MAX;
 extern "C" {
     fn ring_load(idx: i32) -> i32;
     fn ring_store(idx: i32, val: i32);
+    fn ring_add(idx: i32, val: i32) -> i32;
     // BP-table SAB (32 PC slots [0..31], generation [32]); the
     // ring has no free slots for 32 breakpoints (2026-12-11).
     fn bp_load(idx: i32) -> i32;
@@ -332,12 +344,14 @@ pub extern "C" fn dm_ring_slots() -> i32 {
     ring_slots()
 }
 
-/// Issue a halt: set halt_req [41]=1 and notify-all on slot [0].
-/// The VPI watchdog observes it at the next 100 ns poll and pauses
-/// with cause=halt. Returns 0.
+/// Issue a halt and notify-all on slot [0]. [41] is a halt
+/// sequence counter on both rings, incremented atomically so a
+/// halt issued while the sim is exiting a pause (Halt tapped
+/// right after Resume) is not consumed by that pause; the sim
+/// baselines the counter at pause publish. Returns 0.
 #[no_mangle]
 pub extern "C" fn dm_halt() -> i32 {
-    store(slot::HALT_REQ, 1);
+    unsafe { ring_add(slot::HALT_REQ, 1) };
     unsafe { ring_notify(slot::CONTROL, NOTIFY_ALL) };
     0
 }
@@ -431,7 +445,19 @@ pub extern "C" fn dm_count_instr() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn dm_halt_req() -> i32 {
-    load(slot::HALT_REQ)
+    halt_outstanding()
+}
+
+/// 1 while a halt request is outstanding (issued, not yet
+/// baselined by the sim), else 0: the [41] sequence differs
+/// from the sim-published baseline ([119] v2, [54] v1).
+pub(crate) fn halt_outstanding() -> i32 {
+    let consumed = if dm::is_v2() {
+        slot::HALT_CONSUMED
+    } else {
+        slot::HALT_CONSUMED_V1
+    };
+    (load(slot::HALT_REQ) != load(consumed)) as i32
 }
 
 #[no_mangle]

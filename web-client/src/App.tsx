@@ -286,6 +286,27 @@ function App() {
   // compile outputs, so Debug stays one click; explicit choices
   // (other project files, uploads) apply on the next start/restart.
   const [debugDesignKey, setDebugDesignKey] = useState('project:build/sim.vvp')
+  // Makefile text is not in the tree/explorer until opened; read
+  // it on project open so the design picker can default a fresh
+  // Verilator Makefile project to sim-debug.wasm pre-build.
+  const [debugMakefileVerilator, setDebugMakefileVerilator] =
+    useState<{ project: string; verilator: boolean } | null>(null)
+  useEffect(() => {
+    const name = proj?.name
+    if (!name) { setDebugMakefileVerilator(null); return }
+    let live = true
+    void (async () => {
+      const text = await projectStore.readProjectFile(name, 'Makefile')
+        .catch(() => null) ?? await projectStore.readProjectFile(name, 'makefile')
+        .catch(() => null)
+      if (live) setDebugMakefileVerilator({
+        project: name,
+        verilator: text !== null &&
+          /what-verilator|sim-debug\.wasm|build\/sim\.wasm/.test(text),
+      })
+    })()
+    return () => { live = false }
+  }, [proj?.name, projectVersion])
   const [debugElfKey, setDebugElfKey] = useState('project:build/hello.elf')
   const [debugUploads, setDebugUploads] = useState<
     Array<{ key: string; name: string; bytes: Uint8Array; kind: 'design' | 'elf' }>
@@ -3189,28 +3210,45 @@ function App() {
       })
   }, [])
 
-  // Picker candidates (item 5.3): compiled designs (.vvp) and ELFs
+  // Picker candidates (item 5.3): compiled designs and ELFs
   // anywhere in the project tree (compile outputs first), explicit
-  // uploads, and "(none)" for the ELF. Detection happens from the
-  // artifacts at session start, never from project metadata.
+  // uploads, and "(none)" for the ELF. The default design is
+  // artifact-detected: a Verilator-shaped project (sim.wasm /
+  // sim-debug.wasm / what-verilator seed in the tree, a Makefile
+  // referencing them, or the Verilator backend setting) defaults
+  // to build/sim-debug.wasm -- built on first Debug start, so it
+  // is offered pre-build too -- and never to a build/sim.vvp that
+  // does not exist there. Icarus projects keep build/sim.vvp.
   const debugPickerOptions = useCallback((): {
     design: DebugPickerOption[];
     elf: DebugPickerOption[];
   } => {
     const projNow = projectService.getCurrent()
     const files = (projNow?.tree ?? []).filter(e => e.kind === 'file')
+    const paths = files.map(e => e.path)
+    const makefileText = projNow?.explorerFiles.find(
+      f => f.path === 'Makefile' || f.path === 'makefile')?.content ?? ''
+    const verilatorShaped =
+      paths.some(p => p === 'build/sim.wasm' || p === 'build/sim-debug.wasm' ||
+        p === 'what-verilator' || p.startsWith('what-verilator/')) ||
+      /what-verilator|sim-debug\.wasm|build\/sim\.wasm/.test(makefileText) ||
+      (debugMakefileVerilator?.project === projNow?.name &&
+        debugMakefileVerilator?.verilator) ||
+      projNow?.manifest.backend === 'verilator'
+    const defaultDesign = verilatorShaped ? 'build/sim-debug.wasm' : 'build/sim.vvp'
     const byDefaultFirst = (def: string) => (a: string, b: string) =>
       a === def ? -1 : b === def ? 1 : a.localeCompare(b)
-    const design: DebugPickerOption[] = files
-      .map(e => e.path)
-      .filter(p => /\.vvp$/i.test(p))
-      .sort(byDefaultFirst('build/sim.vvp'))
+    const design: DebugPickerOption[] = paths
+      .filter(p => /\.vvp$/i.test(p) || p === 'build/sim-debug.wasm' ||
+        (verilatorShaped && p === 'build/sim.wasm'))
+      .sort(byDefaultFirst(defaultDesign))
       .map(p => ({ key: `project:${p}`, label: p, source: { kind: 'project', path: p } as const }))
-    if (!design.some(o => o.key === 'project:build/sim.vvp')) {
+    if (!design.some(o => o.key === `project:${defaultDesign}`) &&
+        !(verilatorShaped && design.some(o => o.key === 'project:build/sim.wasm'))) {
       design.unshift({
-        key: 'project:build/sim.vvp',
-        label: 'build/sim.vvp',
-        source: { kind: 'project', path: 'build/sim.vvp' },
+        key: `project:${defaultDesign}`,
+        label: defaultDesign,
+        source: { kind: 'project', path: defaultDesign },
       })
     }
     const elf: DebugPickerOption[] = files
@@ -3240,7 +3278,7 @@ function App() {
       source: { kind: 'none' },
     })
     return { design, elf }
-  }, [debugUploads, t])
+  }, [debugUploads, t, debugMakefileVerilator])
 
   const debugSelection = useCallback((): {
     designSource: DebugArtifactSource;
@@ -7122,8 +7160,10 @@ function App() {
                 breakpoints={proj ? breakpointManager.get(proj.name) : []}
                 designOptions={debugPickerOptions().design}
                 elfOptions={debugPickerOptions().elf}
-                designKey={debugDesignKey}
-                elfKey={debugElfKey}
+                designKey={debugPickerOptions().design.some(o => o.key === debugDesignKey)
+                  ? debugDesignKey : debugPickerOptions().design[0]?.key ?? debugDesignKey}
+                elfKey={debugPickerOptions().elf.some(o => o.key === debugElfKey)
+                  ? debugElfKey : debugPickerOptions().elf[0]?.key ?? debugElfKey}
                 onPickDesign={setDebugDesignKey}
                 onPickElf={setDebugElfKey}
                 onUploadDesign={(f) => void handleDebugUpload('design', f)}

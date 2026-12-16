@@ -512,7 +512,8 @@ function waitForPause(phase: string, timeoutMs: number): void {
     // the design and report a usable pause instead of hanging.
     // The common cause is an ELF that does not match the design,
     // so its e_entry is never executed.
-    Atomics.store(ring, 41, 1);
+    // [41] is a halt sequence counter on both rings: increment.
+    Atomics.add(ring, 41, 1);
     Atomics.notify(ring, 0, Infinity);
     const c2 = dm.dm_wait_pause(3000);
     const detail = entryMode === 'breakpoint'
@@ -1425,6 +1426,7 @@ async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<vo
     env: {
       ring_load: (idx: number) => Atomics.load(r, idx),
       ring_store: (idx: number, val: number) => { Atomics.store(r, idx, val); },
+      ring_add: (idx: number, val: number) => Atomics.add(r, idx, val),
       // BP-table SAB transport for the DM-owned breakpoint set.
       bp_load: (idx: number) => Atomics.load(bpTable, idx),
       bp_store: (idx: number, val: number) => { Atomics.store(bpTable, idx, val); },
@@ -1531,9 +1533,10 @@ async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<vo
     throw new Error(`could not arm entry breakpoint at 0x${entryPc.toString(16)}`);
   }
   if (entryMode === 'reset-halt') {
-    // Reset-halt fallback: halt_req held before the sim starts;
-    // the module deposits it from cbStartOfSimulation.
-    Atomics.store(r, 41, 1);
+    // Reset-halt fallback: halt sequence preset before the sim
+    // starts; the module deposits it from cbStartOfSimulation
+    // and baselines it there.
+    Atomics.add(r, 41, 1);
   }
   dm.dm_session_start();
   post({

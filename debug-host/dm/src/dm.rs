@@ -675,10 +675,12 @@ pub(crate) fn read_dmreg(addr: i32) -> u32 {
         // a 64-bit abstract transfer in v2 (datacount=2).
         ADDR_DATA1 => if is_v2() { state().data1 } else { 0 },
         ADDR_DMCONTROL => {
-            // haltreq reads back the live ring halt level; resumereq and
-            // the W1 pulses read 0; hartreset/ndmreset/hasel/hartsel
+            // haltreq reads back whether a halt is outstanding
+            // (v1: the ring level; v2: [41] sequence past the
+            // harness baseline [119]); resumereq and the W1
+            // pulses read 0; hartreset/ndmreset/hasel/hartsel
             // read 0 (not implemented, WARL 0).
-            let halt = load(slot::HALT_REQ);
+            let halt = crate::halt_outstanding();
             let dmactive = if state().dmactive { 1u32 } else { 0 };
             ((halt as u32) << 31) | dmactive
         }
@@ -750,7 +752,16 @@ fn write_dmcontrol(val: u32) {
     if v & (1 << 31) != 0 {
         crate::dm_halt();
     } else {
-        store(slot::HALT_REQ, 0);
+        // Cancel: rewind the sequence to the sim baseline
+        // ([119] v2 / [54] v1). Best-effort against a halt
+        // landing concurrently (the pause then still arrives,
+        // as with a level cancel racing debug entry).
+        let consumed = if is_v2() {
+            slot::HALT_CONSUMED
+        } else {
+            slot::HALT_CONSUMED_V1
+        };
+        store(slot::HALT_REQ, load(consumed));
     }
     // hartreset[29], ackunavail[27], hasel[26], hartsel[25:6],
     // setkeepalive[5], clrkeepalive[4], ndmreset[1]: ignored (WARL 0).
@@ -1216,9 +1227,14 @@ pub(crate) fn check_stuck_internal() -> i32 {
     }
     // No pause arrived. Was the request consumed? The watchdog
     // consumes [41] on first sight (every ~1 us sim time, i.e. ~10 ms
-    // wall) — if it is still 1, the watchdog never observed the
-    // request and the result is inconclusive.
-    if load(slot::HALT_REQ) != 0 {
+    // wall) — if a halt is still outstanding, the watchdog never
+    // observed the request and the result is inconclusive.
+    // (Outstanding is [41] past the sim baseline [119]/[54];
+    // the sim baselines at pause publish / halt observation, so
+    // a consumed-with-no-pause outcome means it observed the
+    // request while already in Debug Mode -- the stuck
+    // signature.)
+    if crate::halt_outstanding() != 0 {
         return -1;
     }
     // Consumed with no pause: the watchdog saw the request while the

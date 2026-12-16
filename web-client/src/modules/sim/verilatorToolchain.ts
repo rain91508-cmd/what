@@ -22,7 +22,7 @@ export const VERILATOR_WASM_VERSION = '1.1.1';
 export const CLANG_VERSION = '22.0.0-git20695-13';
 /** Vendored runtime + harness revision; part of the model cache key. */
 export const VERILATOR_RUNTIME_VERSION = '5';
-export const HARNESS_VERSION = '4';
+export const HARNESS_VERSION = '5';
 
 export const TOOLCHAIN_CDN_BASE = 'https://cdn.jsdelivr.net/npm/';
 /** Generated C++ below this size compiles as one unity TU (plan §2.4). */
