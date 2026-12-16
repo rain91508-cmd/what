@@ -170,10 +170,19 @@ void VerilatedFst::pushPrefix(const char* namep, VerilatedTracePrefixType type, 
     const std::string newPrefix = prevPrefix + name;
     m_prefixStack.emplace_back(newPrefix + (isProperScope ? " " : ""), type);
 
-    const uint32_t l = static_cast<uint32_t>(left);
-    const uint32_t r = static_cast<uint32_t>(right);
-    const uint64_t lr = static_cast<uint64_t>(l) << 32 | static_cast<uint64_t>(r);
-
+    // WHAT adaptation: emit no attrbegin entries and no SV_ARRAY
+    // scope. WHAT's FST reader (the wave core's fst-reader) panics
+    // on every attrbegin except enum-table (MISC_ENUMTABLE), and
+    // hides the whole subtree under an SV_ARRAY scope, so a traced
+    // design containing any array/struct/union produced an FST the
+    // wave viewer could not load at all (CVA6 at --trace-depth 99:
+    // 72 ARRAY attrs). Array elements are declared in the parent
+    // scope as "name[i]", matching classic fstapi Verilator output;
+    // struct/union scopes keep their scope type, minus the PACK
+    // attr. The bounds/member-count metadata is lost; signal names,
+    // widths and values are unchanged.
+    (void)left;
+    (void)right;
     switch (type) {
     case VerilatedTracePrefixType::SCOPE_MODULE:
         m_fst->setScope(fst::Hierarchy::ScopeType::VCD_MODULE, name, std::string{});
@@ -182,29 +191,15 @@ void VerilatedFst::pushPrefix(const char* namep, VerilatedTracePrefixType type, 
         m_fst->setScope(fst::Hierarchy::ScopeType::VCD_INTERFACE, name, std::string{});
         break;
     case VerilatedTracePrefixType::STRUCT_PACKED:
-        m_fst->setAttrBegin(fst::Hierarchy::AttrType::PACK,
-                            fst::Hierarchy::AttrSubType::PACK_PACKED, "members", l);
-        m_fst->setScope(fst::Hierarchy::ScopeType::VCD_STRUCT, name, std::string{});
-        break;
     case VerilatedTracePrefixType::STRUCT_UNPACKED:
-        m_fst->setAttrBegin(fst::Hierarchy::AttrType::PACK,
-                            fst::Hierarchy::AttrSubType::PACK_UNPACKED, "members", l);
         m_fst->setScope(fst::Hierarchy::ScopeType::VCD_STRUCT, name, std::string{});
         break;
     case VerilatedTracePrefixType::UNION_PACKED:
-        m_fst->setAttrBegin(fst::Hierarchy::AttrType::PACK,
-                            fst::Hierarchy::AttrSubType::PACK_PACKED, "members", l);
         m_fst->setScope(fst::Hierarchy::ScopeType::VCD_UNION, name, std::string{});
         break;
     case VerilatedTracePrefixType::ARRAY_PACKED:
-        m_fst->setAttrBegin(fst::Hierarchy::AttrType::ARRAY,
-                            fst::Hierarchy::AttrSubType::ARRAY_PACKED, "bounds", lr);
-        m_fst->setScope(fst::Hierarchy::ScopeType::SV_ARRAY, name, std::string{});
-        break;
     case VerilatedTracePrefixType::ARRAY_UNPACKED:
-        m_fst->setAttrBegin(fst::Hierarchy::AttrType::ARRAY,
-                            fst::Hierarchy::AttrSubType::ARRAY_UNPACKED, "bounds", lr);
-        m_fst->setScope(fst::Hierarchy::ScopeType::SV_ARRAY, name, std::string{});
+        // No scope emitted; popPrefix must not upscope either.
         break;
     default: break;
     }
@@ -212,7 +207,10 @@ void VerilatedFst::pushPrefix(const char* namep, VerilatedTracePrefixType type, 
 
 void VerilatedFst::popPrefix() {
     assert(!m_prefixStack.empty());
-    if (m_prefixStack.back().second != VerilatedTracePrefixType::ROOTIO_WRAPPER) {
+    const VerilatedTracePrefixType type = m_prefixStack.back().second;
+    if (type != VerilatedTracePrefixType::ROOTIO_WRAPPER
+        && type != VerilatedTracePrefixType::ARRAY_PACKED
+        && type != VerilatedTracePrefixType::ARRAY_UNPACKED) {
         m_fst->upscope();
     }
     m_prefixStack.pop_back();

@@ -21,5 +21,17 @@ verilator-wasm (fetched at runtime from CDN, pinned in PIN.json)
 fstcpp (inside runtime/fstcpp, part of Verilator distribution)
   Same dual license as the Verilator runtime above.
 
+LZ4 (deps/lz4.c, deps/lz4.h, vendored)
+  Copyright (C) 2011-2023 Yann Collet. BSD 2-Clause License;
+  full text in the file headers.
+  Source: https://github.com/lz4/lz4 (tag v1.10.0)
+
+miniz (deps/miniz*.c/h, vendored subset, one local patch)
+  Copyright 2013-2014 RAD Game Tools and Valve Software;
+  Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC.
+  MIT license (full text in the file headers), also released
+  into the public domain under the Unlicense.
+  Source: https://github.com/richgel999/miniz (tag 3.0.2)
+
 Generated simulation models are compiled from the user's own RTL
 in the browser and remain under that RTL's license.

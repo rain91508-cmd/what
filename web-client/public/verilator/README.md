@@ -21,14 +21,26 @@ Composition:
   4 bytes on wasm32 and silently corrupts the FST).
   Consequence: SAIF/SystemC trace headers no longer compile; FST and
   VCD are the supported formats.
+- WHAT adaptation in `runtime/verilated_fst_c.cpp` (`pushPrefix`):
+  no FST attrbegin entries and no SV_ARRAY scope are emitted.
+  WHAT's wave-core FST reader panics on every attrbegin except
+  enum-table and hides SV_ARRAY subtrees, so any traced array,
+  struct or union made the whole FST unloadable in the wave
+  viewer. Array elements land in the parent scope as `name[i]`
+  (classic fstapi naming); struct/union scopes remain, minus the
+  PACK attr. Bounds/member-count metadata is lost.
 - WASI guard in `verilated.cpp`: `dup/dup2` log redirection compiled
   out under `__wasi__` (no such calls in the YoWASP sysroot).
-- `deps/`: 88-line stored-block zlib/LZ4 shim (`compress_shim.cpp` +
-  headers) providing the 4 symbols fstcpp needs
-  (`LZ4_compressBound`, `LZ4_compress_default`, `compressBound`,
-  `compress2`). Streams are valid but uncompressed; FST is still
-  ~7x smaller than VCD for the same run. Replacing with real
-  single-file lz4/miniz is a drop-in later change.
+- `deps/`: real FST compression. Vendored LZ4 1.10.0 (`lz4.c/h`,
+  BSD-2-Clause, github.com/lz4/lz4 tag v1.10.0) and miniz 3.0.2
+  deflate subset (`miniz.c`, `miniz_tdef.c` + headers,
+  MIT/public-domain, github.com/richgel999/miniz tag 3.0.2;
+  `MINIZ_NO_ARCHIVE_APIS/NO_INFLATE_APIS/NO_STDIO` via `zlib.h`).
+  `compress_shim.cpp` is the single TU including both, providing
+  the 4 symbols fstcpp needs. One vendored patch: `miniz_tdef.c`
+  `s_tdefl_num_probes` definition moved to its forward declaration
+  so it compiles as C++. Rebuild: re-fetch the pinned tags, copy
+  the listed files, reapply that patch, regenerate the manifest.
 - `harness/harness.cpp`: WHAT-owned simulate harness; wrapper
   contract is documented in `docs/verilator-backend.md`.
 

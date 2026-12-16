@@ -373,6 +373,22 @@ class DebugSessionManager {
         : src.kind === 'upload' ? src.bytes : null;
 
     let design = await readSource(designSource);
+    // Honest refusal for Verilator projects (backend or Makefile
+    // shell flow): debug is phase 4, not implemented — name it
+    // immediately instead of running a full compile and then
+    // reporting a missing sim.vvp as "compile first".
+    if (isDefaultDesign && !design) {
+      const proj = projectService.getCurrent();
+      const tree = proj?.tree ?? [];
+      const verilatorProject = proj?.manifest.backend === 'verilator' ||
+        tree.some((e) => e.path === 'build/sim.wasm') ||
+        tree.some((e) => e.path === 'what-verilator' || e.path.startsWith('what-verilator/'));
+      if (verilatorProject) {
+        throw new Error(
+          'debug is not yet supported for Verilator projects ' +
+          '(phase 4) — use Compile/Simulate and the waveform tab');
+      }
+    }
     // Compile-if-stale only for the default project outputs: an
     // explicitly picked design/ELF is used exactly as chosen, and
     // a missing explicit artifact is an honest error, never a

@@ -25,6 +25,9 @@
 #ifndef WHAT_RESET_CYCLES
 #define WHAT_RESET_CYCLES 10
 #endif
+#ifndef WHAT_TOP_NAME
+#define WHAT_TOP_NAME "top"
+#endif
 #ifndef WHAT_TIMEOUT_CYCLES
 #define WHAT_TIMEOUT_CYCLES 10000000
 #endif
@@ -36,7 +39,7 @@ extern "C" int __cxa_thread_atexit(void (*)(void*), void*, void*) { return 0; }
 int main(int argc, char** argv) {
   Verilated::commandArgs(argc, argv);
   auto ctx = std::make_unique<VerilatedContext>();
-  auto top = std::make_unique<WHAT_TOP_CLASS>(ctx.get(), "top");
+  auto top = std::make_unique<WHAT_TOP_CLASS>(ctx.get(), WHAT_TOP_NAME);
 #ifdef WHAT_TRACE_FST
   ctx->traceEverOn(true);
   auto tfp = std::make_unique<VerilatedFstC>();

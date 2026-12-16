@@ -21,8 +21,8 @@ export type { KdbStats } from './verilatorKdb';
 export const VERILATOR_WASM_VERSION = '1.1.1';
 export const CLANG_VERSION = '22.0.0-git20695-13';
 /** Vendored runtime + harness revision; part of the model cache key. */
-export const VERILATOR_RUNTIME_VERSION = '2';
-export const HARNESS_VERSION = '1';
+export const VERILATOR_RUNTIME_VERSION = '4';
+export const HARNESS_VERSION = '2';
 
 export const TOOLCHAIN_CDN_BASE = 'https://cdn.jsdelivr.net/npm/';
 /** Generated C++ below this size compiles as one unity TU (plan §2.4). */
@@ -561,7 +561,15 @@ function runtimeTus(trace: boolean): string[] {
  */
 function runtimeIncludedCpps(trace: boolean): string[] {
   return trace
-    ? ['runtime/fstcpp/fstcpp_variable_info.cpp', 'runtime/fstcpp/fstcpp_writer.cpp']
+    ? [
+        'runtime/fstcpp/fstcpp_variable_info.cpp',
+        'runtime/fstcpp/fstcpp_writer.cpp',
+        // deps/compress_shim.cpp #includes the vendored LZ4/miniz .c
+        // sources; seed them, never compile as separate TUs.
+        'deps/lz4.c',
+        'deps/miniz.c',
+        'deps/miniz_tdef.c',
+      ]
     : [];
 }
 
@@ -911,7 +919,7 @@ export async function compileVerilator(
     compileFiles['harness.cpp'] = harness;
     compileFiles['what_top.h'] = new TextEncoder().encode(
       `#pragma once\n#define WHAT_TOP_HEADER "V${o.top}.h"\n` +
-        `#define WHAT_TOP_CLASS V${o.top}\n#include WHAT_TOP_HEADER\n`,
+        `#define WHAT_TOP_CLASS V${o.top}\n#define WHAT_TOP_NAME "${o.top}"\n#include WHAT_TOP_HEADER\n`,
     );
     const flags = clangFlags(o);
     const tus = [...runtimeTus(o.trace), ...generatedTus, 'harness.cpp'];

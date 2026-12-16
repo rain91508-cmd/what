@@ -103,7 +103,8 @@ for Verilog projects. AST JSON over 64 MiB is refused honestly
 (C910-scale designs keep simulate, lose KDB); drivers are dropped
 above 400k edges, stated in the log. Simulate registers the
 trace FST as `dump.fst` in the wave viewer (trace depth from
-settings, default 1); timeout still registers the FST and reports
+settings; depth 1 traces only top-level signals — internal
+signals need a larger depth, as in cva6-hello's Makefile); timeout still registers the FST and reports
 `ok:false`. Toolchain packages come from the pinned CDN; a mirror
 can be set via localStorage `what:toolchainBase` (same layout).
 
@@ -138,7 +139,11 @@ wasirun build/sim.wasm
 ```
 
 (the harness needs a `what_top.h` defining `WHAT_TOP_HEADER` /
-`WHAT_TOP_CLASS`; trace builds add `--trace-fst` at verilate time
+`WHAT_TOP_CLASS` / `WHAT_TOP_NAME` — the last is the model
+instance name and should equal the top module name; FST paths
+then carry one extra top scope over the KDB hierarchy
+(`soc.soc.dut.clk_i` vs KDB `soc.dut.clk_i`), which the wave
+viewer's prefix discovery resolves on first signal add; trace builds add `--trace-fst` at verilate time
 and `-DVM_TRACE=1 -DVM_TRACE_FST=1 -DWHAT_TRACE_FST=1
 -Iwhat-verilator/deps` plus `verilated_fst_c.cpp` and
 `deps/compress_shim.cpp` at compile time; the cva6-hello example

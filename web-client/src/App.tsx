@@ -4169,8 +4169,13 @@ function App() {
     // Check if this tab has its own prefix settings
     const hasTabPrefixSettings = tabSignalPrefix !== undefined && tabSignalPrefix !== ''
 
-    // If waveform is loaded from server, verify signal exists
-    if (currentWaveName && apiService.isConnected()) {
+    // Verify signal exists when the wave is searchable: server
+    // waves need a connection, locally served waves (project
+    // simulation output) are answered by the in-page fallback
+    // even with no server — without this, Verilator FST names
+    // (top-module instance prefix) never get prefix discovery
+    // and signals add blind with names that match nothing.
+    if (currentWaveName && (apiService.isConnected() || getWaveGeneration(currentWaveName) > 0)) {
       try {
         // If this tab already has its own prefix settings, use them directly
         if (hasTabPrefixSettings) {
@@ -5110,8 +5115,13 @@ function App() {
     // Check if this tab has its own prefix settings
     const hasTabPrefixSettings = tabSignalPrefix !== undefined && tabSignalPrefix !== ''
 
-    // If waveform is loaded from server, verify signal exists
-    if (currentWaveName && apiService.isConnected()) {
+    // Verify signal exists when the wave is searchable: server
+    // waves need a connection, locally served waves (project
+    // simulation output) are answered by the in-page fallback
+    // even with no server — without this, Verilator FST names
+    // (top-module instance prefix) never get prefix discovery
+    // and signals add blind with names that match nothing.
+    if (currentWaveName && (apiService.isConnected() || getWaveGeneration(currentWaveName) > 0)) {
       try {
         // If this tab already has its own prefix settings, use them directly
         if (hasTabPrefixSettings) {
