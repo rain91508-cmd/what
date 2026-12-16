@@ -1270,6 +1270,62 @@ export interface VerilatorToolTaskResult {
 
 
 /**
+ * Classify shell-clang compile flags for the per-TU split.
+ * Returns the flags that must also reach the link step, or null
+ * when a flag is outside the known-safe set -- the caller then
+ * falls back to the unity invocation instead of silently
+ * dropping a flag whose link semantics we do not know
+ * (2026-12-16 per-TU audit).
+ */
+function perTuLinkCarryFlags(compileFlags: string[]): string[] | null {
+  const carry: string[] = [];
+  const separateArg = new Set([
+    '-I', '-D', '-U', '-include', '-isystem', '-iquote', '-idirafter',
+    '-imacros', '-std', '-target', '--target', '--sysroot', '-isysroot',
+    '-x', '-MF', '-MT', '-MQ',
+  ]);
+  // Compile-only flags with no link-step meaning.
+  const compileOnly = [
+    /^-I/, /^-D/, /^-U/, /^-include$/, /^-isystem/, /^-iquote/,
+    /^-idirafter/, /^-imacros/, /^-x$/, /^-MF$/, /^-MT$/, /^-MQ$/,
+    /^-MMD$/, /^-MD$/, /^-MP$/, /^-MG$/, /^-W/, /^-w$/, /^-ansi$/,
+    /^-pedantic/, /^-pipe$/, /^-nostdinc(\+\+)?$/,
+    /^-f(no-)?(threadsafe-statics|strict-aliasing|wrapv|short-enums|short-wchar|signed-char|unsigned-char|common|omit-frame-pointer|unroll-loops|fast-math|math-errno|builtin|ident|semantic-interposition|color-diagnostics|caret-diagnostics)$/,
+    /^-f(no-)?builtin-/, /^-finline/, /^-fvisibility-inlines-hidden$/,
+    /^-f(debug|macro|file)-prefix-map=/, /^-fdiagnostics/,
+    /^-fmessage-length/, /^-fshow-/, /^-fdata-sections$/,
+    /^-ffunction-sections$/,
+  ];
+  // Flags that affect codegen AND the link; carried verbatim.
+  const carryPatterns = [
+    /^-O/, /^-std=/, /^--target=/, /^-flto/, /^-fsanitize/,
+    /^-f(no-)?exceptions$/, /^-f(no-)?rtti$/, /^-g/, /^-m/,
+    /^-stdlib=/, /^-static$/, /^-pie$/, /^-rdynamic$/,
+    /^-f(no-)?(PIC|pic|PIE|pie)$/, /^-fvisibility=/,
+    /^-fstack-protector/, /^--sysroot=/, /^-ffreestanding$/,
+    /^-fno-plt$/, /^-pthread$/,
+  ];
+  for (let i = 0; i < compileFlags.length; i++) {
+    const f = compileFlags[i];
+    if (separateArg.has(f)) {
+      const arg = compileFlags[i + 1];
+      if (arg === undefined) return null;
+      // Separate-argument forms of link-relevant flags ride along.
+      if (['-std', '-target', '--target', '--sysroot', '-isysroot']
+          .includes(f)) {
+        carry.push(f, arg);
+      }
+      i++;
+      continue;
+    }
+    if (carryPatterns.some((re) => re.test(f))) { carry.push(f); continue; }
+    if (compileOnly.some((re) => re.test(f))) continue;
+    return null; // unknown flag: unity, never a silent drop
+  }
+  return carry;
+}
+
+/**
  * Shell clang++ with many TUs (Makefile model build): compile
  * per-TU across a pool of up to 4 workers (G9 cap, same as the
  * backend pipeline) instead of one serial unity invocation in a
@@ -1313,8 +1369,10 @@ async function runShellClangPerTu(
     if (!a.startsWith('-')) return null; // unknown positional: unity
     compileFlags.push(a);
     // Flags taking a separate argument keep it with the flag.
-    if (['-I', '-D', '-U', '-include', '-isystem', '-std', '-target',
-         '--target', '-x', '-MF', '-MT'].includes(a) && i + 1 < argv.length) {
+    if (['-I', '-D', '-U', '-include', '-isystem', '-iquote', '-idirafter',
+         '-imacros', '-std', '-target', '--target', '--sysroot',
+         '-isysroot', '-x', '-MF', '-MT', '-MQ'].includes(a) &&
+        i + 1 < argv.length) {
       compileFlags.push(argv[++i]);
     }
   }
@@ -1323,28 +1381,93 @@ async function runShellClangPerTu(
     (n, src) => n + (files[src]?.byteLength ?? 0), 0);
   if (totalBytes < 2 * 1024 * 1024) return null;
   if (sources.some((src) => !files[src])) return null;
+  // A named .o/.a absent from the VFS: refuse the shape up front
+  // (unity reports it by name) instead of linking without it.
+  if (linkInputs.some((input) => !files[input])) return null;
+  const carryFlags = perTuLinkCarryFlags(compileFlags);
+  if (!carryFlags) return null;
 
   const sourceSet = new Set(sources);
   // Per-TU VFS: headers and #included sources (compress_shim
   // includes lz4.c/miniz.c, fstcpp includes its .cpp parts),
   // plus this TU -- not the other model TUs or project RTL.
+  // Shared seed: includable extensions (incl. template bodies
+  // and data tables), non-listed source files, anything under
+  // a -I directory, and the literal #include closure of the
+  // TUs/headers (covers extensionless headers and a listed
+  // source #included by another TU). The whole project is in
+  // `files`, so seeding everything would copy RTL/firmware
+  // into every worker; the closure keeps it to what is named.
+  const includeDirs: string[] = [];
+  for (let i = 0; i < compileFlags.length; i++) {
+    const f = compileFlags[i];
+    if (f === '-I' || f === '-isystem' || f === '-iquote') {
+      if (compileFlags[i + 1]) includeDirs.push(compileFlags[i + 1]);
+    } else if (f.startsWith('-I') && f.length > 2) {
+      includeDirs.push(f.slice(2));
+    }
+  }
   const shared: Record<string, Uint8Array> = {};
   for (const [path, bytes] of Object.entries(files)) {
     if (sourceSet.has(path)) continue;
-    if (/\.(?:h|hh|hpp|hxx|inc|inl|def|cfg|dat)$/i.test(path) ||
+    if (/\.(?:h|hh|hpp|hxx|inc|inl|def|cfg|dat|tpp|ipp|tcc|txt|json|mem|hex|c|cpp|cc|cxx)$/i.test(path) ||
         path.startsWith('what-verilator/deps/') ||
-        path.includes('/fstcpp/') || path.startsWith('what-verilator/runtime/vltstd/')) {
+        path.includes('/fstcpp/') || path.startsWith('what-verilator/runtime/vltstd/') ||
+        includeDirs.some((dir) => {
+          const d = dir.replace(/^\.\//, '').replace(/\/?$/, '/');
+          return d !== '/' && path.startsWith(d);
+        })) {
       shared[path] = bytes;
+    }
+  }
+  // #include closure: seed every literally-included file that
+  // exists in the project, even a listed TU or extensionless.
+  const decoder = new TextDecoder();
+  const scanned = new Set<string>();
+  const queue = [...sources, ...Object.keys(shared)];
+  while (queue.length > 0) {
+    const path = queue.pop()!;
+    if (scanned.has(path) || !files[path]) continue;
+    scanned.add(path);
+    if (files[path].byteLength > 8 * 1024 * 1024) continue;
+    const text = decoder.decode(files[path]);
+    for (const m of text.matchAll(/#\s*include\s*[<"]([^>"]+)[>"]/g)) {
+      const inc = m[1];
+      const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
+      const candidates = [
+        dir ? `${dir}/${inc}` : inc, inc,
+        ...includeDirs.map((d) => `${d.replace(/\/$/, '')}/${inc}`),
+      ];
+      for (const cand of candidates) {
+        const norm = cand.replace(/^\.\//, '');
+        if (files[norm] && !shared[norm] && !sourceSet.has(norm)) {
+          shared[norm] = files[norm];
+          queue.push(norm);
+        } else if (files[norm] && sourceSet.has(norm) && !shared[norm]) {
+          // Listed TU #included by another TU: seed it too.
+          shared[norm] = files[norm];
+        }
+      }
     }
   }
   const objects: Record<string, Uint8Array> = {};
   let done = 0;
   let next = 0;
   let failure: VerilatorToolTaskResult | null = null;
-  const poolSize = Math.min(4, sources.length);
+  // Cap by hardwareConcurrency like the backend pipeline: four
+  // concurrent clang WASM workers is the memory-heaviest shape
+  // on the device class where the original hang happened.
+  const poolSize = Math.min(
+    4, sources.length,
+    Math.max(1, navigator.hardwareConcurrency || 1));
+  // A TU failure aborts in-flight workers instead of waiting
+  // for the rest (up to the watchdog).
+  const poolAbort = new AbortController();
+  const onExternalAbort = () => poolAbort.abort();
+  signal?.addEventListener('abort', onExternalAbort, { once: true });
   const runOne = async (): Promise<void> => {
     while (next < sources.length && !failure) {
-      throwIfAborted(signal);
+      throwIfAborted(poolAbort.signal);
       const idx = next++;
       const src = sources[idx];
       const obj = `__what_obj_${idx}.o`;
@@ -1354,9 +1477,10 @@ async function runShellClangPerTu(
         toolchainBase: opts.toolchainBase,
         onLog: opts.onLog,
         onProgress: opts.onProgress,
-      }, signal);
+      }, poolAbort.signal);
       if (result.exitCode !== 0 || !result.files[obj]) {
         failure = { exitCode: result.exitCode || 1, files: {} };
+        poolAbort.abort();
         return;
       }
       objects[obj] = result.files[obj];
@@ -1365,7 +1489,13 @@ async function runShellClangPerTu(
         `[clang++] compiled ${done}/${sources.length} ${src}\n`);
     }
   };
-  await Promise.all(Array.from({ length: poolSize }, () => runOne()));
+  try {
+    await Promise.all(Array.from({ length: poolSize }, () => runOne()));
+  } catch (e) {
+    if (!failure) throw e; // external abort; failure path below
+  } finally {
+    signal?.removeEventListener('abort', onExternalAbort);
+  }
   if (failure) return failure;
   throwIfAborted(signal);
   opts.onLog?.('stderr', `[clang++] linking ${output}\n`);
@@ -1373,12 +1503,10 @@ async function runShellClangPerTu(
   for (const input of linkInputs) {
     if (files[input]) linkFiles[input] = files[input];
   }
-  // Link flags that also affect codegen (-O, -std) ride along.
-  const optFlags = compileFlags.filter((f) =>
-    /^-O/.test(f) || f.startsWith('-std=') || f.startsWith('--target=') ||
-    f === '-pthread');
+  // Known compile+link flags ride along (classified above;
+  // unknown flags already fell back to unity).
   return runVerilatorToolTask('clang', {
-    args: [argv[0], ...optFlags, ...linkFlags,
+    args: [argv[0], ...carryFlags, ...linkFlags,
            ...Object.keys(objects).sort(), ...linkInputs, '-o', output],
     files: linkFiles,
     toolchainBase: opts.toolchainBase,
