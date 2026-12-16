@@ -21,7 +21,7 @@ export type { KdbStats } from './verilatorKdb';
 export const VERILATOR_WASM_VERSION = '1.1.1';
 export const CLANG_VERSION = '22.0.0-git20695-13';
 /** Vendored runtime + harness revision; part of the model cache key. */
-export const VERILATOR_RUNTIME_VERSION = '4';
+export const VERILATOR_RUNTIME_VERSION = '5';
 export const HARNESS_VERSION = '2';
 
 export const TOOLCHAIN_CDN_BASE = 'https://cdn.jsdelivr.net/npm/';
@@ -695,7 +695,8 @@ export async function fetchVerilatorSeed(
     (path) =>
       !path.startsWith('/') &&
       !path.split('/').includes('..') &&
-      /\.(h|hpp|cpp)$/.test(path),
+      // .c included: deps/compress_shim.cpp #includes lz4.c/miniz*.c.
+      /\.(h|hpp|c|cpp)$/.test(path),
   );
   const paths = [...wanted, 'harness/harness.cpp', ...SEED_TEMPLATES];
   const out: Record<string, Uint8Array> = {};

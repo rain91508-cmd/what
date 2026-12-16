@@ -134,8 +134,41 @@ async function readArtifactSignature(
 // shell build is detected by the change it makes, not by artifacts
 // that were already there.
 let artifactBaseline: Map<string, ArtifactSig> | null = null;
+// Signatures actually adopted (registered), as opposed to merely
+// baselined. A first scan that lands after a build would otherwise
+// swallow the new artifacts into the baseline and adoption would
+// never fire; the make-button path compares against this map.
+const adoptedArtifacts = new Map<string, ArtifactSig>();
 let pathCacheRefresh: Promise<void> = Promise.resolve();
 let suppressKdbAdoption = false;
+
+function sigEq(a: ArtifactSig | undefined, b: ArtifactSig): boolean {
+  return !!a && a.size === b.size && a.mtime === b.mtime;
+}
+
+type ArtifactScan = Map<string, { sig: ArtifactSig; handle: FileSystemFileHandle }>;
+
+async function scanArtifacts(root: FileSystemDirectoryHandle): Promise<ArtifactScan> {
+  const artifacts: ArtifactScan = new Map();
+  let seen = 0;
+  const walk = async (dir: FileSystemDirectoryHandle, prefix: string, depth: number) => {
+    if (depth > 6 || seen > 2000) return;
+    for await (const entry of (dir as unknown as { values(): AsyncIterable<FileSystemHandle> }).values()) {
+      seen++;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.kind === 'file' && /\.(kdb|fst)$/.test(entry.name)) {
+        const fh = entry as FileSystemFileHandle;
+        const f = await fh.getFile();
+        artifacts.set(rel, { sig: { size: f.size, mtime: f.lastModified }, handle: fh });
+      }
+      if (entry.kind === 'directory') {
+        await walk(entry as FileSystemDirectoryHandle, rel, depth + 1);
+      }
+    }
+  };
+  await walk(root, '', 0);
+  return artifacts;
+}
 
 async function refreshPathCache(): Promise<void> {
   const previousRefresh = pathCacheRefresh;
@@ -186,6 +219,7 @@ async function noteArtifacts(
 ): Promise<void> {
   if (!projectService.getCurrent()) {
     artifactBaseline = null;
+    adoptedArtifacts.clear();
     return;
   }
   if (!artifactBaseline) {
@@ -205,19 +239,23 @@ async function noteArtifacts(
   const read = async (rel: string) =>
     new Uint8Array(await (await found.get(rel)!.handle.getFile()).arrayBuffer());
   let kdb: Uint8Array | undefined;
+  let kdbRel: string | undefined;
   if (changedKdb.length && !suppressKdbAdoption) {
-    const rel = changedKdb.includes('build/design.kdb')
+    kdbRel = changedKdb.includes('build/design.kdb')
       ? 'build/design.kdb'
       : changedKdb[changedKdb.length - 1];
-    kdb = await read(rel);
+    kdb = await read(kdbRel);
   }
   let fst: { name: string; bytes: Uint8Array } | undefined;
+  let fstRel: string | undefined;
   if (changedFst.length) {
-    const rel = changedFst.sort(
+    fstRel = changedFst.sort(
       (a, b) => found.get(b)!.sig.mtime - found.get(a)!.sig.mtime,
     )[0];
-    fst = { name: rel.split('/').pop()!, bytes: await read(rel) };
+    fst = { name: fstRel.split('/').pop()!, bytes: await read(fstRel) };
   }
+  if (kdb && kdbRel) adoptedArtifacts.set(kdbRel, found.get(kdbRel)!.sig);
+  if (fst && fstRel) adoptedArtifacts.set(fstRel, found.get(fstRel)!.sig);
   await projectService.noteShellArtifacts({
     kdb,
     simVvpPresent: pathCache.includes('build/sim.vvp'),
@@ -233,6 +271,42 @@ async function noteArtifacts(
   }
 }
 
+// Explicit adoption for the make-button path: artifacts that changed
+// across the make run but were never adopted (e.g. the baseline scan
+// landed after the build and swallowed them) are registered here, so
+// Simulate always ends with the waveform loaded in the live session.
+async function adoptChangedArtifacts(before: ArtifactScan): Promise<void> {
+  if (!projectService.getCurrent()) return;
+  const root = await rootHandle();
+  const found = await scanArtifacts(root);
+  const changed = [...found].filter(
+    ([rel, v]) => !sigEq(before.get(rel)?.sig, v.sig) && !sigEq(adoptedArtifacts.get(rel), v.sig),
+  );
+  if (!changed.length) return;
+  const read = async (rel: string) =>
+    new Uint8Array(await (await found.get(rel)!.handle.getFile()).arrayBuffer());
+  const kdbEntry = changed.find(([rel]) => rel === 'build/design.kdb')
+    ?? [...changed].reverse().find(([rel]) => rel.endsWith('.kdb'));
+  const fstEntry = changed
+    .filter(([rel]) => rel.endsWith('.fst'))
+    .sort((a, b) => b[1].sig.mtime - a[1].sig.mtime)[0];
+  const kdb = kdbEntry && !suppressKdbAdoption ? await read(kdbEntry[0]) : undefined;
+  const fst = fstEntry
+    ? { name: fstEntry[0].split('/').pop()!, bytes: await read(fstEntry[0]) }
+    : undefined;
+  if (!kdb && !fst) return;
+  if (kdb && kdbEntry) adoptedArtifacts.set(kdbEntry[0], kdbEntry[1].sig);
+  if (fst && fstEntry) adoptedArtifacts.set(fstEntry[0], fstEntry[1].sig);
+  if (artifactBaseline) {
+    for (const [rel, v] of found) artifactBaseline.set(rel, v.sig);
+  }
+  await projectService.noteShellArtifacts({
+    kdb,
+    simVvpPresent: pathCache.includes('build/sim.vvp'),
+    fst,
+  });
+}
+
 function checkProjectSwitch() {
   const cur = projectService.getCurrent();
   const key = cur ? cur.name : null;
@@ -246,6 +320,7 @@ function checkProjectSwitch() {
     cwd = '/';
     env = {};
     artifactBaseline = null;
+    adoptedArtifacts.clear();
     emitText(`\n--- shell root: ${key ? `project "${key}"` : 'scratch folder'} ---\n`);
     void refreshPathCache();
     notify();
@@ -1297,7 +1372,14 @@ async function runMakeForButton(
       }
     }
   };
+  const beforeArtifacts = await scanArtifacts(await rootHandle()).catch(
+    () => new Map() as ArtifactScan,
+  );
   const code = await runLine(`make ${goal}`, feed, signal, { showInShell: false });
+  if (code === 0) {
+    await refreshPathCache();
+    await adoptChangedArtifacts(beforeArtifacts).catch(() => undefined);
+  }
   if (carry) {
     const line = { stream: 'stdout' as const, text: carry };
     lines.push(line);

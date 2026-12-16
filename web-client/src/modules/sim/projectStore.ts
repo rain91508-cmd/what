@@ -783,6 +783,20 @@ export async function importProjectZip(
         path === MANIFEST_FILE || path.startsWith('build/') ||
         handledEntries.has(e.name) || restoredPaths.has(path)) continue;
     await writeProjectBytes(name, path, e.data);
+    // Read back before declaring the import complete: a make run
+    // started immediately after import must see every file (the
+    // shell hydrates from OPFS), so a write that has not landed
+    // yet is retried once and then named, not raced.
+    let landed = await readProjectFileBytes(name, path);
+    if (!landed || landed.byteLength !== e.data.byteLength) {
+      await writeProjectBytes(name, path, e.data);
+      landed = await readProjectFileBytes(name, path);
+    }
+    if (!landed || landed.byteLength !== e.data.byteLength) {
+      throw new Error(
+        `import did not land ${path} (${landed?.byteLength ?? 'missing'} of ${e.data.byteLength} bytes)`,
+      );
+    }
     restoredPaths.add(path);
   }
   await saveManifest(name, m);
