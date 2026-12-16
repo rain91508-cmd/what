@@ -47,7 +47,9 @@ module soc (
 );
 ```
 
-UART bytes go to the Simulate console. The run ends on `done`,
+Trace dumps both clock half-cycles (1 time unit each, 2-unit
+period, initial `clk=0` state at time 0), so `clk` toggles in the
+waveform and edge search works. UART bytes go to the Simulate console. The run ends on `done`,
 `$finish`, or the cycle budget (`timeoutCycles`, default
 10,000,000), and reports `WHAT_DONE cycles=<n>` or
 `WHAT_TIMEOUT cycles=<n>`.
