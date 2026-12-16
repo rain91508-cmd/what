@@ -145,6 +145,28 @@ export function DebugWindow(props: DebugWindowProps) {
     setRegInputError('');
   }, [s.pauseSeq, s.status]);
 
+  // Local input state belongs to one project/session: a go-to
+  // address or memory window typed against picorv32 must not
+  // linger into a CVA6 session (stale 0x112f8 disasm box in the
+  // 2026-12-16 photo). Clear on project switch and on each new
+  // session start (starting with no pause yet).
+  const sessionKey = `${s.projectName ?? ''}|${s.status === 'starting' && s.pauseSeq === 0 ? 'start' : ''}`;
+  const lastSessionKeyRef = useRef(sessionKey);
+  useEffect(() => {
+    if (lastSessionKeyRef.current === sessionKey) return;
+    lastSessionKeyRef.current = sessionKey;
+    setDisasmAddr('');
+    setDisasmInputError('');
+    setMemAddr(s.verilatorDebug ? '0x80000000' : '0x00000000');
+    setMemInputError('');
+    setEditAddr('');
+    setEditValue('');
+    setWpAddr('');
+    setWpError('');
+    setBpNotice('');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionKey]);
+
   // Keep the current instruction visible as the marker follows
   // step / step-over / breakpoint hits.
   useEffect(() => {
@@ -565,7 +587,7 @@ export function DebugWindow(props: DebugWindowProps) {
                 if (a === null) setDisasmInputError(t('debug.memoryInvalidAddress') as string);
                 else { setDisasmInputError(''); props.onReadDisassembly(a); }
               }}
-              placeholder="0x112f8"
+              placeholder={s.verilatorDebug ? '0x80000000' : '0x112f8'}
               style={{ width: '92px', fontSize: '12px', fontFamily: 'Consolas, Monaco, monospace' }}
             />
             <button
@@ -795,7 +817,12 @@ export function DebugWindow(props: DebugWindowProps) {
               }}
             >
               {(snap?.regs ?? Array.from({ length: 32 }, () => 0)).map((v, i) => {
-                const valueText = snap?.regsHex?.[i] ?? hex(v);
+                // No snapshot yet (starting/building): placeholder
+                // zeros at the session width -- RV64 sessions must
+                // not show 32-bit registers (2026-12-16 photo).
+                const valueText = snap?.regsHex?.[i]
+                  ?? (snap ? hex(v)
+                    : s.verilatorDebug ? '0x0000000000000000' : hex(v));
                 const editable = paused && !!snap && i !== 0;
                 return (
                 <div key={i} data-testid={`debug-reg-x${i}`} data-value={valueText}>
@@ -1096,7 +1123,7 @@ export function DebugWindow(props: DebugWindowProps) {
                 if (a === null) setMemInputError(t('debug.memoryInvalidAddress') as string);
                 else { setMemInputError(''); props.onReadMemory(a); }
               }}
-              placeholder="0x123d0"
+              placeholder={s.verilatorDebug ? '0x80000000' : '0x123d0'}
               style={{ width: '92px', fontSize: '12px', fontFamily: 'Consolas, Monaco, monospace' }}
             />
             <button
@@ -1232,7 +1259,7 @@ export function DebugWindow(props: DebugWindowProps) {
               data-testid="debug-memory-edit-address"
               value={editAddr}
               onChange={(e) => setEditAddr(e.target.value)}
-              placeholder="0x123d0"
+              placeholder={s.verilatorDebug ? '0x80000000' : '0x123d0'}
               style={{ width: '92px', fontSize: '12px', fontFamily: 'Consolas, Monaco, monospace' }}
             />
             <input

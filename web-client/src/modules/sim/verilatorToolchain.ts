@@ -499,6 +499,7 @@ class ToolchainWorker {
     resolve: (r: VerilatorWorkerResult) => void;
     reject: (e: Error) => void;
     onEvent?: (event: VerilatorWorkerEvent) => void;
+    watchdog: ReturnType<typeof setTimeout>;
   } | null = null;
   private terminated = false;
 
@@ -512,9 +513,11 @@ class ToolchainWorker {
       if (!pending || message.id !== pending.id) return;
       if (message.type === 'done') {
         this.pending = null;
+        clearTimeout(pending.watchdog);
         pending.resolve(message.result);
       } else if (message.type === 'error') {
         this.pending = null;
+        clearTimeout(pending.watchdog);
         const error = new Error(message.error) as Error & {
           exitCode?: number;
           stderr?: string;
@@ -526,10 +529,19 @@ class ToolchainWorker {
         pending.onEvent?.(message);
       }
     });
-    this.worker.addEventListener('error', (event: ErrorEvent) => {
+    const failPending = (message: string) => {
       const pending = this.pending;
       this.pending = null;
-      pending?.reject(new Error(event.message || 'Verilator worker failed'));
+      if (pending) {
+        clearTimeout(pending.watchdog);
+        pending.reject(new Error(message));
+      }
+    };
+    this.worker.addEventListener('error', (event: ErrorEvent) => {
+      failPending(event.message || 'Verilator worker failed');
+    });
+    this.worker.addEventListener('messageerror', () => {
+      failPending('Verilator worker message could not be deserialized');
     });
   }
 
@@ -537,12 +549,26 @@ class ToolchainWorker {
     request: Omit<VerilatorWorkerRequest, 'id'>,
     transfer: Transferable[],
     onEvent?: (event: VerilatorWorkerEvent) => void,
+    timeoutMs = 15 * 60 * 1000,
   ): Promise<VerilatorWorkerResult> {
     if (this.terminated) return Promise.reject(new DOMException('cancelled', 'AbortError'));
     if (this.pending) return Promise.reject(new Error('Verilator worker already busy'));
     const id = nextRequestId++;
     return new Promise<VerilatorWorkerResult>((resolve, reject) => {
-      this.pending = { id, resolve, reject, onEvent };
+      // Watchdog: a toolchain WASM that loops or dies silently
+      // (OOM kill with no error event) must surface as a named
+      // error, never an indefinite 'starting' (2026-12-16 hang).
+      const watchdog = setTimeout(() => {
+        if (this.pending?.id !== id) return;
+        this.pending = null;
+        this.terminated = true;
+        this.worker.terminate();
+        reject(new Error(
+          `Verilator toolchain task '${request.type}' timed out after ` +
+          `${Math.round(timeoutMs / 60000)} minutes with no result — ` +
+          'the worker was terminated; retry, or Compile first then Debug'));
+      }, timeoutMs);
+      this.pending = { id, resolve, reject, onEvent, watchdog };
       this.worker.postMessage({ ...request, id }, transfer);
     });
   }
@@ -552,6 +578,7 @@ class ToolchainWorker {
     this.terminated = true;
     const pending = this.pending;
     this.pending = null;
+    if (pending) clearTimeout(pending.watchdog);
     this.worker.terminate();
     pending?.reject(new DOMException('cancelled', 'AbortError'));
   }
@@ -1241,6 +1268,125 @@ export interface VerilatorToolTaskResult {
   error?: string;
 }
 
+
+/**
+ * Shell clang++ with many TUs (Makefile model build): compile
+ * per-TU across a pool of up to 4 workers (G9 cap, same as the
+ * backend pipeline) instead of one serial unity invocation in a
+ * single WASM instance. The unity form emits nothing for minutes
+ * and its memory accumulates across TUs -- the 2026-12-16
+ * 'starting forever' hang at the sim-debug clang step. Per-TU
+ * also gives progress lines the Debug detail heartbeat can show.
+ * Returns null when the argv shape is not a plain multi-TU
+ * compile+link (caller falls back to the single invocation).
+ */
+async function runShellClangPerTu(
+  opts: VerilatorToolTaskOptions,
+  signal?: AbortSignal,
+): Promise<VerilatorToolTaskResult | null> {
+  const argv = opts.args;
+  const files = opts.files ?? {};
+  if (argv.length < 2) return null;
+  const sources: string[] = [];
+  const linkInputs: string[] = [];
+  const compileFlags: string[] = [];
+  const linkFlags: string[] = [];
+  let output: string | null = null;
+  for (let i = 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '-o') { output = argv[++i] ?? null; continue; }
+    if (a.startsWith('-o') && a.length > 2) { output = a.slice(2); continue; }
+    if (a === '-c' || a === '-E' || a === '-S' || a === '-shared' ||
+        a === '--version' || a === '-v') return null;
+    if (/\.(?:cpp|cc|cxx|c)$/i.test(a) && !a.startsWith('-')) {
+      sources.push(a); continue;
+    }
+    if (/\.(?:o|a)$/i.test(a) && !a.startsWith('-')) {
+      linkInputs.push(a); continue;
+    }
+    if (a.startsWith('-Wl,') || a.startsWith('-l') || a.startsWith('-L') ||
+        a === '-pthread' || a === '-s') {
+      linkFlags.push(a);
+      if (a === '-pthread') compileFlags.push(a);
+      continue;
+    }
+    if (!a.startsWith('-')) return null; // unknown positional: unity
+    compileFlags.push(a);
+    // Flags taking a separate argument keep it with the flag.
+    if (['-I', '-D', '-U', '-include', '-isystem', '-std', '-target',
+         '--target', '-x', '-MF', '-MT'].includes(a) && i + 1 < argv.length) {
+      compileFlags.push(argv[++i]);
+    }
+  }
+  if (!output || sources.length < 5) return null;
+  const totalBytes = sources.reduce(
+    (n, src) => n + (files[src]?.byteLength ?? 0), 0);
+  if (totalBytes < 2 * 1024 * 1024) return null;
+  if (sources.some((src) => !files[src])) return null;
+
+  const sourceSet = new Set(sources);
+  // Per-TU VFS: headers and #included sources (compress_shim
+  // includes lz4.c/miniz.c, fstcpp includes its .cpp parts),
+  // plus this TU -- not the other model TUs or project RTL.
+  const shared: Record<string, Uint8Array> = {};
+  for (const [path, bytes] of Object.entries(files)) {
+    if (sourceSet.has(path)) continue;
+    if (/\.(?:h|hh|hpp|hxx|inc|inl|def|cfg|dat)$/i.test(path) ||
+        path.startsWith('what-verilator/deps/') ||
+        path.includes('/fstcpp/') || path.startsWith('what-verilator/runtime/vltstd/')) {
+      shared[path] = bytes;
+    }
+  }
+  const objects: Record<string, Uint8Array> = {};
+  let done = 0;
+  let next = 0;
+  let failure: VerilatorToolTaskResult | null = null;
+  const poolSize = Math.min(4, sources.length);
+  const runOne = async (): Promise<void> => {
+    while (next < sources.length && !failure) {
+      throwIfAborted(signal);
+      const idx = next++;
+      const src = sources[idx];
+      const obj = `__what_obj_${idx}.o`;
+      const result = await runVerilatorToolTask('clang', {
+        args: [argv[0], ...compileFlags, '-c', src, '-o', obj],
+        files: { ...shared, [src]: files[src] },
+        toolchainBase: opts.toolchainBase,
+        onLog: opts.onLog,
+        onProgress: opts.onProgress,
+      }, signal);
+      if (result.exitCode !== 0 || !result.files[obj]) {
+        failure = { exitCode: result.exitCode || 1, files: {} };
+        return;
+      }
+      objects[obj] = result.files[obj];
+      done++;
+      opts.onLog?.('stderr',
+        `[clang++] compiled ${done}/${sources.length} ${src}\n`);
+    }
+  };
+  await Promise.all(Array.from({ length: poolSize }, () => runOne()));
+  if (failure) return failure;
+  throwIfAborted(signal);
+  opts.onLog?.('stderr', `[clang++] linking ${output}\n`);
+  const linkFiles: Record<string, Uint8Array> = { ...objects };
+  for (const input of linkInputs) {
+    if (files[input]) linkFiles[input] = files[input];
+  }
+  // Link flags that also affect codegen (-O, -std) ride along.
+  const optFlags = compileFlags.filter((f) =>
+    /^-O/.test(f) || f.startsWith('-std=') || f.startsWith('--target=') ||
+    f === '-pthread');
+  return runVerilatorToolTask('clang', {
+    args: [argv[0], ...optFlags, ...linkFlags,
+           ...Object.keys(objects).sort(), ...linkInputs, '-o', output],
+    files: linkFiles,
+    toolchainBase: opts.toolchainBase,
+    onLog: opts.onLog,
+    onProgress: opts.onProgress,
+  }, signal);
+}
+
 /**
  * Run one toolchain task. Tool-level failure (verilator/clang non-zero
  * exit) is a result, not a throw; package/worker failure throws, abort
@@ -1253,6 +1399,10 @@ export async function runVerilatorToolTask(
   signal?: AbortSignal,
 ): Promise<VerilatorToolTaskResult> {
   throwIfAborted(signal);
+  if (task === 'clang') {
+    const perTu = await runShellClangPerTu(opts, signal);
+    if (perTu) return perTu;
+  }
   const worker = new ToolchainWorker();
   const onAbort = () => worker.terminate();
   signal?.addEventListener('abort', onAbort, { once: true });

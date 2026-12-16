@@ -443,7 +443,12 @@ class DebugSessionManager {
       registerWrite: null,
       disassembly: null,
       fstSnapshot: null,
-      verilatorDebug: false,
+      // Known from the picked artifact before async detection:
+      // register width / placeholders are RV64 from the first
+      // 'starting' frame, not only after runStartVerilator.
+      verilatorDebug: designSource.kind === 'project' &&
+        (designSource.path === 'build/sim-debug.wasm' ||
+          designSource.path === 'build/sim.wasm'),
     });
     this.verilatorSession = false;
     this.consoleHandler?.({ type: 'start', projectName: options.projectName });
@@ -734,12 +739,55 @@ class DebugSessionManager {
     this.verilatorSession = true;
     this.buildAbort = new AbortController();
     const buildSignal = this.buildAbort.signal;
+    // Build progress heartbeat: the Makefile clang++ step is one
+    // serial unity invocation that emits nothing for minutes, so
+    // 'starting' with a static command line reads as hung (user
+    // photo 2026-12-16). Detail carries elapsed time + last log
+    // line, refreshed every second; a build exceeding the cap
+    // aborts with a named timeout instead of starting forever.
+    const BUILD_TIMEOUT_MS = 20 * 60 * 1000;
+    const buildStartedAt = Date.now();
+    let lastBuildLine = '';
+    let buildTimedOut = false;
+    const buildDetail = (): string => {
+      const secs = Math.floor((Date.now() - buildStartedAt) / 1000);
+      const elapsed = secs >= 60
+        ? `${Math.floor(secs / 60)}m ${String(secs % 60).padStart(2, '0')}s`
+        : `${secs}s`;
+      const last = lastBuildLine.length > 160
+        ? `${lastBuildLine.slice(0, 160)}…` : lastBuildLine;
+      return `building sim-debug.wasm… ${elapsed} elapsed` +
+        (last ? ` — ${last}` : '') +
+        (this.haltIntentQueued
+          ? ' (halt requested — will pause at entry)' : '');
+    };
+    const noteBuildLine = (text: string): void => {
+      const line = text.trim().split('\n').filter(Boolean).pop();
+      if (line) lastBuildLine = line;
+      if (gen === this.generation) this.set({ detail: buildDetail() });
+    };
+    const heartbeat = setInterval(() => {
+      if (gen !== this.generation) { clearInterval(heartbeat); return; }
+      if (this.state.status === 'starting') {
+        this.set({ detail: buildDetail() });
+      }
+    }, 1000);
+    const buildTimer = setTimeout(() => {
+      buildTimedOut = true;
+      this.buildAbort?.abort();
+    }, BUILD_TIMEOUT_MS);
+    const stopBuildClock = (): void => {
+      clearInterval(heartbeat);
+      clearTimeout(buildTimer);
+    };
+    const buildTimeoutError = (): Error => new Error(
+      `building sim-debug.wasm timed out after ${BUILD_TIMEOUT_MS / 60000} minutes ` +
+      `(last step: ${lastBuildLine.slice(0, 200) || 'none'}) — ` +
+      'the build was aborted; Compile first, then Debug, or check the Console');
     this.set({
       verilatorDebug: true,
       designPath: 'build/sim-debug.wasm',
-      detail: this.haltIntentQueued
-        ? 'building sim-debug.wasm… (halt requested — will pause at entry)'
-        : 'building sim-debug.wasm…',
+      detail: buildDetail(),
     });
     const manifest = proj.manifest;
     const elfSource = options.elfSource ?? { kind: 'project', path: 'build/hello.elf' } as const;
@@ -767,6 +815,7 @@ class DebugSessionManager {
 
     let design: Uint8Array;
     let elf: { bytes: Uint8Array; path: string };
+    try {
     if (kind === 'makefile') {
       const shell = await import('../shell/shellService');
       if (!await shell.hasMakeDebugTarget()) {
@@ -779,8 +828,7 @@ class DebugSessionManager {
       const r = await shell.runMakeDebugTarget((l) => {
         if (gen !== this.generation) return;
         this.appendConsole(l.stream, l.text + '\n');
-        this.set({ detail: this.haltIntentQueued
-          ? `${l.text} (halt requested — will pause at entry)` : l.text });
+        noteBuildLine(l.text);
       }, buildSignal);
       if (gen !== this.generation) return;
       if (!r.ok) {
@@ -817,8 +865,7 @@ class DebugSessionManager {
         (stream, text) => {
           if (gen !== this.generation) return;
           this.appendConsole(stream, text.endsWith('\n') ? text : text + '\n');
-          this.set({ detail: this.haltIntentQueued
-            ? `${text.trim()} (halt requested — will pause at entry)` : text.trim() });
+          noteBuildLine(text);
         },
         info0.xlen,
         buildSignal,
@@ -832,7 +879,19 @@ class DebugSessionManager {
         options.projectName, 'build/sim-debug.wasm', design).catch(() => undefined);
       await projectService.refreshTree().catch(() => undefined);
     }
+    } catch (e) {
+      stopBuildClock();
+      if (buildTimedOut && gen === this.generation) throw buildTimeoutError();
+      throw e;
+    }
+    stopBuildClock();
+    if (buildTimedOut && gen === this.generation) throw buildTimeoutError();
     if (gen !== this.generation) return;
+    // Named transition so the Console/detail show the simulator
+    // actually launches after clang, not just the last build line.
+    this.appendConsole('stdout',
+      `[debug] build ok: build/sim-debug.wasm (${design.byteLength} bytes) — launching simulator\n`);
+    this.set({ detail: 'launching simulator (sim-debug.wasm)…' });
 
     // Contract detection from the artifact itself.
     let envImports: string[];
@@ -988,6 +1047,9 @@ class DebugSessionManager {
       },
       [designBuf, hexBuf],
     );
+    this.appendConsole('stdout',
+      '[debug] simulator running in worker — waiting for entry halt\n');
+    this.set({ detail: 'simulator running — waiting for entry halt…' });
     dmWorker.postMessage({ type: 'wait-entry' });
   }
 

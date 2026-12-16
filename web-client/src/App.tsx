@@ -308,6 +308,20 @@ function App() {
     return () => { live = false }
   }, [proj?.name, projectVersion])
   const [debugElfKey, setDebugElfKey] = useState('project:build/hello.elf')
+  // Picker keys are not per-project state: an explicit choice in
+  // one project (e.g. build/sim.wasm) must not silently become
+  // the selection in the next. Reset to the sentinel defaults on
+  // project switch; debugSelection falls back to the
+  // artifact-detected first option (sim-debug.wasm / sim.vvp).
+  const debugPickerProjectRef = useRef<string | null>(null)
+  useEffect(() => {
+    const name = proj?.name ?? null
+    if (debugPickerProjectRef.current !== name) {
+      debugPickerProjectRef.current = name
+      setDebugDesignKey('project:build/sim.vvp')
+      setDebugElfKey('project:build/hello.elf')
+    }
+  }, [proj?.name])
   const [debugUploads, setDebugUploads] = useState<
     Array<{ key: string; name: string; bytes: Uint8Array; kind: 'design' | 'elf' }>
   >([])
@@ -625,6 +639,24 @@ function App() {
   // empty array forever and live jumps duplicate tabs (batch 2 #6).
   const tabsRef = useRef<Tab[]>([]);
   useEffect(() => { tabsRef.current = tabs; }, [tabs]);
+  // Prefix mappings are per-tab; the waveform provider is a
+  // singleton, so on switching to a waveform/tableview tab with
+  // a confirmed mapping, point the provider (and the global
+  // currentWaveSignal* cache, which now only mirrors the active
+  // tab / auto-discovery suggestion) at THAT tab's mapping.
+  // An unmapped tab leaves the auto-discovered suggestion in
+  // place for rendering, but its first signal add still asks —
+  // no mapping is inherited from another tab.
+  useEffect(() => {
+    const tab = tabsRef.current.find(t => t.id === activeTab)
+    if (tab && (tab.type === 'waveform' || tab.type === 'tableview')
+        && tab.signalPrefix !== undefined && tab.serverPrefix !== undefined) {
+      setCurrentWaveSignalPrefix(tab.signalPrefix)
+      setCurrentWaveSignalServerPrefix(tab.serverPrefix)
+      setCurrentWaveSignalSpaceBeforeBracket(tab.spaceBeforeBracket ?? false)
+      updateProviderSettings(tab.signalPrefix, tab.serverPrefix, tab.spaceBeforeBracket ?? false)
+    }
+  }, [activeTab])
   const currentWaveNameRef = useRef<string | null>(null);
   useEffect(() => { currentWaveNameRef.current = currentWaveName; }, [currentWaveName]);
   const currentWaveTimeStampRef = useRef<number>(0);
@@ -693,9 +725,9 @@ function App() {
     }
 
     if (waveTab?.signalDisplayFormats) {
-      const sigPrefix = waveTab.signalPrefix ?? currentWaveSignalPrefix
-      const srvPrefix = waveTab.serverPrefix ?? currentWaveSignalServerPrefix
-      const space = waveTab.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket
+      const sigPrefix = waveTab.signalPrefix ?? ''
+      const srvPrefix = waveTab.serverPrefix ?? ''
+      const space = waveTab.spaceBeforeBracket ?? false
       // Iterate the tab's groups: tab.signals is a transient queue that
       // is empty in steady state (the P0 Remove-Signal trap).
       for (const signal of collectWaveformTabSignals(waveTab)) {
@@ -2681,9 +2713,9 @@ function App() {
         id: tab.id, label: tab.label, groups: tab.groups || {}, selectedGroup: tab.selectedGroup,
         viewport: tab.viewport, cursorPosition: tab.cursorPosition, waveformRange: tab.waveformRange,
         signalDisplayFormats: tab.signalDisplayFormats, signalHierarchySelections: tab.signalHierarchySelections,
-        signalPrefix: tab.signalPrefix ?? currentWaveSignalPrefix,
-        serverPrefix: tab.serverPrefix ?? currentWaveSignalServerPrefix,
-        spaceBeforeBracket: tab.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket,
+        signalPrefix: tab.signalPrefix,
+        serverPrefix: tab.serverPrefix,
+        spaceBeforeBracket: tab.spaceBeforeBracket,
         wavemarks: tab.wavemarks || [],
       })),
       tableviewTabs: tabs.filter(tab => tab.type === 'tableview').map(tab => ({
@@ -2691,9 +2723,9 @@ function App() {
         signals: (tab.tableSignals || []).map(sig => ({ globalId: sig.globalId, drawSigId: sig.drawSigId, name: sig.name, row: sig.row, width: sig.width, radix: sig.displayFormat || 'hex', enumLiterals: sig.enumLiterals, isSigned: sig.isSigned })),
         startTime: tab.tableStartTime || 0, endTime: tab.tableEndTime || 0, currentPage: tab.tableCurrentPage || 0,
         columnFilters: tab.tableColumnFilters || [], columnMetadataFilters: tab.tableColumnMetadataFilters || {}, columnRadix: tab.tableColumnRadix || {},
-        signalPrefix: tab.signalPrefix ?? currentWaveSignalPrefix,
-        serverPrefix: tab.serverPrefix ?? currentWaveSignalServerPrefix,
-        spaceBeforeBracket: tab.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket,
+        signalPrefix: tab.signalPrefix,
+        serverPrefix: tab.serverPrefix,
+        spaceBeforeBracket: tab.spaceBeforeBracket,
       })),
       diagrams: tabs.filter(tab2 => tab2.type === 'diagram').map(tab2 => ({ id: tab2.id, label: tab2.label, state: diagramStatesRef.current[tab2.id] ?? EMPTY_DIAGRAM })),
       bookmarks: bookmarkManager.getBookmarks().map(b => ({ name: b.name, moduleIndex: b.moduleIndex, fileId: b.fileId, lineNumber: b.lineNumber, lineContent: b.lineContent })),
@@ -3243,8 +3275,12 @@ function App() {
         (verilatorShaped && p === 'build/sim.wasm'))
       .sort(byDefaultFirst(defaultDesign))
       .map(p => ({ key: `project:${p}`, label: p, source: { kind: 'project', path: p } as const }))
-    if (!design.some(o => o.key === `project:${defaultDesign}`) &&
-        !(verilatorShaped && design.some(o => o.key === 'project:build/sim.wasm'))) {
+    // Always offer the default pre-build. In particular an
+    // existing build/sim.wasm (Compile output, no debug build
+    // yet) must not suppress build/sim-debug.wasm: the picker
+    // showed sim.wasm for cva6-hello even though Debug builds
+    // and runs sim-debug.wasm (user photo 2026-12-16).
+    if (!design.some(o => o.key === `project:${defaultDesign}`)) {
       design.unshift({
         key: `project:${defaultDesign}`,
         label: defaultDesign,
@@ -4154,6 +4190,63 @@ function App() {
     return serverName
   }
 
+  // Confirmed wave prefix mappings are scoped PER TAB: each
+  // waveform/tableview tab stores its own confirmed mapping in
+  // its signalPrefix/serverPrefix/spaceBeforeBracket fields
+  // (persisted with the tab in workspace/session state), and a
+  // new tab starts unmapped — its first add asks, even if
+  // another tab on the same waveform already confirmed a
+  // mapping, so two tabs can hold different mappings. Only a
+  // user-confirmed mapping is stored on the tab — the
+  // auto-discovered currentWaveSignal* form is not, so the
+  // first add in each tab still asks. A mapping is a pair of
+  // strings where either side may legitimately be '' (CVA6:
+  // local '' -> server 'soc.'); presence is therefore tested
+  // with !== undefined, never truthiness — the old
+  // `signalPrefix !== ''` check is exactly why every CVA6 add
+  // re-asked.
+  type WavePrefixMapping = {
+    localPrefix: string
+    serverPrefix: string
+    spaceBeforeBracket: boolean
+  }
+  const getTabWavePrefixMapping = (
+    tab: { signalPrefix?: string; serverPrefix?: string; spaceBeforeBracket?: boolean } | undefined
+  ): WavePrefixMapping | null => {
+    if (tab && tab.signalPrefix !== undefined && tab.serverPrefix !== undefined) {
+      return {
+        localPrefix: tab.signalPrefix,
+        serverPrefix: tab.serverPrefix,
+        spaceBeforeBracket: tab.spaceBeforeBracket ?? false,
+      }
+    }
+    return null
+  }
+  // The unique matched name consistent with a remembered mapping,
+  // or null when none / more than one distinct name is consistent
+  // (new, ambiguous, or conflicting mapping -> ask again).
+  const consistentMatchedName = (
+    signal: Signal,
+    mapping: WavePrefixMapping,
+    result: { matchedNames?: string[]; correctedBitRange?: string }
+  ): string | null => {
+    if (!result.matchedNames?.length) return null
+    let shared = mapping.localPrefix && signal.fullName.startsWith(mapping.localPrefix)
+      ? signal.fullName.slice(mapping.localPrefix.length)
+      : signal.fullName
+    if (result.correctedBitRange) {
+      shared = shared.replace(/\s*\[\d+(?::\d+)?\]$/, '') + result.correctedBitRange
+    }
+    const base = shared.replace(/\s*\[\d+(?::\d+)?\]$/, '')
+    const expected = new Set([
+      mapping.serverPrefix + shared,
+      mapping.serverPrefix + shared.replace(/\[/g, ' [').replace(/\]\]/g, ']'),
+      mapping.serverPrefix + base,
+    ])
+    const consistent = Array.from(new Set(result.matchedNames.filter(n => expected.has(n))))
+    return consistent.length === 1 ? consistent[0] : null
+  }
+
   // Add signal to TableView tab directly (after user confirms in dialog)
   const addSignalToTableViewDirect = (signal: Signal) => {
     // Generate unique_id for this signal instance
@@ -4198,14 +4291,10 @@ function App() {
       return
     }
 
-    // Get current active tab's prefix settings
+    // Confirmed prefix mapping for this tab/waveform, if any
+    // (either side may be '' — presence is !== undefined).
     const activeTabData = tabs.find(t => t.id === activeTab && t.type === 'tableview')
-    const tabSignalPrefix = activeTabData?.signalPrefix
-    const tabServerPrefix = activeTabData?.serverPrefix
-    const tabSpaceBeforeBracket = activeTabData?.spaceBeforeBracket
-
-    // Check if this tab has its own prefix settings
-    const hasTabPrefixSettings = tabSignalPrefix !== undefined && tabSignalPrefix !== ''
+    const rememberedMapping = getTabWavePrefixMapping(activeTabData)
 
     // Verify signal exists when the wave is searchable: server
     // waves need a connection, locally served waves (project
@@ -4215,37 +4304,30 @@ function App() {
     // and signals add blind with names that match nothing.
     if (currentWaveName && (apiService.isConnected() || getWaveGeneration(currentWaveName) > 0)) {
       try {
-        // If this tab already has its own prefix settings, use them directly
-        if (hasTabPrefixSettings) {
-          const result = await searchSignalOnServer(currentWaveName, signal.fullName, tabSignalPrefix)
-
-          if (result.found) {
-            // Check if multiple server prefixes found
-            if (result.multipleServerPrefixes && result.matchedNames && result.matchedNames.length > 0) {
-              // Multiple server prefixes - need to check if our saved one is among them
-              const savedServerPrefix = tabServerPrefix
-              const matchingWithSavedPrefix = result.matchedNames.filter(name =>
-                savedServerPrefix ? name.startsWith(savedServerPrefix) : true
-              )
-            }
-
-            // Signal found with existing prefix - AUTO ADD (no confirmation needed)
-            // Only update spaceBeforeBracket if the SERVER name has a bit width:
-            // local name has '[' OR the wildcard fallback resolved a bit range
-            // (structs/arrays have no bracket locally but do on the server).
+        // A previously confirmed mapping auto-applies when this
+        // signal's match is uniquely consistent with it — no
+        // dialog. Ambiguous/conflicting/not-found falls through
+        // to discovery and asks again.
+        if (rememberedMapping) {
+          const result = await searchSignalOnServer(currentWaveName, signal.fullName, rememberedMapping.localPrefix)
+          if (result.found && consistentMatchedName(signal, rememberedMapping, result)) {
             const signalHasBitWidth = signal.fullName.includes('[') || !!result.correctedBitRange
-            if (signalHasBitWidth && result.spaceBeforeBracket !== undefined && result.spaceBeforeBracket !== tabSpaceBeforeBracket) {
-              // Update tab's settings
-              setTabs(prev => prev.map(tab =>
-                tab.id === activeTab ? { ...tab, spaceBeforeBracket: result.spaceBeforeBracket } : tab
-              ))
-            }
-
-            // Auto add signal without confirmation
+            const spaceBeforeBracket = signalHasBitWidth && result.spaceBeforeBracket !== undefined
+              ? result.spaceBeforeBracket
+              : rememberedMapping.spaceBeforeBracket
+            // Stamp the mapping onto this tab (fresh tab / reload)
+            // so provider settings and workspace persistence agree.
+            setTabs(prev => prev.map(tab =>
+              tab.id === activeTab ? {
+                ...tab,
+                signalPrefix: rememberedMapping.localPrefix,
+                serverPrefix: rememberedMapping.serverPrefix,
+                spaceBeforeBracket,
+              } : tab
+            ))
             addSignalToTableViewDirect(applyCorrectedBitRange(signal, result.correctedBitRange))
             return
           }
-          // If not found with existing prefix, fall through to try finding new prefix
         }
 
         // Try to find signal with prefix removal
@@ -5144,14 +5226,13 @@ function App() {
       return
     }
 
-    // Get current active tab's prefix settings
+    // Confirmed prefix mapping for this tab/waveform, if any
+    // (either side may be '' — presence is !== undefined).
     const activeTabData = tabs.find(t => t.id === activeTab && t.type === 'waveform')
-    const tabSignalPrefix = activeTabData?.signalPrefix
-    const tabServerPrefix = activeTabData?.serverPrefix
-    const tabSpaceBeforeBracket = activeTabData?.spaceBeforeBracket
-    
-    // Check if this tab has its own prefix settings
-    const hasTabPrefixSettings = tabSignalPrefix !== undefined && tabSignalPrefix !== ''
+    const rememberedMapping = currentWaveName
+      ? getTabWavePrefixMapping(activeTabData)
+      : null
+    const hasTabPrefixSettings = rememberedMapping !== null
 
     // Verify signal exists when the wave is searchable: server
     // waves need a connection, locally served waves (project
@@ -5161,21 +5242,16 @@ function App() {
     // and signals add blind with names that match nothing.
     if (currentWaveName && (apiService.isConnected() || getWaveGeneration(currentWaveName) > 0)) {
       try {
-        // If this tab already has its own prefix settings, use them directly
-        if (hasTabPrefixSettings) {
-          const result = await searchSignalOnServer(currentWaveName, signal.fullName, tabSignalPrefix)
-
-          if (result.found) {
-            // Check if multiple server prefixes found
-            if (result.multipleServerPrefixes && result.matchedNames && result.matchedNames.length > 0) {
-              // Multiple server prefixes - need to check if our saved one is among them
-              const savedServerPrefix = tabServerPrefix
-              const matchingWithSavedPrefix = result.matchedNames.filter(name =>
-                savedServerPrefix ? name.startsWith(savedServerPrefix) : true
-              )
-            }
-
-            // Signal found with existing prefix - AUTO ADD (no confirmation needed)
+        // A previously confirmed mapping auto-applies when this
+        // signal's match is uniquely consistent with it — no
+        // dialog. Ambiguous/conflicting/not-found falls through
+        // to discovery and asks again.
+        if (rememberedMapping) {
+          const result = await searchSignalOnServer(currentWaveName, signal.fullName, rememberedMapping.localPrefix)
+          const matchedName = result.found
+            ? consistentMatchedName(signal, rememberedMapping, result)
+            : null
+          if (matchedName) {
             // Only update spaceBeforeBracket if the SERVER name has a bit width.
             // That is the case when the local name has '[' OR when the search
             // resolved via the wildcard fallback (correctedBitRange set): a
@@ -5184,23 +5260,29 @@ function App() {
             // append that range below — so the detected spaceBeforeBracket MUST
             // be applied or the WASM builds the wrong server name (404 loop).
             const signalHasBitWidth = signal.fullName.includes('[') || !!result.correctedBitRange
-            if (signalHasBitWidth && result.spaceBeforeBracket !== undefined && result.spaceBeforeBracket !== tabSpaceBeforeBracket) {
-              // Update tab's settings
-              setTabs(prev => prev.map(tab =>
-                tab.id === activeTab ? { ...tab, spaceBeforeBracket: result.spaceBeforeBracket } : tab
-              ))
-              updateProviderSettings(tabSignalPrefix, tabServerPrefix || '', result.spaceBeforeBracket)
-            }
-            
-            // Auto add signal without confirmation
+            const spaceBeforeBracket = signalHasBitWidth && result.spaceBeforeBracket !== undefined
+              ? result.spaceBeforeBracket
+              : rememberedMapping.spaceBeforeBracket
+            // Stamp the mapping onto this tab (fresh tab / reload)
+            // so provider settings and workspace persistence agree.
+            setTabs(prev => prev.map(tab =>
+              tab.id === activeTab ? {
+                ...tab,
+                signalPrefix: rememberedMapping.localPrefix,
+                serverPrefix: rememberedMapping.serverPrefix,
+                spaceBeforeBracket,
+              } : tab
+            ))
+            setCurrentWaveSignalPrefix(rememberedMapping.localPrefix)
+            setCurrentWaveSignalServerPrefix(rememberedMapping.serverPrefix)
+            setCurrentWaveSignalSpaceBeforeBracket(spaceBeforeBracket)
+            updateProviderSettings(rememberedMapping.localPrefix, rememberedMapping.serverPrefix, spaceBeforeBracket)
             addSignalToWaveform(
               applyCorrectedBitRange(signal, result.correctedBitRange),
-              result.matchedNames?.find(n => tabServerPrefix ? n.startsWith(tabServerPrefix) : true)
-                ?? result.matchedNames?.[0]
+              matchedName
             )
             return
           }
-          // If not found with existing prefix, fall through to try finding new prefix
         }
 
         // Try to find signal with prefix removal
@@ -5576,7 +5658,9 @@ function App() {
           tableEndTime = activeWaveformTab.viewport.timeEnd
         }
 
-        // Inherit prefix settings from waveform tab
+        // Seed prefix settings from the source waveform tab
+        // (its signals are carried over); from here the table
+        // tab's mapping is its own and can diverge.
         tableSignalPrefix = activeWaveformTab.signalPrefix
         tableServerPrefix = activeWaveformTab.serverPrefix
         tableSpaceBeforeBracket = activeWaveformTab.spaceBeforeBracket
@@ -5865,9 +5949,9 @@ function App() {
       // Build server signal name from fullName and prefixes
       // fullName is like "work@picorv32_wb.pcpi_insn[31:0]"
       // We need to convert it to server signal name like "testbench.top.uut.pcpi_insn[31:0]"
-      const localPrefix = activeTabData.signalPrefix ?? currentWaveSignalPrefix;
-      const serverPrefix = activeTabData.serverPrefix ?? currentWaveSignalServerPrefix;
-      const spaceBeforeBracket = activeTabData.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket;
+      const localPrefix = activeTabData.signalPrefix ?? '';
+      const serverPrefix = activeTabData.serverPrefix ?? '';
+      const spaceBeforeBracket = activeTabData.spaceBeforeBracket ?? false;
       
       // Prefer the resolved waveform path stored on the signal when
       // it was added (prefix discovery matched e.g. KDB
@@ -6286,9 +6370,9 @@ function App() {
           signalDisplayFormats: tab.signalDisplayFormats as Record<number, 'hex' | 'bin' | 'oct' | 'dec'> | undefined,
           signalHierarchySelections: tab.signalHierarchySelections,
           // Per-tab prefix settings (fallback to global settings for backward compatibility)
-          signalPrefix: tab.signalPrefix ?? currentWaveSignalPrefix,
-          serverPrefix: tab.serverPrefix ?? currentWaveSignalServerPrefix,
-          spaceBeforeBracket: tab.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket,
+          signalPrefix: tab.signalPrefix,
+          serverPrefix: tab.serverPrefix,
+          spaceBeforeBracket: tab.spaceBeforeBracket,
           // Wavemarks
           wavemarks: tab.wavemarks || [],
           // Note: timeConfig is now global only, no longer saved per-tab
@@ -6317,9 +6401,9 @@ function App() {
           columnMetadataFilters: tab.tableColumnMetadataFilters || {},
           columnRadix: tab.tableColumnRadix || {},
           // Per-tab prefix settings
-          signalPrefix: tab.signalPrefix ?? currentWaveSignalPrefix,
-          serverPrefix: tab.serverPrefix ?? currentWaveSignalServerPrefix,
-          spaceBeforeBracket: tab.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket,
+          signalPrefix: tab.signalPrefix,
+          serverPrefix: tab.serverPrefix,
+          spaceBeforeBracket: tab.spaceBeforeBracket,
           // Note: timeConfig is now global only, no longer saved per-tab
         }))
 
@@ -7375,9 +7459,9 @@ function App() {
                   currentTime={getLastActiveWaveformCursorTime()}
                   signalRadixMap={getSignalRadixMap()}
 
-                  signalPrefix={activeTabData.signalPrefix ?? currentWaveSignalPrefix}
-                  serverPrefix={activeTabData.serverPrefix ?? currentWaveSignalServerPrefix}
-                  spaceBeforeBracket={activeTabData.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket}
+                  signalPrefix={activeTabData.signalPrefix ?? ''}
+                  serverPrefix={activeTabData.serverPrefix ?? ''}
+                  spaceBeforeBracket={activeTabData.spaceBeforeBracket ?? false}
                 />
               </Suspense>
                 </div>
@@ -7401,9 +7485,9 @@ function App() {
                 onFetchData={handleFetchTableData}
                 currentPage={activeTabData.tableCurrentPage || 0}
                 onPageChange={handleTablePageChange}
-                signalPrefix={activeTabData.signalPrefix ?? currentWaveSignalPrefix}
-                serverPrefix={activeTabData.serverPrefix ?? currentWaveSignalServerPrefix}
-                spaceBeforeBracket={activeTabData.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket}
+                signalPrefix={activeTabData.signalPrefix ?? ''}
+                serverPrefix={activeTabData.serverPrefix ?? ''}
+                spaceBeforeBracket={activeTabData.spaceBeforeBracket ?? false}
                 waveformName={currentWaveName || ''}
                 refreshTrigger={tableViewRefreshTrigger}
                 displayUnitPerLoD0Unit={currentWaveDisplayUnitPerLoD0}
@@ -7481,9 +7565,9 @@ function App() {
                 useMockData={useMockData}
                 serverUrl={serverUrl || window.location.origin}
                 waveformName={currentWaveName || ''}
-                signalPrefix={activeTabData.signalPrefix ?? currentWaveSignalPrefix}
-                serverPrefix={activeTabData.serverPrefix ?? currentWaveSignalServerPrefix}
-                spaceBeforeBracket={activeTabData.spaceBeforeBracket ?? currentWaveSignalSpaceBeforeBracket}
+                signalPrefix={activeTabData.signalPrefix ?? ''}
+                serverPrefix={activeTabData.serverPrefix ?? ''}
+                spaceBeforeBracket={activeTabData.spaceBeforeBracket ?? false}
                 waveformRange={activeTabData.waveformRange}
                 initialSignalDisplayFormats={activeTabData.signalDisplayFormats}
                 initialSignalHierarchySelections={activeTabData.signalHierarchySelections}
@@ -7849,7 +7933,10 @@ function App() {
                           } : tab
                         ))
                       }
-                      // Also update global settings for backward compatibility and new tabs
+                      // The confirmed mapping lives on this tab
+                      // only: later consistent adds in THIS tab
+                      // auto-apply it without asking again; other
+                      // tabs keep their own (or none).
                       setCurrentWaveSignalPrefix(localPrefix);
                       setCurrentWaveSignalServerPrefix(serverPrefix);
                       setCurrentWaveSignalSpaceBeforeBracket(spaceBeforeBracket);
