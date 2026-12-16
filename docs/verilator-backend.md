@@ -123,7 +123,19 @@ there, explicit outputs (`-o`, `-Mdir`) land under the cwd, globs
 expand against the project tree, and generated files are written
 back to the project. `verilator --lint-only/--cc/--json-only` work;
 `--build`/`--hierarchical` are refused by name (they shell out to a
-C++ compiler; WASI has no subprocesses).
+C++ compiler; WASI has no subprocesses). The pinned engine
+(Verilator 5.051-devel) enables SVA assertions by default
+(>= 5.038). The cva6-hello example's shipped CVA6 sources carry
+a WHAT patch in `src/store_buffer.sv`: single-stepping a store
+commits it in the same cycle the step-completion debug entry
+flushes the pipeline, which upstream asserted never happens
+(`commit_and_flush`, aborting the debug session) and whose
+flush pointer reset corrupted the speculative store queue
+(execution hung after the step). The patch resets the write
+pointer to the post-commit read pointer and drops that
+assertion. Unpatched CVA6 sources stepped over a store will
+abort/hang the same way; verilating with `--no-assert` alone
+only converts the abort into the hang.
 
 Referencing `what-verilator/` in a `verilator`/`clang++` command
 seeds the vendored runtime, deps, harnesses (`harness.cpp` and
