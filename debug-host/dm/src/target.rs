@@ -546,21 +546,21 @@ impl Breakpoints for Picorv32Target {
 impl SwBreakpoint for Picorv32Target {
     fn add_sw_breakpoint(&mut self, addr: u32, _kind: usize) -> TargetResult<bool, Self> {
         // Both Z0 and Z1 map to the same DM-owned PC-match set (dm.rs).
-        Ok(crate::dm::bp_add(addr, crate::dm::BP_SW))
+        Ok(crate::dm::bp_add(addr as u64, crate::dm::BP_SW))
     }
 
     fn remove_sw_breakpoint(&mut self, addr: u32, _kind: usize) -> TargetResult<bool, Self> {
-        Ok(crate::dm::bp_remove(addr, crate::dm::BP_SW))
+        Ok(crate::dm::bp_remove(addr as u64, crate::dm::BP_SW))
     }
 }
 
 impl HwBreakpoint for Picorv32Target {
     fn add_hw_breakpoint(&mut self, addr: u32, _kind: usize) -> TargetResult<bool, Self> {
-        Ok(crate::dm::bp_add(addr, crate::dm::BP_HW))
+        Ok(crate::dm::bp_add(addr as u64, crate::dm::BP_HW))
     }
 
     fn remove_hw_breakpoint(&mut self, addr: u32, _kind: usize) -> TargetResult<bool, Self> {
-        Ok(crate::dm::bp_remove(addr, crate::dm::BP_HW))
+        Ok(crate::dm::bp_remove(addr as u64, crate::dm::BP_HW))
     }
 }
 

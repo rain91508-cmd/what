@@ -111,6 +111,16 @@
 //!   the dedicated BP-table SAB (32 PC slots + generation; the ring
 //!   has no free slots), with ring [42..45] mirroring the first 4
 //!   PCs and [46] the generation for old harnesses.
+//! * Ring v2 (phase 4, `dm_attach_width(64, ram_base, ram_size)`):
+//!   RV64/Verilator sessions use the 192-slot ring + 96-slot BP SAB
+//!   (layout in lib.rs). datacount=2 (data0/data1), aarsize 2 or 3,
+//!   SBA sbaddress0/1 + sbdata0/1 with sbasize=64 and sbaccess
+//!   8/16/32/64 bounded to ram_base..ram_base+ram_size, BP PCs u64,
+//!   step = resume_mode[76]=1 + resume (no CMD RAM poke, no
+//!   dm_session_zero words), plain resume sets resume_mode=0, shim
+//!   cause from ring dcsr [72] (no CSR poke). Width mode survives
+//!   dmactive reset. Everything above remains the v1 behaviour
+//!   when xlen=32 (the default); extended slots are never touched.
 //! * Register cache: the DM keeps its own GPR/PC cache, refreshed from
 //!   the ring at each NEW pause (seq change) and updated by successful
 //!   GPR pokes. The ring snapshot is stale after a poke, so abstract
@@ -118,7 +128,10 @@
 //!   both re-sync from the ring at each new pause. Mixed GDB + abstract
 //!   sessions are out of scope.)
 
-use crate::{bp_load_at, bp_store_at, cause, control, issue_poke, load, poke, slot, store, wait_ring};
+use crate::{
+    bp_load_at, bp_store_at, cause, control, issue_poke, issue_poke64, load, poke, slot, store,
+    wait_ring,
+};
 
 // ---------------------------------------------------------------------------
 // DMI addresses.
@@ -134,7 +147,9 @@ pub const ADDR_COMMAND: i32 = 0x17;
 pub const ADDR_ABSTRACTAUTO: i32 = 0x18;
 pub const ADDR_SBCS: i32 = 0x38;
 pub const ADDR_SBADDRESS0: i32 = 0x39;
+pub const ADDR_SBADDRESS1: i32 = 0x3a;
 pub const ADDR_SBDATA0: i32 = 0x3c;
+pub const ADDR_SBDATA1: i32 = 0x3d;
 
 // ---------------------------------------------------------------------------
 // Error codes.
@@ -234,10 +249,13 @@ pub(crate) struct DmState {
     busy: bool,
     busy_pending_cmderr1: bool,
     data0: u32,
+    data1: u32,
     command_regno: u16,
     // SBA state
     sbaddress0: u32,
+    sbaddress1: u32,
     sbdata0: u32,
+    sbdata1: u32,
     sbreadonaddr: bool,
     sbreadondata: bool,
     sbautoincrement: bool,
@@ -246,10 +264,15 @@ pub(crate) struct DmState {
     sbbusyerror: bool,
     sb_busy: bool,
     // breakpoints (DM-owned)
-    bp: [Option<(u32, u8)>; BP_SLOT_COUNT],
+    bp: [Option<(u64, u8)>; BP_SLOT_COUNT],
     // register cache (refreshed at each new pause, updated by pokes)
-    regs: [u32; 32],
-    pc: u32,
+    regs: [u64; 32],
+    pc: u64,
+    // width mode (ring v2): xlen 32 = v1 Icarus ring, 64 = v2.
+    // ram_base/ram_size bound SBA in v2 (v1 RAM is 0..0x20000).
+    xlen: u32,
+    ram_base: u64,
+    ram_size: u64,
     // pause tracking
     last_seq: i32,
     pause_cause: i32,
@@ -275,9 +298,12 @@ impl DmState {
             busy: false,
             busy_pending_cmderr1: false,
             data0: 0,
+            data1: 0,
             command_regno: 0,
             sbaddress0: 0,
+            sbaddress1: 0,
             sbdata0: 0,
+            sbdata1: 0,
             sbreadonaddr: false,
             sbreadondata: false,
             sbautoincrement: false,
@@ -288,6 +314,9 @@ impl DmState {
             bp: [None; BP_SLOT_COUNT],
             regs: [0; 32],
             pc: 0,
+            xlen: 32,
+            ram_base: 0,
+            ram_size: poke::RAM_SIZE as u64,
             last_seq: -1,
             pause_cause: -1,
             pause_hit_id: -1,
@@ -300,8 +329,15 @@ impl DmState {
     }
 
     /// Reset all DM state to its power-on values (dmactive=0).
+    /// The width mode survives: it describes the attached ring,
+    /// not DM register state, and dmactive toggling must not
+    /// silently revert a v2 session to the 64-slot ring.
     fn reset(&mut self) {
+        let (xlen, ram_base, ram_size) = (self.xlen, self.ram_base, self.ram_size);
         *self = DmState::new();
+        self.xlen = xlen;
+        self.ram_base = ram_base;
+        self.ram_size = ram_size;
     }
 }
 
@@ -314,6 +350,54 @@ pub(crate) fn state() -> &'static mut DmState {
 
 pub(crate) fn is_session_fatal() -> bool {
     state().session_fatal
+}
+
+/// True in ring-v2 (RV64/Verilator) mode. Extended ring/BP slots
+/// are touched only when this holds.
+pub(crate) fn is_v2() -> bool {
+    state().xlen == 64
+}
+
+/// Set the width mode. xlen 32 = ring v1 (Icarus, unchanged);
+/// xlen 64 = ring v2 with SBA bounded to
+/// ram_base..ram_base+ram_size. In v2 the mode is also published
+/// into the ring ([79] xlen, [112..115] ram base/size lo/hi) for
+/// the harness. Returns 0, -1 for an unsupported xlen, -2 for a
+/// zero ram_size in v2. Call before dmactive/BP arming.
+#[no_mangle]
+pub extern "C" fn dm_attach_width(
+    xlen: i32,
+    ram_base_lo: i32,
+    ram_base_hi: i32,
+    ram_size_lo: i32,
+    ram_size_hi: i32,
+) -> i32 {
+    if xlen != 32 && xlen != 64 {
+        return -1;
+    }
+    let ram_base = (ram_base_lo as u32 as u64) | ((ram_base_hi as u32 as u64) << 32);
+    let ram_size = (ram_size_lo as u32 as u64) | ((ram_size_hi as u32 as u64) << 32);
+    if xlen == 64 && ram_size == 0 {
+        return -2;
+    }
+    let s = state();
+    s.xlen = xlen as u32;
+    s.ram_base = ram_base;
+    s.ram_size = if xlen == 64 { ram_size } else { poke::RAM_SIZE as u64 };
+    if xlen == 64 {
+        store(slot::XLEN, 64);
+        store(slot::RAM_BASE_LO, ram_base_lo);
+        store(slot::RAM_BASE_HI, ram_base_hi);
+        store(slot::RAM_SIZE_LO, ram_size_lo);
+        store(slot::RAM_SIZE_HI, ram_size_hi);
+    }
+    0
+}
+
+/// Current width mode (32 or 64).
+#[no_mangle]
+pub extern "C" fn dm_xlen() -> i32 {
+    state().xlen as i32
 }
 
 fn is_busy() -> bool {
@@ -351,16 +435,36 @@ pub(crate) fn sync_pause_internal() -> i32 {
     }
     let seq = load(slot::SEQ);
     let s = state();
+    let v2 = is_v2();
     if seq != s.last_seq {
         s.last_seq = seq;
         for i in 0..32 {
-            s.regs[i] = load(slot::REGS + i as i32) as u32;
+            let lo = load(slot::REGS + i as i32) as u32 as u64;
+            let hi = if v2 { load(slot::REGS_HI + i as i32) as u32 as u64 } else { 0 };
+            s.regs[i] = lo | (hi << 32);
         }
         s.regs[0] = 0; // x0 is hardwired 0
-        s.pc = load(slot::PC) as u32;
+        let pc_lo = load(slot::PC) as u32 as u64;
+        let pc_hi = if v2 { load(slot::PC_HI) as u32 as u64 } else { 0 };
+        s.pc = pc_lo | (pc_hi << 32);
     }
     s.pause_cause = load(slot::CAUSE);
     s.pause_hit_id = load(slot::HIT_ID);
+    if v2 {
+        // The harness publishes dcsr in ring [72]; no CSR poke
+        // round trip. dcsr==0 means unpublished: shim unknown.
+        let dcsr = load(slot::DCSR) as u32;
+        if dcsr != 0 {
+            let shim = ((dcsr >> 6) & 7) as i32;
+            s.pause_shim_cause = shim;
+            if shim == 5 {
+                s.havereset = true;
+            }
+        } else {
+            s.pause_shim_cause = -1;
+        }
+        return c;
+    }
     // The CSR probe needs the pause (control==2); it is a poke round
     // trip while the sim is frozen.
     let (st, dcsr) = issue_poke(poke::CSR, CSR_DCSR as u32, 0);
@@ -382,12 +486,16 @@ pub(crate) fn sync_pause_internal() -> i32 {
 // ---------------------------------------------------------------------------
 
 fn commit_bps() {
+    let v2 = is_v2();
     let s = state();
     for (i, slot) in s.bp.iter().enumerate() {
-        let pc = slot.map(|(pc, _)| pc as i32).unwrap_or(0);
-        bp_store_at(i as i32, pc);
-        if i < 4 {
-            store(42 + i as i32, pc); // legacy ring mirror
+        let pc = slot.map(|(pc, _)| pc).unwrap_or(0);
+        bp_store_at(i as i32, pc as u32 as i32);
+        if v2 {
+            // BP SAB v2 hi halves at [33..64].
+            bp_store_at(33 + i as i32, (pc >> 32) as u32 as i32);
+        } else if i < 4 {
+            store(42 + i as i32, pc as u32 as i32); // legacy ring mirror
         }
     }
     let gen = bp_load_at(BP_GEN_IDX) + 1;
@@ -398,7 +506,7 @@ fn commit_bps() {
 /// Add a breakpoint (both kinds map to the same VPI PC-match slots).
 /// Returns false when the PC is not representable (addr 0) or no slot
 /// is free (<=32 PCs total).
-pub(crate) fn bp_add(addr: u32, kind: u8) -> bool {
+pub(crate) fn bp_add(addr: u64, kind: u8) -> bool {
     if addr == 0 {
         return false; // slot value 0 == empty; addr 0 is not representable
     }
@@ -426,7 +534,7 @@ pub(crate) fn bp_add(addr: u32, kind: u8) -> bool {
 
 /// Remove a breakpoint kind from a PC; clears the slot when no kind
 /// remains. Returns false when the PC is not in the set.
-pub(crate) fn bp_remove(addr: u32, kind: u8) -> bool {
+pub(crate) fn bp_remove(addr: u64, kind: u8) -> bool {
     let s = state();
     for slot in s.bp.iter_mut() {
         if let Some((pc, k)) = slot {
@@ -454,7 +562,7 @@ pub(crate) fn bp_kind_by_slot(idx: usize) -> u8 {
 }
 
 /// PC in breakpoint slot `idx` (0 if empty).
-pub(crate) fn bp_pc_by_slot(idx: usize) -> u32 {
+pub(crate) fn bp_pc_by_slot(idx: usize) -> u64 {
     state()
         .bp
         .get(idx)
@@ -512,10 +620,11 @@ fn read_hartinfo() -> u32 {
     (1 << 20) | (0 << 16) | (0 << 12) | 0
 }
 
-/// abstractcs: progbufsize=0, busy, relaxedpriv=0, cmderr, datacount=1.
+/// abstractcs: progbufsize=0, busy, relaxedpriv=0, cmderr,
+/// datacount=1 (v1) / 2 (v2, data0+data1 for aarsize=3).
 fn read_abstractcs() -> u32 {
     let s = state();
-    let mut v: u32 = 1; // datacount = 1
+    let mut v: u32 = if is_v2() { 2 } else { 1 }; // datacount
     if is_busy() {
         v |= 1 << 12; // busy
     }
@@ -546,15 +655,25 @@ fn read_sbcs() -> u32 {
         v |= 1 << 15;
     }
     v |= (s.sberror & 0x7) << 12;
-    v |= 32 << 5; // sbasize = 32
-    v |= 1 << 2; // sbaccess32
+    if is_v2() {
+        v |= 64 << 5; // sbasize = 64
+        v |= 1 << 2; // sbaccess32
+        v |= 1 << 3; // sbaccess64
+        v |= 1 << 1; // sbaccess16
+        v |= 1 << 0; // sbaccess8
+    } else {
+        v |= 32 << 5; // sbasize = 32
+        v |= 1 << 2; // sbaccess32
+    }
     v
 }
 
 pub(crate) fn read_dmreg(addr: i32) -> u32 {
     match addr {
         ADDR_DATA0 => state().data0,
-        ADDR_DATA1 => 0, // hardwired 0
+        // data1: hardwired 0 in v1 (datacount=1); the hi half of
+        // a 64-bit abstract transfer in v2 (datacount=2).
+        ADDR_DATA1 => if is_v2() { state().data1 } else { 0 },
         ADDR_DMCONTROL => {
             // haltreq reads back the live ring halt level; resumereq and
             // the W1 pulses read 0; hartreset/ndmreset/hasel/hartsel
@@ -570,13 +689,17 @@ pub(crate) fn read_dmreg(addr: i32) -> u32 {
         ADDR_ABSTRACTAUTO => 0, // not implemented
         ADDR_SBCS => read_sbcs(),
         ADDR_SBADDRESS0 => state().sbaddress0,
+        ADDR_SBADDRESS1 => if is_v2() { state().sbaddress1 } else { 0 },
         ADDR_SBDATA0 => {
             // A read triggers a fresh bus read when sbreadondata is set.
             if state().sbreadondata {
-                let _ = sba_access(false, 0);
+                let _ = sba_access(false);
             }
             state().sbdata0
         }
+        // sbdata1 read never triggers (sbreadondata triggers on
+        // sbdata0); 0 in v1.
+        ADDR_SBDATA1 => if is_v2() { state().sbdata1 } else { 0 },
         _ => 0, // unimplemented registers read 0
     }
 }
@@ -698,9 +821,10 @@ fn exec_command(cmd: u32) {
         state().command_regno = regno;
         return;
     }
-    // Only 32-bit accesses in v1 (the poke protocol is word-only).
+    // v1: only 32-bit accesses (the poke protocol is word-only).
+    // v2: 32-bit (data0, zero-extended) and 64-bit (data1:data0).
     // (Checked after the transfer=0 early return, per the spec note.)
-    if aarsize != 2 {
+    if aarsize != 2 && !(is_v2() && aarsize == 3) {
         set_cmderr(cmderr::NOTSUP);
         return;
     }
@@ -709,7 +833,7 @@ fn exec_command(cmd: u32) {
     // postincrement access advances it (16-bit wrap).
     state().command_regno = regno;
     state().busy = true;
-    let result = exec_transfer(regno, write);
+    let result = exec_transfer(regno, write, aarsize);
     state().busy = false;
     match result {
         Ok(()) => {
@@ -726,7 +850,22 @@ fn exec_command(cmd: u32) {
 /// Perform the register transfer of an Access Register command.
 /// Ok(()) on success; Err(cmderr) on failure. `data0` is the source
 /// (write) / destination (read) of the transfer.
-fn exec_transfer(regno: u16, write: bool) -> Result<(), u32> {
+fn exec_transfer(regno: u16, write: bool, aarsize: u32) -> Result<(), u32> {
+    // Transfer value: aarsize=3 is data1:data0; aarsize=2 is data0
+    // zero-extended (documented choice; the UI pokes small values).
+    let wide = aarsize == 3;
+    let value = if wide {
+        (state().data0 as u64) | ((state().data1 as u64) << 32)
+    } else {
+        state().data0 as u64
+    };
+    let store_data = |v: u64| {
+        let s = state();
+        s.data0 = v as u32;
+        if wide {
+            s.data1 = (v >> 32) as u32;
+        }
+    };
     match regno {
         0x1000..=0x101f => {
             // GPR x0..x31.
@@ -736,21 +875,26 @@ fn exec_transfer(regno: u16, write: bool) -> Result<(), u32> {
                     // x0 writes are an architectural no-op (per 3.2).
                     return Ok(());
                 }
-                let val = state().data0;
-                let (status, readback) = issue_poke(poke::REG, idx as u32, val);
+                // In v2 always poke the full 64-bit register
+                // (aarsize=2 value is zero-extended above), so the
+                // register and the DM cache agree regardless of
+                // how the harness treats a 4-byte REG poke.
+                let size = if wide || is_v2() { 8 } else { 4 };
+                let (status, readback) = issue_poke64(poke::REG, idx as u64, value, size);
                 if status != poke::ST_OK && status != poke::ST_FORCEOK {
                     return Err(cmderr::OTHER);
                 }
-                if readback != val {
+                let mask = if size == 8 { u64::MAX } else { 0xffff_ffff };
+                if readback & mask != value & mask {
                     return Err(cmderr::OTHER);
                 }
-                state().regs[idx] = val; // update the DM cache
+                state().regs[idx] = value; // update the DM cache
                 Ok(())
             } else {
                 // Read from the DM cache (the ring snapshot is stale
                 // after a poke); x0 is masked to 0.
                 let v = if idx == 0 { 0 } else { state().regs[idx] };
-                state().data0 = v;
+                store_data(v);
                 Ok(())
             }
         }
@@ -764,11 +908,12 @@ fn exec_transfer(regno: u16, write: bool) -> Result<(), u32> {
             }
             match regno {
                 CSR_DCSR | CSR_DPC | CSR_DSCRATCH0 => {
-                    let (status, val) = issue_poke(poke::CSR, regno as u32, 0);
+                    let size = if wide { 8 } else { 4 };
+                    let (status, val) = issue_poke64(poke::CSR, regno as u64, 0, size);
                     if status != poke::ST_OK {
                         return Err(cmderr::NOTSUP);
                     }
-                    state().data0 = val;
+                    store_data(val);
                     Ok(())
                 }
                 _ => Err(cmderr::EXC), // the register does not exist
@@ -778,11 +923,15 @@ fn exec_transfer(regno: u16, write: bool) -> Result<(), u32> {
     }
 }
 
-/// One SBA access. `is_write`: poke MEM (write `data`) or MEMREAD.
+/// One SBA access. `is_write`: poke MEM with sbdata1:sbdata0, or
+/// MEMREAD into sbdata1:sbdata0. Access size is 1<<sbaccess bytes:
+/// v1 allows only sbaccess=2 (32-bit, RAM 0..0x20000, as before);
+/// v2 allows sbaccess 0..3 (8/16/32/64-bit) bounded to
+/// ram_base..ram_base+ram_size, issued as a poke with poke_size.
 /// Returns Ok(value) for a read, Ok(0) for a write. On failure sets
 /// sberror and returns Err(()). While sberror is non-zero no new
 /// access is initiated (spec).
-fn sba_access(is_write: bool, data: u32) -> Result<u32, ()> {
+fn sba_access(is_write: bool) -> Result<u64, ()> {
     let s = state();
     if !s.dmactive {
         let _ = s;
@@ -801,33 +950,41 @@ fn sba_access(is_write: bool, data: u32) -> Result<u32, ()> {
         state().sbbusyerror = true;
         return Err(());
     }
-    if s.sbaccess != 2 {
+    let v2 = is_v2();
+    if (!v2 && s.sbaccess != 2) || (v2 && s.sbaccess > 3) {
         let _ = s;
         set_sberror(sberr::SIZE);
         return Err(());
     }
-    let addr = s.sbaddress0;
-    if addr & 3 != 0 {
+    let size: u64 = 1 << s.sbaccess;
+    let addr = if v2 {
+        (s.sbaddress0 as u64) | ((s.sbaddress1 as u64) << 32)
+    } else {
+        s.sbaddress0 as u64
+    };
+    if addr % size != 0 {
         let _ = s;
         set_sberror(sberr::ALIGN);
         return Err(());
     }
-    if addr >= poke::RAM_SIZE {
+    let (ram_base, ram_size) = (s.ram_base, s.ram_size);
+    if addr < ram_base || addr - ram_base > ram_size || size > ram_size - (addr - ram_base) {
         let _ = s;
         set_sberror(sberr::ADDR);
         return Err(());
     }
-    // No running access in v1 (O-03): the poke protocol needs a pause.
+    // No running access (O-03): the poke protocol needs a pause.
     if load(slot::CONTROL) != control::PAUSED {
         let _ = s;
         set_sberror(sberr::OTHER);
         return Err(());
     }
+    let data = (s.sbdata0 as u64) | ((s.sbdata1 as u64) << 32);
     state().sb_busy = true;
     let (status, val) = if is_write {
-        issue_poke(poke::MEM, addr, data)
+        issue_poke64(poke::MEM, addr, data, size as u32)
     } else {
-        issue_poke(poke::MEMREAD, addr, 0)
+        issue_poke64(poke::MEMREAD, addr, 0, size as u32)
     };
     state().sb_busy = false;
     if status == -1 {
@@ -839,10 +996,17 @@ fn sba_access(is_write: bool, data: u32) -> Result<u32, ()> {
         return Err(());
     }
     if !is_write {
-        state().sbdata0 = val;
+        let mask = if size >= 8 { u64::MAX } else { (1u64 << (size * 8)) - 1 };
+        let v = val & mask;
+        let s = state();
+        s.sbdata0 = v as u32;
+        s.sbdata1 = (v >> 32) as u32;
     }
     if state().sbautoincrement {
-        state().sbaddress0 = state().sbaddress0.wrapping_add(4);
+        let next = addr.wrapping_add(size);
+        let s = state();
+        s.sbaddress0 = next as u32;
+        s.sbaddress1 = (next >> 32) as u32;
     }
     Ok(if is_write { 0 } else { val })
 }
@@ -883,7 +1047,16 @@ pub(crate) fn write_dmreg(addr: i32, val: i32) -> i32 {
             }
             state().data0 = v;
         }
-        ADDR_DATA1 => {} // hardwired 0; writes ignored
+        ADDR_DATA1 => {
+            // v1: hardwired 0, writes ignored. v2: hi half of a
+            // 64-bit abstract transfer.
+            if is_v2() {
+                if is_busy() {
+                    state().busy_pending_cmderr1 = true;
+                }
+                state().data1 = v;
+            }
+        }
         ADDR_DMCONTROL => write_dmcontrol(v),
         ADDR_DMSTATUS | ADDR_HARTINFO => {} // read-only; writes ignored
         ADDR_ABSTRACTCS => write_abstractcs(v),
@@ -897,7 +1070,14 @@ pub(crate) fn write_dmreg(addr: i32, val: i32) -> i32 {
         ADDR_SBADDRESS0 => {
             state().sbaddress0 = v;
             if state().sbreadonaddr {
-                let _ = sba_access(false, 0);
+                let _ = sba_access(false);
+            }
+        }
+        // sbaddress1 write never triggers sbreadonaddr (that is
+        // sbaddress0's job): write hi first, then lo. v1: ignored.
+        ADDR_SBADDRESS1 => {
+            if is_v2() {
+                state().sbaddress1 = v;
             }
         }
         ADDR_SBDATA0 => {
@@ -905,7 +1085,14 @@ pub(crate) fn write_dmreg(addr: i32, val: i32) -> i32 {
             // holds the last written value even if the access fails),
             // then trigger the bus write.
             state().sbdata0 = v;
-            let _ = sba_access(true, v);
+            let _ = sba_access(true);
+        }
+        // sbdata1 write never triggers: for a 64-bit write, store
+        // hi here first, then sbdata0 triggers. v1: ignored.
+        ADDR_SBDATA1 => {
+            if is_v2() {
+                state().sbdata1 = v;
+            }
         }
         _ => {} // unimplemented registers: writes ignored
     }
@@ -925,6 +1112,17 @@ pub(crate) fn dm_step_inner() -> i32 {
     }
     if load(slot::CONTROL) != control::PAUSED {
         return step_rc::NOT_PAUSED;
+    }
+    if is_v2() {
+        // Ring v2 step: resume_mode=1 + resume. No CMD RAM poke
+        // (there is no DM-reserved RAM word in the Verilator
+        // contract; the harness drives the ROM mailbox), and no
+        // cause classification: consecutive steps and steps from
+        // BP/watchpoint/entry pauses all take this path. The
+        // harness reports the step-complete pause (cause 3).
+        sync_pause_internal();
+        crate::resume_with_mode(1);
+        return step_rc::OK;
     }
     sync_pause_internal();
     let s = state();
@@ -1046,6 +1244,11 @@ pub(crate) fn check_stuck_internal() -> i32 {
 /// misread as "step" by the ROM, so this must run before any resume
 /// from a reset-halt entry.
 fn session_zero_internal() -> i32 {
+    if is_v2() {
+        // No DM-reserved RAM words in the Verilator contract:
+        // nothing to zero. Returns 0 (words zeroed), not 4.
+        return 0;
+    }
     if load(slot::CONTROL) != control::PAUSED {
         return -1;
     }
@@ -1172,14 +1375,36 @@ pub extern "C" fn dm_cache_reg(idx: i32) -> i32 {
     if !(0..32).contains(&idx) {
         return -1;
     }
-    state().regs[idx as usize] as i32
+    state().regs[idx as usize] as u32 as i32
+}
+
+/// DM register cache hi half (x`idx` >> 32; 0 in v1). -1 outside 0..32.
+#[no_mangle]
+pub extern "C" fn dm_cache_reg_hi(idx: i32) -> i32 {
+    if !(0..32).contains(&idx) {
+        return -1;
+    }
+    (state().regs[idx as usize] >> 32) as u32 as i32
 }
 
 /// Add a breakpoint to the DM-owned set (kind: 1 = SW, 2 = HW).
 /// Returns 1 on success, 0 when refused (addr 0 or no free slot).
 #[no_mangle]
 pub extern "C" fn dm_add_bp(addr: i32, kind: i32) -> i32 {
-    if bp_add(addr as u32, kind as u8) {
+    if bp_add(addr as u32 as u64, kind as u8) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Add a 64-bit breakpoint (ring v2; commits lo [0..31] and hi
+/// [33..64] BP SAB slots). Returns 1 on success, 0 when refused
+/// (addr 0 or no free slot).
+#[no_mangle]
+pub extern "C" fn dm_add_bp64(addr_lo: i32, addr_hi: i32, kind: i32) -> i32 {
+    let addr = (addr_lo as u32 as u64) | ((addr_hi as u32 as u64) << 32);
+    if bp_add(addr, kind as u8) {
         1
     } else {
         0
@@ -1190,7 +1415,19 @@ pub extern "C" fn dm_add_bp(addr: i32, kind: i32) -> i32 {
 /// success, 0 when the PC is not in the set.
 #[no_mangle]
 pub extern "C" fn dm_remove_bp(addr: i32, kind: i32) -> i32 {
-    if bp_remove(addr as u32, kind as u8) {
+    if bp_remove(addr as u32 as u64, kind as u8) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Remove a 64-bit breakpoint kind (ring v2). Returns 1 on
+/// success, 0 when the PC is not in the set.
+#[no_mangle]
+pub extern "C" fn dm_remove_bp64(addr_lo: i32, addr_hi: i32, kind: i32) -> i32 {
+    let addr = (addr_lo as u32 as u64) | ((addr_hi as u32 as u64) << 32);
+    if bp_remove(addr, kind as u8) {
         1
     } else {
         0
@@ -1203,7 +1440,17 @@ pub extern "C" fn dm_bp_slot(idx: i32) -> i32 {
     if !(0..BP_SLOT_COUNT as i32).contains(&idx) {
         return -1;
     }
-    bp_pc_by_slot(idx as usize) as i32
+    bp_pc_by_slot(idx as usize) as u32 as i32
+}
+
+/// Hi half of the PC in breakpoint slot `idx` (0 if empty/v1).
+/// -1 outside 0..32.
+#[no_mangle]
+pub extern "C" fn dm_bp_slot_hi(idx: i32) -> i32 {
+    if !(0..BP_SLOT_COUNT as i32).contains(&idx) {
+        return -1;
+    }
+    (bp_pc_by_slot(idx as usize) >> 32) as u32 as i32
 }
 
 /// Test-only: force the abstract-command busy state (1) or clear it

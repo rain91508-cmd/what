@@ -46,16 +46,20 @@ export type WatchpointRefusal =
  *  Refused addresses are never armed-and-never-firing:
  *  - 0 is the ring's disabled encoding;
  *  - unaligned never equals the core's word-aligned mem_addr;
- *  - >= 0x80000000 reads negative in the module's signed cache
- *    check (dbg_wp_addr > 0) and would never match;
+ *  - >= 0x80000000 reads negative in the Icarus module's signed
+ *    cache check (dbg_wp_addr > 0) and would never match there;
+ *    the Verilator harness (ring v2, 64-bit arm in slots
+ *    [50]/[69]) has no such limit and RV64 RAM lives at
+ *    0x80000000+, so callers in a Verilator session pass
+ *    allowHigh;
  *  - 0x20000000 is the testbench DONE register: the module
  *    reports program completion for that write before the
  *    watchpoint check, so it can never pause. */
-export function watchpointRefusal(address: number): WatchpointRefusal | null {
+export function watchpointRefusal(address: number, allowHigh = false): WatchpointRefusal | null {
   const addr = address >>> 0;
   if (addr === 0) return 'zero';
   if ((addr & 3) !== 0) return 'unaligned';
-  if (addr >= 0x80000000) return 'range';
+  if (!allowHigh && addr >= 0x80000000) return 'range';
   if (addr === 0x20000000) return 'done-register';
   return null;
 }
@@ -88,7 +92,7 @@ class WatchpointManager {
     if (raw && typeof raw === 'object') {
       const address = (raw as any).address;
       if (typeof address === 'number' && Number.isInteger(address) &&
-          watchpointRefusal(address) === null) {
+          watchpointRefusal(address, true) === null) {
         wp = { address: address >>> 0, enabled: (raw as any).enabled === true };
       }
     }
@@ -102,9 +106,10 @@ class WatchpointManager {
   set(
     project: string,
     wp: DebugWatchpoint | null,
+    allowHigh = false,
   ): { ok: boolean; reason?: WatchpointRefusal } {
     if (wp) {
-      const reason = watchpointRefusal(wp.address);
+      const reason = watchpointRefusal(wp.address, allowHigh);
       if (reason) return { ok: false, reason };
       this.byProject.set(project, { address: wp.address >>> 0, enabled: wp.enabled });
     } else {

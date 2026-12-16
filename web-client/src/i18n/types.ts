@@ -471,6 +471,10 @@ export interface Translations {
     memoryWrite: string;
     memoryWriteOk: string;
     memoryWriteFailed: string;
+    registerEditHint: string;
+    registerWriteOk: string;
+    registerWriteFailed: string;
+    registerInvalidValue: string;
     disassembly: string;
     disassemblyNote: string;
     disassemblyPausedOnly: string;

@@ -1,8 +1,9 @@
 # Verilator backend (cycle-based WASM toolchain)
 
-Status: phase 2 (simulate flow wired: Compile/Simulate branch in
-projectService, Tier A templates, waveform FST registration).
-Debug is phase 4. Icarus remains the default
+Status: phase 2 simulate flow plus phase 4 debug for the CVA6
+Tier A template and Makefile projects (`make debug` convention;
+see "Debug" below and docs/debug-contract.md). Icarus remains
+the default
 backend; Verilator is selected per project in project settings.
 Projects with a Makefile always follow the Makefile settings.
 
@@ -59,7 +60,8 @@ waveform and edge search works. UART bytes go to the Simulate console. The run e
   `verilator.template`: `picorv32` (RAM at 0, `WHAT_RAM_SIZE`,
   UART 0x1000_0000, done 0x2000_0000, `firmware.hex`) and `cva6`
   (AXI RAM 1 MiB at 0x8000_0000, same UART/done, `firmware64.hex`,
-  debug ROM park at 0x800; note the core store buffer coalesces
+  mailbox debug ROM at 0x800 plus the `dbg_*` debug ports, inert
+  under Simulate; note the core store buffer coalesces
   back-to-back byte stores to the UART, so firmware should delay
   or fence between characters — the demo firmware does). Core sources are project files; the
   template is injected at compile time and is in the model cache
@@ -124,7 +126,8 @@ back to the project. `verilator --lint-only/--cc/--json-only` work;
 C++ compiler; WASI has no subprocesses).
 
 Referencing `what-verilator/` in a `verilator`/`clang++` command
-seeds the vendored runtime, deps, harness and Tier A templates
+seeds the vendored runtime, deps, harnesses (`harness.cpp` and
+`harness_debug.cpp`) and Tier A templates
 under that prefix (inputs only, never written back), so a Makefile
 can build a simulator with standard commands:
 
@@ -156,3 +159,40 @@ caps as Compile-time generation. `wasirun <file.wasm> [args...]`
 executes a WASI program with the project tree as its working
 directory, writing back files it creates. Compound lines
 (`verilator ... && ...`) are not intercepted, same as `yosys`.
+
+## Debug (phase 4)
+
+Debug for Verilator projects reuses the Icarus DM/protocol/UI
+over a wider ring (v2); the design-side contract is the wrapper
+`dbg_*` ports plus a mailbox debug ROM, specified in
+docs/debug-contract.md ("Verilator backend"). The debug harness
+(`public/verilator/harness/harness_debug.cpp`) is compiled into a
+separate `build/sim-debug.wasm` with FST trace always on
+(snapshot-on-halt) and `-Wl,--allow-undefined` so its
+`env.ring_*`/`bp_load`/`options_load`/`fst_snapshot` imports stay
+imports for the debug sim worker; their presence is how a debug
+artifact is detected, and Simulate/`wasirun` refuse such a module
+by name. Batch Simulate never loads debug code.
+
+Build timing: Compile builds `sim.wasm` only; the first Debug
+start builds `sim-debug.wasm` from the same verilated model
+(the CVA6 template always carries the dbg ports; the simulate
+harness ties them off with `-DWHAT_DBG_PORTS`), cached beside the
+simulate model. Makefile projects instead run `make debug`,
+which must produce `build/sim-debug.wasm`; a missing target is a
+named refusal, never a fall-through to Icarus. The cva6-hello
+example Makefile is the worked example: `sim.wasm` and
+`sim-debug.wasm` share the verilated model and differ only in
+harness TU and link flags; because the generated TU list is only
+known after verilate, each is one serial `clang++` invocation,
+so the first Debug start pays a full C++ recompile (minutes at
+CVA6 scale), with the artifact reused afterwards.
+
+Scope v1: CVA6 Tier A (XLEN=64) and Makefile projects following
+the convention. Decode-PC breakpoints (exact, wrong-path
+auto-resume), one LSU-issue write watchpoint (post-store pause),
+entry halt through reset, register/memory poke with the
+dcache-coherence caveat, and waveform snapshot on halt via
+close/reopen FST segment merge are specified in the contract
+doc. RV32 Verilator debug and Tier B debug from the start are
+future work; picorv32 debugs via Icarus.

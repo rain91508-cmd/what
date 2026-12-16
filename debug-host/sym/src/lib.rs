@@ -76,6 +76,16 @@
 //! that is legal only on the other base reports `error` as
 //! "needs-rv64" or "only-rv32" with the other base's mnemonic/text,
 //! so the UI can name it without claiming it executes here.
+//!
+//! Wide addresses (phase 4): tables are u64 internally and
+//! `sym_lookup_address64(lo, hi)` looks up a full 64-bit PC
+//! (DWARF/addr2line already take u64). But a defined text symbol,
+//! DWARF line row, or entry point at or above 2^32 is a NAMED
+//! REFUSAL at load (status -7, `symbol-address-too-wide`, naming
+//! the symbols): downstream consumers (BP slots, SBA, UI
+//! addresses) are 32-bit-addressed for the current designs
+//! (CVA6 RAM at 0x8000_0000), and silently dropping or truncating
+//! such a symbol would fabricate locations. Nothing is truncated.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -90,14 +100,14 @@ const WORK_PREFIX: &str = "/work/";
 #[derive(Clone, Debug)]
 struct FunctionSymbol {
     name: String,
-    address: u32,
-    size: u32,
+    address: u64,
+    size: u64,
     global: bool,
 }
 
 #[derive(Clone, Debug)]
 struct LineRow {
-    address: u32,
+    address: u64,
     file: String,
     line: u32,
     column: Option<u32>,
@@ -107,7 +117,7 @@ struct LineRow {
 #[derive(Default)]
 struct SymbolState {
     loaded: bool,
-    entry: u32,
+    entry: u64,
     architecture: String,
     is_64: bool,
     little_endian: bool,
@@ -284,6 +294,7 @@ fn parse_elf(bytes: &[u8]) -> Result<SymbolState, (i32, &'static str, String)> {
     } else {
         Box::new(file.dynamic_symbols())
     };
+    let mut wide_symbols: Vec<String> = Vec::new();
     for symbol in symbol_iter {
         if symbol.kind() != SymbolKind::Text || symbol.is_undefined() {
             continue;
@@ -294,16 +305,44 @@ fn parse_elf(bytes: &[u8]) -> Result<SymbolState, (i32, &'static str, String)> {
         if name.is_empty() {
             continue;
         }
-        let Ok(address) = u32::try_from(symbol.address()) else {
+        let address = symbol.address();
+        if address >= 1u64 << 32 {
+            // Named refusal, never a silent drop/truncate (see
+            // module docs). Collected so the message can name
+            // more than the first offender.
+            if wide_symbols.len() < 8 {
+                wide_symbols.push(format!("{name}@0x{address:x}"));
+            } else if wide_symbols.len() == 8 {
+                wide_symbols.push("...".to_string());
+            }
             continue;
-        };
-        let size = u32::try_from(symbol.size()).unwrap_or(u32::MAX);
+        }
         functions.push(FunctionSymbol {
             name: name.to_string(),
             address,
-            size,
+            size: symbol.size(),
             global: symbol.is_global(),
         });
+    }
+    if !wide_symbols.is_empty() {
+        return Err((
+            -7,
+            "symbol-address-too-wide",
+            format!(
+                "refusing ELF: text symbol(s) at or above 2^32 are not supported                  (would be truncated by 32-bit-addressed consumers): {}",
+                wide_symbols.join(", ")
+            ),
+        ));
+    }
+    if file.entry() >= 1u64 << 32 {
+        return Err((
+            -7,
+            "symbol-address-too-wide",
+            format!(
+                "refusing ELF: entry point 0x{:x} is at or above 2^32",
+                file.entry()
+            ),
+        ));
     }
     functions.sort_by(|a, b| a.address.cmp(&b.address).then_with(|| a.name.cmp(&b.name)));
     functions.dedup_by(|a, b| a.name == b.name && a.address == b.address && a.size == b.size);
@@ -351,6 +390,7 @@ fn parse_elf(bytes: &[u8]) -> Result<SymbolState, (i32, &'static str, String)> {
     let mut location_expression_count = 0usize;
     let mut frame_base_expression_count = 0usize;
     let mut lines = Vec::new();
+    let mut wide_line_rows = 0usize;
 
     if has_debug_info {
         let mut units = dwarf.units();
@@ -403,15 +443,17 @@ fn parse_elf(bytes: &[u8]) -> Result<SymbolState, (i32, &'static str, String)> {
                     .map_err(|e| (-6, "dwarf-parse-error", format!("bad DWARF line row: {e}")))?
                 {
                     if row.end_sequence() {
-                        if let Ok(address) = u32::try_from(row.address()) {
-                            lines.push(LineRow {
-                                address,
-                                file: String::new(),
-                                line: 0,
-                                column: None,
-                                end_sequence: true,
-                            });
+                        if row.address() >= 1u64 << 32 {
+                            wide_line_rows += 1;
+                            continue;
                         }
+                        lines.push(LineRow {
+                            address: row.address(),
+                            file: String::new(),
+                            line: 0,
+                            column: None,
+                            end_sequence: true,
+                        });
                         continue;
                     }
                     let Some(line) = row.line() else {
@@ -428,9 +470,11 @@ fn parse_elf(bytes: &[u8]) -> Result<SymbolState, (i32, &'static str, String)> {
                         .directory(&header)
                         .and_then(|value| attr_to_string(&dwarf, &unit, value));
                     let path = normalize_path(&join_dwarf_path(directory, file_name));
-                    let Ok(address) = u32::try_from(row.address()) else {
+                    if row.address() >= 1u64 << 32 {
+                        wide_line_rows += 1;
                         continue;
-                    };
+                    }
+                    let address = row.address();
                     let Ok(line) = u32::try_from(line.get()) else {
                         continue;
                     };
@@ -450,6 +494,15 @@ fn parse_elf(bytes: &[u8]) -> Result<SymbolState, (i32, &'static str, String)> {
         }
     }
 
+    if wide_line_rows > 0 {
+        return Err((
+            -7,
+            "symbol-address-too-wide",
+            format!(
+                "refusing ELF: {wide_line_rows} DWARF line row(s) at or above 2^32                  are not supported (would be truncated by 32-bit-addressed consumers)"
+            ),
+        ));
+    }
     lines.sort_by(|a, b| {
         a.address
             .cmp(&b.address)
@@ -472,7 +525,7 @@ fn parse_elf(bytes: &[u8]) -> Result<SymbolState, (i32, &'static str, String)> {
 
     Ok(SymbolState {
         loaded: true,
-        entry: u32::try_from(file.entry()).unwrap_or(0),
+        entry: file.entry(),
         architecture: format!("{:?}", file.architecture()),
         is_64: file.is_64(),
         little_endian: file.is_little_endian(),
@@ -490,7 +543,7 @@ fn parse_elf(bytes: &[u8]) -> Result<SymbolState, (i32, &'static str, String)> {
     })
 }
 
-fn function_at(state: &SymbolState, address: u32) -> Option<&FunctionSymbol> {
+fn function_at(state: &SymbolState, address: u64) -> Option<&FunctionSymbol> {
     state.functions.iter().find(|f| {
         address >= f.address && (f.size == 0 || address < f.address.saturating_add(f.size))
     })
@@ -603,7 +656,23 @@ pub extern "C" fn sym_load_elf(len: i32) -> i32 {
 /// function symbol may still be reported with `file`/`line` null.
 #[no_mangle]
 pub extern "C" fn sym_lookup_address(address: i32) -> i32 {
-    let address = address as u32;
+    lookup_address_inner(address as u32 as u64)
+}
+
+/// Address -> location for a full 64-bit PC (phase 4 ring v2):
+/// `address_lo`/`address_hi` are the PC halves. Same JSON as
+/// `sym_lookup_address`; `address` is the full value (exact in a
+/// JS number below 2^53, the stated bound for PCs). Loaded
+/// symbols/line rows are all below 2^32 (load refuses wider), so
+/// a PC at or above 2^32 honestly finds no function/line unless
+/// DWARF itself resolves it.
+#[no_mangle]
+pub extern "C" fn sym_lookup_address64(address_lo: i32, address_hi: i32) -> i32 {
+    let address = (address_lo as u32 as u64) | ((address_hi as u32 as u64) << 32);
+    lookup_address_inner(address)
+}
+
+fn lookup_address_inner(address: u64) -> i32 {
     let json = STATE.with(|state| {
         let state = state.borrow();
         if !state.loaded {
@@ -617,7 +686,7 @@ pub extern "C" fn sym_lookup_address(address: i32) -> i32 {
         let mut column: Option<u32> = None;
 
         if let Some(context) = &state.context {
-            if let Ok(mut frames) = context.find_frames(address as u64).skip_all_loads() {
+            if let Ok(mut frames) = context.find_frames(address).skip_all_loads() {
                 if let Ok(Some(frame)) = frames.next() {
                     if let Some(function) = frame.function {
                         dwarf_function = Some(
@@ -635,7 +704,7 @@ pub extern "C" fn sym_lookup_address(address: i32) -> i32 {
                 }
             }
             if file.is_none() || line.is_none() {
-                if let Ok(Some(location)) = context.find_location(address as u64) {
+                if let Ok(Some(location)) = context.find_location(address) {
                     if file.is_none() {
                         file = location.file.map(normalize_path);
                     }

@@ -41,8 +41,17 @@ Composition:
   `s_tdefl_num_probes` definition moved to its forward declaration
   so it compiles as C++. Rebuild: re-fetch the pinned tags, copy
   the listed files, reapply that patch, regenerate the manifest.
-- `harness/harness.cpp`: WHAT-owned simulate harness; wrapper
+- `harness/harness.cpp`: WHAT-owned simulate harness (ties the
+  `dbg_*` debug inputs off under `-DWHAT_DBG_PORTS`); wrapper
   contract is documented in `docs/verilator-backend.md`.
+- `harness/harness_debug.cpp`: WHAT-owned debug harness (phase 4),
+  compiled only into `sim-debug.wasm` with FST trace and
+  `-Wl,--allow-undefined` for its `env.ring_*`/`bp_load`/
+  `options_load`/`fst_snapshot` imports; contract in
+  `docs/debug-contract.md` ("Verilator backend"). Seeded beside
+  `harness.cpp` in the shell `what-verilator/` tree. Bumping
+  either harness bumps `harnessVersion` here and
+  `HARNESS_VERSION` in `verilatorToolchain.ts` together.
 
 Rebuild recipe (regenerating this tree):
 

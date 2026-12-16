@@ -1096,6 +1096,25 @@ async function runToolchainCommand(
       const wasmPath = resolveToolArg(argv[0].replace(/^\//, ''), files);
       const wasm = files[wasmPath];
       if (!wasm) return fail(`no such file: ${argv[0]}`);
+      // Phase 4: a debug artifact (sim-debug.wasm) imports
+      // env.ring_*/bp_*/options_*/fst_snapshot, which only the
+      // debug sim worker provides. Refuse by name instead of
+      // trapping on instantiation. Any env.* import is unprovidable
+      // by the WASI shim, so name them all.
+      try {
+        const mod = await WebAssembly.compile(wasm as BufferSource);
+        const envImports = WebAssembly.Module.imports(mod)
+          .filter((i) => i.module === 'env')
+          .map((i) => `env.${i.name}`);
+        if (envImports.length) {
+          return fail(
+            `${argv[0]} is a debug artifact (imports ${envImports.join(', ')}); ` +
+              'wasirun cannot provide the debug ring — run it from the Debug tab instead',
+          );
+        }
+      } catch {
+        return fail(`${argv[0]} is not a valid wasm module`);
+      }
       const seed = { ...files };
       delete seed[wasmPath];
       result = await runVerilatorToolTask(
@@ -1290,7 +1309,7 @@ export function interrupt() {
 // the usual signature watch, so registration needs no extra wiring.
 // ------------------------------------------------------------------
 
-function makeGoalForButton(makefile: string, kind: 'compile' | 'simulate'): string | null {
+function makeGoalForButton(makefile: string, kind: 'compile' | 'simulate' | 'debug'): string | null {
   const targets = new Set<string>();
   let defaultGoal: string | null = null;
   for (const raw of makefile.split('\n')) {
@@ -1301,6 +1320,8 @@ function makeGoalForButton(makefile: string, kind: 'compile' | 'simulate'): stri
     if (!defaultGoal && !m[1].startsWith('.')) defaultGoal = m[1];
   }
   if (kind === 'compile') return targets.has('compile') ? 'compile' : defaultGoal;
+  // Phase 4 convention: `make debug` -> build/sim-debug.wasm.
+  if (kind === 'debug') return targets.has('debug') ? 'debug' : null;
   if (targets.has('sim')) return 'sim';
   if (targets.has('simulate')) return 'simulate';
   return null;
@@ -1329,7 +1350,7 @@ export async function hasMakeSimulationTarget(): Promise<boolean> {
 }
 
 async function runMakeForButton(
-  kind: 'compile' | 'simulate',
+  kind: 'compile' | 'simulate' | 'debug',
   onLine?: (l: { stream: 'stdout' | 'stderr'; text: string }) => void,
   signal?: AbortSignal,
 ): Promise<{ handled: boolean; ok: boolean; cancelled?: boolean; lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> }> {
@@ -1341,7 +1362,7 @@ async function runMakeForButton(
   if (!goal) {
     return {
       handled: true, ok: false,
-      lines: [{ stream: 'stderr', text: `Makefile has no ${kind === 'compile' ? 'compile/default' : 'sim/simulate'} target` }],
+      lines: [{ stream: 'stderr', text: `Makefile has no ${kind === 'compile' ? 'compile/default' : kind === 'debug' ? 'debug' : 'sim/simulate'} target` }],
     };
   }
   // Wait for any interactive shell command to finish first.
@@ -1389,6 +1410,27 @@ async function runMakeForButton(
 }
 
 projectService.setMakeRunner(runMakeForButton);
+
+/** True only when the project Makefile has a `debug` target
+ *  (phase 4 convention: `make debug` -> build/sim-debug.wasm). */
+export async function hasMakeDebugTarget(): Promise<boolean> {
+  const makefile = await readCurrentMakefile();
+  return makefile !== null && makeGoalForButton(makefile, 'debug') !== null;
+}
+
+/**
+ * Run `make debug` for a Debug-session start (phase 4), through the
+ * same busy-wait + artifact-adoption path as the Compile/Simulate
+ * buttons. handled=false only when there is no Makefile at all; a
+ * Makefile without a debug target is handled=true, ok=false with
+ * the named refusal in lines — never an Icarus fallthrough.
+ */
+export async function runMakeDebugTarget(
+  onLine?: (l: { stream: 'stdout' | 'stderr'; text: string }) => void,
+  signal?: AbortSignal,
+): Promise<{ handled: boolean; ok: boolean; cancelled?: boolean; lines: Array<{ stream: 'stdout' | 'stderr'; text: string }> }> {
+  return runMakeForButton('debug', onLine, signal);
+}
 
 // Background tool downloads: sequential and quiet; a failure is
 // carried in the tool state and retried by the next command that

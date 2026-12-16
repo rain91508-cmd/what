@@ -73,6 +73,7 @@ async function run(): Promise<void> {
           selectedFrameIndex={null}
           onReadMemory={noOp}
           onWriteMemory={noOp}
+          onWriteRegister={noOp}
           onReadDisassembly={noOp}
           onRun={noOp}
           onHalt={noOp}

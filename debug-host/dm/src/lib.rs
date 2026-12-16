@@ -40,6 +40,24 @@
 //! ```
 //! Cause codes: 0=timed 1=breakpoint 2=halt 3=step 4=done 5=timeout
 //! 6=trap 7=aborted 8=watchpoint.
+//!
+//! Ring v2 (phase 4, Verilator/RV64 sessions only; Icarus keeps the
+//! 64-slot v1 ring above byte-for-byte): 192 Int32 slots. The v1
+//! slots keep their indices and carry the low halves:
+//! [2] time_lo [3] pc_lo [7..38] regs_lo [50] wp_arm_lo
+//! [51] wp_data_lo [52] wp_hit_addr_lo [55] count_lo
+//! [57..62] poke req/arg1_lo/arg2_lo/status/readback_lo/count.
+//! Extended slots: [64] pc_hi [65] time_hi [66] count_hi
+//! [67]/[68] hit_addr lo/hi [69] wp_arm_hi [70] wp_data_hi
+//! [71] wp_hit_addr_hi [72] dcsr [73]/[74] poke arg1_hi/arg2_hi
+//! [75] poke readback_hi [76] resume_mode (0 plain, 1 step)
+//! [77] snapshot_req [78] snapshot_done [79] xlen
+//! [80..111] regs_hi [112..117] ram_base/ram_size/entry lo/hi
+//! [118] poke_size (access size in bytes for poke MEM/MEMREAD/REG;
+//! 0 or 4 = legacy word). BP-table SAB v2 is 96 Int32: [0..31] PC
+//! lo, [32] generation, [33..64] PC hi. The width mode is set by
+//! `dm_attach_width`; extended slots are never touched in v1 (the
+//! v1 SABs are exactly 64/33 slots and Atomics OOB would throw).
 
 /// Ring slot indices.
 pub mod slot {
@@ -55,6 +73,27 @@ pub mod slot {
     pub const BP_GEN: i32 = 46;
     pub const FLAGS: i32 = 53;
     pub const COUNT_INSTR: i32 = 55;
+    // Ring v2 extended slots (see module doc).
+    pub const PC_HI: i32 = 64;
+    pub const TIME_HI: i32 = 65;
+    pub const COUNT_HI: i32 = 66;
+    pub const HIT_ADDR_LO: i32 = 67;
+    pub const HIT_ADDR_HI: i32 = 68;
+    pub const WP_ARM_HI: i32 = 69;
+    pub const WP_DATA_HI: i32 = 70;
+    pub const WP_HIT_ADDR_HI: i32 = 71;
+    pub const DCSR: i32 = 72;
+    pub const RESUME_MODE: i32 = 76;
+    pub const SNAPSHOT_REQ: i32 = 77;
+    pub const SNAPSHOT_DONE: i32 = 78;
+    pub const XLEN: i32 = 79;
+    pub const REGS_HI: i32 = 80; // x0..x31 hi in [80..111]
+    pub const RAM_BASE_LO: i32 = 112;
+    pub const RAM_BASE_HI: i32 = 113;
+    pub const RAM_SIZE_LO: i32 = 114;
+    pub const RAM_SIZE_HI: i32 = 115;
+    pub const ENTRY_LO: i32 = 116;
+    pub const ENTRY_HI: i32 = 117;
 }
 
 /// Control values written to slot [0] / [1].
@@ -80,7 +119,12 @@ pub mod cause {
     pub const WATCHPOINT: i32 = 8;
 }
 
-const RING_SLOTS: i32 = 64;
+const RING_SLOTS_V1: i32 = 64;
+const RING_SLOTS_V2: i32 = 192;
+
+pub(crate) fn ring_slots() -> i32 {
+    if dm::is_v2() { RING_SLOTS_V2 } else { RING_SLOTS_V1 }
+}
 const NOTIFY_ALL: i32 = i32::MAX;
 
 // Host imports, implemented by the JS side with `Atomics` on the SAB.
@@ -111,6 +155,11 @@ pub mod poke {
     pub const READBACK: i32 = 61;
     pub const COUNT: i32 = 62;
     pub const LOOKUPS: i32 = 63;
+    // Ring v2 poke extension.
+    pub const ARG1_HI: i32 = 73;
+    pub const ARG2_HI: i32 = 74;
+    pub const READBACK_HI: i32 = 75;
+    pub const SIZE: i32 = 118;
 
     // Request codes (slot [57]).
     pub const REG: i32 = 1;
@@ -168,13 +217,28 @@ pub(crate) fn wait_ring(idx: i32, expected: i32, timeout_ms: i32) -> i32 {
 /// -3 = run finished / aborted while waiting. Readback is slot [61].
 /// A poke is never issued while the sim is running.
 pub(crate) fn issue_poke(req: i32, arg1: u32, arg2: u32) -> (i32, u32) {
+    let (status, readback) = issue_poke64(req, arg1 as u64, arg2 as u64, 4);
+    (status, readback as u32)
+}
+
+/// 64-bit poke (ring v2): arg/readback hi halves in slots
+/// [73]/[74]/[75], access size in bytes in [118]. In v1 mode the
+/// extended slots are never written and hi halves are dropped, so
+/// the v1 wire behaviour is identical to the original issue_poke.
+pub(crate) fn issue_poke64(req: i32, arg1: u64, arg2: u64, size: u32) -> (i32, u64) {
     if load(slot::CONTROL) != control::PAUSED {
         return (-2, 0);
     }
+    let v2 = dm::is_v2();
     let prev_count = load(poke::COUNT);
     let deadline = unsafe { host_now_ms() } + POKE_TIMEOUT_MS;
-    store(poke::ARG1, arg1 as i32);
-    store(poke::ARG2, arg2 as i32);
+    store(poke::ARG1, arg1 as u32 as i32);
+    store(poke::ARG2, arg2 as u32 as i32);
+    if v2 {
+        store(poke::ARG1_HI, (arg1 >> 32) as u32 as i32);
+        store(poke::ARG2_HI, (arg2 >> 32) as u32 as i32);
+        store(poke::SIZE, size as i32);
+    }
     store(poke::REQ, req);
     store(slot::CMD, control::POKE_REQUEST);
     store(slot::CONTROL, control::POKE_REQUEST);
@@ -183,7 +247,9 @@ pub(crate) fn issue_poke(req: i32, arg1: u32, arg2: u32) -> (i32, u32) {
         let c = load(slot::CONTROL);
         let count = load(poke::COUNT);
         if c == control::PAUSED && count != prev_count {
-            return (load(poke::STATUS), load(poke::READBACK) as u32);
+            let lo = load(poke::READBACK) as u32 as u64;
+            let hi = if v2 { load(poke::READBACK_HI) as u32 as u64 } else { 0 };
+            return (load(poke::STATUS), lo | (hi << 32));
         }
         if c == control::FINISHED || c == control::ABORT {
             return (-3, 0);
@@ -202,8 +268,9 @@ mod target;
 
 // Re-export the DM registers for the driver / test harnesses.
 pub use dm::{
-    dm_abstract_regno, dm_cache_reg, dm_fatal_reason, dm_in_rom, dm_remove_bp, dm_session_start,
-    dm_session_zero, dm_test_poke, dm_test_set_busy, dm_test_set_sb_busy,
+    dm_abstract_regno, dm_add_bp64, dm_attach_width, dm_bp_slot_hi, dm_cache_reg, dm_cache_reg_hi,
+    dm_fatal_reason, dm_in_rom, dm_remove_bp, dm_remove_bp64, dm_session_start, dm_session_zero,
+    dm_test_poke, dm_test_set_busy, dm_test_set_sb_busy, dm_xlen,
 };
 pub use dm::{
     dm_add_bp, dm_bp_slot, dm_check_stuck, dm_pause_cause, dm_pause_hit_id, dm_pause_shim_cause,
@@ -240,22 +307,29 @@ pub extern "C" fn dm_control() -> i32 {
     load(slot::CONTROL)
 }
 
-/// Generic ring read (bounds-checked; -1 outside [0..64)).
+/// Generic ring read (bounds-checked; -1 outside the ring: 64
+/// slots in v1, 192 in v2).
 #[no_mangle]
 pub extern "C" fn dm_ring_load(idx: i32) -> i32 {
-    if !(0..RING_SLOTS).contains(&idx) {
+    if !(0..ring_slots()).contains(&idx) {
         return -1;
     }
     load(idx)
 }
 
-/// Generic ring write (bounds-checked; no-op outside [0..64)).
+/// Generic ring write (bounds-checked; no-op outside the ring).
 #[no_mangle]
 pub extern "C" fn dm_ring_store(idx: i32, val: i32) {
-    if !(0..RING_SLOTS).contains(&idx) {
+    if !(0..ring_slots()).contains(&idx) {
         return;
     }
     store(idx, val)
+}
+
+/// Ring slot count for the current width mode (64 v1 / 192 v2).
+#[no_mangle]
+pub extern "C" fn dm_ring_slots() -> i32 {
+    ring_slots()
 }
 
 /// Issue a halt: set halt_req [41]=1 and notify-all on slot [0].
@@ -274,8 +348,19 @@ pub extern "C" fn dm_halt() -> i32 {
 /// resume once it has marked the session fatal — see dm.rs).
 #[no_mangle]
 pub extern "C" fn dm_resume() -> i32 {
+    resume_with_mode(0)
+}
+
+/// Resume with an explicit ring-v2 resume_mode ([76]: 0 plain,
+/// 1 step). `dm_resume` is always plain (mode 0); `dm_step` in v2
+/// resumes with mode 1 and no CMD RAM poke. In v1 the mode slot
+/// does not exist and is never written.
+pub(crate) fn resume_with_mode(mode: i32) -> i32 {
     if dm::is_session_fatal() {
         return -1;
+    }
+    if dm::is_v2() {
+        store(slot::RESUME_MODE, mode);
     }
     store(slot::CMD, control::RESUME);
     store(slot::CONTROL, control::RESUME);
@@ -367,4 +452,42 @@ pub extern "C" fn dm_snapshot_reg(idx: i32) -> i32 {
         return -1;
     }
     load(slot::REGS + idx)
+}
+
+/// Ring-v2 hi halves (0 in v1; the extended slots are not read).
+#[no_mangle]
+pub extern "C" fn dm_pc_hi() -> i32 {
+    if dm::is_v2() { load(slot::PC_HI) } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn dm_time_ps_hi() -> i32 {
+    if dm::is_v2() { load(slot::TIME_HI) } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn dm_count_instr_hi() -> i32 {
+    if dm::is_v2() { load(slot::COUNT_HI) } else { 0 }
+}
+
+/// Hit breakpoint address lo/hi (ring v2 [67]/[68]; lo is 0 in v1,
+/// where the hit address comes from the BP slot instead).
+#[no_mangle]
+pub extern "C" fn dm_hit_addr_lo() -> i32 {
+    if dm::is_v2() { load(slot::HIT_ADDR_LO) } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn dm_hit_addr_hi() -> i32 {
+    if dm::is_v2() { load(slot::HIT_ADDR_HI) } else { 0 }
+}
+
+/// Register snapshot hi half: x`idx` from slots [80..111] in v2,
+/// 0 in v1. -1 for idx outside 0..32.
+#[no_mangle]
+pub extern "C" fn dm_snapshot_reg_hi(idx: i32) -> i32 {
+    if !(0..32).contains(&idx) {
+        return -1;
+    }
+    if dm::is_v2() { load(slot::REGS_HI + idx) } else { 0 }
 }

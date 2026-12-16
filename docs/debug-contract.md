@@ -260,3 +260,248 @@ missing `soc_tb.dbg_*` handles.
   (`vvp` and the `dbg_vpi.wasm` side module) are GPL-2.0; the
   web client and the debug-host modules are MIT. See
   `wasm-build/GPL-2.0-NOTICE.txt`.
+
+## Verilator backend (phase 4)
+
+The Verilator backend debugs through the same DM, protocol causes
+and Debug tab, but the design-side contract is wrapper ports
+instead of testbench aliases, and the pause machinery is a debug
+harness (`web-client/public/verilator/harness/harness_debug.cpp`)
+compiled into a separate `build/sim-debug.wasm`. Batch Simulate
+(`build/sim.wasm`, simulate harness) never contains debug code and
+is cycle-identical with or without this section. The debug
+artifact is detected from its imports: `env.ring_load/store/wait/
+notify`, `env.bp_load`, `env.options_load` and `env.fst_snapshot`
+are provided by the debug sim worker; `wasirun`/Simulate refuse a
+module with those imports by name instead of trapping.
+
+Scope in v1: CVA6 Tier A template (`what_tier_a_cva6.sv`, XLEN=64)
+and Makefile projects following the convention below (the
+cva6-hello example). The contract is written generically so a
+Tier B wrapper can implement it; a wrapper without the ports
+fails the debug build, and session start names the missing
+contract rather than launching a session that silently does not
+debug. RV32 Verilator debug (picorv32 Tier A) is not in v1;
+picorv32 debugs via Icarus as above.
+
+### Wrapper ports
+
+In addition to `clk`/`rst`/`uart_valid`/`uart_data`/`done`:
+
+```systemverilog
+input  logic        dbg_debug_req,   // halt request to core
+input  logic        dbg_mbox_we,     // ROM mailbox host write
+input  logic [31:0] dbg_mbox_wdata,  //   (word in uncached ROM space,
+output logic [31:0] dbg_mbox_rdata,  //    read/cleared by ROM code)
+output logic        dbg_debug_mode,  // pause trigger
+output logic [63:0] dbg_dpc,
+output logic [31:0] dbg_dcsr,
+output logic [63:0] dbg_pc,          // decode-stage PC (BP match)
+output logic        dbg_pc_valid,    // decode valid this cycle
+output logic [63:0] dbg_pc_commit,   // commit PC (attribution)
+output logic [1:0]  dbg_commit_ack,  // commit ports acking (count)
+output logic [63:0] dbg_mem_addr,    // watchpoint bus (LSU issue)
+output logic        dbg_mem_valid,
+output logic [7:0]  dbg_mem_wstrb,
+output logic [63:0] dbg_mem_wdata,
+input  logic [4:0]  dbg_reg_addr,    // regfile host access
+output logic [63:0] dbg_reg_rdata,
+input  logic        dbg_reg_we,
+input  logic [63:0] dbg_reg_wdata,
+input  logic [63:0] dbg_ram_addr,    // RAM/ROM host access, aligned
+input  logic        dbg_ram_we,      //   64-bit word port, byte
+input  logic [7:0]  dbg_ram_wstrb,   //   strobes; absolute
+input  logic [63:0] dbg_ram_wdata,   //   (ramBase-based) addresses
+output logic [63:0] dbg_ram_rdata
+```
+
+Widths are XLEN-concrete in the CVA6 template. The simulate
+harness ties every `dbg_*` input to 0 when built with
+`-DWHAT_DBG_PORTS` (the cva6-hello Makefile does; backend builds
+against the cva6 template rely on `--x-initial fast` zero-init
+until they define it too), so the ports are inert under Simulate.
+Unlike the Icarus contract there is no register-file exception:
+the wrapper assigns `dbg_reg_rdata` from the regfile array
+hierarchically and writes it in an `always_ff` gated by
+`dbg_reg_we` while frozen (one MULTIDRIVEN warning against the
+core's own regfile write block; pokes only land while halted in
+debug mode, when the core writes nothing). Hierarchical paths
+into the core (debug_mode, dpc/dcsr, decode/commit PC,
+`rvfi_lsu_ctrl`, regfile mem) are the template's problem and are
+pinned to the CVA6 v5.3.0 low-memory sources in the example.
+
+### Debug ROM and mailbox
+
+HaltAddress `0x800`, mailbox word at `0x900` in uncached ROM
+space (the ROM window `0x0..0x1000` is RAM-backed; AXI writes to
+it land, which the mailbox clear and scratch saves need). On
+debug entry the ROM saves `s0` to `dscratch0` and `0x918`,
+`t0` to `0x908`, `t1` to `0x910`, then polls the mailbox:
+CMD 1 sets `dcsr.step`, CMD 2 clears it; both set
+`dcsr.ebreakm`, clear the mailbox, `fence` + `fence.i`, restore
+`t0`/`t1`/`s0` from the save slots, and `dret`. Exception-in-
+debug entry at `0x808` is an `ebreak` that re-enters debug mode.
+Listing (hand-assembled RV64, in the template as packed words):
+
+```
+0800: jal x0, 0x820        # halt entry
+0808: ebreak               # exception-in-debug entry
+0820: csrw dscratch0, s0   # save scratch
+0824: lui s0, 1
+0828: addi s0, s0, -1792  # s0 = 0x900 mailbox
+082c: sd t0, 8(s0)         # save t0 @0x908
+0830: sd t1, 16(s0)        # save t1 @0x910
+0834: csrr t0, dscratch0
+0838: sd t0, 24(s0)        # save s0 @0x918 (host poke slot)
+083c: lw t0, 0(s0)         # poll
+0840: beq t0, zero, poll
+0844: addi t1, zero, 1
+0848: beq t0, t1, cmd1
+084c: addi t1, zero, 2
+0850: beq t0, t1, cmd2
+0854: sd zero, 0(s0)       # unknown cmd: clear
+0858: jal x0, poll
+085c: csrr t0, dcsr        # cmd1
+0860: ori t0, t0, 4        # step = 1
+0864: jal x0, apply
+0868: csrr t0, dcsr        # cmd2
+086c: andi t0, t0, -5      # step = 0
+0870: lui t1, 8            # apply: 0x8000
+0874: or t0, t0, t1        # ebreakm = 1
+0878: csrw dcsr, t0
+087c: sd zero, 0(s0)       # clear mailbox before dret
+0880: fence iorw, iorw
+0884: fence.i
+0888: ld t0, 8(s0)         # restore t0
+088c: ld t1, 16(s0)        # restore t1
+0890: ld s0, 24(s0)        # restore s0 (poke slot)
+0894: dret
+```
+
+While halted, live `s0`/`t0` (and `t1` mid-command) hold ROM
+scratch; the harness snapshot substitutes the save slots, and
+poking `s0`/`t0`/`t1` writes the save slot the ROM restores
+from. The harness waits for the ROM poll loop plus a drain bound
+before publishing a pause: the save stores are still in the core
+write buffer when the poll loop is first reached, and a snapshot
+or save-slot poke taken then would read/be overwritten by stale
+data.
+
+### Pause semantics
+
+- **Entry**: `dbg_debug_req` held through reset; the pause lands
+  at `e_entry` (boot address = ELF entry by Tier A contract)
+  with nothing executed, reported as halt cause with
+  `dcsr.cause` 3. No breakpoint slot is consumed.
+- **Breakpoints**: 32 PC-match slots against the decode-stage PC
+  (`dbg_pc` gated by `dbg_pc_valid`), asserting `dbg_debug_req`
+  on match. Decode match is exact — the decoder tags the matched
+  instruction before it executes, so `dpc` is the breakpoint PC
+  and nothing of it has run (commit-PC match skids one
+  instruction, pipeline-state-dependent, and is not used).
+  Wrong-path speculative decode can false-trigger: the harness
+  verifies `dpc` against the target at halt entry and
+  auto-resumes/rearms on mismatch without publishing a pause.
+  Resuming suppresses a re-match at the resume PC until decode
+  moves past it (the resumed instruction is re-fetched), so
+  loops and recursion re-trigger on the next arrival.
+- **Watchpoint**: one write watchpoint, exact address match with
+  `dbg_mem_wstrb[0]` set (word-aligned byte-lane-0, as Icarus),
+  sourced from the LSU-issue bus (`rvfi_lsu_ctrl` in the
+  template: exact address/byte-enable/data, unlike AXI where the
+  write buffer delays and coalesces). The pause lands after the
+  store retires, `dpc` at the next instruction, hit address/data
+  reported; preventing the store is not possible through these
+  signals.
+- **Halt request**: ring slot [41] while running asserts
+  `dbg_debug_req`; the pause is a genuine debug-mode entry, so
+  step from it is an ordinary mailbox step. A halt request
+  raised while paused is consumed by the pause in progress.
+- **Step/resume**: mailbox CMD 1/2 with `dbg_debug_req`
+  deasserted first (held asserted it would re-halt after
+  `dret`). A step pause is reported as step-complete even if the
+  landing PC has a breakpoint. `ebreak` in the program pauses as
+  a breakpoint cause with no hit id (`dcsr.ebreakm` is set by the
+  ROM on every resume; only M-mode ebreak is armed — firmware
+  here is M-mode).
+- **Terminal**: `done` reports cause done, cycle-budget expiry
+  cause timeout, host abort cause aborted, all with control
+  finished. A firmware trap is **not** detected (it vectors to
+  `mtvec`, not debug mode); the run ends by timeout or halt
+  request.
+- **Pokes while paused**: register (save-slot for `s0`/`t0`/`t1`),
+  memory write/read at access widths 1/2/4/8, CSR read of
+  `dcsr`/`dpc`/`dscratch0` only. PC writes are refused
+  (not-supported), never silently ignored. Host-port writes land
+  on one clock edge while frozen, so sim time advances one cycle
+  (a ROM poll iteration) per poke; the published pause time does
+  not move. Memory readback is RAM-array truth: poking behind a
+  cached dcache line may be invisible to later CPU loads until
+  eviction (write-through dcache, no flush/invalidate sequence
+  in v1), and a RAM read right after halt may miss stores still
+  in the write buffer. Register pokes and the code path are
+  unaffected.
+- **Waveform snapshot on halt**: the debug build always traces
+  FST. At a pause with the snapshot toggle on (step pauses
+  excepted, as Icarus), or on an immediate-snapshot request
+  while paused, the harness hands a complete whole-run FST to
+  the host before publishing the pause. A flushed-but-open
+  fstcpp file is not readable (reserved zero header, geometry/
+  hierarchy trailer written only at close, VC block possibly
+  still in the stream buffer), so the harness closes the trace
+  at each snapshot pause, merges the closed segment's
+  value-change blocks onto earlier segments', patches the header
+  (start 0, end = last dumped time, VC block count), and starts
+  the next segment with a fresh trace object on a new `wave.fst`
+  (reopening the closed object asserts in the vendored runtime:
+  its enum-type map survives close/open). Consequences: the
+  snapshot bytes are the whole-run artifact; `wave.fst` in the
+  preopen afterwards holds only the last segment. Snapshots
+  stop past a 32 MiB merged cap (the done sequence does not
+  advance) rather than truncating silently. Trace depth is the
+  build's `--trace-depth` (99 in cva6-hello), so snapshot size
+  and run slowdown follow the Simulate waveform settings.
+
+### Ring v2
+
+Verilator sessions use a wider ring (192 Int32 slots) beside the
+Icarus ring v1, which is untouched. V1 slot meanings are kept in
+the low half (control [0], cmd [1], time [2], pc [3], seq [4],
+regs [7..38], cause [39], hit id [40], halt_req [41], bp
+generation [46], watchpoint arm/hit [50..52], flags [53], count
+[55], poke [57..62] with the same req/status codes); 64-bit
+values add hi slots (pc [64], time [65], count [66], hit addr
+[67]/[68], watchpoint arm/hit hi [69..71], dcsr [72], poke args
+hi [73]/[74], readback hi [75], regs hi [80..111]). New slots:
+resume_mode [76] (0 resume, 1 step; DM sets before control=1),
+snapshot_req [77] / snapshot_done_seq [78], xlen [79] and RAM
+base/size [112..115] (DM-published), entry [116]/[117]
+(worker-published), poke size bytes [118]. The BP table SAB is
+96 Int32: pc lo [0..31] (0 = empty), generation [32], pc hi
+[33..64]. The options SAB is as Icarus: [0] snapshot enable,
+[1] immediate-snapshot counter. Pause time is trace time units
+(2 per cycle); the instruction count is commit-ack cycles
+(approximate). Snapshot register values are exact 64-bit in the
+ring; addresses in the UI stay JS numbers (< 2^53, stated).
+
+### Build and launch
+
+- Backend (Tier A) projects: Compile builds `sim.wasm` as today;
+  the first Debug start builds `sim-debug.wasm` (same verilated
+  model — the template always carries the dbg ports — with
+  `harness_debug.cpp`, FST trace forced, and `--allow-undefined`
+  so the `env.*` imports stay imports). Simulate-only users never
+  pay for it; it is cached beside the simulate model.
+- Makefile projects: Debug start runs `make debug`, which must
+  produce `build/sim-debug.wasm` (plus `build/firmware64.hex`).
+  A Makefile without a `debug` target is a named refusal, never a
+  fall-through to Icarus. The seeded `what-verilator/` tree
+  carries `harness/harness_debug.cpp` beside `harness.cpp`; the
+  cva6-hello Makefile is the worked example (same verilated
+  model, `harness_debug.cpp` swapped in, debug link adds
+  `-Wl,--allow-undefined`; the model TU list is only known after
+  verilate, so each sim is one serial `clang++` invocation and
+  the first Debug start pays a full C++ recompile).
+- Restart/stop terminate the sim worker; restart is a fresh
+  instantiate with breakpoints/watchpoint persisted per project,
+  as Icarus. UART output goes to the Simulate message tab.

@@ -78,6 +78,10 @@ export interface DebugWindowProps {
    *  with readback verification. */
   onReadMemory: (address: number) => void;
   onWriteMemory: (address: number, size: 1 | 4, value: number) => void;
+  /** Register poke while paused: click a value in the registers
+   *  pane, Enter commits (hex), Esc cancels; x0 is not editable.
+   *  Result + readback arrive via state.registerWrite. */
+  onWriteRegister: (reg: number, valueHex: string) => void;
   /** Disassembly go-to-address; null returns to following PC. */
   onReadDisassembly: (address: number | null) => void;
   onRun: () => void;
@@ -96,15 +100,17 @@ export interface DebugWindowProps {
   onProportionsChange: (p: DebugLayoutProportions, commit: boolean) => void;
 }
 
-const hex = (v: number) => `0x${(v >>> 0).toString(16).padStart(8, '0')}`;
+const hex = (v: number) => `0x${v.toString(16).padStart(8, '0')}`;
 
 /** Strict hex parse for memory inputs: optional 0x prefix, hex
- *  digits only, 32-bit range. Anything else is rejected with a
- *  message, never silently coerced. */
+ *  digits only. Phase 4 RV64 addresses (RAM at 0x8000_0000) need
+ *  more than 32 bits; values must stay exact JS integers (< 2^53).
+ *  Anything else is rejected, never silently coerced. */
 function parseHex(text: string): number | null {
-  const m = /^(?:0x)?([0-9a-fA-F]{1,8})$/.exec(text.trim());
+  const m = /^(?:0x)?([0-9a-fA-F]{1,16})$/.exec(text.trim());
   if (!m) return null;
-  return parseInt(m[1], 16) >>> 0;
+  const v = parseInt(m[1], 16);
+  return Number.isSafeInteger(v) ? v : null;
 }
 
 export function DebugWindow(props: DebugWindowProps) {
@@ -125,9 +131,19 @@ export function DebugWindow(props: DebugWindowProps) {
   const [editAddr, setEditAddr] = useState('');
   const [editValue, setEditValue] = useState('');
   const [editSize, setEditSize] = useState<1 | 4>(1);
+  const [editingReg, setEditingReg] = useState<number | null>(null);
+  const [editRegValue, setEditRegValue] = useState('');
+  const [regInputError, setRegInputError] = useState('');
   const [disasmAddr, setDisasmAddr] = useState('');
   const [disasmInputError, setDisasmInputError] = useState('');
   const disasmCurrentRef = useRef<HTMLDivElement | null>(null);
+
+  // A register edit belongs to one pause: moving on cancels it
+  // rather than committing against a later pause's registers.
+  useEffect(() => {
+    setEditingReg(null);
+    setRegInputError('');
+  }, [s.pauseSeq, s.status]);
 
   // Keep the current instruction visible as the marker follows
   // step / step-over / breakpoint hits.
@@ -778,12 +794,103 @@ export function DebugWindow(props: DebugWindowProps) {
                 columnGap: '12px', marginTop: '6px',
               }}
             >
-              {(snap?.regs ?? Array.from({ length: 32 }, () => 0)).map((v, i) => (
-                <div key={i} data-testid={`debug-reg-x${i}`}>
-                  x{i} {hex(v)}
+              {(snap?.regs ?? Array.from({ length: 32 }, () => 0)).map((v, i) => {
+                const valueText = snap?.regsHex?.[i] ?? hex(v);
+                const editable = paused && !!snap && i !== 0;
+                return (
+                <div key={i} data-testid={`debug-reg-x${i}`} data-value={valueText}>
+                  x{i}{' '}
+                  {editingReg === i ? (
+                    <input
+                      data-testid={`debug-reg-input-x${i}`}
+                      value={editRegValue}
+                      autoFocus
+                      onFocus={(e) => e.target.select()}
+                      onChange={(e) => setEditRegValue(e.target.value)}
+                      onBlur={() => setEditingReg(null)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          setEditingReg(null);
+                          setRegInputError('');
+                        } else if (e.key === 'Enter') {
+                          const m = /^(?:0x)?([0-9a-fA-F]{1,16})$/
+                            .exec(editRegValue.trim());
+                          const parsed = m ? BigInt('0x' + m[1]) : null;
+                          if (parsed === null ||
+                              (!s.verilatorDebug && parsed > 0xffffffffn)) {
+                            setRegInputError(
+                              t('debug.registerInvalidValue') as string);
+                            return;
+                          }
+                          setRegInputError('');
+                          setEditingReg(null);
+                          props.onWriteRegister(i, '0x' + parsed.toString(16));
+                        }
+                      }}
+                      style={{
+                        width: s.verilatorDebug ? '19ch' : '11ch',
+                        fontSize: '12px', padding: '0 2px',
+                        fontFamily: 'Consolas, Monaco, monospace',
+                      }}
+                    />
+                  ) : editable ? (
+                    <button
+                      data-testid={`debug-reg-value-x${i}`}
+                      title={t('debug.registerEditHint') as string}
+                      onClick={() => {
+                        setEditingReg(i);
+                        setEditRegValue(valueText);
+                        setRegInputError('');
+                      }}
+                      style={{
+                        font: 'inherit', padding: '0 2px', cursor: 'pointer',
+                        background: 'none', border: 'none',
+                        borderBottom: '1px dotted #999', color: 'inherit',
+                      }}
+                    >
+                      {valueText}
+                    </button>
+                  ) : (
+                    <span
+                      data-testid={`debug-reg-value-x${i}`}
+                      data-disabled={i === 0 ? 'true' : undefined}
+                      style={i === 0 ? { color: '#888' } : undefined}
+                    >
+                      {valueText}
+                    </span>
+                  )}
                 </div>
-              ))}
+                );
+              })}
             </div>
+            {(regInputError || s.registerWrite) && (
+              <div
+                data-testid={regInputError
+                  ? 'debug-register-input-error'
+                  : 'debug-register-write-result'}
+                data-ok={!regInputError && s.registerWrite?.ok ? 'true' : 'false'}
+                data-reg={s.registerWrite ? `x${s.registerWrite.reg}` : ''}
+                data-value={s.registerWrite?.valueHex ?? ''}
+                data-readback={s.registerWrite?.readbackHex ?? ''}
+                style={{
+                  padding: '2px 6px', marginTop: '4px',
+                  color: !regInputError && s.registerWrite?.ok ? '#2e7d32' : '#b71c1c',
+                  background: !regInputError && s.registerWrite?.ok ? '#e8f5e9' : '#fff3e0',
+                  border: `1px solid ${!regInputError && s.registerWrite?.ok ? '#c8e6c9' : '#ffe0b2'}`,
+                  wordBreak: 'break-word',
+                }}
+              >
+                {regInputError
+                  ? regInputError
+                  : s.registerWrite!.ok
+                    ? (t('debug.registerWriteOk') as string)
+                        .replace('{reg}', `x${s.registerWrite!.reg}`)
+                        .replace('{value}', s.registerWrite!.valueHex)
+                        .replace('{readback}', s.registerWrite!.readbackHex ?? '—')
+                    : (t('debug.registerWriteFailed') as string)
+                        .replace('{error}', s.registerWrite!.error ?? '')}
+              </div>
+            )}
           </div>
           </div>
         )}
@@ -967,6 +1074,17 @@ export function DebugWindow(props: DebugWindowProps) {
           <div style={{ color: '#888', marginBottom: '6px' }}>
             {t('debug.memoryNote')}
           </div>
+          {s.verilatorDebug && (
+            <div
+              data-testid="debug-memory-poke-caveat"
+              style={{ color: '#b71c1c', marginBottom: '6px' }}
+            >
+              Verilator: memory writes poke the RAM array behind the
+              core cache — a poked word under a cached line may not be
+              seen by CPU loads until eviction. Readback is RAM truth,
+              not necessarily what the core reads.
+            </div>
+          )}
           <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap', marginBottom: '6px' }}>
             <input
               data-testid="debug-memory-address"
@@ -1000,7 +1118,13 @@ export function DebugWindow(props: DebugWindowProps) {
             >
               {t('debug.memoryRefresh')}
             </button>
-            {([['pc', snap?.pc], ['sp', snap?.regs[2]], ['s0', snap?.regs[8]]] as const).map(([name, v]) => (
+            {([['pc', snap?.pc],
+              ['sp', snap?.regsHex?.[2] !== undefined
+                ? parseHex(snap.regsHex[2]) ?? undefined
+                : snap?.regs[2]],
+              ['s0', snap?.regsHex?.[8] !== undefined
+                ? parseHex(snap.regsHex[8]) ?? undefined
+                : snap?.regs[8]]] as const).map(([name, v]) => (
               <button
                 key={name}
                 data-testid={`debug-memory-${name}`}
@@ -1009,7 +1133,7 @@ export function DebugWindow(props: DebugWindowProps) {
                   if (v === undefined) return;
                   setMemAddr(hex(v));
                   setMemInputError('');
-                  props.onReadMemory(v >>> 0);
+                  props.onReadMemory(s.verilatorDebug ? v : v >>> 0);
                 }}
                 style={{ padding: '2px 8px', fontSize: '12px', cursor: v === undefined ? 'default' : 'pointer' }}
               >
@@ -1215,7 +1339,7 @@ export function DebugWindow(props: DebugWindowProps) {
                 if (e.key !== 'Enter') return;
                 const a = parseHex(wpAddr);
                 if (a === null) { setWpError(t('debug.memoryInvalidAddress') as string); return; }
-                const refusal = watchpointRefusal(a);
+                const refusal = watchpointRefusal(a, s.verilatorDebug);
                 if (refusal) { setWpError(t(`debug.watchpointRefused.${refusal}`) as string); return; }
                 setWpError('');
                 props.onWatchpointChange({ address: a, enabled: true });
@@ -1228,7 +1352,7 @@ export function DebugWindow(props: DebugWindowProps) {
               onClick={() => {
                 const a = parseHex(wpAddr);
                 if (a === null) { setWpError(t('debug.memoryInvalidAddress') as string); return; }
-                const refusal = watchpointRefusal(a);
+                const refusal = watchpointRefusal(a, s.verilatorDebug);
                 if (refusal) { setWpError(t(`debug.watchpointRefused.${refusal}`) as string); return; }
                 setWpError('');
                 props.onWatchpointChange({ address: a, enabled: true });

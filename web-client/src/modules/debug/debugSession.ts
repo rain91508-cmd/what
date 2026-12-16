@@ -33,6 +33,7 @@ import type {
   DebugDisassembly,
   DebugMemoryWindow,
   DebugMemoryWrite,
+  DebugRegisterWrite,
   DebugSnapshot,
   DebugWatchpoint,
   DmWorkerEvent,
@@ -100,6 +101,9 @@ export interface DebugState {
   }) | null;
   /** Last memory edit result with its SBA readback. */
   memoryWrite: DebugMemoryWrite | null;
+  /** Last register poke result with its abstract-read readback.
+   *  Cleared when execution leaves the pause it was made at. */
+  registerWrite: DebugRegisterWrite | null;
   /** Disassembly window (Phase 5): last SBA read while paused,
    *  around the pause PC in follow mode or at a go-to address.
    *  `stale` once execution resumes or terminates — the rows are
@@ -125,6 +129,10 @@ export interface DebugState {
     sizeBytes: number;
     note: string | null;
   } | null;
+  /** Phase 4: this session runs a Verilator sim-debug.wasm
+   *  (ring v2, RV64 regs as hex, RAM poke cache caveat in the
+   *  memory pane). False for Icarus sessions. */
+  verilatorDebug: boolean;
 }
 
 export interface DebugSessionOptions {
@@ -183,6 +191,82 @@ async function fetchDebugArtifact(name: string): Promise<ArrayBuffer> {
   return buf;
 }
 
+// ---- Phase 4 Verilator debug helpers ----
+
+/** Env imports a sim-debug.wasm must carry (harness_debug.cpp ring
+ *  transport). Presence is the debug-capable-artifact detection;
+ *  absence is a named missing-contract refusal at session start. */
+const REQUIRED_DEBUG_IMPORTS = [
+  'ring_load', 'ring_store', 'ring_wait', 'ring_notify',
+  'bp_load', 'options_load', 'fst_snapshot',
+];
+
+interface ElfInfo {
+  xlen: 32 | 64;
+  entry: number;
+  /** PT_LOAD extent [minVaddr, maxEnd). */
+  minVaddr: number;
+  maxEnd: number;
+}
+
+function parseElfInfo(bytes: Uint8Array): ElfInfo {
+  if (bytes.length < 64 || bytes[0] !== 0x7f || bytes[1] !== 0x45 ||
+      bytes[2] !== 0x4c || bytes[3] !== 0x46) {
+    throw new Error('not an ELF file');
+  }
+  if (bytes[5] !== 1) throw new Error('only little-endian ELF is supported');
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const cls = bytes[4];
+  if (cls !== 1 && cls !== 2) throw new Error(`bad ELF class ${cls}`);
+  const entry = parseElfEntry(bytes);
+  const phoff = cls === 1 ? dv.getUint32(28, true) : Number(dv.getBigUint64(32, true));
+  const phentsize = dv.getUint16(cls === 1 ? 42 : 54, true);
+  const phnum = dv.getUint16(cls === 1 ? 44 : 56, true);
+  let minVaddr = Infinity;
+  let maxEnd = 0;
+  for (let i = 0; i < phnum; i++) {
+    const off = phoff + i * phentsize;
+    if (off + phentsize > bytes.length) break;
+    const pType = dv.getUint32(off, true);
+    if (pType !== 1) continue; // PT_LOAD
+    const vaddr = cls === 1
+      ? dv.getUint32(off + 8, true) : Number(dv.getBigUint64(off + 16, true));
+    const memsz = cls === 1
+      ? dv.getUint32(off + 20, true) : Number(dv.getBigUint64(off + 40, true));
+    if (memsz === 0) continue;
+    if (vaddr < minVaddr) minVaddr = vaddr;
+    if (vaddr + memsz > maxEnd) maxEnd = vaddr + memsz;
+  }
+  if (!Number.isFinite(minVaddr)) throw new Error('ELF has no PT_LOAD segments');
+  return { xlen: cls === 2 ? 64 : 32, entry, minVaddr, maxEnd };
+}
+
+function deriveRamGeometry(
+  info: ElfInfo,
+  hintBase: number,
+  hintSize: number,
+): { ramBase: number; ramSize: number } {
+  const ramBase = hintBase > 0 ? hintBase : Math.floor(info.minVaddr / 0x1000) * 0x1000;
+  const extent = info.maxEnd - ramBase;
+  const ramSize = hintBase > 0 && hintSize > 0
+    ? hintSize
+    : Math.max(1024 * 1024, Math.ceil(extent / 65536) * 65536);
+  return { ramBase, ramSize };
+}
+
+async function readMakefileText(
+  proj: NonNullable<ReturnType<typeof projectService.getCurrent>>,
+): Promise<string | null> {
+  for (const path of ['Makefile', 'makefile']) {
+    const open = proj.explorerFiles.find((f) => f.path === path);
+    const content = open?.content
+      ? open.content
+      : await projectStore.readProjectFile(proj.name, path);
+    if (content !== null) return content;
+  }
+  return null;
+}
+
 class DebugSessionManager {
   private state: DebugState = {
     status: 'idle',
@@ -202,8 +286,10 @@ class DebugSessionManager {
     pauseSeq: 0,
     memory: null,
     memoryWrite: null,
+    registerWrite: null,
     disassembly: null,
     fstSnapshot: null,
+    verilatorDebug: false,
   };
   private listeners = new Set<Listener>();
   private waveformHandler: WaveformHandler | null = null;
@@ -250,6 +336,13 @@ class DebugSessionManager {
    *  button reattaches. Reset to following on every session
    *  start/Restart, so a new session always tracks the PC. */
   private disasmAddress: number | null = null;
+  /** Phase 4 Verilator session: addresses are not truncated to
+   *  32 bits (RAM at 0x8000_0000, RV64). Mirrors
+   *  state.verilatorDebug for the address-normalizing methods. */
+  private verilatorSession = false;
+  /** Aborts an in-flight sim-debug.wasm build (make debug /
+   *  backend compile) when Stop lands during 'starting'. */
+  private buildAbort: AbortController | null = null;
 
   getState(): DebugState {
     return this.state;
@@ -342,9 +435,12 @@ class DebugSessionManager {
       pauseSeq: 0,
       memory: null,
       memoryWrite: null,
+      registerWrite: null,
       disassembly: null,
       fstSnapshot: null,
+      verilatorDebug: false,
     });
+    this.verilatorSession = false;
     this.consoleHandler?.({ type: 'start', projectName: options.projectName });
     try {
       await this.runStart(gen, options);
@@ -372,23 +468,43 @@ class DebugSessionManager {
         ? projectStore.readProjectBytes(options.projectName, src.path)
         : src.kind === 'upload' ? src.bytes : null;
 
-    let design = await readSource(designSource);
-    // Honest refusal for Verilator projects (backend or Makefile
-    // shell flow): debug is phase 4, not implemented — name it
-    // immediately instead of running a full compile and then
-    // reporting a missing sim.vvp as "compile first".
-    if (isDefaultDesign && !design) {
+    // Phase 4 Verilator debug detection (default design picker
+    // only; an explicitly picked .vvp always takes the Icarus
+    // path): backend Tier A cva6, or a Makefile project whose
+    // Makefile/tree is Verilator-shaped. Scope is CVA6 Tier A +
+    // Makefile (G-D9): other Verilator shapes refuse by name,
+    // never fall through to Icarus.
+    if (isDefaultDesign) {
       const proj = projectService.getCurrent();
-      const tree = proj?.tree ?? [];
-      const verilatorProject = proj?.manifest.backend === 'verilator' ||
-        tree.some((e) => e.path === 'build/sim.wasm') ||
-        tree.some((e) => e.path === 'what-verilator' || e.path.startsWith('what-verilator/'));
-      if (verilatorProject) {
-        throw new Error(
-          'debug is not yet supported for Verilator projects ' +
-          '(phase 4) — use Compile/Simulate and the waveform tab');
+      if (proj && proj.name === options.projectName) {
+        const tree = proj.tree ?? [];
+        const hasMakefile = tree.some(
+          (e) => e.path === 'Makefile' || e.path === 'makefile');
+        if (!hasMakefile && proj.manifest.backend === 'verilator') {
+          if (proj.manifest.verilator.template !== 'cva6') {
+            throw new Error(
+              'Verilator debug currently supports the CVA6 Tier A ' +
+              `template only (this project: template ` +
+              `${JSON.stringify(proj.manifest.verilator.template || '(Tier B wrapper)')}) ` +
+              '— use Compile/Simulate and the waveform tab');
+          }
+          return this.runStartVerilator(gen, options, 'backend');
+        }
+        if (hasMakefile) {
+          const makefile = await readMakefileText(proj);
+          const verilatorMakefile =
+            tree.some((e) => e.path === 'build/sim.wasm' ||
+              e.path === 'build/sim-debug.wasm' ||
+              e.path === 'what-verilator' || e.path.startsWith('what-verilator/')) ||
+            (makefile !== null &&
+              /what-verilator|sim-debug\.wasm|build\/sim\.wasm/.test(makefile));
+          if (verilatorMakefile) {
+            return this.runStartVerilator(gen, options, 'makefile');
+          }
+        }
       }
     }
+    let design = await readSource(designSource);
     // Compile-if-stale only for the default project outputs: an
     // explicitly picked design/ELF is used exactly as chosen, and
     // a missing explicit artifact is an honest error, never a
@@ -566,6 +682,280 @@ class DebugSessionManager {
     dmWorker.postMessage({ type: 'wait-entry' });
   }
 
+  /** Phase 4 Verilator debug start (CVA6 Tier A backend or
+   *  Makefile project): build sim-debug.wasm on first Debug start
+   *  (backend: toolchain compile with harness_debug.cpp + trace,
+   *  OPFS-cached; Makefile: `make debug` convention), verify the
+   *  env.ring_* contract by import inspection, derive firmware64.hex
+   *  from the ELF, and launch DM (verilator mode, ring v2) + sim
+   *  worker (run-verilator). Entry is reset-halt (debug_req held
+   *  through reset; dpc = e_entry exact). Absent debug target /
+   *  artifact / imports are named refusals — never an Icarus
+   *  fallthrough. */
+  private async runStartVerilator(
+    gen: number,
+    options: DebugSessionOptions,
+    kind: 'backend' | 'makefile',
+  ): Promise<void> {
+    const proj = projectService.getCurrent();
+    if (!proj || proj.name !== options.projectName) {
+      throw new Error('Verilator debug: project is not open');
+    }
+    this.verilatorSession = true;
+    this.buildAbort = new AbortController();
+    const buildSignal = this.buildAbort.signal;
+    this.set({
+      verilatorDebug: true,
+      designPath: 'build/sim-debug.wasm',
+      detail: 'building sim-debug.wasm…',
+    });
+    const manifest = proj.manifest;
+    const elfSource = options.elfSource ?? { kind: 'project', path: 'build/hello.elf' } as const;
+
+    const resolveElf = async (): Promise<{ bytes: Uint8Array; path: string }> => {
+      if (elfSource.kind === 'upload') {
+        return { bytes: elfSource.bytes, path: artifactLabel(elfSource) };
+      }
+      if (elfSource.kind === 'none') {
+        throw new Error(
+          'Verilator debug needs a firmware ELF (entry, symbols, RAM image) — pick one');
+      }
+      const candidates: string[] = [];
+      if (elfSource.kind === 'project') candidates.push(elfSource.path);
+      if (manifest.verilator.firmware) candidates.push(manifest.verilator.firmware);
+      candidates.push('build/hello.elf', 'include/firmware/hello.elf');
+      for (const path of [...new Set(candidates)]) {
+        const bytes = await projectStore.readProjectBytes(options.projectName, path);
+        if (bytes && bytes.length > 0) return { bytes, path };
+      }
+      throw new Error(
+        `no firmware ELF found (looked for ${[...new Set(candidates)].join(', ')}) ` +
+        '— build the firmware first or set the firmware path in project settings');
+    };
+
+    let design: Uint8Array;
+    let elf: { bytes: Uint8Array; path: string };
+    if (kind === 'makefile') {
+      const shell = await import('../shell/shellService');
+      if (!await shell.hasMakeDebugTarget()) {
+        throw new Error(
+          'Makefile has no debug target — Verilator debug runs `make debug` ' +
+          'expecting build/sim-debug.wasm (harness_debug.cpp, env.ring_* imports); ' +
+          'add that target or use Compile/Simulate');
+      }
+      await projectService.saveAllFiles();
+      const r = await shell.runMakeDebugTarget((l) => {
+        if (gen !== this.generation) return;
+        this.appendConsole(l.stream, l.text + '\n');
+        this.set({ detail: l.text });
+      }, buildSignal);
+      if (gen !== this.generation) return;
+      if (!r.ok) {
+        const tail = r.lines.slice(-3).map((l) => l.text).join(' | ');
+        throw new Error(`make debug failed${tail ? `: ${tail}` : ''}`);
+      }
+      await projectService.refreshTree().catch(() => undefined);
+      const built = await projectStore.readProjectBytes(
+        options.projectName, 'build/sim-debug.wasm');
+      if (!built || built.length === 0) {
+        throw new Error(
+          'make debug succeeded but produced no build/sim-debug.wasm — ' +
+          'the debug target must build that artifact');
+      }
+      design = built;
+      elf = await resolveElf();
+    } else {
+      await projectService.saveAllFiles();
+      elf = await resolveElf();
+      const info0 = parseElfInfo(elf.bytes);
+      const geometry0 = deriveRamGeometry(
+        info0, manifest.verilator.ramBase, manifest.verilator.ramSize);
+      const includeFiles: Array<{ dir: string; name: string; content: string }> = [];
+      for (const inc of manifest.includeFiles) {
+        const text = await projectStore.readProjectFile(
+          options.projectName, projectStore.includeRelPath(inc.dir, inc.name));
+        if (text !== null) includeFiles.push({ dir: inc.dir, name: inc.name, content: text });
+      }
+      const { compileProjectVerilatorDebug } = await import('../sim/verilatorProject');
+      const result = await compileProjectVerilatorDebug(
+        manifest,
+        proj.files.map((f) => ({ name: f.name, content: f.content })),
+        includeFiles,
+        (stream, text) => {
+          if (gen !== this.generation) return;
+          this.appendConsole(stream, text.endsWith('\n') ? text : text + '\n');
+          this.set({ detail: text.trim() });
+        },
+        info0.xlen,
+        buildSignal,
+        { ...geometry0, entryPc: info0.entry },
+      );
+      if (gen !== this.generation) return;
+      design = result.wasm;
+      // Persist beside the simulate artifact for inspection; the
+      // session runs the in-memory bytes either way.
+      await projectStore.writeProjectBytes(
+        options.projectName, 'build/sim-debug.wasm', design).catch(() => undefined);
+      await projectService.refreshTree().catch(() => undefined);
+    }
+    if (gen !== this.generation) return;
+
+    // Contract detection from the artifact itself.
+    let envImports: string[];
+    try {
+      const mod = await WebAssembly.compile(
+        design.buffer.slice(design.byteOffset, design.byteOffset + design.byteLength) as ArrayBuffer);
+      envImports = WebAssembly.Module.imports(mod)
+        .filter((i) => i.module === 'env').map((i) => i.name);
+    } catch (e: any) {
+      throw new Error(`build/sim-debug.wasm is not a valid wasm module: ${e?.message ?? e}`);
+    }
+    const missing = REQUIRED_DEBUG_IMPORTS.filter((n) => !envImports.includes(n));
+    if (missing.length) {
+      throw new Error(
+        'build/sim-debug.wasm does not implement the Verilator debug contract: ' +
+        `missing env imports ${missing.map((n) => `env.${n}`).join(', ')} ` +
+        '(link harness_debug.cpp with --allow-undefined; a plain sim.wasm cannot debug)');
+    }
+
+    // ELF -> RAM geometry + firmware image. Manifest ramBase/ramSize
+    // win when configured (backend); otherwise derive from PT_LOAD
+    // (cva6-hello: base 0x80000000, 1 MiB).
+    const info = parseElfInfo(elf.bytes);
+    if (info.xlen !== 64) {
+      throw new Error(
+        `Verilator debug scope is CVA6/RV64; firmware ELF ${elf.path} is RV32`);
+    }
+    const { ramBase, ramSize } = deriveRamGeometry(
+      info,
+      kind === 'backend' ? manifest.verilator.ramBase : 0,
+      kind === 'backend' ? manifest.verilator.ramSize : 0);
+    if (info.entry < ramBase || info.entry >= ramBase + ramSize || (info.entry & 1) !== 0) {
+      throw new Error(
+        `ELF entry 0x${info.entry.toString(16)} is outside design RAM ` +
+        `0x${ramBase.toString(16)}+0x${ramSize.toString(16)} — ELF may not match this design`);
+    }
+    const { firmwareSeedFiles } = await import('../sim/verilatorProject');
+    let firmwareHex: Uint8Array;
+    try {
+      const seedManifest = {
+        ...manifest,
+        verilator: {
+          ...manifest.verilator, ramBase, ramSize, firmware: 'build/hello.elf',
+        },
+      };
+      const seed = firmwareSeedFiles(seedManifest, elf.bytes);
+      firmwareHex = seed['firmware64.hex'];
+      if (!firmwareHex) throw new Error('firmware64.hex derivation produced nothing');
+    } catch (e: any) {
+      throw new Error(
+        `cannot derive firmware image from ${elf.path}: ${e?.message ?? e}` +
+        ' — ELF may not match this design');
+    }
+    this.set({ entryPc: info.entry, entryMode: 'reset-halt', elfPath: elf.path, detail: '' });
+
+    const [dmBytes, symBytes] = await Promise.all([
+      fetchDebugArtifact('host_dm.wasm'),
+      fetchDebugArtifact('host_sym.wasm'),
+    ]);
+    if (gen !== this.generation) return;
+
+    // Ring v2: 192 Int32 (0 control, 41 halt, 50 wp lo, 64 pc_hi,
+    // 69 wp hi, 76 resume_mode, 79 xlen, 80..111 regs_hi,
+    // 112..117 ram/entry). BP SAB 96 (0..31 lo, 32 gen, 33..64 hi).
+    const ringSab = new SharedArrayBuffer(192 * 4);
+    this.ring = new Int32Array(ringSab);
+    const optionsSab = new SharedArrayBuffer(8);
+    this.options = new Int32Array(optionsSab);
+    Atomics.store(this.options, 0, options.fstSnapshotOnHalt ? 1 : 0);
+    const bpSab = new SharedArrayBuffer(96 * 4);
+
+    const dmWorker = new Worker(
+      new URL('../../workers/debugDmWorker.ts', import.meta.url),
+      { type: 'module' },
+    );
+    this.dmWorker = dmWorker;
+    const ready = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('DM worker did not become ready')), 15000);
+      dmWorker.addEventListener('message', (ev: MessageEvent<DmWorkerEvent>) => {
+        if (ev.data.type === 'ready') {
+          clearTimeout(timer);
+          this.set({
+            entryMode: ev.data.entryMode,
+            elfMode: ev.data.elfMode,
+            entryFallbackSlotsFull: ev.data.entryFallbackSlotsFull,
+            breakpointResolutions: ev.data.breakpointResolutions,
+            detail: ev.data.detail || this.state.detail,
+          });
+          resolve();
+        } else if (ev.data.type === 'error') {
+          clearTimeout(timer);
+          reject(new Error(ev.data.message));
+        }
+      });
+    });
+    dmWorker.addEventListener('message', (ev: MessageEvent<DmWorkerEvent>) => {
+      if (gen === this.generation) this.onDmEvent(gen, ev.data);
+    });
+    dmWorker.addEventListener('error', (ev) => {
+      if (gen === this.generation) this.onWorkerError(gen, `DM worker: ${ev.message}`);
+    });
+    const elfBuf = elf.bytes.buffer.slice(
+      elf.bytes.byteOffset, elf.bytes.byteOffset + elf.bytes.byteLength,
+    ) as ArrayBuffer;
+    dmWorker.postMessage(
+      {
+        type: 'init',
+        ringSab,
+        bpSab,
+        dmBytes,
+        symBytes,
+        elfBytes: elfBuf,
+        entryPc: info.entry,
+        entryMode: 'reset-halt',
+        breakpoints: this.breakpoints,
+        watchpoint: this.watchpoint,
+        verilator: { xlen: info.xlen, ramBase, ramSize },
+      },
+      [dmBytes, symBytes, elfBuf],
+    );
+    await ready;
+    if (gen !== this.generation) return;
+
+    const simWorker = new Worker(
+      new URL('../../workers/debugSimWorker.ts', import.meta.url),
+      { type: 'module' },
+    );
+    this.simWorker = simWorker;
+    simWorker.addEventListener('message', (ev: MessageEvent<SimWorkerEvent>) => {
+      if (gen === this.generation) this.onSimEvent(gen, ev.data);
+    });
+    simWorker.addEventListener('error', (ev) => {
+      if (gen === this.generation) this.onWorkerError(gen, `sim worker: ${ev.message}`);
+    });
+    const designBuf = design.buffer.slice(
+      design.byteOffset, design.byteOffset + design.byteLength,
+    ) as ArrayBuffer;
+    const hexBuf = firmwareHex.buffer.slice(
+      firmwareHex.byteOffset, firmwareHex.byteOffset + firmwareHex.byteLength,
+    ) as ArrayBuffer;
+    simWorker.postMessage(
+      {
+        type: 'run-verilator',
+        baseUrl: baseUrl(),
+        verilator: { xlen: 64, ramBase, ramSize, entryPc: info.entry },
+        ringSab,
+        bpSab,
+        optionsSab,
+        designBytes: designBuf,
+        firmwareHexBytes: hexBuf,
+        timeoutCycles: options.timeoutCycles ?? DEFAULT_TIMEOUT_CYCLES,
+      },
+      [designBuf, hexBuf],
+    );
+    dmWorker.postMessage({ type: 'wait-entry' });
+  }
+
   private onDmEvent(gen: number, e: DmWorkerEvent): void {
     switch (e.type) {
       case 'ready':
@@ -705,6 +1095,17 @@ class DebugSessionManager {
         }
         return;
       }
+      case 'register-write': {
+        // Same pause: replace the snapshot (registers + call
+        // stack refreshed after the poke) without bumping
+        // pauseSeq — execution did not move, so no source
+        // reveal or stale marking.
+        this.set({
+          registerWrite: e.result,
+          ...(e.snapshot ? { snapshot: e.snapshot } : {}),
+        });
+        return;
+      }
       case 'disassembly': {
         this.set({
           disassembly: {
@@ -763,9 +1164,13 @@ class DebugSessionManager {
         return;
       }
       case 'fst-snapshot': {
-        const bytes = synthesizeSnapshot(
-          new Uint8Array(e.dump), new Uint8Array(e.sidecar));
-        if (bytes && this.state.projectName) {
+        // Phase 4 Verilator snapshot v1: dump is a complete,
+        // finalized FST and sidecar is empty — register directly.
+        // Icarus snapshots carry a sidecar and synthesize.
+        const bytes = e.sidecar.byteLength === 0
+          ? new Uint8Array(e.dump)
+          : synthesizeSnapshot(new Uint8Array(e.dump), new Uint8Array(e.sidecar));
+        if (bytes && bytes.length > 0 && this.state.projectName) {
           // Registering replaces the project's waveform with
           // the snapshot; the final 'done' FST still registers
           // afterwards (waveformSent gates only that one).
@@ -787,7 +1192,7 @@ class DebugSessionManager {
               haltTimePs: prev?.haltTimePs ?? e.haltTimePs,
               seq: prev?.seq ?? e.seq,
               sizeBytes: prev?.sizeBytes ?? 0,
-              note: bytes
+              note: bytes && bytes.length > 0
                 ? 'waveform snapshot not registered: no project for this session'
                 : 'waveform snapshot could not be assembled from the ' +
                   'dump prefix (no complete value-change section yet, ' +
@@ -995,7 +1400,8 @@ class DebugSessionManager {
    *  stays detached across pauses/steps until pc is pressed.
    *  Reads now when paused, else at the next pause. */
   readDisassembly(address: number | null): void {
-    this.disasmAddress = address === null ? null : address >>> 0;
+    this.disasmAddress = address === null ? null
+      : this.verilatorSession ? address : address >>> 0;
     this.refreshDisassembly();
   }
 
@@ -1017,7 +1423,9 @@ class DebugSessionManager {
    *  running/terminal the pane keeps its labeled stale bytes
    *  until the next pause refreshes them. */
   readMemory(address: number, size = 256): void {
-    this.memoryRequest = { address: address >>> 0, size };
+    this.memoryRequest = {
+      address: this.verilatorSession ? address : address >>> 0, size,
+    };
     this.refreshMemory();
   }
 
@@ -1028,7 +1436,8 @@ class DebugSessionManager {
     if (this.state.status !== 'paused' || !this.dmWorker) {
       this.set({
         memoryWrite: {
-          address: address >>> 0, size, value: value >>> 0,
+          address: this.verilatorSession ? address : address >>> 0,
+          size, value: value >>> 0,
           readback: null, ok: false,
           error: 'memory edits are paused-only (session is not paused)',
           sberror: null,
@@ -1039,9 +1448,33 @@ class DebugSessionManager {
     this.dmWorker.postMessage({
       type: 'write-memory',
       id: ++this.memorySeq,
-      address: address >>> 0,
+      address: this.verilatorSession ? address : address >>> 0,
       size,
       value: value >>> 0,
+    });
+  }
+
+  /** Register poke (abstract Access Register command) with
+   *  readback verification. Paused-only, like memory edits: a
+   *  refusal is stated in the registers pane, never queued
+   *  behind a resume (the DM worker blocks while running, so a
+   *  queued poke would land at a later pause). */
+  writeRegister(reg: number, valueHex: string): void {
+    if (this.state.status !== 'paused' || !this.dmWorker) {
+      this.set({
+        registerWrite: {
+          reg, valueHex, readbackHex: null, ok: false,
+          error: 'register edits are paused-only (session is not paused)',
+          cmderr: null,
+        },
+      });
+      return;
+    }
+    this.dmWorker.postMessage({
+      type: 'write-register',
+      id: ++this.memorySeq,
+      reg,
+      valueHex,
     });
   }
 
@@ -1051,7 +1484,7 @@ class DebugSessionManager {
     this.flushBreakpointSync();
     this.flushWatchpointSync();
     this.markMemoryStale();
-    this.set({ status: 'running', detail: '', hitBreakpointIds: [] });
+    this.set({ status: 'running', detail: '', hitBreakpointIds: [], registerWrite: null });
     this.dmWorker.postMessage({ type: 'resume' });
   }
 
@@ -1061,7 +1494,7 @@ class DebugSessionManager {
     this.flushBreakpointSync();
     this.flushWatchpointSync();
     this.markMemoryStale();
-    this.set({ status: 'running', detail: '', hitBreakpointIds: [] });
+    this.set({ status: 'running', detail: '', hitBreakpointIds: [], registerWrite: null });
     this.dmWorker.postMessage({ type: 'step' });
   }
 
@@ -1071,7 +1504,7 @@ class DebugSessionManager {
     this.flushBreakpointSync();
     this.flushWatchpointSync();
     this.markMemoryStale();
-    this.set({ status: 'running', detail: '', hitBreakpointIds: [] });
+    this.set({ status: 'running', detail: '', hitBreakpointIds: [], registerWrite: null });
     this.dmWorker.postMessage({ type: 'step-over' });
   }
 
@@ -1087,6 +1520,7 @@ class DebugSessionManager {
     this.stopReason = reason;
     if (this.state.status === 'starting' && !this.dmWorker) {
       // Still compiling/fetching: invalidate the start.
+      this.buildAbort?.abort();
       this.generation++;
       this.cleanupWorkers();
       this.set({ status: reason });

@@ -16,6 +16,7 @@ import type {
   DebugLocation,
   DebugMemoryWindow,
   DebugMemoryWrite,
+  DebugRegisterWrite,
   DebugSnapshot,
   DebugWatchpoint,
   DmWorkerEvent,
@@ -63,6 +64,34 @@ let entryCoveredByUser = false;
 
 const ENTRY_WAIT_MS = 10000;
 const RAM_SIZE = 131072;
+// Verilator/RV64 session geometry (ring v2). Null = Icarus ring
+// v1: RAM 0..RAM_SIZE, 32-bit addresses, CMD-RAM step path.
+// Every v2 branch below is gated on this; v1 behaviour is
+// unchanged. Addresses are JS numbers, exact below 2^53.
+let verilator: { xlen: 64; ramBase: number; ramSize: number } | null = null;
+const isV2 = () => verilator !== null;
+const ramBase = () => (verilator ? verilator.ramBase : 0);
+const ramSize = () => (verilator ? verilator.ramSize : RAM_SIZE);
+const ramEnd = () => ramBase() + ramSize();
+const ramRangeText = () =>
+  `0x${ramBase().toString(16)}-0x${ramEnd().toString(16)}`;
+/** Low/high 32-bit halves of an address/value below 2^53, as
+ *  signed Int32 for ring/BP slots and WASM i32 arguments. */
+const lo32 = (v: number) => (v % 0x100000000) | 0;
+const hi32 = (v: number) => Math.floor(v / 0x100000000) | 0;
+/** Combine lo/hi Int32 halves into a number (exact below 2^53). */
+const join64 = (lo: number, hi: number) => (lo >>> 0) + (hi >>> 0) * 0x100000000;
+/** Exact 64-bit hex, 0x + 16 digits, from lo/hi Int32 halves. */
+const hex64 = (lo: number, hi: number) =>
+  '0x' + (hi >>> 0).toString(16).padStart(8, '0') +
+  (lo >>> 0).toString(16).padStart(8, '0');
+/** Normalize an address for the active mode: v1 wraps to u32
+ *  (legacy), v2 keeps the full number. */
+const normAddr = (v: number) => (isV2() ? v : v >>> 0);
+const alignDown4 = (v: number) => v - (v % 4);
+/** DWARF compilation-unit names from the session ELF, for the
+ *  single-CU source alias fallback in resolveBreakpoints. */
+let elfUnitNames: string[] = [];
 const STEP_WAIT_MS = 3000;
 const ABORT_WAIT_MS = 3000;
 // Resume waits for the next pause/terminal however long the program
@@ -78,7 +107,9 @@ function readSym(len: number): any {
 function lookup(pc: number): DebugLocation | null {
   if (!symLoaded || !sym) return null;
   try {
-    const doc = readSym(sym.sym_lookup_address(pc | 0));
+    const doc = readSym(isV2() && sym.sym_lookup_address64
+      ? sym.sym_lookup_address64(lo32(pc), hi32(pc))
+      : sym.sym_lookup_address(pc | 0));
     // found=false with a function name is the function-level mode:
     // keep the name, file/line stay honestly null.
     if (!doc || (doc.found !== true && !doc.function)) return null;
@@ -128,8 +159,8 @@ function callSitePc(returnAddr: number): number {
   // (op=01, funct3=001) or c.jalr (op=10, funct3=100, bit12=1,
   // rs2=0, rs1!=0). Anything else is a 4-byte jal/jalr at ra-4
   // (the demo's auipc+jalr pair: the jalr is the call site).
-  if (returnAddr >= 2) {
-    const word = sbaReadWord((returnAddr - 2) & ~3);
+  if (returnAddr >= ramBase() + 2) {
+    const word = sbaReadWord(alignDown4(returnAddr - 2));
     if (word !== null) {
       const half = (returnAddr & 2)
         ? (word >>> 16) & 0xffff
@@ -144,44 +175,55 @@ function callSitePc(returnAddr: number): number {
       }
     }
   }
-  return Math.max(0, returnAddr - 4);
+  return Math.max(ramBase(), returnAddr - 4);
 }
 
-function walkCallStack(pc: number, regs: number[]): DebugCallStack {
+function walkCallStack(
+  pc: number,
+  _regs: number[],
+  regsFull: number[],
+): DebugCallStack {
+  // Frame layout: RV32 saved ra [s0-4], saved s0 [s0-8] (4-byte
+  // slots); RV64 saved ra [s0-8], saved s0 [s0-16] (8-byte
+  // slots, read with one 64-bit SBA access each).
+  const ptrSize = isV2() ? 8 : 4;
+  const readSlot = (addr: number): number | null =>
+    isV2() ? sbaRead64(addr) : sbaReadWord(addr);
   const frames: DebugFrame[] = [{
     index: 0,
     pc,
     callSitePc: null,
-    s0: regs[8] >>> 0,
+    s0: regsFull[8],
     current: true,
     location: lookup(pc),
   }];
   let endReason: CallStackEndReason = 'depth-cap';
   let endValue: number | null = CALL_STACK_MAX_FRAMES;
-  let curS0 = regs[8] >>> 0;
+  let curS0 = regsFull[8];
   let first = true;
   while (frames.length < CALL_STACK_MAX_FRAMES) {
     let returnAddr: number;
     let callerS0: number;
     if (first && functionEntries.has(pc)) {
       // Prologue not run: ra/s0 are still the caller's.
-      returnAddr = regs[1] >>> 0;
+      returnAddr = regsFull[1];
       callerS0 = curS0;
     } else {
       if (curS0 === 0) { endReason = 's0-zero'; endValue = null; break; }
-      if (curS0 < 8 || curS0 > RAM_SIZE || (curS0 & 3) !== 0) {
+      if (curS0 < ramBase() + 2 * ptrSize || curS0 > ramEnd() ||
+          curS0 % ptrSize !== 0) {
         endReason = 's0-invalid'; endValue = curS0; break;
       }
-      const savedRa = sbaReadWord(curS0 - 4);
-      const savedS0 = sbaReadWord(curS0 - 8);
+      const savedRa = readSlot(curS0 - ptrSize);
+      const savedS0 = readSlot(curS0 - 2 * ptrSize);
       if (savedRa === null || savedS0 === null) {
         endReason = 'sba-failed'; endValue = curS0; break;
       }
-      returnAddr = savedRa >>> 0;
-      callerS0 = savedS0 >>> 0;
+      returnAddr = savedRa;
+      callerS0 = savedS0;
     }
     if (returnAddr === 0) { endReason = 'ra-zero'; endValue = null; break; }
-    if (returnAddr >= RAM_SIZE) {
+    if (returnAddr < ramBase() || returnAddr >= ramEnd()) {
       endReason = 'ra-outside-ram'; endValue = returnAddr; break;
     }
     // Stack grows down: a caller's frame pointer sits above the
@@ -210,14 +252,26 @@ function walkCallStack(pc: number, regs: number[]): DebugCallStack {
 }
 
 function snapshot(terminal: boolean): DebugSnapshot {
-  const pc = dm.dm_pc() >>> 0;
+  const pc = isV2()
+    ? join64(dm.dm_pc(), dm.dm_pc_hi())
+    : dm.dm_pc() >>> 0;
   const regs: number[] = [];
+  const regsFull: number[] = [];
+  const regsHex: string[] = [];
   for (let i = 0; i < 32; i++) {
     // Pause: the DM cache (x0 masked). Terminal: the ring snapshot
     // the module wrote at the terminal pause.
-    regs.push((terminal ? dm.dm_snapshot_reg(i) : dm.dm_cache_reg(i)) >>> 0);
+    const lo = terminal ? dm.dm_snapshot_reg(i) : dm.dm_cache_reg(i);
+    const hi = isV2()
+      ? (terminal ? dm.dm_snapshot_reg_hi(i) : dm.dm_cache_reg_hi(i))
+      : 0;
+    regs.push(lo >>> 0);
+    regsFull.push(join64(lo, hi));
+    regsHex.push(hex64(lo, hi));
   }
   regs[0] = 0;
+  regsFull[0] = 0;
+  regsHex[0] = '0x0000000000000000';
   return {
     pc,
     cause: dm.dm_cause(),
@@ -225,30 +279,70 @@ function snapshot(terminal: boolean): DebugSnapshot {
     hitId: dm.dm_hit_id(),
     hitAddress: (() => {
       const hit = dm.dm_hit_id();
+      if (isV2()) {
+        if (hit < 0 || hit > 31) return null;
+        // Harness-published hit address [67]/[68] first, BP
+        // slot lo/hi as the fallback.
+        const fromRing = ring
+          ? join64(Atomics.load(ring, 67), Atomics.load(ring, 68))
+          : 0;
+        if (fromRing !== 0) return fromRing;
+        const addr = join64(dm.dm_bp_slot(hit), dm.dm_bp_slot_hi(hit));
+        return addr === 0 ? null : addr;
+      }
       if (hit < 0 || hit > 3) return null;
       const addr = dm.dm_bp_slot(hit) >>> 0;
       return addr === 0 ? null : addr;
     })(),
-    // Watchpoint hit data/address live in ring[51]/[52]; the DM
-    // has no export for them, so read the ring directly.
+    // Watchpoint hit data/address live in the ring; the DM has
+    // no export for them, so read the ring directly. v1:
+    // data [51], addr [52]. v2 adds hi halves [70]/[71] and
+    // the exact dataHex (data may exceed 2^53).
     watchpointHit: !terminal && dm.dm_cause() === 8 && ring
-      ? {
-          address: Atomics.load(ring, 52) >>> 0,
-          data: Atomics.load(ring, 51) >>> 0,
-        }
+      ? isV2()
+        ? {
+            address: join64(Atomics.load(ring, 52), Atomics.load(ring, 71)),
+            data: join64(Atomics.load(ring, 51), Atomics.load(ring, 70)),
+            dataHex: hex64(Atomics.load(ring, 51), Atomics.load(ring, 70)),
+          }
+        : {
+            address: Atomics.load(ring, 52) >>> 0,
+            data: Atomics.load(ring, 51) >>> 0,
+          }
       : null,
-    countInstr: dm.dm_count_instr(),
-    timePs: dm.dm_time_ps(),
+    countInstr: isV2()
+      ? join64(dm.dm_count_instr(), dm.dm_count_instr_hi())
+      : dm.dm_count_instr(),
+    timePs: isV2()
+      ? join64(dm.dm_time_ps(), dm.dm_time_ps_hi())
+      : dm.dm_time_ps(),
     seq: dm.dm_seq(),
     regs,
+    // Exact u64 registers, v2 only (v1 regs is already exact).
+    ...(isV2() ? { regsHex } : {}),
     location: lookup(pc),
     // Walked fresh at every pause (SBA reads are paused-only);
     // a terminal snapshot carries no stack rather than a stale one.
-    callStack: terminal ? null : walkCallStack(pc, regs),
+    callStack: terminal ? null : walkCallStack(pc, regs, regsFull),
   };
 }
 
+/** Source-alias note from the last resolveBreakpoints pass
+ *  (single-CU DWARF name differing from the project file, e.g.
+ *  project hello.c vs DWARF hello12.c in cva6-hello), or ''. */
+let bpAliasDetail = '';
+
 function resolveBreakpoints(defs: DebugBreakpoint[]): BreakpointResolution[] {
+  bpAliasDetail = '';
+  // Distinct DWARF compilation-unit basenames. The alias
+  // fallback below applies only to a single-CU firmware: with
+  // one source file in the ELF, a breakpoint whose file does
+  // not match it can only mean that file (the firmware was
+  // built under a different name). Multi-CU ELFs get no alias:
+  // a non-matching file stays honestly unresolved.
+  const unitBasenames = [...new Set(
+    elfUnitNames.map((n) => n.split('/').pop() ?? n).filter(Boolean),
+  )];
   return defs.map((bp) => {
     const unresolved: BreakpointResolution = {
       id: bp.id, status: 'unresolved', actualLine: null, address: null, function: null,
@@ -256,18 +350,41 @@ function resolveBreakpoints(defs: DebugBreakpoint[]): BreakpointResolution[] {
     if (!symLoaded || !sym) return unresolved;
     try {
       let doc: any = null;
-      for (const candidate of breakpointLookupPaths(bp.file)) {
+      const tryPath = (candidate: string): any => {
         const path = new TextEncoder().encode(candidate);
         const ptr = sym.sym_input_reserve(path.length);
-        if (!ptr) return unresolved;
+        if (!ptr) return null;
         new Uint8Array(sym.memory.buffer, ptr, path.length).set(path);
-        doc = readSym(sym.sym_lookup_line(path.length, bp.line));
+        return readSym(sym.sym_lookup_line(path.length, bp.line));
+      };
+      for (const candidate of breakpointLookupPaths(bp.file)) {
+        doc = tryPath(candidate);
         if (doc?.found === true) break;
+      }
+      if (doc?.found !== true && unitBasenames.length === 1) {
+        const alias = unitBasenames[0];
+        const bpBase = bp.file.split('/').pop() ?? bp.file;
+        // Try the DWARF basename even when it equals the project
+        // basename: the project path may carry directories the
+        // DWARF path does not share (cva6-hello: project
+        // include/firmware/hello.c vs DWARF /home/.../hello.c),
+        // so exact-path lookup fails while bare-basename lookup
+        // (sym paths_match) succeeds. Single-CU guard above keeps
+        // this unambiguous.
+        const aliasDoc = tryPath(alias);
+        if (aliasDoc?.found === true) {
+          doc = aliasDoc;
+          if (alias !== bpBase) {
+            bpAliasDetail =
+              `source alias: ${bpBase} resolved via DWARF ${alias} ` +
+              '(single compilation unit; firmware built under a different name)';
+          }
+        }
       }
       if (!doc || doc.found !== true || typeof doc.address !== 'number' || doc.address === 0) {
         return unresolved;
       }
-      const address = doc.address >>> 0;
+      const address = normAddr(doc.address);
       const loc = lookup(address);
       return {
         id: bp.id,
@@ -280,6 +397,17 @@ function resolveBreakpoints(defs: DebugBreakpoint[]): BreakpointResolution[] {
       return unresolved;
     }
   });
+}
+
+function dmAddBp(addr: number, kind: number): number {
+  return isV2()
+    ? dm.dm_add_bp64(lo32(addr), hi32(addr), kind)
+    : dm.dm_add_bp(addr | 0, kind);
+}
+function dmRemoveBp(addr: number, kind: number): number {
+  return isV2()
+    ? dm.dm_remove_bp64(lo32(addr), hi32(addr), kind)
+    : dm.dm_remove_bp(addr | 0, kind);
 }
 
 function desiredUserAddrs(): Set<number> {
@@ -302,20 +430,20 @@ function reconcileBreakpoints(): string {
   let detail = '';
   for (const addr of [...armedUserAddrs]) {
     if (!desired.has(addr)) {
-      dm.dm_remove_bp(addr | 0, BP_KIND_USER);
+      dmRemoveBp(addr, BP_KIND_USER);
       armedUserAddrs.delete(addr);
     }
   }
   if (entryMode === 'breakpoint' && !entryReleased && desired.has(entryPc)) {
     entryCoveredByUser = true;
     if (entryArmed) {
-      dm.dm_remove_bp(entryPc | 0, BP_KIND_ENTRY);
+      dmRemoveBp(entryPc, BP_KIND_ENTRY);
       entryArmed = false;
     }
   }
   for (const addr of desired) {
     if (armedUserAddrs.has(addr)) continue;
-    if (dm.dm_add_bp(addr | 0, BP_KIND_USER) === 1) {
+    if (dmAddBp(addr, BP_KIND_USER) === 1) {
       armedUserAddrs.add(addr);
     } else if (!(entryArmed && armedUserAddrs.size >= 31)) {
       detail = `could not arm breakpoint at 0x${addr.toString(16)} (no free slot)`;
@@ -325,7 +453,7 @@ function reconcileBreakpoints(): string {
     entryMode === 'breakpoint' && !entryReleased && !entryCoveredByUser &&
     !desired.has(entryPc) && !entryArmed
   ) {
-    if (dm.dm_add_bp(entryPc | 0, BP_KIND_ENTRY) === 1) {
+    if (dmAddBp(entryPc, BP_KIND_ENTRY) === 1) {
       entryArmed = true;
     } else {
       detail = `could not arm entry breakpoint at 0x${entryPc.toString(16)}`;
@@ -337,7 +465,8 @@ function reconcileBreakpoints(): string {
 function applyBreakpoints(defs: DebugBreakpoint[]): string {
   bpDefinitions = defs;
   bpResolutions = resolveBreakpoints(defs);
-  return reconcileBreakpoints();
+  const detail = reconcileBreakpoints();
+  return [detail, bpAliasDetail].filter(Boolean).join('; ');
 }
 
 type WaitOutcome =
@@ -354,10 +483,13 @@ function waitOutcome(timeoutMs: number): WaitOutcome {
     let detail = '';
     if (!firstPauseDone) {
       firstPauseDone = true;
-      // Zero CMD/ORIG/BP/PEND before the first resume (the TB
-      // already zeroed CMD/BP/PEND; ORIG is the DM's to clear).
-      const z = dm.dm_session_zero();
-      if (z !== 4) detail = `dm_session_zero returned ${z} (want 4)`;
+      if (!isV2()) {
+        // Zero CMD/ORIG/BP/PEND before the first resume (the TB
+        // already zeroed CMD/BP/PEND; ORIG is the DM's to clear).
+        // Ring v2 has no DM-reserved RAM words: skipped.
+        const z = dm.dm_session_zero();
+        if (z !== 4) detail = `dm_session_zero returned ${z} (want 4)`;
+      }
     }
     return { kind: 'pause', snapshot: snapshot(false), detail };
   }
@@ -389,7 +521,7 @@ function waitForPause(phase: string, timeoutMs: number): void {
     if (c2 === 2) {
       dm.dm_sync_pause();
       firstPauseDone = true;
-      dm.dm_session_zero();
+      if (!isV2()) dm.dm_session_zero();
       post({ type: 'pause', snapshot: snapshot(false), entry: true, detail });
       return;
     }
@@ -411,7 +543,7 @@ function releaseEntryBreakpoint(): void {
   if (entryMode === 'breakpoint' && !entryReleased) {
     entryReleased = true;
     if (entryArmed) {
-      dm.dm_remove_bp(entryPc | 0, BP_KIND_ENTRY);
+      dmRemoveBp(entryPc, BP_KIND_ENTRY);
       entryArmed = false;
     }
     // A user breakpoint that was pending behind the entry slot
@@ -487,10 +619,18 @@ function sbaErrorName(code: number): string {
  *  an out-of-RAM address comes back as the DM's genuine
  *  sberror=2 rather than a client-side guess. Paused-only; the
  *  DM refuses while running with sberror=7. */
+function sbaWriteAddress(addr: number): void {
+  // sbaddress1 (hi) first: its write never triggers
+  // sbreadonaddr, so the sbaddress0 write that follows reads
+  // the full 64-bit address. v1 has no sbaddress1.
+  if (isV2()) dm.dm_write_dmreg(0x3a, hi32(addr));
+  dm.dm_write_dmreg(0x39, lo32(addr));
+}
+
 function sbaReadWordChecked(addr: number): SbaResult {
   // sbcs: readonaddr, 32-bit access, W1C sberror + sbbusyerror.
   dm.dm_write_dmreg(0x38, (1 << 22) | (1 << 20) | (2 << 17) | (7 << 12));
-  dm.dm_write_dmreg(0x39, addr & ~3); // sbaddress0; triggers read
+  sbaWriteAddress(alignDown4(addr)); // sbaddress0 write triggers read
   const sbcs = dm.dm_read_dmreg(0x38) >>> 0;
   const sberror = (sbcs >> 12) & 7;
   if (sberror !== 0) return { value: null, sberror };
@@ -498,8 +638,23 @@ function sbaReadWordChecked(addr: number): SbaResult {
 }
 
 function sbaReadWord(addr: number): number | null {
-  if (addr < 0 || addr >= RAM_SIZE) return null;
+  if (addr < ramBase() || addr >= ramEnd()) return null;
   return sbaReadWordChecked(addr).value;
+}
+
+/** One 64-bit SBA read (ring v2 only; sbaccess=3). Returns the
+ *  value as a number (exact below 2^53 — call-stack slots hold
+ *  addresses), or null on sberror. Paused-only. */
+function sbaRead64(addr: number): number | null {
+  if (addr < ramBase() || addr >= ramEnd()) return null;
+  // sbcs: readonaddr, 64-bit access, W1C sberror + sbbusyerror.
+  dm.dm_write_dmreg(0x38, (1 << 22) | (1 << 20) | (3 << 17) | (7 << 12));
+  sbaWriteAddress(addr); // sbaddress0 write triggers read
+  const sbcs = dm.dm_read_dmreg(0x38) >>> 0;
+  if (((sbcs >> 12) & 7) !== 0) return null;
+  const lo = dm.dm_read_dmreg(0x3c);
+  const hi = dm.dm_read_dmreg(0x3d);
+  return join64(lo, hi);
 }
 
 /** One SBA word write. No readonaddr, so writing sbaddress0
@@ -508,7 +663,7 @@ function sbaReadWord(addr: number): number | null {
  *  the DM's sberror (3 / 2), never a silent drop. */
 function sbaWriteWordChecked(addr: number, value: number): SbaResult {
   dm.dm_write_dmreg(0x38, (1 << 22) | (2 << 17) | (7 << 12));
-  dm.dm_write_dmreg(0x39, addr | 0); // sbaddress0 (kept unaligned on purpose)
+  sbaWriteAddress(addr); // kept unaligned on purpose
   dm.dm_write_dmreg(0x3c, value | 0); // sbdata0; triggers write
   const sbcs = dm.dm_read_dmreg(0x38) >>> 0;
   const sberror = (sbcs >> 12) & 7;
@@ -555,7 +710,7 @@ function decodeInstr(pc: number): DecodedInstr | null {
     // anything else single-steps.
     const jimm = (((w >> 31) & 1) << 20) | (((w >> 12) & 0xff) << 12) |
       (((w >> 20) & 1) << 11) | (((w >> 21) & 0x3ff) << 1);
-    const target = (pc + ((jimm << 11) >> 11)) >>> 0;
+    const target = normAddr(pc + ((jimm << 11) >> 11));
     const here = lookup(pc)?.function;
     const there = lookup(target)?.function;
     return { len, kind: here && there && here !== there ? 'tail' : 'other' };
@@ -591,6 +746,16 @@ type StepOnceResult =
  * that is why the module changed, mirroring BP Fix 2.
  */
 function stepOnce(): StepOnceResult {
+  if (isV2()) {
+    // Ring v2: dm_step sets resume_mode=1 and resumes; the
+    // harness drives the ROM mailbox. No CMD RAM poke, no
+    // cause classification, consecutive steps included.
+    const rc = dm.dm_step();
+    if (rc < 0) {
+      return { kind: 'refused', rc, detail: `dm_step refused (${rc})` };
+    }
+    return waitOutcome(STEP_WAIT_MS);
+  }
   if (dm.dm_pause_cause() === 8 && dm.dm_pause_shim_cause() !== 3) {
     return {
       kind: 'refused', rc: -8,
@@ -634,7 +799,7 @@ function runToTarget(
   spAtCall: number,
   spLanded: (sp: number) => boolean,
 ): RunToResult {
-  if (dm.dm_add_bp(target | 0, BP_KIND_TEMP) !== 1) {
+  if (dmAddBp(target, BP_KIND_TEMP) !== 1) {
     return { kind: 'slots-full' };
   }
   let rearms = 0;
@@ -659,7 +824,7 @@ function runToTarget(
         // Literal ebreak or another non-user entry.
         return { kind: 'interrupted', snapshot: snap, rearms };
       }
-      const sp = snap.regs[2] >>> 0;
+      const sp = isV2() ? join64(dm.dm_cache_reg(2), dm.dm_cache_reg_hi(2)) : snap.regs[2] >>> 0;
       if (spLanded(sp)) return { kind: 'target', snapshot: snap, rearms };
       if (sp < spAtCall && rearms < STEP_OVER_MAX_REARMS) {
         rearms++; // inner recursive frame: BP stays armed, run on
@@ -670,7 +835,7 @@ function runToTarget(
       return { kind: 'interrupted', snapshot: snap, rearms };
     }
   } finally {
-    dm.dm_remove_bp(target | 0, BP_KIND_TEMP);
+    dmRemoveBp(target, BP_KIND_TEMP);
   }
 }
 
@@ -696,25 +861,27 @@ function sbaClearError(): void {
 }
 
 function readMemoryWindow(address: number, size: number): DebugMemoryWindow {
-  const base = address >>> 0;
+  const base = normAddr(address);
   const count = Math.max(1, Math.min(MEMORY_WINDOW_MAX, size | 0));
   const bytes: (number | null)[] = Array.from({ length: count }, () => null);
   let sberror: number | null = null;
   let firstBadAddr: number | null = null;
   let readable = 0;
-  const firstWord = base & ~3;
-  const lastWord = (base + count - 1) & ~3;
+  const firstWord = alignDown4(base);
+  const lastWord = alignDown4(base + count - 1);
   for (let wordAddr = firstWord; wordAddr <= lastWord; wordAddr += 4) {
-    if (wordAddr >= RAM_SIZE) {
+    if (wordAddr < ramBase() || wordAddr >= ramEnd()) {
       // One genuine SBA attempt at the first outside word so the
-      // stated error is the DM's, then stop: every later word is
-      // outside too.
+      // stated error is the DM's. Above the RAM end every later
+      // word is outside too (stop); below ramBase (v2 window
+      // straddling the start) later words may enter RAM.
       if (sberror === null) {
         const r = sbaReadWordChecked(wordAddr);
         sberror = r.sberror;
         firstBadAddr = wordAddr;
       }
-      break;
+      if (wordAddr >= ramEnd()) break;
+      continue;
     }
     const r = sbaReadWordChecked(wordAddr);
     if (r.value === null) {
@@ -723,7 +890,7 @@ function readMemoryWindow(address: number, size: number): DebugMemoryWindow {
     }
     for (let i = 0; i < 4; i++) {
       const at = wordAddr + i;
-      if (at >= base && at < base + count && at < RAM_SIZE) {
+      if (at >= base && at < base + count && at >= ramBase() && at < ramEnd()) {
         bytes[at - base] = (r.value >>> (8 * i)) & 0xff;
         readable++;
       }
@@ -733,10 +900,10 @@ function readMemoryWindow(address: number, size: number): DebugMemoryWindow {
   if (sberror !== null && firstBadAddr !== null) {
     const what = `SBA read at 0x${firstBadAddr.toString(16)} failed: ` +
       `sberror=${sberror} (${sbaErrorName(sberror)}; design RAM is ` +
-      `0x0-0x${RAM_SIZE.toString(16)})`;
+      `${ramRangeText()})`;
     error = readable === 0
       ? what
-      : `${what} — bytes from 0x${Math.max(base, RAM_SIZE).toString(16)} ` +
+      : `${what} — bytes outside ${ramRangeText()} ` +
         'are unreadable, the rest of the window is shown';
   }
   sbaClearError();
@@ -749,14 +916,14 @@ function readMemoryWindow(address: number, size: number): DebugMemoryWindow {
  *  (out of range, unaligned word, not paused) is returned with
  *  its sberror, never silently dropped. */
 function writeMemory(address: number, size: 1 | 4, value: number): DebugMemoryWrite {
-  const addr = address >>> 0;
+  const addr = normAddr(address);
   const val = size === 1 ? value & 0xff : value >>> 0;
   const fail = (sberror: number, what: string): DebugMemoryWrite => {
     sbaClearError();
     return {
     address: addr, size, value: val, readback: null, ok: false,
     error: `${what} at 0x${addr.toString(16)} failed: sberror=${sberror} ` +
-      `(${sbaErrorName(sberror)}; design RAM is 0x0-0x${RAM_SIZE.toString(16)})`,
+      `(${sbaErrorName(sberror)}; design RAM is ${ramRangeText()})`,
     sberror,
     };
   };
@@ -774,7 +941,7 @@ function writeMemory(address: number, size: 1 | 4, value: number): DebugMemoryWr
       sberror: 0,
     };
   }
-  const wordAddr = addr & ~3;
+  const wordAddr = alignDown4(addr);
   const cur = sbaReadWordChecked(wordAddr);
   if (cur.value === null) return fail(cur.sberror, 'SBA read (byte edit)');
   const shift = 8 * (addr & 3);
@@ -791,6 +958,103 @@ function writeMemory(address: number, size: 1 | 4, value: number): DebugMemoryWr
     error: readback === val ? null
       : `readback 0x${readback.toString(16)} != written 0x${val.toString(16)}`,
     sberror: 0,
+  };
+}
+
+// ---- Register poke: abstract Access Register command ----
+//
+// host_dm exec_transfer (dm.rs): GPR regno 0x1000+reg, aarsize=2
+// (data0) on RV32, aarsize=3 (data1:data0) on RV64; the DM pokes
+// the hart, verifies the poke readback itself, and updates its
+// register cache — snapshot(false) reads that cache, so the
+// posted snapshot shows the poked value at the same pause. The
+// readback here is an abstract read of the DM cache (the ring
+// snapshot is stale after a poke by design). cmderr is W1C and a
+// command issued with cmderr!=0 is ignored by the DM, so clear
+// it before each command and after capturing a failure, or one
+// failed poke would silently swallow the next.
+
+function cmderrName(code: number): string {
+  switch (code) {
+    case 1: return 'busy';
+    case 2: return 'not supported';
+    case 3: return 'exception';
+    case 4: return 'halt/resume error (not paused?)';
+    case 5: return 'bus error';
+    case 7: return 'other (poke refused or readback mismatch)';
+    default: return 'unknown';
+  }
+}
+
+function writeRegister(
+  reg: number,
+  valueHex: string,
+): { result: DebugRegisterWrite; snapshot?: DebugSnapshot } {
+  const digits = isV2() ? 16 : 8;
+  const fmt = (v: bigint) => '0x' + v.toString(16).padStart(digits, '0');
+  const fail = (
+    error: string, cmderr: number | null = null,
+    value: bigint | null = null, readback: bigint | null = null,
+  ): { result: DebugRegisterWrite } => ({
+    result: {
+      reg,
+      valueHex: value !== null ? fmt(value) : valueHex,
+      readbackHex: readback !== null ? fmt(readback) : null,
+      ok: false, error, cmderr,
+    },
+  });
+  if (!Number.isInteger(reg) || reg < 0 || reg > 31) {
+    return fail(`invalid register x${reg}`);
+  }
+  if (reg === 0) return fail('x0 is hardwired to 0 and cannot be written');
+  const m = /^(?:0x)?([0-9a-fA-F]{1,16})$/.exec(valueHex.trim());
+  if (!m) return fail(`invalid register value ${JSON.stringify(valueHex)} (hex)`);
+  const value = BigInt('0x' + m[1]);
+  if (!isV2() && value > 0xffffffffn) {
+    return fail(`value ${fmt(value)} exceeds 32 bits (RV32 session)`, null, value);
+  }
+  const aarsize = isV2() ? 3 : 2;
+  const regno = 0x1000 + reg;
+  const command = (write: boolean) =>
+    (aarsize << 20) | (1 << 17) | (write ? 1 << 16 : 0) | regno;
+  const clearCmderr = () => dm.dm_write_dmreg(0x16, 7 << 8); // abstractcs W1C
+  const readCmderr = () => (dm.dm_read_dmreg(0x16) >>> 8) & 7;
+
+  clearCmderr();
+  if (isV2()) dm.dm_write_dmreg(0x05, Number((value >> 32n) & 0xffffffffn) | 0); // data1
+  dm.dm_write_dmreg(0x04, Number(value & 0xffffffffn) | 0); // data0
+  dm.dm_write_dmreg(0x17, command(true) | 0); // command: write x<reg>
+  let cmderr = readCmderr();
+  if (cmderr !== 0) {
+    clearCmderr();
+    return fail(
+      `register write x${reg} failed: cmderr=${cmderr} (${cmderrName(cmderr)})`,
+      cmderr, value);
+  }
+  // Abstract-read readback (DM cache, verified against the poke
+  // readback inside host_dm at write time).
+  clearCmderr();
+  dm.dm_write_dmreg(0x17, command(false) | 0);
+  cmderr = readCmderr();
+  if (cmderr !== 0) {
+    clearCmderr();
+    return fail(
+      `register readback x${reg} failed: cmderr=${cmderr} (${cmderrName(cmderr)})`,
+      cmderr, value);
+  }
+  const lo = BigInt(dm.dm_read_dmreg(0x04) >>> 0);
+  const hi = isV2() ? BigInt(dm.dm_read_dmreg(0x05) >>> 0) : 0n;
+  const readback = lo | (hi << 32n);
+  if (readback !== value) {
+    return fail(
+      `readback ${fmt(readback)} != written ${fmt(value)}`, 0, value, readback);
+  }
+  return {
+    result: {
+      reg, valueHex: fmt(value), readbackHex: fmt(readback),
+      ok: true, error: null, cmderr: 0,
+    },
+    snapshot: snapshot(false),
   };
 }
 
@@ -825,7 +1089,7 @@ const DM_ORIG_ADDR = 0x300c;
 const DM_BP_FLAG_ADDR = 0x3010;
 
 function readDisassembly(address: number | null): DebugDisassembly {
-  const pc = dm.dm_pc() >>> 0;
+  const pc = isV2() ? join64(dm.dm_pc(), dm.dm_pc_hi()) : dm.dm_pc() >>> 0;
   const wordCache = new Map<number, SbaResult>();
   // Record, not bare lets: assignments happen inside closures.
   const bad: { sberror: number | null; addr: number | null } =
@@ -847,16 +1111,19 @@ function readDisassembly(address: number | null): DebugDisassembly {
   // words when addr is 2 mod 4. Null when any needed word is
   // unreadable.
   const readInstrBits = (addr: number): number | null => {
-    const lo = readAligned(addr & ~3);
+    const lo = readAligned(alignDown4(addr));
     if (lo.value === null) return null;
-    if ((addr & 2) === 0) return lo.value >>> 0;
-    const hi = readAligned((addr & ~3) + 4);
+    if ((addr % 4) < 2) return lo.value >>> 0;
+    const hi = readAligned(alignDown4(addr) + 4);
     if (hi.value === null) return null;
     return ((lo.value >>> 16) | ((hi.value & 0xffff) << 16)) >>> 0;
   };
 
-  const origWord = sbaReadWord(DM_ORIG_ADDR);
-  const bpFlag = sbaReadWord(DM_BP_FLAG_ADDR);
+  // ORIG substitution is an Icarus DM-RAM-word mechanism; ring
+  // v2 breakpoints are PC-match with no patched ebreak, and
+  // 0x300c is not DM-reserved there.
+  const origWord = isV2() ? null : sbaReadWord(DM_ORIG_ADDR);
+  const bpFlag = isV2() ? null : sbaReadWord(DM_BP_FLAG_ADDR);
   const substitutionArmed = bpFlag !== null && bpFlag !== 0 && origWord !== null;
 
   const decodeRow = (addr: number): DebugDisasmRow => {
@@ -882,7 +1149,7 @@ function readDisassembly(address: number | null): DebugDisassembly {
       base.origWord = shown;
     }
     try {
-      const doc = readSym(sym.sym_disassemble(addr | 0, shown | 0));
+      const doc = readSym(sym.sym_disassemble(lo32(addr), shown | 0));
       base.len = doc.len === 2 ? 2 : 4;
       base.word = base.len === 2 ? bits & 0xffff : bits;
       base.mnemonic = doc.mnemonic ?? null;
@@ -897,11 +1164,11 @@ function readDisassembly(address: number | null): DebugDisassembly {
 
   const buildForward = (start: number, count: number): DebugDisasmRow[] => {
     const rows: DebugDisasmRow[] = [];
-    let addr = start >>> 0;
+    let addr = normAddr(start);
     while (rows.length < count) {
       const row = decodeRow(addr);
       rows.push(row);
-      addr = (addr + row.len) >>> 0;
+      addr = normAddr(addr + row.len);
       // One unreadable row states the failure; marching through
       // unreadable space row by row adds nothing.
       if (row.error === 'unreadable') break;
@@ -911,9 +1178,11 @@ function readDisassembly(address: number | null): DebugDisassembly {
 
   let rows: DebugDisasmRow[];
   if (address !== null) {
-    rows = buildForward(address & ~1, DISASM_ROWS);
+    rows = buildForward(address - (address % 2), DISASM_ROWS);
   } else {
-    const contextStart = Math.max(0, (pc & ~3) - DISASM_CONTEXT_BYTES);
+    const contextStart = pc >= ramBase()
+      ? Math.max(ramBase(), alignDown4(pc) - DISASM_CONTEXT_BYTES)
+      : alignDown4(pc);
     const probe = buildForward(contextStart, DISASM_ROWS + DISASM_CONTEXT_BYTES / 2);
     const pcIndex = probe.findIndex((r) => r.address === pc);
     if (pcIndex >= 0) {
@@ -929,11 +1198,11 @@ function readDisassembly(address: number | null): DebugDisassembly {
   if (bad.sberror !== null && bad.addr !== null) {
     error = `SBA read at 0x${bad.addr.toString(16)} failed: ` +
       `sberror=${bad.sberror} (${sbaErrorName(bad.sberror)}; design RAM is ` +
-      `0x0-0x${RAM_SIZE.toString(16)})`;
+      `${ramRangeText()})`;
   }
   sbaClearError();
   return {
-    base: rows.length > 0 ? rows[0].address : (address ?? pc) >>> 0,
+    base: rows.length > 0 ? rows[0].address : normAddr(address ?? pc),
     pc,
     rows,
     error,
@@ -966,7 +1235,10 @@ function postStepOverOutcome(
 }
 
 function stepOver(): void {
-  if (dm.dm_pause_shim_cause() === 5) {
+  // The reset-halt step refusal is the Icarus/picorv32 O-15
+  // writeback hazard; ring v2 entry is debug_req-held and
+  // stepping from entry is the normal path.
+  if (!isV2() && dm.dm_pause_shim_cause() === 5) {
     post({
       type: 'refused', command: 'step-over', rc: -4,
       detail: 'step-over refused at reset halt (first instruction would lose its writeback); resume first',
@@ -975,7 +1247,7 @@ function stepOver(): void {
     return;
   }
   releaseEntryBreakpoint();
-  const startPc = dm.dm_pc() >>> 0;
+  const startPc = isV2() ? join64(dm.dm_pc(), dm.dm_pc_hi()) : dm.dm_pc() >>> 0;
   const startLoc = lookup(startPc);
   const sourceMode = elfMode === 'source' &&
     !!startLoc?.file && startLoc.line !== null;
@@ -983,9 +1255,13 @@ function stepOver(): void {
   let steps = 0;
 
   for (;;) {
-    const pc = dm.dm_pc() >>> 0;
-    const sp = dm.dm_cache_reg(2) >>> 0;
-    const ra = dm.dm_cache_reg(1) >>> 0;
+    const pc = isV2() ? join64(dm.dm_pc(), dm.dm_pc_hi()) : dm.dm_pc() >>> 0;
+    const sp = isV2()
+      ? join64(dm.dm_cache_reg(2), dm.dm_cache_reg_hi(2))
+      : dm.dm_cache_reg(2) >>> 0;
+    const ra = isV2()
+      ? join64(dm.dm_cache_reg(1), dm.dm_cache_reg_hi(1))
+      : dm.dm_cache_reg(1) >>> 0;
     const instr = decodeInstr(pc);
     if (!instr) {
       post({
@@ -997,7 +1273,7 @@ function stepOver(): void {
     }
 
     if (instr.kind !== 'other') {
-      const target = instr.kind === 'call' ? (pc + instr.len) >>> 0 : ra;
+      const target = instr.kind === 'call' ? normAddr(pc + instr.len) : ra;
       const spAtCall = sp;
       // Call: land when sp is restored to the caller's frame.
       // Return/tail: land in the caller (sp at or above ours);
@@ -1126,18 +1402,24 @@ function stepOver(): void {
  *  breakpoint slot. */
 function applyWatchpoint(wp: DebugWatchpoint | null): void {
   if (!ring) return;
-  Atomics.store(ring, 50, wp?.enabled ? wp.address | 0 : 0);
+  const addr = wp?.enabled ? wp.address : 0;
+  Atomics.store(ring, 50, lo32(addr));
+  // Ring v2 watchpoint arm hi half [69].
+  if (isV2()) Atomics.store(ring, 69, hi32(addr));
 }
 
 async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<void> {
   ring = new Int32Array(req.ringSab);
+  verilator = req.verilator ?? null;
   // Arm the watchpoint before anything else: the sim worker is
   // started only after this worker reports ready, and the
   // module reads ring[50] at cbStartOfSimulation.
   applyWatchpoint(req.watchpoint ?? null);
   const bpTable = new Int32Array(req.bpSab);
-  entryPc = req.entryPc >>> 0;
-  entryMode = req.entryMode;
+  entryPc = normAddr(req.entryPc);
+  // Verilator entry is always reset-halt (debug_req held through
+  // reset, dpc = e_entry exact): no entry breakpoint slot.
+  entryMode = isV2() ? 'reset-halt' : req.entryMode;
   const r = ring;
   const imports = {
     env: {
@@ -1163,6 +1445,19 @@ async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<vo
     },
   };
   dm = (await WebAssembly.instantiate(req.dmBytes, imports)).instance.exports;
+  if (verilator) {
+    // Ring v2 width mode: publishes xlen/ram geometry into the
+    // ring and bounds SBA; entry lo/hi [116]/[117] for the
+    // harness. Must precede dmactive and breakpoint arming.
+    const rc = dm.dm_attach_width(
+      64,
+      lo32(verilator.ramBase), hi32(verilator.ramBase),
+      lo32(verilator.ramSize), hi32(verilator.ramSize),
+    );
+    if (rc !== 0) throw new Error(`dm_attach_width returned ${rc}`);
+    Atomics.store(ring, 116, lo32(entryPc));
+    Atomics.store(ring, 117, hi32(entryPc));
+  }
   let detail = '';
   elfMode = 'address';
   if (req.symBytes) {
@@ -1186,25 +1481,26 @@ async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<vo
       elfMode = doc.hasLineInfo && doc.lineRowCount > 0
         ? 'source'
         : doc.functionCount > 0 ? 'function' : 'address';
+      elfUnitNames = Array.isArray(doc.unitNames) ? doc.unitNames : [];
       // Symbol-address sanity against the contract RAM range.
       try {
         const fns = readSym(sym.sym_list_functions());
         for (const f of fns?.functions ?? []) {
           if (typeof f?.address === 'number') {
-            functionEntries.add(f.address >>> 0);
+            functionEntries.add(normAddr(f.address));
             if (typeof f?.name === 'string' && f.name) {
-              functionLabels.set(f.address >>> 0, f.name);
+              functionLabels.set(normAddr(f.address), f.name);
             }
           }
         }
         const outside = (fns?.functions ?? [])
           .filter((f: any) => typeof f?.address === 'number' &&
-            (f.address < 0 || f.address >= RAM_SIZE));
+            (f.address < ramBase() || f.address >= ramEnd()));
         if (outside.length > 0) {
           const names = outside.slice(0, 4)
-            .map((f: any) => `${f.name}@0x${(f.address >>> 0).toString(16)}`)
+            .map((f: any) => `${f.name}@0x${normAddr(f.address).toString(16)}`)
             .join(', ');
-          detail = `ELF function symbols outside design RAM (0x0-0x${RAM_SIZE.toString(16)}): ${names}` +
+          detail = `ELF function symbols outside design RAM (${ramRangeText()}): ${names}` +
             (outside.length > 4 ? ` (+${outside.length - 4} more)` : '') +
             ' — ELF may not match this design';
         }
@@ -1228,7 +1524,8 @@ async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<vo
       entryFallbackSlotsFull = true;
     }
   }
-  const bpDetail = reconcileBreakpoints();
+  const bpDetail = [reconcileBreakpoints(), bpAliasDetail]
+    .filter(Boolean).join('; ');
   if (bpDetail) detail = detail ? `${detail}; ${bpDetail}` : bpDetail;
   if (entryMode === 'breakpoint' && !entryArmed && !entryCoveredByUser) {
     throw new Error(`could not arm entry breakpoint at 0x${entryPc.toString(16)}`);
@@ -1315,6 +1612,14 @@ self.onmessage = async (ev: MessageEvent<DmWorkerRequest>) => {
           result: writeMemory(req.address, req.size, req.value),
         });
         return;
+      case 'write-register': {
+        const { result, snapshot: snap } = writeRegister(req.reg, req.valueHex);
+        post({
+          type: 'register-write', id: req.id, result,
+          ...(snap ? { snapshot: snap } : {}),
+        });
+        return;
+      }
       case 'read-disassembly':
         post({
           type: 'disassembly', id: req.id,

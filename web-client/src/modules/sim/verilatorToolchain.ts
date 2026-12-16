@@ -22,7 +22,7 @@ export const VERILATOR_WASM_VERSION = '1.1.1';
 export const CLANG_VERSION = '22.0.0-git20695-13';
 /** Vendored runtime + harness revision; part of the model cache key. */
 export const VERILATOR_RUNTIME_VERSION = '5';
-export const HARNESS_VERSION = '3';
+export const HARNESS_VERSION = '4';
 
 export const TOOLCHAIN_CDN_BASE = 'https://cdn.jsdelivr.net/npm/';
 /** Generated C++ below this size compiles as one unity TU (plan §2.4). */
@@ -110,6 +110,25 @@ export interface VerilatorCompileOptions {
   cache?: boolean;
   /** Generate KDB on compile, default on, failure non-fatal (G-K1). */
   kdb?: boolean;
+  /**
+   * Phase 4 debug variant: compile harness/harness_debug.cpp instead
+   * of harness.cpp, force FST trace (snapshot-on-halt v1), and link
+   * with --allow-undefined so the harness's env.ring_*, bp_*, options_* and
+   * fst_snapshot imports stay as imports for the debug sim worker to
+   * provide. The result is a sim-debug.wasm: never runnable by
+   * Simulate/wasirun (they refuse env imports by name). Part of the
+   * model cache key, so debug and simulate models cache separately.
+   */
+  debug?: boolean;
+  /** Wrapper carries dbg_* ports (Tier A cva6): simulate harness ties them off. */
+  dbgPorts?: boolean;
+  /** Debug harness WHAT_XLEN define (32 or 64; default 64). */
+  xlen?: number;
+  /** Debug harness RAM geometry defines (WHAT_RAM_BASE/SIZE/ENTRY);
+   *  defaults in harness_debug.cpp are the CVA6 Tier A values. */
+  ramBase?: number;
+  ramSize?: number;
+  entryPc?: number;
   /**
    * Generated-C++ size below which compilation is one unity TU (default
    * 2 MiB); above it, per-TU across a pool of up to 4 clang workers.
@@ -324,6 +343,12 @@ interface NormalizedOptions {
   traceDepth: number;
   timeoutCycles: number;
   resetCycles: number;
+  debug: boolean;
+  dbgPorts: boolean;
+  xlen: number;
+  ramBase?: number;
+  ramSize?: number;
+  entryPc?: number;
 }
 
 function normalizeOptions(
@@ -345,15 +370,27 @@ function normalizeOptions(
       throw new VerilatorCompileError('verilate', `source not in file set: ${source}`);
     }
   }
+  const debug = opts.debug ?? false;
+  const xlen = opts.xlen ?? 64;
+  if (xlen !== 32 && xlen !== 64) {
+    throw new VerilatorCompileError('verilate', `invalid WHAT_XLEN ${xlen} (32 or 64)`);
+  }
   return {
     top: opts.top,
     sources,
     defines: opts.defines ?? [],
     includeDirs: opts.includeDirs ?? [],
-    trace: opts.trace ?? false,
+    // Snapshot-on-halt v1: the debug harness always traces.
+    trace: debug ? true : (opts.trace ?? false),
     traceDepth: opts.traceDepth ?? DEFAULT_TRACE_DEPTH,
     timeoutCycles: opts.timeoutCycles ?? DEFAULT_TIMEOUT_CYCLES,
     resetCycles: opts.resetCycles ?? DEFAULT_RESET_CYCLES,
+    debug,
+    dbgPorts: opts.dbgPorts ?? false,
+    xlen,
+    ramBase: opts.ramBase,
+    ramSize: opts.ramSize,
+    entryPc: opts.entryPc,
   };
 }
 
@@ -395,6 +432,13 @@ function clangFlags(o: NormalizedOptions): string[] {
     ...(o.trace ? ['-DVM_TRACE=1', '-DVM_TRACE_FST=1', '-DWHAT_TRACE_FST=1'] : ['-DVM_TRACE=0']),
     `-DWHAT_RESET_CYCLES=${o.resetCycles}`,
     `-DWHAT_TIMEOUT_CYCLES=${o.timeoutCycles}`,
+    ...(o.dbgPorts ? ['-DWHAT_DBG_PORTS=1'] : []),
+    ...(o.debug ? [
+      '-DWHAT_DEBUG_HARNESS=1', `-DWHAT_XLEN=${o.xlen}`,
+      ...(o.ramBase !== undefined ? [`-DWHAT_RAM_BASE=0x${o.ramBase.toString(16)}ull`] : []),
+      ...(o.ramSize !== undefined ? [`-DWHAT_RAM_SIZE=0x${o.ramSize.toString(16)}ull`] : []),
+      ...(o.entryPc !== undefined ? [`-DWHAT_ENTRY=0x${o.entryPc.toString(16)}ull`] : []),
+    ] : []),
     '-include', 'cstdint',
     '-Iobj',
     '-Iruntime',
@@ -420,6 +464,10 @@ export async function computeModelCacheKey(
     includeDirs: o.includeDirs,
     verilatorArgs: verilatorArgs(o),
     clangFlags: clangFlags(o),
+    // Undefined (dropped by JSON) for simulate: existing model
+    // cache keys stay valid; debug models key separately.
+    debug: o.debug ? true : undefined,
+    xlen: o.debug ? o.xlen : undefined,
   });
   const encoder = new TextEncoder();
   const chunks: Uint8Array[] = [encoder.encode(header)];
@@ -631,6 +679,7 @@ async function fetchRuntime(
   trace: boolean,
   callbacks: VerilatorCallbacks,
   signal?: AbortSignal,
+  debug = false,
 ): Promise<Record<string, Uint8Array>> {
   const base = normalizeRuntimeBase(runtimeBase);
   const listed = await fetchRuntimeManifest(base, signal);
@@ -650,7 +699,7 @@ async function fetchRuntime(
       );
     }
   }
-  const paths = [...wanted, 'harness/harness.cpp'];
+  const paths = [...wanted, debug ? 'harness/harness_debug.cpp' : 'harness/harness.cpp'];
   const out: Record<string, Uint8Array> = {};
   let done = 0;
   const queue = [...paths];
@@ -709,6 +758,17 @@ export async function fetchVerilatorSeed(
     }
   };
   await Promise.all(Array.from({ length: Math.min(8, paths.length) }, fetchOne));
+  // Phase 4: seed the debug harness beside harness.cpp so a Makefile
+  // `debug` target can reference
+  // what-verilator/harness/harness_debug.cpp. Optional in the seed:
+  // a tree without it still seeds for Simulate, and a debug target
+  // referencing it then fails in make/clang naming the missing file.
+  try {
+    out[`${VERILATOR_SEED_PREFIX}harness/harness_debug.cpp`] =
+      await fetchRuntimeFile(base, 'harness/harness_debug.cpp', signal);
+  } catch (error) {
+    if ((error as Error)?.name === 'AbortError') throw error;
+  }
   return out;
 }
 
@@ -796,7 +856,7 @@ export async function compileVerilator(
       let kdb: Uint8Array | undefined;
       let kdbStats: KdbStats | undefined;
       let kdbError: string | undefined;
-      if (opts.kdb !== false) {
+      if (opts.kdb !== false && !o.debug) {
         kdb = (await getCachedKdb(key)) ?? undefined;
         if (kdb) {
           callbacks.onLog?.('stdout', `[verilator] KDB cache hit (${kdb.byteLength} bytes)\n`);
@@ -834,7 +894,7 @@ export async function compileVerilator(
     // Fetch vendored runtime + harness.
     const fetchStart = performance.now();
     callbacks.onProgress?.({ stage: 'fetch-runtime', message: 'Fetching Verilator runtime' });
-    const runtime = await fetchRuntime(opts.runtimeBase, o.trace, callbacks, signal);
+    const runtime = await fetchRuntime(opts.runtimeBase, o.trace, callbacks, signal, o.debug);
     timings.fetchRuntimeMs = performance.now() - fetchStart;
     throwIfAborted(signal);
 
@@ -902,20 +962,21 @@ export async function compileVerilator(
     // KDB generation runs in its own worker in parallel with clang;
     // awaited after link. Non-fatal on failure (G-K1).
     const kdbPromise =
-      opts.kdb === false
+      opts.kdb === false || o.debug
         ? null
         : generateKdb(files, o, opts, callbacks, signal, (w) => workers.add(w));
     // Mark handled now; the await after link still observes rejection.
     void kdbPromise?.catch(() => undefined);
 
     // Assemble the clang file set: generated model + runtime + harness + shim.
-    const harness = runtime['harness/harness.cpp'];
+    const harnessPath = o.debug ? 'harness/harness_debug.cpp' : 'harness/harness.cpp';
+    const harness = runtime[harnessPath];
     if (!harness) {
-      throw new VerilatorCompileError('fetch-runtime', 'harness/harness.cpp missing from runtime');
+      throw new VerilatorCompileError('fetch-runtime', `${harnessPath} missing from runtime`);
     }
     const compileFiles: Record<string, Uint8Array> = { ...generated };
     for (const [path, bytes] of Object.entries(runtime)) {
-      if (path !== 'harness/harness.cpp') compileFiles[path] = bytes;
+      if (path !== harnessPath) compileFiles[path] = bytes;
     }
     compileFiles['harness.cpp'] = harness;
     compileFiles['what_top.h'] = new TextEncoder().encode(
@@ -982,7 +1043,7 @@ export async function compileVerilator(
       const outputs = await runClang(
         worker,
         'compile',
-        ['clang++', ...flags, 'unity.cpp', '-o', 'sim.wasm'],
+        ['clang++', ...flags, ...(o.debug ? ['-Wl,--allow-undefined'] : []), 'unity.cpp', '-o', 'sim.wasm'],
         seed,
       );
       worker.terminate();
@@ -1051,7 +1112,7 @@ export async function compileVerilator(
       const outputs = await runClang(
         pool[0],
         'link',
-        ['clang++', '-O2', ...Object.keys(objects).sort(), '-o', 'sim.wasm'],
+        ['clang++', '-O2', ...(o.debug ? ['-Wl,--allow-undefined'] : []), ...Object.keys(objects).sort(), '-o', 'sim.wasm'],
         objects,
       );
       timings.linkMs = performance.now() - linkStart;

@@ -51,6 +51,23 @@ int main(int argc, char** argv) {
 #endif
   uint64_t cycles = 0;
   bool finished = false;
+#ifdef WHAT_DBG_PORTS
+  // Wrapper carries the phase-4 dbg_* debug ports (Tier A cva6
+  // template): tie every debug input off so Simulate can never halt
+  // or be poked. Debug sessions use harness_debug.cpp instead.
+  // Builds against a wrapper without dbg_* ports (picorv32 template,
+  // Tier B) must not define WHAT_DBG_PORTS.
+  top->dbg_debug_req = 0;
+  top->dbg_mbox_we = 0;
+  top->dbg_mbox_wdata = 0;
+  top->dbg_reg_addr = 0;
+  top->dbg_reg_we = 0;
+  top->dbg_reg_wdata = 0;
+  top->dbg_ram_addr = 0;
+  top->dbg_ram_we = 0;
+  top->dbg_ram_wstrb = 0;
+  top->dbg_ram_wdata = 0;
+#endif
   top->rst = 1;
   top->clk = 0;
   top->eval();

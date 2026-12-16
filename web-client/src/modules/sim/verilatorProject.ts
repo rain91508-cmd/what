@@ -48,6 +48,7 @@ export async function compileProjectVerilator(
   includeFiles: Array<{ dir: string; name: string; content: string }>,
   onLog: LogSink,
   signal?: AbortSignal,
+  opts?: { debug?: boolean; xlen?: number; ramBase?: number; ramSize?: number; entryPc?: number },
 ): Promise<{ wasm: Uint8Array; cacheHit: boolean; kdb?: Uint8Array }> {
   const { compileVerilator } = await import('./verilatorToolchain');
   const v = manifest.verilator;
@@ -103,8 +104,16 @@ export async function compileProjectVerilator(
       sources,
       defines,
       includeDirs,
-      trace: v.trace,
+      // Debug variant always traces (snapshot-on-halt v1).
+      trace: opts?.debug ? true : v.trace,
       traceDepth: v.traceDepth,
+      debug: opts?.debug,
+      dbgPorts: v.template === 'cva6',
+      xlen: opts?.xlen,
+      ramBase: opts?.ramBase,
+      ramSize: opts?.ramSize,
+      entryPc: opts?.entryPc,
+      kdb: opts?.debug ? false : undefined,
       timeoutCycles: v.timeoutCycles,
       resetCycles: v.resetCycles,
       toolchainBase: toolchainBaseOverride(),
@@ -245,4 +254,30 @@ export async function runProjectVerilator(
     fst: result.files['wave.fst'] ?? null,
     error: result.error,
   };
+}
+
+/**
+ * Phase 4: build the debug variant (sim-debug.wasm) for a backend
+ * project on first Debug start. Same sources/template as Compile;
+ * only the harness TU (harness_debug.cpp), trace forcing, and the
+ * env-import link differ, and the OPFS model cache keys the variant
+ * separately, so repeat Debug starts are cache hits. The caller
+ * (debugSession) checks the artifact's env.ring_* imports before
+ * launch; a wrapper without the dbg_* contract ports fails this
+ * build in clang naming the missing ports.
+ */
+export async function compileProjectVerilatorDebug(
+  manifest: ProjectManifest,
+  files: VerilatorProjectFile[],
+  includeFiles: Array<{ dir: string; name: string; content: string }>,
+  onLog: LogSink,
+  xlen: number,
+  signal?: AbortSignal,
+  geometry?: { ramBase: number; ramSize: number; entryPc: number },
+): Promise<{ wasm: Uint8Array; cacheHit: boolean }> {
+  const result = await compileProjectVerilator(
+    manifest, files, includeFiles, onLog, signal,
+    { debug: true, xlen, ...geometry },
+  );
+  return { wasm: result.wasm, cacheHit: result.cacheHit };
 }

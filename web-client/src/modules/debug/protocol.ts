@@ -55,6 +55,8 @@ export interface DebugCallStack {
 }
 
 export interface DebugSnapshot {
+  /** Pause PC. JS number: exact below 2^53 (the stated bound;
+   *  ring v2 carries pc lo/hi, the worker combines them). */
   pc: number;
   /** Ring cause: 0 timed, 1 breakpoint/ebreak, 2 halt/resethalt,
    *  3 step-complete, 4 done, 5 timeout, 6 trap, 7 aborted,
@@ -69,11 +71,25 @@ export interface DebugSnapshot {
    *  data (ring[52]/[51]), read at the pause. WP-as-halt-entry:
    *  the store has retired and pc is the next instruction.
    *  Null for every other cause. */
-  watchpointHit: { address: number; data: number } | null;
+  watchpointHit: {
+    address: number;
+    /** Store data as a number: exact for RV32; for RV64 values
+     *  at/above 2^53 it is approximate — use dataHex. */
+    data: number;
+    /** Exact 64-bit store data, `0x` + 16 hex digits. Ring v2
+     *  (Verilator/RV64) only; absent on the Icarus path. */
+    dataHex?: string;
+  } | null;
   countInstr: number;
   timePs: number;
   seq: number;
+  /** Register low halves (full values on RV32). Kept for UI
+   *  compatibility; on RV64 use regsHex for exact values. */
   regs: number[];
+  /** Exact 64-bit registers, `0x` + 16 hex digits each (x0 is
+   *  all-zero). Ring v2 (Verilator/RV64) only; absent on the
+   *  Icarus path, where `regs` is already exact. */
+  regsHex?: string[];
   location: DebugLocation | null;
   /** s0/ra call stack walked while paused; null at a terminal
    *  state (SBA reads are paused-only). */
@@ -108,6 +124,22 @@ export interface DebugMemoryWrite {
   ok: boolean;
   error: string | null;
   sberror: number | null;
+}
+
+/** Result of one register poke (abstract Access Register
+ *  command, regno 0x1000+reg) with abstract-read readback.
+ *  `valueHex`/`readbackHex` are exact (`0x` + 8 digits RV32,
+ *  16 digits RV64) — never JS numbers, so RV64 values at/above
+ *  2^53 stay exact. `ok` only when the write command succeeded
+ *  (cmderr=0) and the readback equals the written value.
+ *  `cmderr` is abstractcs.cmderr from the failing command. */
+export interface DebugRegisterWrite {
+  reg: number;
+  valueHex: string;
+  readbackHex: string | null;
+  ok: boolean;
+  error: string | null;
+  cmderr: number | null;
 }
 
 /** One disassembly row (Phase 5 disassembly, vendored rv-isa
@@ -175,6 +207,15 @@ export type DmWorkerRequest =
        *  stored before the sim starts, so a write before the
        *  entry pause is caught too). Null = none. */
       watchpoint: DebugWatchpoint | null;
+      /** Verilator/RV64 session (ring v2, 192 slots; BP SAB 96):
+       *  present only for a Verilator debug session. Entry is
+       *  always reset-halt (debug_req held through reset; no
+       *  entry breakpoint slot is consumed) regardless of
+       *  `entryMode`. ramBase/ramSize bound SBA, the call-stack
+       *  walk, and memory/disassembly ranges. Addresses are JS
+       *  numbers, exact below 2^53. Absent = Icarus ring v1,
+       *  behaviour unchanged. */
+      verilator?: { xlen: 64; ramBase: number; ramSize: number };
     }
   | { type: 'set-breakpoints'; breakpoints: DebugBreakpoint[] }
   // Live watchpoint change: posted only while paused (the
@@ -191,6 +232,9 @@ export type DmWorkerRequest =
   // at the next pause, which is never what the user asked for).
   | { type: 'read-memory'; id: number; address: number; size: number }
   | { type: 'write-memory'; id: number; address: number; size: 1 | 4; value: number }
+  // Register poke: same paused-only rule. valueHex exact hex
+  // (8 digits RV32 / up to 16 RV64); worker validates width.
+  | { type: 'write-register'; id: number; reg: number; valueHex: string }
   // Disassembly: same paused-only rule. address null = follow
   // the pause PC; an explicit address decodes forward from there.
   | { type: 'read-disassembly'; id: number; address: number | null };
@@ -216,11 +260,15 @@ export type DmWorkerEvent =
   | { type: 'refused'; command: string; rc: number; detail: string; snapshot?: DebugSnapshot }
   | { type: 'memory'; id: number; window: DebugMemoryWindow }
   | { type: 'memory-write'; id: number; result: DebugMemoryWrite }
+  // snapshot present on success: same pause, registers (and the
+  // s0/ra call stack) refreshed from the DM cache after the poke.
+  | { type: 'register-write'; id: number; result: DebugRegisterWrite; snapshot?: DebugSnapshot }
   | { type: 'disassembly'; id: number; disassembly: DebugDisassembly }
   | { type: 'error'; message: string };
 
 // ---- main -> sim worker ----
-export interface SimWorkerRequest {
+/** Icarus debug sim: vvp design + dbg_vpi side module. */
+export interface SimWorkerRunRequest {
   type: 'run';
   baseUrl: string;
   ringSab: SharedArrayBuffer;
@@ -243,6 +291,40 @@ export interface SimWorkerRequest {
   bpSab: SharedArrayBuffer;
 }
 
+/** Verilator debug sim (phase 4): `designBytes` is
+ *  build/sim-debug.wasm (the debug harness variant with
+ *  env.ring_* and env.bp_load imports — their presence is the
+ *  debug-capable artifact check), `firmwareHexBytes` the
+ *  firmware hex seeded into RAM at ramBase. Ring SAB is v2
+ *  (192 Int32), BP SAB is 96 Int32 (lo [0..31], generation
+ *  [32], hi [33..64]); optionsSab carries the same live
+ *  snapshot checkbox as the Icarus path. UART stdout streams
+ *  as 'stdout' events to the Simulate tab. */
+export interface SimWorkerRunVerilatorRequest {
+  type: 'run-verilator';
+  baseUrl: string;
+  ringSab: SharedArrayBuffer;
+  bpSab: SharedArrayBuffer;
+  optionsSab: SharedArrayBuffer;
+  /** sim-debug.wasm bytes. */
+  designBytes: ArrayBuffer;
+  firmwareHexBytes: ArrayBuffer;
+  timeoutCycles: number;
+  /** Session geometry, when the sim worker needs it (firmware
+   *  seeding / ring publication); the DM worker publishes
+   *  ram base/size/entry into ring [112..117] itself. */
+  verilator?: {
+    xlen: 64;
+    ramBase: number;
+    ramSize: number;
+    entryPc: number;
+  };
+}
+
+export type SimWorkerRequest =
+  | SimWorkerRunRequest
+  | SimWorkerRunVerilatorRequest;
+
 // ---- sim worker -> main ----
 export type SimWorkerEvent =
   | { type: 'stdout'; text: string }
@@ -257,6 +339,10 @@ export type SimWorkerEvent =
   // blocks. `endTimePs` is the last flushed section end and may
   // lag `haltTimePs` — the synthesized waveform ends at
   // endTimePs, never claim otherwise.
+  // Verilator sessions reuse this event with different payload
+  // semantics: `dump` is a COMPLETE FST file (flushed at the
+  // pause) and `sidecar` is empty (zero bytes) — no synthesis
+  // step; endTimePs == haltTimePs.
   | {
       type: 'fst-snapshot';
       cause: number;

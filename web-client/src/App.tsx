@@ -3139,7 +3139,7 @@ function App() {
   const handleWatchpointChange = useCallback((wp: DebugWatchpoint | null) => {
     const projNow = projectService.getCurrent()
     if (!projNow) return
-    const r = watchpointManager.set(projNow.name, wp)
+    const r = watchpointManager.set(projNow.name, wp, debugSession.getState().verilatorDebug)
     if (!r.ok) return
     debugSession.updateWatchpoint(watchpointManager.get(projNow.name))
     void projectService.persistState()
@@ -7224,6 +7224,8 @@ function App() {
                 onReadMemory={(address) => debugSession.readMemory(address)}
                 onWriteMemory={(address, size, value) =>
                   debugSession.writeMemory(address, size, value)}
+                onWriteRegister={(reg, valueHex) =>
+                  debugSession.writeRegister(reg, valueHex)}
                 onReadDisassembly={(address) =>
                   debugSession.readDisassembly(address)}
                 onStop={() => void debugSession.stop()}
