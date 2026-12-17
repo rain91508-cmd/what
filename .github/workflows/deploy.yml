@@ -89,31 +89,16 @@ jobs:
         working-directory: web-client
         run: npm run build
 
-      # 6b. 若最新 Release 带有示例数据包 (examples_kdb_waves.tar.xz)，
-      # 解包并生成静态清单，一并发布到 dist/kdb_fst/，使 Pages 上的
-      # 客户端可以静态模式打开示例设计；没有数据包则只发布客户端。
-      - name: Bundle example KDB/FST data from latest release
+      # 6b. Bundle static data: demo project zips from the repo,
+      # example KDB/FST package + riscv-clang toolchain downloaded
+      # and sha256-verified from the tools-lazy-vN prerelease
+      # (web-client/tools/lazy-tools.json, docs/lazy-tools.md),
+      # then what-index.json. Same script as the Cloudflare Pages
+      # build. Public repo: GH_TOKEN only avoids API rate limits.
+      - name: Bundle static data (examples + lazy tools)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          mkdir -p /tmp/release-data /tmp/kdb_fst
-          if gh release download --pattern 'examples_kdb_waves.tar.xz' --dir /tmp/release-data; then
-            tar -xJf /tmp/release-data/examples_kdb_waves.tar.xz -C /tmp/release-data
-            find /tmp/release-data -name '*.kdb' -exec cp {} /tmp/kdb_fst/ \;
-            find /tmp/release-data -name '*.fst' -exec cp {} /tmp/kdb_fst/ \;
-          else
-            echo 'Latest release has no examples_kdb_waves.tar.xz asset; bundling demo projects only.'
-          fi
-          # Demo projects live in the repo and are always bundled:
-          # the static index lists them under "projects" and the
-          # client offers them in the open dialog's Projects tab.
-          cp examples/projects/*.zip /tmp/kdb_fst/
-          python3 examples/make_static_index.py /tmp/kdb_fst
-          mkdir -p web-client/dist/kdb_fst
-          cp -r /tmp/kdb_fst/. web-client/dist/kdb_fst/
-          echo 'Bundled example data for static mode:'
-          ls web-client/dist/kdb_fst
+        run: bash web-client/scripts/bundle-static-data.sh
 
       # 7. GitHub Pages 发布设置
       - name: Setup Pages

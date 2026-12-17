@@ -20,6 +20,16 @@ export type { KdbStats } from './verilatorKdb';
 // commit, with phase-1 verification re-run (plan §2.3). Never bump one alone.
 export const VERILATOR_WASM_VERSION = '1.1.1';
 export const CLANG_VERSION = '22.0.0-git20695-13';
+/**
+ * Firmware-only RISC-V clang: rain91508-cmd/yowasp-clang release
+ * 22.0.0-git20542-5 (LLVM 22.1.0, WebAssembly+RISCV targets),
+ * served gzipped from /riscv-clang/ via the tools-lazy-vN GitHub
+ * prerelease, not git (tools/lazy-tools.json, docs/lazy-tools.md).
+ * It cannot replace the pinned model clang (missing WASI sysroot
+ * headers; model TUs fail) -- shell `riscv-clang` only, lazy-loaded
+ * on first firmware compile, HTTP-cached thereafter.
+ */
+export const RISCV_CLANG_VERSION = '22.0.0-git20542-5';
 /** Vendored runtime + harness revision; part of the model cache key. */
 export const VERILATOR_RUNTIME_VERSION = '5';
 export const HARNESS_VERSION = '5';
@@ -37,7 +47,7 @@ const DEFAULT_TRACE_DEPTH = 2;
 // Worker protocol (implemented by src/workers/verilatorWorker.ts)
 // ---------------------------------------------------------------------------
 
-export type VerilatorWorkerTask = 'verilate' | 'clang' | 'runSim' | 'kdb' | 'kdbConvert';
+export type VerilatorWorkerTask = 'verilate' | 'clang' | 'riscvClang' | 'runSim' | 'kdb' | 'kdbConvert';
 
 export interface VerilatorWorkerRequest {
   id: number;
@@ -1522,7 +1532,7 @@ async function runShellClangPerTu(
  * in the result.
  */
 export async function runVerilatorToolTask(
-  task: 'verilate' | 'clang' | 'runSim',
+  task: 'verilate' | 'clang' | 'riscvClang' | 'runSim',
   opts: VerilatorToolTaskOptions,
   signal?: AbortSignal,
 ): Promise<VerilatorToolTaskResult> {

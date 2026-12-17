@@ -60,6 +60,78 @@ function clangUrl(toolchainBase?: string): string {
 
 const verilatorCache = new Map<string, Promise<VerilatorModule>>();
 const clangCache = new Map<string, Promise<RunClang>>();
+const riscvClangCache = new Map<string, Promise<RunClang>>();
+
+/**
+ * Firmware-only RISC-V clang (rain91508-cmd/yowasp-clang, served
+ * from /riscv-clang/ via the tools-lazy-vN prerelease, not git). The two large artifacts ship gzipped
+ * (.gzdata) so every file stays under Cloudflare Pages' 25 MiB
+ * limit (llvm.core.wasm is 89 MB raw, 24.2 MiB gzipped); the
+ * bundle fetches ./llvm.core.wasm and ./llvm-resources.tar
+ * relative to itself through globalThis.fetch (captured at import
+ * time), so install a fetch shim before importing it that serves
+ * those two URLs from the .gzdata siblings, decompressed.
+ * Lazy: nothing here runs until the first riscvClang task; the
+ * .gzdata responses carry immutable cache headers (_headers), so
+ * later firmware compiles reuse the browser HTTP cache.
+ */
+const RISCV_GZDATA: Record<string, { gz: string; size: number; type: string }> = {
+  'llvm.core.wasm': {
+    gz: 'llvm.core.wasm.gzdata', size: 89142508, type: 'application/wasm',
+  },
+  'llvm-resources.tar': {
+    gz: 'llvm-resources.tar.gzdata', size: 28467200,
+    type: 'application/octet-stream',
+  },
+};
+
+function installRiscvFetchShim(): void {
+  const scope = globalThis as typeof globalThis & {
+    __whatRiscvFetchShim?: boolean;
+  };
+  if (scope.__whatRiscvFetchShim) return;
+  scope.__whatRiscvFetchShim = true;
+  const nativeFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(
+      typeof input === 'string' || input instanceof URL ? String(input) : input.url,
+      self.location.href,
+    );
+    const name = url.pathname.split('/').pop() ?? '';
+    const gz = RISCV_GZDATA[name];
+    if (gz && url.pathname.includes('/riscv-clang/gen/')) {
+      const response = await nativeFetch(new URL(gz.gz, url), init);
+      if (!response.ok || !response.body) {
+        throw new Error(
+          `riscv-clang toolchain fetch failed: ${response.status} ${gz.gz}`);
+      }
+      const body = response.body.pipeThrough(new DecompressionStream('gzip'));
+      return new Response(body, {
+        headers: {
+          'content-type': gz.type,
+          'content-length': String(gz.size),
+        },
+      });
+    }
+    return nativeFetch(input, init);
+  };
+}
+
+function loadRiscvClang(): Promise<RunClang> {
+  // Same-origin: the toolchainBase mirror override applies
+  // to the CDN packages only, never to /riscv-clang/.
+  const url = new URL('/riscv-clang/gen/bundle.js', self.location.origin).href;
+  let cached = riscvClangCache.get(url);
+  if (!cached) {
+    cached = (async () => {
+      installRiscvFetchShim();
+      const module = (await import(/* @vite-ignore */ url)) as { runClang: RunClang };
+      return module.runClang;
+    })();
+    riscvClangCache.set(url, cached);
+  }
+  return cached;
+}
 
 function loadVerilator(toolchainBase?: string): Promise<VerilatorModule> {
   const url = verilatorUrl(toolchainBase);
@@ -824,7 +896,7 @@ async function runKdbConvert(
 
 self.addEventListener('message', (event: MessageEvent<VerilatorWorkerRequest>) => {
   const request = event.data;
-  if (!request || !['verilate', 'clang', 'runSim', 'kdb', 'kdbConvert'].includes(request.type)) return;
+  if (!request || !['verilate', 'clang', 'riscvClang', 'runSim', 'kdb', 'kdbConvert'].includes(request.type)) return;
   const post = (message: VerilatorWorkerEvent, transfer?: Transferable[]) =>
     self.postMessage(message, transfer ?? []);
   void (async () => {
@@ -861,8 +933,10 @@ self.addEventListener('message', (event: MessageEvent<VerilatorWorkerRequest>) =
         );
         return;
       }
-      if (request.type === 'clang') {
-        const runClang = await loadClang(request.toolchainBase);
+      if (request.type === 'clang' || request.type === 'riscvClang') {
+        const runClang = request.type === 'riscvClang'
+          ? await loadRiscvClang()
+          : await loadClang(request.toolchainBase);
         const inputs: Record<string, Uint8Array> = {};
         for (const [path, buffer] of Object.entries(request.files ?? {})) {
           inputs[path] = new Uint8Array(buffer);

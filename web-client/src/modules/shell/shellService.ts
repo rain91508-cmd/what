@@ -31,7 +31,7 @@ const COMMANDS = [
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
   'iverilog', 'vvp', 'make', 'yosys', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
-  'verilator', 'clang', 'clang++', 'wasirun', 'what-kdb',
+  'verilator', 'clang', 'clang++', 'riscv-clang', 'wasirun', 'what-kdb',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -421,6 +421,10 @@ const TOOLS: ToolDef[] = [
   {
     id: 'clang', label: 'Clang (WASI)', commands: ['clang', 'clang++'],
     assets: [], lazy: true,
+  },
+  {
+    id: 'riscv-clang', label: 'Clang (RISC-V firmware)',
+    commands: ['riscv-clang'], assets: [], lazy: true,
   },
 ];
 
@@ -888,6 +892,17 @@ const WHAT_KDB_SHELL_HELP = `[what-kdb] usage: what-kdb --top <module> <V<top>.t
     what-kdb --top soc build/obj/Vsoc.tree.json build/obj/Vsoc.tree.meta.json -o build/design.kdb
 `;
 
+const RISCV_CLANG_SHELL_HELP = `[riscv-clang] usage: riscv-clang [clang options] <sources...>
+  Firmware-only RISC-V clang (rain91508-cmd/yowasp-clang, pinned;
+  docs/verilator-backend.md), lazy-loaded on first use (~29 MB,
+  cached thereafter). Freestanding ELF example:
+    riscv-clang --target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 \
+      -mcmodel=medany -O2 -g -ffreestanding -nostdlib -fuse-ld=lld \
+      -B/usr/bin -Wl,--no-relax -Wl,-T,link.ld start.S hello.c -o build/hello.elf
+  No RISC-V libc/compiler-rt: startup and linker script are the
+  project's. For WASI/model compilation use clang/clang++ instead.
+`;
+
 const WASIRUN_SHELL_HELP = `[wasirun] usage: wasirun <file.wasm> [args...]
   Runs a WASI preview1 program (clang output, compiled sim model)
   with the project tree as its working directory; files it writes
@@ -982,7 +997,7 @@ function rewriteToolArgs(
   return out;
 }
 
-type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'wasirun' | 'what-kdb';
+type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'riscv-clang' | 'wasirun' | 'what-kdb';
 
 async function runToolchainCommand(
   command: ToolchainCommand,
@@ -1000,6 +1015,10 @@ async function runToolchainCommand(
   if (command === 'verilator' && argv.length === 1 && ['-h', '--help'].includes(argv[0])) {
     report(VERILATOR_SHELL_HELP, capture);
     return 0;
+  }
+  if (command === 'riscv-clang' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
+    report(RISCV_CLANG_SHELL_HELP, capture);
+    return argv.length ? 0 : 1;
   }
   if (command === 'wasirun' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
     report(WASIRUN_SHELL_HELP, capture);
@@ -1024,6 +1043,7 @@ async function runToolchainCommand(
   }
   const toolId =
     command === 'verilator' ? 'verilator'
+    : command === 'riscv-clang' ? 'riscv-clang'
     : command === 'wasirun' || command === 'what-kdb' ? null
     : 'clang';
   try {
@@ -1152,9 +1172,9 @@ async function runToolchainCommand(
       const args = rewriteToolArgs(command, argv, files);
       seedOutputDirs(args);
       result = await runVerilatorToolTask(
-        'clang',
+        command === 'riscv-clang' ? 'riscvClang' : 'clang',
         {
-          args: [command, ...args],
+          args: [command === 'riscv-clang' ? 'clang' : command, ...args],
           files,
           toolchainBase: base,
           onLog,
@@ -1203,7 +1223,7 @@ async function runToolchainCommand(
   }
 }
 
-const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|wasirun|what-kdb)(?:\s+(.*))?$/;
+const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|riscv-clang|wasirun|what-kdb)(?:\s+(.*))?$/;
 
 async function runMakeCommand(
   line: string,

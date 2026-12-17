@@ -116,7 +116,7 @@ can be set via localStorage `what:toolchainBase` (same layout).
 
 ## Shell tab commands
 
-`verilator`, `clang`, `clang++`, `wasirun` and `what-kdb` are shell
+`verilator`, `clang`, `clang++`, `riscv-clang`, `wasirun` and `what-kdb` are shell
 commands (intercepted like `yosys`, including in Makefile recipes),
 running the same pinned packages in the toolchain worker; first use
 downloads silently. The project tree is the tools' filesystem:
@@ -138,6 +138,29 @@ pointer to the post-commit read pointer and drops that
 assertion. Unpatched CVA6 sources stepped over a store will
 abort/hang the same way; verilating with `--no-assert` alone
 only converts the abort into the hang.
+
+`riscv-clang` is a second, firmware-only toolchain:
+rain91508-cmd/yowasp-clang 22.0.0-git20542-5 (LLVM 22.1.0,
+WebAssembly+RISCV targets), served gzipped from `/riscv-clang/`
+but not in git: it ships in the dedicated `tools-lazy-vN` GitHub
+prerelease and the Pages build downloads, sha256-verifies and
+unpacks it into `dist/` (`PIN.json` inside records provenance,
+hashes and the update procedure; see `docs/lazy-tools.md`). It compiles
+freestanding RISC-V firmware ELFs (`--target=riscv32/64-unknown-elf
+-march=… -mabi=… -ffreestanding -nostdlib -fuse-ld=lld -B/usr/bin
+-Wl,--no-relax -Wl,-T,link.ld start.S hello.c -g -o build/hello.elf`);
+no RISC-V libc/compiler-rt ships, so startup and linker script
+are the project's, and libcalls (`__divdi3`, `memcpy`) can fail
+to link. It is lazy-loaded: nothing downloads on page load or
+project import, only on the first `riscv-clang` invocation
+(~29 MB), HTTP-cached immutable thereafter. It must not replace
+the pinned `@yowasp/clang` model compiler — its resources tar
+lacks the WASI sysroot headers and Verilator model TUs fail with
+it (tested 2026-12-17). cva6-hello/c910-hello firmware now
+compiles from `hello.c` this way; no prebuilt ELF ships, and
+editing `hello.c` rebuilds only the ELF + hex. Already-imported
+copies of those examples need delete/re-import (or `make clean`
+after updating the Makefile) to pick this up.
 
 Referencing `what-verilator/` in a `verilator`/`clang++` command
 seeds the vendored runtime, deps, harnesses (`harness.cpp` and

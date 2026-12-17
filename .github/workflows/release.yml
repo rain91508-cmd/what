@@ -629,7 +629,6 @@ jobs:
           generate_release_notes: ${{ steps.version.outputs.notes_path == '' }}
           draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft }}
           files: |
-            examples/examples_kdb_waves.tar.xz
             artifacts/what-interpreter-linux/what-interpreter-linux-x86_64.tar.gz
             artifacts/what-interpreter-linux-arm64/what-interpreter-linux-arm64.tar.gz
             artifacts/what-interpreter-windows/what-interpreter-windows-x86_64.zip

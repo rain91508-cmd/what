@@ -128,3 +128,6 @@ step "done"
 ls -la "$OUT"
 echo
 echo "archive: $(ls -la "$HWDA/examples/examples_kdb_waves.tar.xz")"
+echo "NOTE: this tarball is not committed. Upload it to a new"
+echo "tools-lazy-vN prerelease and update size/sha256 in"
+echo "web-client/tools/lazy-tools.json (docs/lazy-tools.md)."
