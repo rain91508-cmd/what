@@ -15,11 +15,7 @@ function getCurrentHost(): string {
 }
 
 function getDefaultPort(): string {
-  const hostname = window.location.hostname;
-  if (hostname === 'what.chenp.eu.org') {
-    return '443';
-  }
-  return '8080';
+  return '443';
 }
 
 export function ConnectionDialog({ onConnect, onClose }: ConnectionDialogProps) {
@@ -59,7 +55,7 @@ export function ConnectionDialog({ onConnect, onClose }: ConnectionDialogProps) 
                 className="form-input"
                 value={port}
                 onChange={e => setPort(e.target.value)}
-                placeholder="8080"
+                placeholder="443"
               />
             </div>
           </div>
