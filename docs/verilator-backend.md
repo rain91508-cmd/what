@@ -2,7 +2,9 @@
 
 Status: phase 2 simulate flow plus phase 4 debug for the CVA6
 Tier A template and Makefile projects (`make debug` convention;
-see "Debug" below and docs/debug-contract.md). Icarus remains
+see "Debug" below and docs/debug-contract.md), plus the C910
+example at C1 (simulate-only; see "C910 example (C1)" below).
+Icarus remains
 the default
 backend; Verilator is selected per project in project settings.
 Projects with a Makefile always follow the Makefile settings.
@@ -208,3 +210,60 @@ dcache-coherence caveat, and waveform snapshot on halt via
 close/reopen FST segment merge are specified in the contract
 doc. RV32 Verilator debug and Tier B debug from the start are
 future work; picorv32 debugs via Icarus.
+
+## C910 example (C1)
+
+`examples/projects/c910-hello.zip` is a Makefile project in the
+cva6-hello shape (standard `verilator`/`clang++`/`wasirun` shell
+commands against the seeded `what-verilator/` runtime), brought
+to CVA6's Compile/Simulate/Wave level. C1 is simulate-only; the
+limits below are stated, not silent degradations. Example
+registration needs no registry entry: `bundle-static-data.sh`
+and the deploy workflow copy `examples/projects/*.zip` into
+`dist/kdb_fst/` and `examples/make_static_index.py` lists every
+zip there under `projects` in `what-index.json`, so the example
+appears in the static index as soon as the zip is in the repo.
+
+- **Compile scale is desktop-class.** The C910 RTL is far larger
+  than CVA6's low-memory config: the first Compile (verilate,
+  then clang over the generated model) is a minutes-scale,
+  memory-heavy desktop build, not a phone/tablet one, and the
+  wasm32 per-module caps above apply. Rebuilds follow the
+  Makefile's own dependencies; there is no prebuilt model.
+- **Trace depth 1, top ports only.** The example verilates with
+  `--trace-depth 1`, so the FST carries only the top wrapper's
+  ports (`clk`, `rst`, UART strobe/data, `done`); internal C910
+  signals are not traced. That is the deliberate C1 trade:
+  deeper tracing at this scale makes the model and the FST
+  grow past what the browser flow carries. The waveform tab
+  works on those top-level signals; there is no internal-signal
+  waveform in C1.
+- **RAM at 0.** Firmware RAM is based at `0x0` (unlike
+  cva6-hello's `0x8000_0000`), so the firmware ELF is linked and
+  entered at base 0 and its hex image is derived with base 0.
+  An ELF linked for a nonzero base will not boot here.
+- **No KDB (cap refusal).** Compile-time KDB generation refuses
+  elaborated AST JSON over the 64 MiB cap
+  (`KDB_JSON_CAP_BYTES` in `verilatorKdb.ts`) with the named
+  error "KDB generation skipped: elaborated AST JSON is N MiB,
+  over the 64 MiB cap (design too large for in-browser KDB)";
+  the C910 AST is well over that cap, so no `design.kdb` is
+  produced and the diagram/source views have nothing to load
+  for this project; Hierarchy/Signals fall back to browsing the
+  FST's own scopes/signals (identity prefix mapping), so Add
+  Signal works on the depth-1 top ports. The refusal is
+  non-fatal — Compile,
+  Simulate, and the depth-1 waveform are unaffected — and the
+  example Makefile does not gate `compile`/`sim` on `what-kdb`
+  (the same converter and cap; run explicitly it refuses the
+  same way). Drivers over 400k edges are likewise dropped with
+  a stated log line on designs that do fit.
+- **No debug in C1.** The C910 debug unit is the proprietary
+  HAD, not RISC-V Sdext, so the phase 4 `dbg_*` contract does
+  not apply and the Makefile has no `debug` target. Starting
+  Debug on a C910 Makefile project refuses by name ("C910 debug
+  is not available in C1 (simulate-only) … HAD debug is phase
+  C3") instead of falling through to Icarus or the generic
+  missing-target message. HAD-based debug is phase C3; a
+  Makefile that gains a real `debug` target then takes the
+  normal Makefile debug path.

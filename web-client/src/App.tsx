@@ -60,6 +60,7 @@ import { CachedKdbDialog } from './components/CachedKdbDialog'
 import { WaveSelectionDialog } from './components/WaveSelectionDialog'
 import { setWaveServedLocally, registerLocalBlobWave, importWaveFromUrl } from './modules/wSignal/localWaveStore'
 import { setWaveFallbackListener, getWaveGeneration } from './modules/wSignal/localWaveCore'
+import { buildFstSignalIndex, type FstSignalIndex } from './modules/wSignal/fstSignalBrowser'
 import { opfsDeleteWaveCache } from './core/cache/opfsAccess'
 import * as projectService from './modules/sim/projectService'
 import * as projectStore from './modules/sim/projectStore'
@@ -543,6 +544,11 @@ function App() {
   
   // Global selected module index for hierarchy/signal panel (1-based)
   const [selectedModuleIndex, setSelectedModuleIndex] = useState<number | null>(null)
+
+  // FST-derived hierarchy/signals fallback when no KDB is loaded
+  // but a waveform is (C910 C1: KDB refused over the 64 MiB cap).
+  const [fstSignalIndex, setFstSignalIndex] = useState<FstSignalIndex | null>(null)
+  const [fstSelectedScope, setFstSelectedScope] = useState<string | null>(null)
   
   // Expanded modules in hierarchy panel (1-based module indices)
   const [expandedModules, setExpandedModules] = useState<Set<number>>(new Set())
@@ -663,6 +669,41 @@ function App() {
   }, [activeTab])
   const currentWaveNameRef = useRef<string | null>(null);
   useEffect(() => { currentWaveNameRef.current = currentWaveName; }, [currentWaveName]);
+
+  // No KDB + waveform loaded: derive hierarchy/signals from the
+  // FST itself via the wave engine's signal list, so browsing
+  // and Add Signal work without a KDB (identity prefix mapping).
+  useEffect(() => {
+    if (kdbLoaded || !currentWaveName) {
+      setFstSignalIndex(null);
+      setFstSelectedScope(null);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const all: Array<{ handle: number; name: string; signalType: string; width: number }> = [];
+        const PAGE = 50000;
+        for (let offset = 0; ; offset += PAGE) {
+          const resp = await apiService.getWaveformSignals(currentWaveName, { limit: PAGE, offset });
+          const signals = (resp.data as any)?.signals ?? [];
+          if (resp.status !== 'success' || signals.length === 0) break;
+          all.push(...signals);
+          if (signals.length < PAGE) break;
+        }
+        if (cancelled || all.length === 0) return;
+        const index = buildFstSignalIndex(all);
+        setFstSignalIndex(index);
+        setFstSelectedScope(prev =>
+          prev !== null && index.signalsByScope.has(prev)
+            ? prev
+            : (index.roots[0]?.path ?? null));
+      } catch {
+        /* wave not searchable yet; panels stay empty as before */
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [kdbLoaded, currentWaveName, currentWaveTimeStamp]);
   const currentWaveTimeStampRef = useRef<number>(0);
   useEffect(() => { currentWaveTimeStampRef.current = currentWaveTimeStamp; }, [currentWaveTimeStamp]);
   // Separate counters for each tab type to ensure correct numbering
@@ -3854,6 +3895,10 @@ function App() {
   // Handle double-click on signal in waveform window
   // Uses globalId to build full signal info and jump to declaration
   const handleWaveformSignalDoubleClick = async (signal: Signal & { unique_id: number }) => {
+    if (signal.fstDerived) {
+      addMessage(`No declaration info for ${signal.name} (FST-derived, no KDB)`);
+      return;
+    }
     console.log('[App] handleWaveformSignalDoubleClick called, signal:', signal.name, 'globalId:', signal.globalId);
 
     // Use kdbManager to build full signal info from globalId.
@@ -4235,6 +4280,19 @@ function App() {
     }
     return null
   }
+  // FST-derived signal (no KDB): fullName is already the exact
+  // FST path, so the tab mapping is identity '' -> '' and no
+  // prefix discovery/dialog applies.
+  const stampIdentityMapping = (signal: Signal) => {
+    const spaceBeforeBracket = / \[\d+(?::\d+)?\]$/.test(signal.fullName)
+    setTabs(prev => prev.map(tab =>
+      tab.id === activeTab ? { ...tab, signalPrefix: '', serverPrefix: '', spaceBeforeBracket } : tab
+    ))
+    setCurrentWaveSignalPrefix('')
+    setCurrentWaveSignalServerPrefix('')
+    setCurrentWaveSignalSpaceBeforeBracket(spaceBeforeBracket)
+    updateProviderSettings('', '', spaceBeforeBracket)
+  }
   // The unique matched name consistent with a remembered mapping,
   // or null when none / more than one distinct name is consistent
   // (new, ambiguous, or conflicting mapping -> ask again).
@@ -4301,6 +4359,11 @@ function App() {
   const handleSignalAddToTableView = async (signal: Signal) => {
     if (!currentWaveName) {
       addMessage('No waveform loaded')
+      return
+    }
+    if (signal.fstDerived) {
+      stampIdentityMapping(signal)
+      addSignalToTableViewDirect(signal)
       return
     }
 
@@ -5236,6 +5299,11 @@ function App() {
     if (!currentWaveName && !useMockData) {
       setPendingMockSignal(signal)
       setShowMockDataDialog(true)
+      return
+    }
+    if (signal.fstDerived && currentWaveName) {
+      stampIdentityMapping(signal)
+      addSignalToWaveform(signal, signal.fullName)
       return
     }
 
@@ -7110,6 +7178,11 @@ function App() {
                 onFileDoubleClick={handleFileDoubleClick}
                 selectedModuleIndex={selectedModuleIndex}
                 kdbLoaded={kdbLoaded}
+                fstHierarchy={!kdbLoaded && fstSignalIndex ? {
+                  roots: fstSignalIndex.roots,
+                  selectedScope: fstSelectedScope,
+                  onScopeSelect: setFstSelectedScope,
+                } : null}
                 expandedModules={expandedModules}
                 onExpandedModulesChange={setExpandedModules}
                 paginationMap={hierarchyPagination}
@@ -7166,6 +7239,9 @@ function App() {
             >
               <SignalPanel
                 selectedModuleIndex={selectedModuleIndex}
+                fstSignals={!kdbLoaded && fstSignalIndex && fstSelectedScope !== null
+                  ? (fstSignalIndex.signalsByScope.get(fstSelectedScope) ?? [])
+                  : null}
                 onSignalAddToWaveform={handleSignalAddToWaveform}
                 onSignalAddToTableView={handleSignalAddToTableView}
                 onSignalDoubleClick={handleSignalDoubleClick}

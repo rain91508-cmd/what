@@ -293,6 +293,11 @@ export interface Signal {
   // rebuilding it from tab prefix settings loses the match whenever
   // the local prefix is empty but the server prefix is not.
   waveSignalName?: string;
+  // True when this signal was derived from the waveform (FST)
+  // itself because no KDB is loaded: fullName IS the exact FST
+  // path (identity prefix mapping), and there is no KDB
+  // declaration/driver info behind it.
+  fstDerived?: boolean;
   members?: SignalDef[];
   enumLiterals?: EnumLiteral[]; // non-empty for ENUM; name<->value mapping
   isSigned?: boolean; // signed type; DEC display sign-extends

@@ -19,11 +19,16 @@ interface SignalPanelProps {
     fullName: string;
   }) => void;
   pendingSelectedSignal?: number | null;
+  // FST-derived signals for the selected FST scope, when no KDB
+  // is loaded. Non-null switches the panel to local listing
+  // (search/pagination over this array, no kdbManager calls).
+  fstSignals?: Signal[] | null;
 }
 
 const DEFAULT_PAGE_SIZE = 50;
 
-export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSignalAddToTableView, onSignalDoubleClick, onSignalSelect, activeTabType, onSignalDrop, pendingSelectedSignal }: SignalPanelProps) {
+export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSignalAddToTableView, onSignalDoubleClick, onSignalSelect, activeTabType, onSignalDrop, pendingSelectedSignal, fstSignals }: SignalPanelProps) {
+  const fstMode = fstSignals != null;
   const { t } = useT();
   const [signals, setSignals] = useState<Signal[]>([]);
   const [loading, setLoading] = useState(false);
@@ -85,19 +90,23 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
     setSelectedSignalGlobalIds(new Set());
     setLastSelectedIndex(null);
     setExpandedSignalIds(new Set());
-    if (selectedModuleIndex) {
+    if (fstMode) {
+      setTotalSignalCount(fstSignals!.length);
+      loadSignalsForward(0);
+    } else if (selectedModuleIndex) {
       kdbManager.getModuleSignalCount(selectedModuleIndex).then(count => setTotalSignalCount(count));
       loadSignalsForward(0);
     } else {
       setTotalSignalCount(0);
     }
-  }, [selectedModuleIndex]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedModuleIndex, fstSignals]);
 
   // Reload when page size changes, preserving the current scroll position.
   // Intentionally NOT keyed on selectedModuleIndex (handled above) so the
   // module-change load always starts from 0 instead of a stale offset.
   useEffect(() => {
-    if (selectedModuleIndex) {
+    if (selectedModuleIndex || fstMode) {
       loadSignalsForward(currentRangeStart);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -241,7 +250,27 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
     };
   };
 
+  // Local paging over FST-derived signals: same filter/search and
+  // page shape as the KDB path, indices into the filtered list.
+  const loadFstSignals = (startIndex: number) => {
+    const all = fstSignals ?? [];
+    const filtered = all.filter(createFilterFn());
+    const start = Math.min(Math.max(0, startIndex), Math.max(0, filtered.length - 1));
+    const page = filtered.slice(start, start + pageSize);
+    setSignals(page);
+    setTotalSignalCount(filtered.length);
+    setCurrentRangeStart(filtered.length ? start : 0);
+    setCurrentRangeEnd(filtered.length ? start + page.length - 1 : -1);
+    setHasMoreForward(start + page.length < filtered.length);
+    setHasMoreBackward(start > 0);
+    setLoading(false);
+  };
+
   const loadSignalsForward = async (startIndex: number) => {
+    if (fstMode) {
+      loadFstSignals(startIndex);
+      return;
+    }
     if (!selectedModuleIndex) {
       setSignals([]);
       return;
@@ -298,6 +327,10 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
   };
 
   const loadSignalsBackward = async (startIndex: number) => {
+    if (fstMode) {
+      loadFstSignals(startIndex);
+      return;
+    }
     if (!selectedModuleIndex) {
       setSignals([]);
       return;
@@ -525,7 +558,7 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
         alignItems: 'center',
       }}>
         <span>{t('panel.signal.title')}</span>
-        {selectedModuleIndex && (
+        {(selectedModuleIndex || fstMode) && (
           <span style={{ fontSize: '11px', color: '#666', fontWeight: 'normal' }}>
             {selectedSignalGlobalIds.size > 1 
               ? `${selectedSignalGlobalIds.size} selected / ${totalSignalCount}`
@@ -626,7 +659,7 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
       </div>
 
       {/* Pagination bar (only show in paged mode) */}
-      {isPagedMode && selectedModuleIndex && (
+      {isPagedMode && (selectedModuleIndex || fstMode) && (
         <div style={{
           padding: '4px 8px',
           borderBottom: '1px solid #e0e0e0',
@@ -769,7 +802,7 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
 
       {/* Signal list */}
       <div style={{ flex: 1, overflow: 'auto' }}>
-        {!selectedModuleIndex ? (
+        {!selectedModuleIndex && !fstMode ? (
           <div style={{ 
             padding: '40px 20px', 
             textAlign: 'center', 
@@ -887,9 +920,12 @@ export function SignalPanel({ selectedModuleIndex, onSignalAddToWaveform, onSign
                     return;
                   }
 
-                  // If source tab is active or no tab, jump to declaration (will open source tab)
-                  // For source tab, only handle the first selected signal
-                  if ((activeTabType === 'source' || !activeTabType) && onSignalDoubleClick && selectedModuleIndex) {
+                  // FST-derived signals have no KDB declaration to
+                  // jump to: double-click adds to the waveform
+                  // (except in tableview, handled below).
+                  if (selectedSignals[0]?.fstDerived && activeTabType !== 'tableview' && onSignalAddToWaveform) {
+                    selectedSignals.forEach(s => onSignalAddToWaveform(s));
+                  } else if ((activeTabType === 'source' || !activeTabType) && onSignalDoubleClick && selectedModuleIndex) {
                     onSignalDoubleClick(selectedSignals[0], selectedModuleIndex);
                   } else if (activeTabType === 'waveform' && onSignalAddToWaveform) {
                     // Add selected signals one by one, removing each from selection after adding

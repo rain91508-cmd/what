@@ -3,6 +3,7 @@ import { kdbManager, type TreeNode } from '../modules/knowledge/kdbManager';
 import type { SourceFileInfo } from '../types/kdb';
 import { useT } from '../i18n';
 import { ProjectFilesPanel, type ProjectPanelProps } from './ProjectFilesPanel';
+import type { FstScopeNode } from '../modules/wSignal/fstSignalBrowser';
 
 /** What App supplies; DesignBrowser adds the artifact/snapshot sections. */
 export type ProjectPanelBaseProps = Omit<ProjectPanelProps, 'snapshotFiles' | 'onOpenSnapshotFile'>;
@@ -26,6 +27,13 @@ interface DesignBrowserProps {
     onNewProject: () => void;
     onOpenProject: () => void;
     onImportProject: () => void;
+  } | null;
+  // FST-derived hierarchy fallback when no KDB is loaded but a
+  // waveform is: scope tree parsed from FST signal names.
+  fstHierarchy?: {
+    roots: FstScopeNode[];
+    selectedScope: string | null;
+    onScopeSelect: (scope: string) => void;
   } | null;
 }
 
@@ -55,7 +63,8 @@ export function DesignBrowser({
   paginationMap: controlledPagination,
   onPaginationChange,
   project,
-  projectBar
+  projectBar,
+  fstHierarchy
 }: DesignBrowserProps) {
   const { t } = useT();
   const [activeTab, setActiveTab] = useState<TabType>('hierarchy');
@@ -642,7 +651,61 @@ export function DesignBrowser({
     );
   };
 
+  const [fstExpanded, setFstExpanded] = useState<Set<string>>(new Set());
+  const renderFstScope = (node: FstScopeNode, depth: number): React.ReactNode => {
+    const isExpanded = fstExpanded.has(node.path);
+    const isSelected = fstHierarchy?.selectedScope === node.path;
+    return (
+      <div key={node.path || '(top)'}>
+        <div
+          className={`tree-node ${isSelected ? 'selected' : ''}`}
+          style={{
+            display: 'flex', alignItems: 'center', height: '24px', cursor: 'pointer',
+            backgroundColor: isSelected ? '#e3f2fd' : 'transparent',
+            paddingLeft: `${depth * 16 + 4}px`,
+          }}
+          onClick={() => fstHierarchy?.onScopeSelect(node.path)}
+          title={node.path || node.name}
+        >
+          <span
+            onClick={(e) => {
+              e.stopPropagation();
+              setFstExpanded(prev => {
+                const next = new Set(prev);
+                if (next.has(node.path)) next.delete(node.path); else next.add(node.path);
+                return next;
+              });
+            }}
+            style={{
+              width: '16px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+              marginRight: '4px', fontSize: '10px', color: node.children.length ? '#666' : 'transparent',
+              flexShrink: 0,
+            }}
+          >
+            {node.children.length ? (isExpanded ? '▼' : '▶') : ''}
+          </span>
+          <span style={{ fontSize: '12px', color: '#333', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {node.name}
+          </span>
+          {node.signalCount > 0 && (
+            <span style={{ fontSize: '10px', color: '#999', marginLeft: '6px' }}>{node.signalCount}</span>
+          )}
+        </div>
+        {isExpanded && node.children.map(child => renderFstScope(child, depth + 1))}
+      </div>
+    );
+  };
+
   const renderHierarchyTab = () => {
+    // No KDB but a waveform is loaded: browse FST scopes instead
+    // of an empty hierarchy (C910 C1 has no KDB by cap refusal).
+    if (!kdbLoaded && fstHierarchy && fstHierarchy.roots.length > 0) {
+      return (
+        <div className="tree-view" style={{ flex: 1, overflow: 'auto', padding: '4px' }}>
+          {fstHierarchy.roots.map(node => renderFstScope(node, 0))}
+        </div>
+      );
+    }
     if (loading) {
       return (
         <div style={{ padding: '20px', textAlign: 'center', color: '#999', flex: 1 }}>

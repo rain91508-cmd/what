@@ -462,6 +462,37 @@ class DebugSessionManager {
   }
 
   private async runStart(gen: number, options: DebugSessionOptions): Promise<void> {
+    // C910 C1 is simulate-only: its debug unit is the proprietary
+    // HAD, not RISC-V Sdext, so there is no dbg_* port contract to
+    // build against yet (phase C3). A C910 Makefile project without
+    // a `debug` target refuses by name here — before the picker /
+    // Icarus fallthrough below and before the SAB check, which is
+    // not the reason this project cannot debug. Detection is the
+    // project name or a Makefile mention (the c910-hello example
+    // carries both); a Makefile that gains a real `debug` target
+    // (C3) passes through to the normal Makefile debug path.
+    {
+      const proj = projectService.getCurrent();
+      if (proj && proj.name === options.projectName &&
+          (proj.tree ?? []).some(
+            (e) => e.path === 'Makefile' || e.path === 'makefile')) {
+        const makefile = await readMakefileText(proj);
+        const c910 = /c910/i.test(proj.name) ||
+          (makefile !== null && /c910/i.test(makefile));
+        // Same target shape shellService.makeGoalForButton accepts
+        // for `make debug` (single target name, not `debug :=`).
+        const hasDebugTarget = makefile !== null &&
+          /^debug\s*:(?![=])/m.test(makefile);
+        if (c910 && !hasDebugTarget) {
+          throw new Error(
+            'C910 debug is not available in C1 (simulate-only): ' +
+            'the C910 debug unit is the proprietary HAD, not ' +
+            'RISC-V Sdext, and this Makefile has no `debug` target ' +
+            'building build/sim-debug.wasm — HAD debug is phase C3. ' +
+            'Use Compile/Simulate and the waveform tab');
+        }
+      }
+    }
     if (typeof SharedArrayBuffer === 'undefined' || !window.crossOriginIsolated) {
       throw new Error(
         'SharedArrayBuffer unavailable: this browser did not grant cross-origin isolation, ' +
