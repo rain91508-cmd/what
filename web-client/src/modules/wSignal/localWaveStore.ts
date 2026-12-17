@@ -20,6 +20,7 @@
  * re-posts it (session-scoped: closing the page ends the source).
  */
 import { apiService } from '../../services/api';
+import { readBodyWithProgress, type DownloadProgress } from '../../services/downloadProgress';
 import { notePickedWaveFile, forgetLocalWave } from './localWaveCore';
 import { opfsDeleteWaveCache } from '../../core/cache/opfsAccess';
 
@@ -48,39 +49,7 @@ async function writeFile(dir: FileSystemDirectoryHandle, name: string, data: Arr
 
 /** Progress callback for FST downloads: bytes downloaded so far and
  * the total from Content-Length (0 when the server sends none). */
-export type WaveDownloadProgress = (downloaded: number, total: number) => void;
-
-/**
- * Read a fetch response body with progress reporting: stream the
- * body and invoke onProgress as chunks arrive. Falls back to a
- * single arrayBuffer() read when the response has no readable
- * stream.
- */
-async function readBodyWithProgress(response: Response, onProgress?: WaveDownloadProgress): Promise<ArrayBuffer> {
-  const total = Number(response.headers.get('Content-Length') || 0);
-  const reader = response.body?.getReader();
-  if (!reader) {
-    const data = await response.arrayBuffer();
-    onProgress?.(data.byteLength, total || data.byteLength);
-    return data;
-  }
-  const parts: Uint8Array[] = [];
-  let downloaded = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    parts.push(value);
-    downloaded += value.byteLength;
-    onProgress?.(downloaded, total);
-  }
-  const data = new Uint8Array(downloaded);
-  let offset = 0;
-  for (const part of parts) {
-    data.set(part, offset);
-    offset += part.byteLength;
-  }
-  return data.buffer;
-}
+export type WaveDownloadProgress = DownloadProgress;
 
 /** Whether the wave is currently marked for local serving. */
 export async function isWaveServedLocally(waveName: string): Promise<boolean> {

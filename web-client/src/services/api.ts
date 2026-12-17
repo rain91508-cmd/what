@@ -19,6 +19,7 @@ import type {
   ServerWaveFileInfo,
 } from '../types';
 import { serveLocalWaveFallback } from '../modules/wSignal/localWaveCore';
+import { readBodyWithProgress, type DownloadProgress } from './downloadProgress';
 
 // Static-server mode: a plain file host that cannot run the API.
 // The client fetches <base>/kdb_fst/what-index.json (written by
@@ -234,12 +235,16 @@ class ApiService {
 
   /** Fetch one file from a static server (an index entry's path,
    * resolved against <base>/kdb_fst/ like every static file). */
-  async downloadStaticFile(path: string): Promise<Uint8Array> {
+  async downloadStaticFile(
+    path: string,
+    onProgress?: DownloadProgress,
+    expectedSize?: number
+  ): Promise<Uint8Array> {
     const response = await this.fetchWithTimeout(this.resolveStaticPath(path), 120000);
     if (!response.ok) {
       throw new Error(`download failed: HTTP ${response.status} for ${path}`);
     }
-    return new Uint8Array(await response.arrayBuffer());
+    return new Uint8Array(await readBodyWithProgress(response, onProgress, expectedSize));
   }
 
   private resolveStaticPath(path: string): string {

@@ -11,10 +11,11 @@ interface KdbInfo {
 interface KdbSelectionDialogProps {
   onSelect: (kdbName: string) => void;
   onCancel: () => void;
-  /** A project zip picked from a static server, already
-   * downloaded: the app imports it and no wave selection
-   * follows (the project carries its own design). */
-  onSelectProject?: (name: string, bytes: Uint8Array) => void;
+  /** A project zip picked from a static server: the app downloads
+   * it (reporting progress in the Messages tab, like a KDB
+   * download) and imports it; no wave selection follows (the
+   * project carries its own design). */
+  onSelectProject?: (name: string, path: string, size?: number) => void;
 }
 
 export function KdbSelectionDialog({ onSelect, onCancel, onSelectProject }: KdbSelectionDialogProps) {
@@ -27,7 +28,6 @@ export function KdbSelectionDialog({ onSelect, onCancel, onSelectProject }: KdbS
   const [tab, setTab] = useState<'kdb' | 'project'>('kdb');
   const [projects, setProjects] = useState<StaticIndexEntry[]>([]);
   const [selectedProject, setSelectedProject] = useState<string>('');
-  const [downloading, setDownloading] = useState(false);
 
   useEffect(() => {
     loadKdbList();
@@ -97,18 +97,13 @@ export function KdbSelectionDialog({ onSelect, onCancel, onSelectProject }: KdbS
     onCancel();
   };
 
-  const handleProjectSelect = async (name: string) => {
+  const handleProjectSelect = (name: string) => {
     const entry = projects.find((p) => p.name === name);
-    if (!entry || !onSelectProject || downloading) return;
-    setDownloading(true);
-    try {
-      const bytes = await apiService.downloadStaticFile(entry.path);
-      onSelectProject(entry.name, bytes);
-      onCancel();
-    } catch {
-      setDownloading(false);
-      setError(t('dialog.kdbSelection.error'));
-    }
+    if (!entry || !onSelectProject) return;
+    // Close first so the download progress line in the Messages
+    // tab is visible while the zip streams in (as with KDBs).
+    onSelectProject(entry.name, entry.path, entry.size);
+    onCancel();
   };
 
   const handleDoubleClick = (kdbName: string) => {
@@ -118,7 +113,7 @@ export function KdbSelectionDialog({ onSelect, onCancel, onSelectProject }: KdbS
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (tab === 'project') {
-      if (selectedProject) void handleProjectSelect(selectedProject);
+      if (selectedProject) handleProjectSelect(selectedProject);
     } else if (selectedKdb) {
       handleSelect(selectedKdb);
     }
@@ -255,7 +250,7 @@ export function KdbSelectionDialog({ onSelect, onCancel, onSelectProject }: KdbS
                     key={p.name}
                     className={`kdb-item ${selectedProject === p.name ? 'selected' : ''}`}
                     onClick={() => setSelectedProject(p.name)}
-                    onDoubleClick={() => void handleProjectSelect(p.name)}
+                    onDoubleClick={() => handleProjectSelect(p.name)}
                     style={{
                       padding: '10px',
                       border: '1px solid #e0e0e0',
@@ -318,12 +313,10 @@ export function KdbSelectionDialog({ onSelect, onCancel, onSelectProject }: KdbS
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={tab === 'project' ? !selectedProject || downloading : !selectedKdb}
+              disabled={tab === 'project' ? !selectedProject : !selectedKdb}
             >
               {tab === 'project'
-                ? downloading
-                  ? t('dialog.kdbSelection.downloading')
-                  : t('dialog.kdbSelection.downloadAndImport')
+                ? t('dialog.kdbSelection.downloadAndImport')
                 : t('dialog.downloadAndLoad')}
             </button>
           </div>

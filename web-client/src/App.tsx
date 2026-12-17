@@ -238,6 +238,51 @@ function reportWaveDownloadProgress(
   })
 }
 
+function formatDownloadBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1048576).toFixed(2)} MB`
+}
+
+// Live-updating Messages-tab progress line for project zip
+// downloads, mirroring the "Downloading KDB: NN%" lines above,
+// with bytes and average speed. Without a known total the line
+// shows megabytes downloaded instead of a percent.
+function reportProjectDownloadProgress(
+  setMessages: Dispatch<SetStateAction<string[]>>,
+  projectName: string,
+  downloaded: number,
+  total: number,
+  state: { lastPercent: number; lastStep: number; startedAt: number }
+): void {
+  const elapsed = (Date.now() - state.startedAt) / 1000
+  const speed = elapsed > 0.5 && downloaded > 0
+    ? `, ${formatDownloadBytes(Math.round(downloaded / elapsed))}/s`
+    : ''
+  let label: string
+  if (total > 0) {
+    const percent = Math.min(100, Math.round((downloaded / total) * 100))
+    if (percent === state.lastPercent && downloaded < total) return
+    state.lastPercent = percent
+    label = `Downloading project ${projectName}: ${percent}% (${formatDownloadBytes(downloaded)} / ${formatDownloadBytes(total)}${speed})`
+  } else {
+    const step = Math.floor(downloaded / 262144)
+    if (step === state.lastStep && downloaded > 0) return
+    state.lastStep = step
+    label = `Downloading project ${projectName}: ${formatDownloadBytes(downloaded)}${speed ? ` (${speed.slice(2)})` : ''}`
+  }
+  setMessages(prev => {
+    const last = prev.length > 0 ? prev[prev.length - 1] : ''
+    if (last.includes(`Downloading project ${projectName}:`)) {
+      const updated = prev.slice()
+      updated[updated.length - 1] = `[${new Date().toLocaleTimeString()}] ${label}`
+      return updated
+    }
+    const next = [...prev, `[${new Date().toLocaleTimeString()}] ${label}`]
+    return next.length > 100 ? next.slice(-100) : next
+  })
+}
+
 function App() {
   const { t } = useT()
   const [initialized, setInitialized] = useState(false)
@@ -259,6 +304,16 @@ function App() {
       waveProgressRef.current.set(name, st)
     }
     reportWaveDownloadProgress(setMessages, name, downloaded, total, st)
+  }
+  // Per-project progress-line state for reportProjectDownloadProgress.
+  const projectProgressRef = useRef(new Map<string, { lastPercent: number; lastStep: number; startedAt: number }>())
+  const handleProjectDownloadProgress = (name: string, downloaded: number, total: number) => {
+    let st = projectProgressRef.current.get(name)
+    if (!st) {
+      st = { lastPercent: -1, lastStep: -1, startedAt: Date.now() }
+      projectProgressRef.current.set(name, st)
+    }
+    reportProjectDownloadProgress(setMessages, name, downloaded, total, st)
   }
   const localWaveInputRef = useRef<HTMLInputElement>(null)
   // ---- Local project mode (phase2-spec §3.9) ----
@@ -7703,9 +7758,17 @@ function App() {
         <KdbSelectionDialog
           onSelect={handleKdbSelect}
           onCancel={() => setShowKdbSelectionDialog(false)}
-          onSelectProject={(name, bytes) => {
+          onSelectProject={(name, path, size) => {
             void (async () => {
               try {
+                projectProgressRef.current.delete(name)
+                handleProjectDownloadProgress(name, 0, size ?? 0)
+                const bytes = await apiService.downloadStaticFile(
+                  path,
+                  (downloaded, total) => handleProjectDownloadProgress(name, downloaded, total),
+                  size)
+                handleProjectDownloadProgress(name, bytes.byteLength, size ?? bytes.byteLength)
+                addMessage(`Project download complete: ${name} (${formatDownloadBytes(bytes.byteLength)}), importing...`)
                 const result = await projectStore.importProjectZip(
                   bytes, name.replace(/\.zip$/i, ''), 'WHAT local simulation')
                 await enterProjectFlow(result.name)
@@ -7713,6 +7776,8 @@ function App() {
                 addMessage(`Project downloaded and imported: ${result.name}`)
               } catch (err) {
                 addMessage(`Project download failed: ${err instanceof Error ? err.message : err}`)
+              } finally {
+                projectProgressRef.current.delete(name)
               }
             })()
           }}
