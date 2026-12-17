@@ -442,6 +442,7 @@ const translations: Translations = {
     disassemblyNote: 'rv-isa-Dekodierung (RV32I/RV64I+M+C) von SBA-Lesezugriffen im pausierten Zustand; Zieladresse muss eine Befehlsgrenze sein',
     disassemblyPausedOnly: 'nur im pausierten Zustand verfügbar',
     disassemblyStale: 'veraltet — Befehle aus Pause #{seq}, Ausführung ist weiter',
+    snapshotStale: 'veraltet — Momentaufnahme aus Pause #{seq}, Ausführung ist weiter',
     disassemblyIllegal: 'illegale Kodierung',
     disassemblyNeedsRv64: 'Nur-RV64-Befehl in einer RV32-Sitzung',
     disassemblyOnlyRv32: 'Nur-RV32-Befehl in einer RV64-Sitzung',

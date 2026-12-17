@@ -1125,13 +1125,16 @@ class DebugSessionManager {
           ...(this.state.disassembly
             ? { disassembly: { ...this.state.disassembly, stale: true } }
             : {}),
+          // Terminal: prior pause detail / hit marks do not carry
+          // over; only the never-paused explanation is kept.
+          hitBreakpointIds: [],
           detail: status === 'error'
             ? `terminal cause ${cause}`
             : this.state.pauseSeq === 0 && !this.stopReason
               ? (this.state.entryMode === 'breakpoint' && this.state.entryPc !== null
                   ? `entry breakpoint at 0x${this.state.entryPc.toString(16)} never hit before the program ended — ELF may not match this design`
                   : 'reset halt was not reached before the program ended — design may not implement the debug contract')
-              : this.state.detail,
+              : '',
         });
         this.maybeFinish(gen);
         return;

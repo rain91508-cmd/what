@@ -302,6 +302,13 @@ export function DebugWindow(props: DebugWindowProps) {
         ? `${hex(snap.pc)} (${t('debug.noLocation')})`
         : (t('debug.noLocation') as string);
   const live = ['starting', 'running', 'paused', 'stopping'].includes(s.status);
+  // Snapshot is last-pause data while execution moves on; label it
+  // stale like memory/disassembly instead of presenting its
+  // location/cause as current.
+  const snapshotStale = !!snap && ['starting', 'running', 'stopping'].includes(s.status);
+  const stalePrefix = snapshotStale
+    ? `${(t('debug.snapshotStale') as string).replace('{seq}', String(s.pauseSeq))} · `
+    : '';
   const paused = s.status === 'paused';
   const running = s.status === 'running' || s.status === 'starting';
 
@@ -396,7 +403,7 @@ export function DebugWindow(props: DebugWindowProps) {
       }}
     >
       <span data-testid="debug-state" style={{ fontWeight: 600 }}>{statusLabel}</span>
-      <span data-testid="debug-location" style={{ color: '#555' }}>{locationText}</span>
+      <span data-testid="debug-location" data-stale={snapshotStale ? 'true' : 'false'} style={{ color: snapshotStale ? '#b71c1c' : '#555' }}>{stalePrefix}{locationText}</span>
       {s.entryMode && (
         <span style={{ color: '#888' }}>
           {s.entryMode === 'breakpoint'
@@ -794,7 +801,7 @@ export function DebugWindow(props: DebugWindowProps) {
         {props.bottomTab === 'registers' && (
           <div data-testid="debug-bottom-pane-registers">
           <div style={{ fontWeight: 600, marginBottom: '6px' }}>{t('debug.registers')}</div>
-          <div data-testid="debug-registers-location" style={{ color: '#555', marginBottom: '6px' }}>{locationText}</div>
+          <div data-testid="debug-registers-location" data-stale={snapshotStale ? 'true' : 'false'} style={{ color: snapshotStale ? '#b71c1c' : '#555', marginBottom: '6px' }}>{stalePrefix}{locationText}</div>
           <div style={{ fontFamily: 'Consolas, Monaco, monospace', lineHeight: 1.7 }}>
             <div>
               pc{' '}

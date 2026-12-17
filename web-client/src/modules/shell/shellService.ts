@@ -267,7 +267,14 @@ async function noteArtifacts(
   // next command's scan does not register the same KDB a second time.
   if (kdb && artifactBaseline) {
     const canonicalSig = await readArtifactSignature(root, 'build/design.kdb');
-    if (canonicalSig) artifactBaseline.set('build/design.kdb', canonicalSig);
+    if (canonicalSig) {
+      artifactBaseline.set('build/design.kdb', canonicalSig);
+      // The mirror rewrote the canonical file (mtime bumped); mark
+      // it adopted too, or adoptChangedArtifacts re-registers the
+      // identical KDB at make end and the loader guard prints a
+      // spurious "Project KDB failed to load".
+      adoptedArtifacts.set('build/design.kdb', canonicalSig);
+    }
   }
 }
 
@@ -305,6 +312,16 @@ async function adoptChangedArtifacts(before: ArtifactScan): Promise<void> {
     simVvpPresent: pathCache.includes('build/sim.vvp'),
     fst,
   });
+  // noteShellArtifacts mirrors the KDB onto build/design.kdb,
+  // bumping its mtime; re-baseline baseline + adopted with the
+  // canonical signature so a later scan does not re-adopt it.
+  if (kdb) {
+    const canonicalSig = await readArtifactSignature(root, 'build/design.kdb');
+    if (canonicalSig) {
+      artifactBaseline?.set('build/design.kdb', canonicalSig);
+      adoptedArtifacts.set('build/design.kdb', canonicalSig);
+    }
+  }
 }
 
 function checkProjectSwitch() {

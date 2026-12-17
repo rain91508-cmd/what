@@ -444,6 +444,7 @@ const translations: Translations = {
     disassemblyNote: 'rv-isa decode (RV32I/RV64I+M+C) of SBA reads while paused; go-to address must be an instruction boundary',
     disassemblyPausedOnly: 'available while paused',
     disassemblyStale: 'stale — instructions from pause #{seq}, execution has moved on',
+    snapshotStale: 'stale — snapshot from pause #{seq}, execution has moved on',
     disassemblyIllegal: 'illegal encoding',
     disassemblyNeedsRv64: 'RV64-only instruction in an RV32 session',
     disassemblyOnlyRv32: 'RV32-only instruction in an RV64 session',

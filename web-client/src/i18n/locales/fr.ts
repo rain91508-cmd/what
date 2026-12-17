@@ -442,6 +442,7 @@ const translations: Translations = {
     disassemblyNote: 'décodage rv-isa (RV32I/RV64I+M+C) de lectures SBA en pause ; l\'adresse cible doit être une limite d\'instruction',
     disassemblyPausedOnly: 'disponible en pause',
     disassemblyStale: 'obsolète — instructions de la pause #{seq}, l\'exécution a avancé',
+    snapshotStale: 'obsolète — instantané de la pause #{seq}, l\'exécution a avancé',
     disassemblyIllegal: 'encodage illégal',
     disassemblyNeedsRv64: 'instruction RV64 uniquement dans une session RV32',
     disassemblyOnlyRv32: 'instruction RV32 uniquement dans une session RV64',

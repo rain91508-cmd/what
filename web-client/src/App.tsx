@@ -401,6 +401,10 @@ function App() {
   const projectWaveBypassRef = useRef(false)
   const projectHandlersRef = useRef<{ registerKdb: (kdb: Uint8Array) => Promise<boolean>; registerWave: (fst: Uint8Array, fstName: string) => Promise<void> } | null>(null)
   const projectKdbRegistrationRef = useRef<Promise<boolean> | null>(null)
+  // Serializes registerProjectKdb: overlapping registrations hit
+  // the loader's in-flight guard (spurious failure message) and a
+  // stale closure can clear() mid-load.
+  const projectKdbChainRef = useRef<Promise<unknown>>(Promise.resolve())
   const projectGateCompileActiveRef = useRef(false)
   const sessionConsoleLogsRef = useRef<projectService.ConsoleLogLine[] | null>(null)
   useEffect(() => projectService.subscribe(() => {
@@ -2647,7 +2651,7 @@ function App() {
     projectService.setKdbFileMap(map)
   }, [])
 
-  const registerProjectKdb = useCallback(async (kdbBytes: Uint8Array) => {
+  const registerProjectKdbInner = useCallback(async (kdbBytes: Uint8Array) => {
     const proj = projectService.getCurrent()
     if (!proj) return false
     const fileName = projectKdbIdOf() ?? `local-${proj.name}.kdb`
@@ -2675,6 +2679,15 @@ function App() {
     await buildProjectKdbFileMap()
     return true
   }, [kdbLoaded, currentKdbName, buildProjectKdbFileMap, setMessages])
+
+  const registerProjectKdb = useCallback((kdbBytes: Uint8Array): Promise<boolean> => {
+    const run = projectKdbChainRef.current.then(
+      () => registerProjectKdbInner(kdbBytes),
+      () => registerProjectKdbInner(kdbBytes),
+    )
+    projectKdbChainRef.current = run.catch(() => undefined)
+    return run
+  }, [registerProjectKdbInner])
 
   const registerProjectWave = useCallback(async (fst: Uint8Array, fstName: string) => {
     const file = new File([fst as unknown as BlobPart], fstName, { type: 'application/octet-stream' })

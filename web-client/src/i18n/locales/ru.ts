@@ -442,6 +442,7 @@ const translations: Translations = {
     disassemblyNote: 'декодирование rv-isa (RV32I/RV64I+M+C) чтений SBA на паузе; адрес перехода должен быть границей инструкции',
     disassemblyPausedOnly: 'доступно на паузе',
     disassemblyStale: 'устарело — инструкции с паузы #{seq}, выполнение ушло дальше',
+    snapshotStale: 'устарело — снимок с паузы #{seq}, выполнение ушло дальше',
     disassemblyIllegal: 'недопустимая кодировка',
     disassemblyNeedsRv64: 'инструкция только RV64 в сессии RV32',
     disassemblyOnlyRv32: 'инструкция только RV32 в сессии RV64',

@@ -444,6 +444,7 @@ const translations: Translations = {
     disassemblyNote: '暂停时 SBA 读取的 rv-isa 解码（RV32I/RV64I+M+C）；跳转地址必须是指令边界',
     disassemblyPausedOnly: '暂停时可用',
     disassemblyStale: '已过期 — 来自暂停 #{seq} 的指令，执行已继续',
+    snapshotStale: '已过期 — 来自暂停 #{seq} 的快照，执行已继续',
     disassemblyIllegal: '非法编码',
     disassemblyNeedsRv64: 'RV32 会话中的 RV64 专用指令',
     disassemblyOnlyRv32: 'RV64 会话中的 RV32 专用指令',

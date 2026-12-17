@@ -442,6 +442,7 @@ const translations: Translations = {
     disassemblyNote: '一時停止中の SBA 読み取りを rv-isa でデコード (RV32I/RV64I+M+C)。移動先アドレスは命令境界である必要があります',
     disassemblyPausedOnly: '一時停止中のみ利用可能',
     disassemblyStale: '古いデータ — 一時停止 #{seq} の命令、実行は進んでいます',
+    snapshotStale: '古いデータ — 一時停止 #{seq} のスナップショット、実行は進んでいます',
     disassemblyIllegal: '不正なエンコーディング',
     disassemblyNeedsRv64: 'RV32 セッション内の RV64 専用命令',
     disassemblyOnlyRv32: 'RV64 セッション内の RV32 専用命令',

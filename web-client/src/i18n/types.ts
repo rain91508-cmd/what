@@ -479,6 +479,7 @@ export interface Translations {
     disassemblyNote: string;
     disassemblyPausedOnly: string;
     disassemblyStale: string;
+    snapshotStale: string;
     disassemblyIllegal: string;
     disassemblyNeedsRv64: string;
     disassemblyOnlyRv32: string;
