@@ -665,10 +665,10 @@ try:
                     paste_all(pg, COUNTER2.replace("8'd2", "8'd3"))
                     time.sleep(0.6)
                     if pg.evaluate(
-                            "() => { const b = document.querySelector('.project-editor-save'); return b ? !b.disabled : null; }"):
+                            "() => { const b = document.querySelector('.toolbar-save-btn'); return b ? !b.disabled : null; }"):
                         break
             ck.say("FIX1 DEBUG save enabled (dirty):", pg.evaluate(
-                "() => { const b = document.querySelector('.project-editor-save'); return b ? !b.disabled : null; }"))
+                "() => { const b = document.querySelector('.toolbar-save-btn'); return b ? !b.disabled : null; }"))
             ok_menu = menu(pg, f"Close Project ({imported_name})", bar="Project")
             ck.say("FIX1 DEBUG close menu clicked:", ok_menu)
             dlg = wait_for(lambda: pg.query_selector(".unsaved-changes-dialog"), timeout=10)

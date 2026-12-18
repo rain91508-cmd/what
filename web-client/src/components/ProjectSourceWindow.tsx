@@ -149,7 +149,7 @@ export interface ProjectSourceWindowProps {
   signalPrefix?: string;
   serverPrefix?: string;
   spaceBeforeBracket?: boolean;
-  /** Suppress the file-name/save header row (debug tab source
+  /** Suppress the file-name header row (debug tab source
    *  panel, whose header carries the paused-state info instead;
    *  the plain source tab keeps its header). */
   hideHeader?: boolean;
@@ -973,14 +973,6 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
       >
         <span style={{ fontWeight: 600 }}>{props.fileName}</span>
         {dirty && <span style={{ color: '#fb8c00' }}>●</span>}
-        <button
-          onClick={props.onSave}
-          disabled={!dirty || props.readOnly}
-          style={{ padding: '1px 8px', fontSize: '11px', cursor: 'pointer' }}
-          className="project-editor-save"
-        >
-          {t('project.save')}
-        </button>
         {snapshotText !== null && (
           <label style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }}>
             <input

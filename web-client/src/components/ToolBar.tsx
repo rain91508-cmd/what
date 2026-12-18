@@ -55,6 +55,7 @@ const TbClock = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><pa
 const TbClockOff = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /><path d="M4.5 4.5l15 15" /></svg>);
 const TbBack = () => (<svg {...tbIconProps}><path d="M19 12H5" /><polyline points="12 19 5 12 12 5" /></svg>);
 const TbFolderOpen = () => (<svg {...tbIconProps}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2H5a2 2 0 0 1-2-2Z" /><path d="M3 9h18l-1.7 9.2A2 2 0 0 1 17.3 20H6.2a2 2 0 0 1-2-2.4L3 9Z" /></svg>);
+const TbSave = () => (<svg {...tbIconProps}><path d="M5 3h11l3 3v15H5Z" /><path d="M8 3v5h7V3" /><path d="M8 21v-7h8v7" /></svg>);
 const TbPlay = () => (<svg {...tbIconProps}><path d="M7 4.5v15l13-7.5Z" /></svg>);
 const TbPlayDouble = () => (<svg {...tbIconProps}><path d="M4 4.5v15l8.5-7.5Z" /><path d="M12.5 4.5v15L21 12Z" /></svg>);
 const TbStop = () => (<svg {...tbIconProps}><rect x="6" y="6" width="12" height="12" rx="1" /></svg>);
@@ -143,6 +144,13 @@ interface ToolBarProps {
   onProjectDebug?: () => void;
   projectDebugLive?: boolean;
   onProjectStop?: () => void;
+  // Save for the currently selected project source tab (the
+  // per-tab Save button moved here): App derives these from the
+  // active tab; no target (undefined callback) disables the button.
+  activeSourceFileName?: string;
+  activeSourceDirty?: boolean;
+  activeSourceReadOnly?: boolean;
+  onSaveActiveSource?: () => void;
 }
 
 export function ToolBar({
@@ -223,6 +231,10 @@ export function ToolBar({
   onProjectDebug,
   projectDebugLive,
   onProjectStop,
+  activeSourceFileName,
+  activeSourceDirty = false,
+  activeSourceReadOnly = false,
+  onSaveActiveSource,
 }: ToolBarProps) {
   const { t } = useT();
   const [inputValue, setInputValue] = useState<string>('');
@@ -692,6 +704,31 @@ export function ToolBar({
       >
         <TbX />
       </button>
+      <span style={{ position: 'relative', display: 'inline-flex' }}>
+        <button
+          className="tool-bar-button toolbar-save-btn"
+          title={activeSourceFileName
+            ? `${t('project.save')}: ${activeSourceFileName}`
+            : t('project.save')}
+          aria-label={t('project.save')}
+          data-active-file={activeSourceFileName ?? ''}
+          data-dirty={activeSourceDirty ? 'true' : 'false'}
+          onClick={onSaveActiveSource}
+          disabled={!onSaveActiveSource || !activeSourceDirty || activeSourceReadOnly}
+        >
+          <TbSave />
+        </button>
+        {activeSourceDirty && (
+          <span
+            className="toolbar-save-dirty-dot"
+            style={{
+              position: 'absolute', top: '1px', right: '1px',
+              width: '7px', height: '7px', borderRadius: '50%',
+              background: '#fb8c00', border: '1px solid #fff', pointerEvents: 'none',
+            }}
+          />
+        )}
+      </span>
 
       <div className="tool-bar-separator"></div>
       <button

@@ -778,6 +778,37 @@ function App() {
   // Get current active tab data
   const activeTabData = tabs.find(t => t.id === activeTab)
 
+  // The toolbar Save button serves the project file shown in the
+  // currently selected source tab (ProjectSourceWindow no longer
+  // carries its own Save button; its Ctrl+S command and this
+  // toolbar action are the two entrances to the same save path).
+  const activeProjectSource = (() => {
+    if (!proj || activeTabData?.type !== 'source' || !activeTabData.projectFile ||
+        activeTabData.projectFile.project !== proj.name) return null
+    const path = activeTabData.projectFile.path
+    const fileState = proj.files.find(f => f.name === path)
+    const explorerState = fileState ? undefined : proj.explorerFiles.find(f => f.path === path)
+    const state = fileState ?? explorerState
+    if (!state) return null
+    return {
+      path,
+      dirty: state.content !== state.savedContent,
+      readOnly: proj.readOnly || (explorerState ? explorerState.readOnly : false),
+    }
+  })()
+  const handleSaveActiveProjectSource = useCallback(() => {
+    const currentProj = projectService.getCurrent()
+    const tab = tabsRef.current.find(tb => tb.id === activeTabRef.current)
+    if (!currentProj || tab?.type !== 'source' || !tab.projectFile ||
+        tab.projectFile.project !== currentProj.name) return
+    const path = tab.projectFile.path
+    if (currentProj.files.some(f => f.name === path)) {
+      void projectService.saveFile(path)
+    } else if (currentProj.explorerFiles.some(f => f.path === path)) {
+      void projectService.saveExplorerFile(path)
+    }
+  }, [])
+
   // App is the PARENT of <WaveformProviderProvider>, so it cannot read the live
   // provider from context (it would only get the default `null`). We therefore own a
   // ref that the provider populates when it is created, so the menu toggles below can
@@ -7160,6 +7191,10 @@ function App() {
         onProjectDebug={handleProjectDebug}
         projectDebugLive={debugLive}
         onProjectStop={handleProjectStop}
+        activeSourceFileName={activeProjectSource?.path}
+        activeSourceDirty={activeProjectSource?.dirty ?? false}
+        activeSourceReadOnly={activeProjectSource?.readOnly ?? false}
+        onSaveActiveSource={activeProjectSource ? handleSaveActiveProjectSource : undefined}
         connected={connected}
         onRefreshCheck={handleManualRefreshCheck}
         onToggleAutoCheck={handleToggleAutoCheck}
