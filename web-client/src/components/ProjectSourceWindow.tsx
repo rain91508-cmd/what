@@ -104,6 +104,37 @@ function registerVerilog(m: typeof monaco) {
   });
 }
 
+let asmRegistered = false;
+function registerAsm(m: typeof monaco) {
+  if (asmRegistered) return;
+  asmRegistered = true;
+  if (m.languages.getLanguages().some((l) => l.id === 'asm')) return;
+  m.languages.register({ id: 'asm' });
+  m.languages.setMonarchTokensProvider('asm', {
+    tokenizer: {
+      root: [
+        [/\/\*/, 'comment', '@blockComment'],
+        [/(#|\/\/).*$/, 'comment'],
+        [/"([^"\\]|\\.)*"/, 'string'],
+        [/\.[a-zA-Z][\w.]*/, 'annotation'],
+        [/\b(x[0-9]+|zero|ra|sp|gp|tp|t[0-6]|s[0-9]+|s1[0-1]|a[0-7]|pc)\b/, 'variable.predefined'],
+        [/\b(addi?|sub|and|or|xor|andi|ori|xori|sll|srl|sra|slli|srli|srai|slt|slti|sltu|sltiu|lui|auipc|jal|jalr|beq|bne|blt|bge|bltu|bgeu|lb|lh|lw|ld|lbu|lhu|lwu|sb|sh|sw|sd|fence|fence\.i|ecall|ebreak|csrr|csrw|csrrw|csrrs|csrrc|csrrwi|csrrsi|csrrci|mret|sret|wfi|mul|mulh|mulhsu|mulhu|div|divu|rem|remu|lr\.w|lr\.d|sc\.w|sc\.d|amoswap\.w|amoswap\.d|amoadd\.w|amoadd\.d|call|ret|mv|li|la|nop|j|jr|seqz|snez|sltz|sgtz|beqz|bnez|blez|bgez|bltz|bgtz)\b/, 'keyword'],
+        [/\b(0x[0-9a-fA-F]+|[0-9]+)\b/, 'number'],
+        [/[A-Za-z_.$][\w.$]*:/, 'type.identifier'],
+      ],
+      blockComment: [
+        [/[^/*]+/, 'comment'],
+        [/\*\//, 'comment', '@pop'],
+        [/[/*]/, 'comment'],
+      ],
+    },
+  } as any);
+  m.languages.setLanguageConfiguration('asm', {
+    comments: { lineComment: '#', blockComment: ['/*', '*/'] },
+    brackets: [['[', ']'], ['(', ')']],
+  });
+}
+
 export interface ProjectSourceWindowProps {
   tabId: string;
   fileName: string;
@@ -142,8 +173,9 @@ export interface ProjectSourceWindowProps {
   /** Breakpoint gutter markers for this file (item 5.2): display
    *  line is the resolved actual line when known. */
   breakpointMarkers?: Array<{ line: number; state: 'enabled' | 'disabled' | 'unresolved' }>;
-  /** Gutter click toggles a breakpoint (C/C++ files; Verilog
-   *  gutter clicks keep the signal-expansion behavior). */
+  /** Gutter click toggles a breakpoint (C/C++ and assembly
+   *  files; Verilog gutter clicks keep the signal-expansion
+   *  behavior). */
   onToggleBreakpoint?: (line: number) => void;
   signalRadixMap?: Map<string, DisplayFormat>;
   signalPrefix?: string;
@@ -881,6 +913,7 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
     editorRef.current = ed;
     injectCss();
     registerVerilog(m);
+    registerAsm(m);
     decorationsRef.current = ed.createDecorationsCollection([]);
     jumpDecorationsRef.current = ed.createDecorationsCollection([]);
     execDecorationsRef.current = ed.createDecorationsCollection(
@@ -895,12 +928,13 @@ export function ProjectSourceWindow(props: ProjectSourceWindowProps) {
       const lineNumber = e.target.position?.lineNumber;
       if (!lineNumber) return;
       // Breakpoint toggle shares the gutter handler (item 5.2):
-      // C/C++ files toggle breakpoints from the glyph margin or
-      // the line-number gutter; other files keep signal expansion.
+      // C/C++ and assembly files toggle breakpoints from the glyph
+      // margin or the line-number gutter; other files keep signal
+      // expansion.
       const bp = bpPropsRef.current;
       if (
         bp.onToggle &&
-        (bp.language === 'c' || bp.language === 'cpp') &&
+        (bp.language === 'c' || bp.language === 'cpp' || bp.language === 'asm') &&
         (e.target.type === m.editor.MouseTargetType.GUTTER_GLYPH_MARGIN ||
           e.target.type === m.editor.MouseTargetType.GUTTER_LINE_NUMBERS)
       ) {

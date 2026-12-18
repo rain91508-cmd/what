@@ -13,6 +13,7 @@ export function monacoLanguageFor(path: string): string {
     case 'md': return 'markdown';
     case 'sh': case 'bash': return 'shell';
     case 'py': return 'python';
+    case 's': case 'asm': return 'asm';
     case 'js': case 'mjs': return 'javascript';
     case 'ts': return 'typescript';
     case 'yaml': case 'yml': return 'yaml';

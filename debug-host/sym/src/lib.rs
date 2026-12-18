@@ -65,7 +65,14 @@
 //! github.com/juanmmm21/rvscope `crates/rv-isa` @
 //! 169ea6dd0f247bd2c5741529aefad3815cfa06b1; see
 //! `vendor/rv-isa/VENDORED.md`).  Coverage is RV32I + RV64I with M and
-//! C.  The decode base comes from the loaded ELF class (ELF32 ->
+//! C from rv-isa, supplemented by host_sym's own `ext_disasm` module
+//! for the families rv-isa does not carry — the A extension, Zicsr,
+//! Zifencei, and the privileged no-operand system instructions
+//! (`mret`/`sret`/`wfi`/`dret`) — which the bare-metal demo
+//! firmwares use (the ditdah-a1 console lock is an `amoswap`, its
+//! startup reads CSRs).  The vendored sources stay unmodified, per
+//! VENDORED.md; rv-isa is consulted first, so its renderings never
+//! change.  The decode base comes from the loaded ELF class (ELF32 ->
 //! Rv32, ELF64 -> Rv64) so an RV64 design disassembles correctly
 //! later; with no ELF loaded the base defaults to Rv32, matching the
 //! current DM/shim path.  The JSON result carries the mnemonic and
@@ -89,6 +96,8 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+mod ext_disasm;
 
 use addr2line::Context;
 use gimli::{AttributeValue, DwarfSections, EndianSlice, LittleEndian, Reader};
@@ -997,17 +1006,37 @@ pub extern "C" fn sym_disassemble(address: i32, word: i32) -> i32 {
                     Some(instr.disassemble(address, RegisterStyle::Abi)),
                     None,
                 ),
-                Err(_) => match Instruction::decode_for(word, other) {
-                    Ok(instr) => (
+                // rv-isa's table ends at I+M+C; the A / Zicsr /
+                // Zifencei / privileged-system encodings are
+                // host_sym's own extension decode (ext_disasm),
+                // consulted only for words rv-isa rejected, in an
+                // encoding space disjoint from rv-isa's table.
+                Err(_) => match ext_disasm::decode_ext(word, base) {
+                    Some(ext) => (
                         4,
-                        Some(instr.spec().name.to_string()),
-                        Some(instr.disassemble(address, RegisterStyle::Abi)),
-                        Some(match base {
-                            Base::Rv32 => "needs-rv64",
-                            Base::Rv64 => "only-rv32",
-                        }),
+                        Some(ext.mnemonic),
+                        Some(ext.text),
+                        if ext.other_base_only {
+                            Some(match base {
+                                Base::Rv32 => "needs-rv64",
+                                Base::Rv64 => "only-rv32",
+                            })
+                        } else {
+                            None
+                        },
                     ),
-                    Err(_) => (4, None, None, Some("illegal")),
+                    None => match Instruction::decode_for(word, other) {
+                        Ok(instr) => (
+                            4,
+                            Some(instr.spec().name.to_string()),
+                            Some(instr.disassemble(address, RegisterStyle::Abi)),
+                            Some(match base {
+                                Base::Rv32 => "needs-rv64",
+                                Base::Rv64 => "only-rv32",
+                            }),
+                        ),
+                        Err(_) => (4, None, None, Some("illegal")),
+                    },
                 },
             }
         };

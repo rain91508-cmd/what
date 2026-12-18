@@ -826,6 +826,19 @@ Nécessite le support de WebGL 2.0 et WebAssembly.
 - **Documentation du Serveur** : `server/README.md`
 - **Documentation API** : `server/docs/API.md`
 
+## Remerciements
+
+WHAT repose sur les épaules de nombreux excellents projets open source. Remerciements particuliers à :
+
+- **[VeriSim](https://github.com/senolgulgonul/verisim)** (par senolgulgonul, GPL-2.0) — la simulation dans le navigateur de WHAT descend directement de VeriSim. Il a le premier démontré qu'Icarus Verilog peut être compilé en WebAssembly et que la simulation Verilog peut tourner entièrement dans le navigateur ; le script de build WASM de WHAT est adapté du `build.sh` de VeriSim, son patch de build dérive de l'`iverilog-wasm.patch` de VeriSim, et le fork Icarus de WHAT part de l'arborescence de VeriSim. Sans VeriSim, la simulation locale de WHAT n'existerait pas.
+- **[Icarus Verilog](https://github.com/steveicarus/iverilog)** (Stephen Williams et contributeurs, GPL-2.0) — le moteur de compilation et de simulation au cœur de WHAT.
+- **[Verilator](https://www.veripool.org/verilator/)** (Wilson Snyder et contributeurs, LGPL-3.0 / Artistic License 2.0) — la simulation et la génération de formes d'onde pour le backend Verilator, packagées pour le navigateur par [YoWASP](https://yowasp.org/).
+- **[LLVM / Clang](https://llvm.org/)** (Apache License 2.0 with LLVM exception) — la toolchain riscv-clang packagée par YoWASP, qui construit le firmware des démos et le C++ des modèles Verilator.
+- **[Emscripten](https://emscripten.org/)** (MIT) — la toolchain qui porte Icarus et le cœur de formes d'onde vers WebAssembly.
+- **[TCC](https://bellard.org/tcc/)** (Fabrice Bellard, LGPL) et son portage RISC-V [tcc-riscv32](https://github.com/sellicott/tcc-riscv32) — la compilation du firmware des projets de démonstration.
+- **[zstd](https://github.com/facebook/zstd)** (Meta, BSD-3-Clause) — le format de compression des fichiers KDB.
+- **[PicoRV32](https://github.com/YosysHQ/picorv32)** (Claire Xenia Wolf, ISC) — le cœur CPU inclus dans la démo picorv32-hello.
+
 ## Licence
 
 MIT License

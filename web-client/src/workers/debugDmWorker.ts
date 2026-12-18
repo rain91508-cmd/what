@@ -62,7 +62,7 @@ let entryArmed = false;
 // arm behind it (the pause already happened).
 let entryCoveredByUser = false;
 
-const ENTRY_WAIT_MS = 10000;
+const ENTRY_WAIT_MS = 120000;
 const RAM_SIZE = 131072;
 // Verilator/RV64 session geometry (ring v2). Null = Icarus ring
 // v1: RAM 0..RAM_SIZE, 32-bit addresses, CMD-RAM step path.
@@ -92,7 +92,7 @@ const alignDown4 = (v: number) => v - (v % 4);
 /** DWARF compilation-unit names from the session ELF, for the
  *  single-CU source alias fallback in resolveBreakpoints. */
 let elfUnitNames: string[] = [];
-const STEP_WAIT_MS = 3000;
+const STEP_WAIT_MS = 30000;
 const ABORT_WAIT_MS = 3000;
 // Resume waits for the next pause/terminal however long the program
 // runs; the user can Halt through the ring and the TB watchdog
@@ -515,7 +515,7 @@ function waitForPause(phase: string, timeoutMs: number): void {
     // [41] is a halt sequence counter on both rings: increment.
     Atomics.add(ring, 41, 1);
     Atomics.notify(ring, 0, Infinity);
-    const c2 = dm.dm_wait_pause(3000);
+    const c2 = dm.dm_wait_pause(30000);
     const detail = entryMode === 'breakpoint'
       ? `entry breakpoint at 0x${entryPc.toString(16)} never hit within ${timeoutMs} ms — ELF may not match this design`
       : `reset halt not reached within ${timeoutMs} ms — design may not implement the debug contract`;

@@ -824,6 +824,19 @@ Server 提供以下主要 API：
 - **Server 文档**: `server/README.md`
 - **API 文档**: `server/docs/API.md`
 
+## 致谢
+
+WHAT 站在许多优秀开源项目的肩膀上，在此特别感谢：
+
+- **[VeriSim](https://github.com/senolgulgonul/verisim)**（senolgulgonul，GPL-2.0）——WHAT 的浏览器端仿真直接源于 VeriSim。它首先证明了把 Icarus Verilog 编译到 WebAssembly、完全在浏览器里运行 Verilog 仿真是可行的；WHAT 的 WASM 构建脚本改编自 VeriSim 的 `build.sh`，构建补丁源于 VeriSim 的 `iverilog-wasm.patch`，WHAT 的 Icarus 分支也以 VeriSim 的代码树为起点。没有 VeriSim，就没有 WHAT 的本地仿真。
+- **[Icarus Verilog](https://github.com/steveicarus/iverilog)**（Stephen Williams 及贡献者，GPL-2.0）——WHAT 编译与仿真的核心引擎。
+- **[Verilator](https://www.veripool.org/verilator/)**（Wilson Snyder 及贡献者，LGPL-3.0 / Artistic License 2.0）——Verilator 后端的仿真与波形生成，经 [YoWASP](https://yowasp.org/) 打包后在浏览器中运行。
+- **[LLVM / Clang](https://llvm.org/)**（Apache License 2.0 with LLVM exception）——经 YoWASP 打包的 riscv-clang 工具链，负责示例固件的编译与 Verilator 模型的 C++ 构建。
+- **[Emscripten](https://emscripten.org/)**（MIT）——把 Icarus 和波形核心带到 WebAssembly 的工具链。
+- **[TCC](https://bellard.org/tcc/)**（Fabrice Bellard，LGPL）及其 RISC-V 移植 [tcc-riscv32](https://github.com/sellicott/tcc-riscv32)——示例工程的固件编译。
+- **[zstd](https://github.com/facebook/zstd)**（Meta，BSD-3-Clause）——KDB 文件的压缩格式。
+- **[PicoRV32](https://github.com/YosysHQ/picorv32)**（Claire Xenia Wolf，ISC）——picorv32-hello 示例内置的 CPU 核心。
+
 ## 许可证
 
 MIT License。例外：随附的 Icarus Verilog 仿真器二进制（`web-client/public/icarus/` 与 `web-client/public/debug/dbg_vpi.wasm`）及 `wasm-build/` 中的 GPL-2.0 文件按 GPL-2.0 授权，见 `wasm-build/GPL-2.0-NOTICE.txt`。

@@ -32,9 +32,9 @@
         ".fst"
       ],
       "name": "examples_kdb_waves.tar.xz",
-      "provenance": "kdb/ + waves/ flattened from the maintainer examples set; projects/ carries the in-git demo zips (tar projects/ is ignored at bundle time). Repacked in place on tools-lazy-v2 2026-12-17: ditdah-a1-hello.zip refreshed (firmware built from shipped sources with riscv-clang, console spinlock, trace depth 99).",
-      "sha256": "6a6bb9a9280a1ac520c59d5ac2b19e8efed2d2caa050d252beed19801705eb77",
-      "size": 37757060,
+      "provenance": "kdb/ + waves/ flattened from the maintainer examples set; projects/ carries the in-git demo zips (tar projects/ is ignored at bundle time). Repacked in place on tools-lazy-v2 2026-12-18: ditdah-a1-hello.zip refreshed (test program rewritten in C, console spinlock, trace depth 99).",
+      "sha256": "f706ea1ca8929a1cd064990e00b08c97f897bd09b390efacadbed67160151485",
+      "size": 37757452,
       "skipOversized": true,
       "tool": "examples-kdb-waves",
       "unpackTo": "kdb_fst",

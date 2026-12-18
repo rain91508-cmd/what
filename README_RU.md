@@ -825,6 +825,19 @@ KDB (база знаний) — это пользовательский бина
 - **Документация по серверу**: `server/README.md`
 - **Документация по API**: `server/docs/API.md`
 
+## Благодарности
+
+WHAT стоит на плечах многих замечательных проектов с открытым исходным кодом. Особая благодарность:
+
+- **[VeriSim](https://github.com/senolgulgonul/verisim)** (автор senolgulgonul, GPL-2.0) — браузерная симуляция в WHAT напрямую происходит от VeriSim. Именно он первым доказал, что Icarus Verilog можно скомпилировать в WebAssembly и выполнять симуляцию Verilog полностью в браузере; скрипт сборки WASM в WHAT адаптирован из `build.sh` проекта VeriSim, его сборочный патч производен от `iverilog-wasm.patch` проекта VeriSim, а форк Icarus в WHAT берёт начало от дерева VeriSim. Без VeriSim локальной симуляции в WHAT не существовало бы.
+- **[Icarus Verilog](https://github.com/steveicarus/iverilog)** (Stephen Williams и участники, GPL-2.0) — ядро компиляции и симуляции WHAT.
+- **[Verilator](https://www.veripool.org/verilator/)** (Wilson Snyder и участники, LGPL-3.0 / Artistic License 2.0) — симуляция и генерация осциллограмм для бэкенда Verilator, упакован для браузера проектом [YoWASP](https://yowasp.org/).
+- **[LLVM / Clang](https://llvm.org/)** (Apache License 2.0 with LLVM exception) — инструментарий riscv-clang в упаковке YoWASP, собирающий прошивку демо-проектов и C++ моделей Verilator.
+- **[Emscripten](https://emscripten.org/)** (MIT) — инструментарий, переносящий Icarus и ядро осциллограмм в WebAssembly.
+- **[TCC](https://bellard.org/tcc/)** (Fabrice Bellard, LGPL) и его порт для RISC-V [tcc-riscv32](https://github.com/sellicott/tcc-riscv32) — компиляция прошивки для демо-проектов.
+- **[zstd](https://github.com/facebook/zstd)** (Meta, BSD-3-Clause) — формат сжатия файлов KDB.
+- **[PicoRV32](https://github.com/YosysHQ/picorv32)** (Claire Xenia Wolf, ISC) — ядро процессора, включённое в демо picorv32-hello.
+
 ## Лицензия
 
 MIT License

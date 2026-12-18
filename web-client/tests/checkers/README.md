@@ -65,6 +65,8 @@ Fixture variables accept local file paths. Defaults are used where available; mi
 
 `check_staticproj.py` and `check_staticproj_default.py` generate their project fixtures from `examples/projects/picorv32-hello.zip`. `check_localsim.py` also extracts the PicoRV32 source from that repository archive. The `dbg_loads.py`, `dbg_loads3.py`, and `dbg_snap1.py` helpers are included here; the matching `WHAT_DBG_*` variables can override their paths. Golden logs, FST files, and kind-annotated KDBs still need local fixture paths for the checks that use them.
 
+The ditdah-a1 family (`check_ditdah.py`, `check_ditdah_debug.py`, `check_bp_source.py`, `check_disasm.py`) imports the in-repo `examples/projects/ditdah-a1-hello.zip` and builds it in the browser. The shipped project verilates with `--trace-depth 99`, whose in-browser C++ build needs a machine with enough RAM to finish the final link; on low-memory machines these checks stall at that step. `check_bp_source.py` and `check_disasm.py` build on `check_ditdah_debug.py`'s session helpers. In this VM, run Playwright with `TMPDIR` on a roomy filesystem (the default tmpfs is too small for the browser profile's OPFS during the build).
+
 ## Running checks
 
 Run an individual checker from this directory:

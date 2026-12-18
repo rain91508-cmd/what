@@ -826,6 +826,19 @@ WebGL 2.0およびWebAssemblyのサポートが必要です。
 - **サーバードキュメント**：`server/README.md`
 - **APIドキュメント**：`server/docs/API.md`
 
+## 謝辞
+
+WHAT は多くの優れたオープンソースプロジェクトの成果の上に成り立っています。特に以下に感謝します。
+
+- **[VeriSim](https://github.com/senolgulgonul/verisim)**（senolgulgonul、GPL-2.0）——WHAT のブラウザ内シミュレーションは VeriSim の直接の系譜にあります。Icarus Verilog を WebAssembly にコンパイルし、Verilog シミュレーションを完全にブラウザで実行できることを最初に実証したのが VeriSim です。WHAT の WASM ビルドスクリプトは VeriSim の `build.sh` を改編したもので、ビルドパッチは VeriSim の `iverilog-wasm.patch` に由来し、WHAT の Icarus フォークも VeriSim のツリーを起点としています。VeriSim なしに WHAT のローカルシミュレーションは存在しませんでした。
+- **[Icarus Verilog](https://github.com/steveicarus/iverilog)**（Stephen Williams と貢献者、GPL-2.0）——WHAT の中核をなすコンパイル／シミュレーションエンジン。
+- **[Verilator](https://www.veripool.org/verilator/)**（Wilson Snyder と貢献者、LGPL-3.0 / Artistic License 2.0）——Verilator バックエンドのシミュレーションと波形生成。[YoWASP](https://yowasp.org/) によりブラウザ向けにパッケージされています。
+- **[LLVM / Clang](https://llvm.org/)**（Apache License 2.0 with LLVM exception）——YoWASP によりパッケージされた riscv-clang ツールチェーン。デモ用ファームウェアと Verilator モデルの C++ をビルドします。
+- **[Emscripten](https://emscripten.org/)**（MIT）——Icarus と波形コアを WebAssembly へ移植するツールチェーン。
+- **[TCC](https://bellard.org/tcc/)**（Fabrice Bellard、LGPL）とその RISC-V 移植 [tcc-riscv32](https://github.com/sellicott/tcc-riscv32)——デモプロジェクトのファームウェアコンパイル。
+- **[zstd](https://github.com/facebook/zstd)**（Meta、BSD-3-Clause）——KDB ファイルの圧縮フォーマット。
+- **[PicoRV32](https://github.com/YosysHQ/picorv32)**（Claire Xenia Wolf、ISC）——picorv32-hello デモに同梱された CPU コア。
+
 ## ライセンス
 
 MIT License

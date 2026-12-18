@@ -826,6 +826,19 @@ Erfordert Unterstützung für WebGL 2.0 und WebAssembly.
 - **Server-Dokumentation**: `server/README.md`
 - **API-Dokumentation**: `server/docs/API.md`
 
+## Danksagungen
+
+WHAT steht auf den Schultern vieler hervorragender Open-Source-Projekte. Besonderer Dank gilt:
+
+- **[VeriSim](https://github.com/senolgulgonul/verisim)** (von senolgulgonul, GPL-2.0) — Die Simulation im Browser in WHAT geht direkt auf VeriSim zurück. Es hat als Erstes gezeigt, dass Icarus Verilog nach WebAssembly kompiliert werden und Verilog-Simulation vollständig im Browser laufen kann; WHATs WASM-Build-Skript ist von VeriSims `build.sh` adaptiert, sein Build-Patch leitet sich von VeriSims `iverilog-wasm.patch` ab, und WHATs Icarus-Fork geht von VeriSims Codebaum aus. Ohne VeriSim gäbe es die lokale Simulation von WHAT nicht.
+- **[Icarus Verilog](https://github.com/steveicarus/iverilog)** (Stephen Williams und Mitwirkende, GPL-2.0) — die Kompilier- und Simulations-Engine im Kern von WHAT.
+- **[Verilator](https://www.veripool.org/verilator/)** (Wilson Snyder und Mitwirkende, LGPL-3.0 / Artistic License 2.0) — Simulation und Wellenform-Erzeugung für das Verilator-Backend, von [YoWASP](https://yowasp.org/) für den Browser paketiert.
+- **[LLVM / Clang](https://llvm.org/)** (Apache License 2.0 with LLVM exception) — die von YoWASP paketierte riscv-clang-Toolchain, die die Demo-Firmware und den C++-Code der Verilator-Modelle baut.
+- **[Emscripten](https://emscripten.org/)** (MIT) — die Toolchain, die Icarus und den Wellenform-Kern nach WebAssembly bringt.
+- **[TCC](https://bellard.org/tcc/)** (Fabrice Bellard, LGPL) und sein RISC-V-Port [tcc-riscv32](https://github.com/sellicott/tcc-riscv32) — Firmware-Kompilierung für die Demo-Projekte.
+- **[zstd](https://github.com/facebook/zstd)** (Meta, BSD-3-Clause) — das Kompressionsformat der KDB-Dateien.
+- **[PicoRV32](https://github.com/YosysHQ/picorv32)** (Claire Xenia Wolf, ISC) — der in der picorv32-hello-Demo mitgelieferte CPU-Kern.
+
 ## Lizenz
 
 MIT License
