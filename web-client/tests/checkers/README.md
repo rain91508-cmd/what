@@ -67,6 +67,8 @@ Fixture variables accept local file paths. Defaults are used where available; mi
 
 The ditdah-a1 family (`check_ditdah.py`, `check_ditdah_debug.py`, `check_bp_source.py`, `check_disasm.py`) imports the in-repo `examples/projects/ditdah-a1-hello.zip` and builds it in the browser. The shipped project verilates with `--trace-depth 99`, whose in-browser C++ build needs a machine with enough RAM to finish the final link; on low-memory machines these checks stall at that step. `check_bp_source.py` and `check_disasm.py` build on `check_ditdah_debug.py`'s session helpers. In this VM, run Playwright with `TMPDIR` on a roomy filesystem (the default tmpfs is too small for the browser profile's OPFS during the build).
 
+The e203 family (`check_e203.py`, `check_e203_debug.py`, `check_e203_gate.py`) imports the in-repo `examples/projects/e203-hello.zip` (E203 Hummingbird v2, Icarus flow: tcc32 + iverilog) and builds it in the browser. `check_e203_debug.py` builds on `check_e203.py`'s OPFS helpers and the ditdah family's debug session helpers. `check_e203_gate.py` additionally runs the gate-level flow (`make synth-gates`, `make compile-gates`, `make sim-gates`); the shell's `yosys` command loads `@yowasp/yosys` through the `what:toolchainBase` hook, so the checker points it at the local toolchain mirror (`http://127.0.0.1:18097/`, layout `~/workspace/tcmirror/` with `@yowasp/yosys` symlinked to the pinned `yosys@0.66.1164` package, `gen/bundle.js` plus its sibling wasm/resource files). In this VM, run Playwright with `TMPDIR` on a roomy filesystem, as for the ditdah family.
+
 ## Running checks
 
 Run an individual checker from this directory:

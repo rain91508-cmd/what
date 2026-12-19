@@ -39,6 +39,7 @@ export function buildYosysGateScript(settings: YosysGateSettings): string {
 export interface YosysGateRequest {
   files: Record<string, Uint8Array>;
   settings: YosysGateSettings;
+  toolchainBase?: string;
 }
 
 export interface YosysGateResult {
@@ -122,7 +123,7 @@ export function runYosysGateWorker(
         bytes.byteOffset + bytes.byteLength,
       ) as ArrayBuffer;
     }
-    worker.postMessage({ id, type: 'synthesize', settings: request.settings, files },
+    worker.postMessage({ id, type: 'synthesize', settings: request.settings, files, toolchainBase: request.toolchainBase },
       Object.values(files));
   });
 }
@@ -130,6 +131,7 @@ export function runYosysGateWorker(
 export interface YosysCommandRequest {
   argv: string[];
   files: Record<string, Uint8Array>;
+  toolchainBase?: string;
 }
 
 export interface YosysCommandResult {
@@ -209,7 +211,7 @@ export function runYosysCommandWorker(
         bytes.byteOffset + bytes.byteLength,
       ) as ArrayBuffer;
     }
-    worker.postMessage({ id, type: 'run', argv: request.argv, files },
+    worker.postMessage({ id, type: 'run', argv: request.argv, files, toolchainBase: request.toolchainBase },
       Object.values(files));
   });
 }

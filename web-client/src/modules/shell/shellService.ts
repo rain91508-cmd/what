@@ -737,7 +737,7 @@ async function runYosysSynthesis(
     if (signal?.aborted || active.cancelled) return 130;
     report(`[synth-gates] Yosys ${YOSYS_VERSION} — mapping ${sourcePaths.join(', ')}\n`, capture);
     const result = await runYosysGateWorker(
-      { files, settings },
+      { files, settings, toolchainBase: toolchainBaseOverride() },
       (_stream, text) => report(text, capture),
       signal,
       (cancel) => { active.cancelCurrent = cancel; },
@@ -826,7 +826,7 @@ async function runYosysCommand(
     const files = await readShellToolFiles(root, YOSYS_IGNORED_FILE_RE);
     report(`[yosys] Yosys ${YOSYS_VERSION} — ${argv.join(' ')}\n`, capture);
     const result = await runYosysCommandWorker(
-      { argv, files },
+      { argv, files, toolchainBase: toolchainBaseOverride() },
       (_stream, text) => report(text, capture),
       signal,
       (cancel) => { active.cancelCurrent = cancel; },

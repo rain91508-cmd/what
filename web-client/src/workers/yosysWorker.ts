@@ -9,6 +9,7 @@ interface SynthesizeMessage {
   type: 'synthesize';
   settings: YosysGateSettings;
   files: Record<string, ArrayBuffer>;
+  toolchainBase?: string;
 }
 
 interface YosysRunMessage {
@@ -16,6 +17,7 @@ interface YosysRunMessage {
   type: 'run';
   argv: string[];
   files: Record<string, ArrayBuffer>;
+  toolchainBase?: string;
 }
 
 type YosysRequest = SynthesizeMessage | YosysRunMessage;
@@ -128,12 +130,21 @@ function collectChangedFiles(
   return changed;
 }
 
-async function loadYosys(): Promise<(
+// Pinned CDN URL by default, overridable per-message via toolchainBase
+// for local E2E/mirrors (verilatorWorker precedent): the mirror serves
+// the same layout (@yowasp/yosys/gen/bundle.js).
+function yosysUrl(toolchainBase?: string): string {
+  return toolchainBase
+    ? `${toolchainBase.replace(/\/?$/, '/')}@yowasp/yosys/gen/bundle.js`
+    : `https://cdn.jsdelivr.net/npm/@yowasp/yosys@${YOSYS_VERSION}/gen/bundle.js`;
+}
+
+async function loadYosys(toolchainBase?: string): Promise<(
   argv: string[],
   files: YosysFileTree,
   options: Record<string, unknown>,
 ) => Promise<Record<string, unknown>>> {
-  const moduleUrl = `https://cdn.jsdelivr.net/npm/@yowasp/yosys@${YOSYS_VERSION}/gen/bundle.js`;
+  const moduleUrl = yosysUrl(toolchainBase);
   const module = await import(/* @vite-ignore */ moduleUrl) as {
     runYosys: (
       argv: string[],
@@ -151,7 +162,7 @@ self.addEventListener('message', (event: MessageEvent<YosysRequest>) => {
     const post = (message: Record<string, unknown>, transfer?: Transferable[]) =>
       self.postMessage({ id: request.id, ...message }, transfer ?? []);
     try {
-      const runYosys = await loadYosys();
+      const runYosys = await loadYosys(request.toolchainBase);
       const inputFiles: YosysFileTree = {};
       for (const [path, buffer] of Object.entries(request.files)) {
         insertPath(inputFiles, path, new Uint8Array(buffer));

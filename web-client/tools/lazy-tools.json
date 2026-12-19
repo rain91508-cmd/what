@@ -32,9 +32,9 @@
         ".fst"
       ],
       "name": "examples_kdb_waves.tar.xz",
-      "provenance": "kdb/ + waves/ flattened from the maintainer examples set; projects/ carries the in-git demo zips (tar projects/ is ignored at bundle time). Repacked in place on tools-lazy-v2 2026-12-18: ditdah-a1-hello.zip refreshed (software breakpoints in the DMI debug harness: EBREAK patching via a hart-executed store gadget).",
-      "sha256": "919499b9de3cbb8461ac1c85fa891bba48e7948f6b30406afc9b7965a53070dd",
-      "size": 37762396,
+      "provenance": "kdb/ + waves/ flattened from the maintainer examples set; projects/ carries the in-git demo zips (tar projects/ is ignored at bundle time). Repacked in place on tools-lazy-v2 2026-12-18: ditdah-a1-hello.zip refreshed (software breakpoints in the DMI debug harness: EBREAK patching via a hart-executed store gadget). Repacked in place on tools-lazy-v2 2026-12-19: projects/e203-hello.zip added (E203 Hummingbird v2 demo: Icarus functional + debug, Yosys gate-level synthesis/simulation).",
+      "sha256": "e4361e6a07775efb003e5187211d21a4feb2e311ba9902eec357769e1c438c6e",
+      "size": 38546572,
       "skipOversized": true,
       "tool": "examples-kdb-waves",
       "unpackTo": "kdb_fst",
