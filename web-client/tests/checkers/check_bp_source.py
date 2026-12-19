@@ -23,11 +23,31 @@ both assembly runtime sources and the C test program):
      DWARF addresses (start.S:8 -> 0x80000000, console.c:60 ->
      0x80000144), and the source-tab markers are 'enabled',
      not 'unresolved'.
-  5. Boundary, asserted honestly: this design has no trigger
-     hardware (triggerCount=0), so the harness cannot arm the
-     breakpoints -- after resume-to-finish both rows must
-     still report data-hit 'false' (resolved, never hit),
-     never a fabricated hit.
+  5. Resume: the entry-vector breakpoint (start.S:8) must
+     HIT -- the session pauses again with the asm row
+     reporting data-hit 'true' and the pause location at
+     0x80000000. (The design has no trigger hardware; the
+     project harness implements software breakpoints: EBREAK
+     patch + dcsr.ebreakm, patched through the hart's own
+     store path so the fetch actually sees it.)
+  6. Continue: the console.c:60 acquire breakpoint hits.
+  7. During-session arming: while paused at the acquire hit,
+     set a third breakpoint (console.c:64, the spinlock
+     release) from the Debug tab's OWN source-pane gutter
+     (the pane that shows the pause location; switching to a
+     project source tab unmounts the Debug window and ends
+     the session -- pre-existing tab behavior, so the
+     in-tab pane is the during-session path). Its row must
+     resolve to 0x80000168.
+  8. Continue loop to finished: the acquire breakpoint
+     re-hits while the waiting hart retries the spinlock
+     (expected -- every arrival halts, as with a hardware
+     breakpoint), the release breakpoint hits too, and the
+     program still completes (status 'finished', which the
+     template only asserts after both hart lines are
+     captured whole and the FIFO drains) -- proving the
+     restore / step-over / re-patch sequence does not
+     corrupt execution.
 """
 import json
 import os
@@ -39,9 +59,9 @@ import harness2
 from check_splitorigin import menu, wait_for
 from check_shell import show_shell_tab, term_text, type_line, wait_shell_idle
 from check_ditdah import opfs_read, opfs_wait
-from check_ditdah_debug import dbg_status, dbg_text, wait_status
+from check_ditdah_debug import dbg_status, dbg_text, wait_status, loc_is
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "ditdah-a1-hello.zip")
+ZIP = '/tmp/ditdah-a1-hello.zip'
 PROJ = 'ditdah-a1-hello'
 ASM_PATH = 'include/firmware/runtime/start.S'
 ASM_LINE = 8
@@ -49,6 +69,8 @@ ASM_ADDR = '0x80000000'
 C_PATH = 'include/firmware/tests/console.c'
 C_LINE = 60
 C_ADDR = '0x80000144'
+C2_LINE = 64
+C2_ADDR = '0x80000168'
 
 
 def show_files(pg):
@@ -182,6 +204,31 @@ def bp_row(pg, bp_id):
     }
 
 
+def debug_gutter_click(pg, line):
+    """Click the line-number gutter of `line` in the Debug
+    tab's own source pane (the ProjectSourceWindow instance
+    showing the pause location's file)."""
+    for _ in range(30):
+        pt = pg.evaluate("""(line) => {
+          const view = document.querySelector(
+            '[data-testid=debug-source-view]');
+          if (!view) return null;
+          const nums = [...view.querySelectorAll('.line-numbers')];
+          const el = nums.find(
+            e => e.textContent.trim() === String(line));
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+        }""", line)
+        if pt:
+            pg.mouse.click(pt['x'], pt['y'])
+            pg.wait_for_timeout(600)
+            return True
+        pg.mouse.wheel(0, 240)
+        pg.wait_for_timeout(250)
+    return False
+
+
 def main():
     harness2.URL = 'http://127.0.0.1:18081/'
     ck = harness2.Checker('bp-source')
@@ -282,20 +329,86 @@ def main():
                   and not any('what-bp-unresolved' in m for m in marks),
                   str(marks))
 
-        # 5. Boundary: resume to finish; no fabricated hits.
-        rbtn = pg.locator('[data-testid=debug-resume]').first
-        if wait_for(lambda: rbtn.count() > 0 and rbtn.is_enabled(),
+        # 5. Resume: the entry-vector breakpoint must hit.
+        def resume_and_wait():
+            rbtn = pg.locator('[data-testid=debug-resume]').first
+            if not wait_for(
+                    lambda: rbtn.count() > 0 and rbtn.is_enabled(),
                     timeout=180, poll=1):
+                return None
             rbtn.click()
-            wait_status(pg, ('finished', 'trapped', 'timeout', 'error',
-                             'stopped'), timeout=900)
+            wait_for(lambda: dbg_status(pg) != 'paused',
+                     timeout=120, poll=1)
+            wait_status(pg, ('paused', 'finished', 'trapped',
+                             'timeout', 'error', 'stopped'),
+                        timeout=900)
+            return dbg_status(pg)
+
+        st = resume_and_wait()
         ra = bp_row(pg, asm_id)
+        loc = dbg_text(pg, 'debug-location')
+        ck.report('bp-hit-entry-vector',
+                  st == 'paused' and bool(ra)
+                  and ra['hit'] == 'true'
+                  and loc_is(loc, ASM_ADDR, 'start.S', ASM_LINE),
+                  f'status={st} row={ra} loc={loc}')
+
+        # 6. Continue: the acquire breakpoint hits next.
+        def continue_until(pred, max_resumes=60):
+            """Resume until pred() holds at a pause, or the
+            session finishes. Returns the final status."""
+            st = dbg_status(pg)
+            for _ in range(max_resumes):
+                if st == 'finished' or pred():
+                    return st
+                if st != 'paused':
+                    return st
+                st = resume_and_wait()
+            return st
+
+        st = continue_until(lambda: bool(bp_row(pg, c_id))
+                            and bp_row(pg, c_id)['hit'] == 'true')
         rc = bp_row(pg, c_id)
-        ck.report('bp-never-hit-on-ditdah',
-                  dbg_status(pg) == 'finished'
-                  and bool(ra) and ra['hit'] == 'false'
-                  and bool(rc) and rc['hit'] == 'false',
-                  f'status={dbg_status(pg)} asm={ra} c={rc}')
+        ck.report('bp-hit-acquire',
+                  bool(rc) and rc['hit'] == 'true',
+                  f'status={st} row={rc}')
+
+        # 7. Arm the release breakpoint during the session,
+        #    while paused at the acquire hit, via the Debug
+        #    tab's own source pane (which shows console.c at
+        #    the pause location).
+        view = pg.locator('[data-testid=debug-source-view]')
+        ck.report('bp-debug-view-on-console-c',
+                  view.count() > 0
+                  and C_PATH in (view.first.get_attribute('data-file')
+                                 or ''),
+                  f"data-file={view.first.get_attribute('data-file') if view.count() else None}")
+        clicked = debug_gutter_click(pg, C2_LINE)
+        ok = wait_for(lambda: has_bp(pg, C_PATH, C2_LINE), timeout=30)
+        c2_id = f'{C_PATH}:{C2_LINE}'
+        r2 = None
+        for _ in range(30):
+            r2 = bp_row(pg, c2_id)
+            if r2:
+                break
+            pg.wait_for_timeout(1000)
+        ck.report('bp-armed-during-session',
+                  bool(clicked) and bool(ok) and bool(r2)
+                  and r2['status'] == 'resolved'
+                  and C2_ADDR in r2['text'],
+                  f'clicked={clicked} state={ok} row={r2}')
+
+        # 8. Continue loop: acquire re-hits on spin retries,
+        #    release hits, program completes.
+        st = continue_until(
+            lambda: bool(bp_row(pg, c2_id))
+            and bp_row(pg, c2_id)['hit'] == 'true')
+        r2 = bp_row(pg, c2_id)
+        ck.report('bp-hit-release',
+                  bool(r2) and r2['hit'] == 'true', f'row={r2}')
+        st = continue_until(lambda: False)
+        ck.report('bp-run-to-finish', st == 'finished',
+                  f'status={st}')
         ck.summary()
     finally:
         try:
