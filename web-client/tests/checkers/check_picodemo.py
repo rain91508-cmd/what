@@ -134,7 +134,7 @@ def main():
             pg.mouse.click(cpu['x'], cpu['y'])
             pg.wait_for_timeout(1200)
         added = False
-        for _ in range(3):
+        for _ in range(20):
             row = pg.evaluate("""() => {
               const rows = [...document.querySelectorAll('.signal-panel [data-signal-global-id]')];
               const r = rows.find(x => (x.textContent || '').includes('clk'));
@@ -143,9 +143,24 @@ def main():
               return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
             }""")
             if not row:
-                break
+                # The panel populates asynchronously from the KDB;
+                # poll for the row instead of giving up at once.
+                pg.wait_for_timeout(1000)
+                continue
             pg.mouse.dblclick(row['x'], row['y'])
             pg.wait_for_timeout(1500)
+            # Adding a signal whose KDB path needs a prefix
+            # adjustment pops a confirmation dialog (the FST top
+            # scope lacks the KDB's work@ prefix); confirm it like
+            # check_reopen.add_signal / check_e203.
+            pg.evaluate("""() => {
+              const b = [...document.querySelectorAll(
+                '.dialog button, .dialog-overlay button')]
+                .find(x => ['Confirm', 'OK']
+                  .includes((x.innerText || '').trim()));
+              if (b) b.click();
+            }""")
+            pg.wait_for_timeout(1000)
             names = pg.evaluate("""() =>
               [...document.querySelectorAll('.waveform-signal-name')]
                 .map(e => e.textContent)""")
