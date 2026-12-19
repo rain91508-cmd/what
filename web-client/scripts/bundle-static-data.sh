@@ -8,8 +8,10 @@
 # connect to the deployed site in static-server mode.
 #
 # What it does, in order:
-#   1. Copy the demo project zips from examples/projects/ (in git,
-#      always bundled) into dist/kdb_fst/.
+#   1. Pack the demo project zips from the unzipped trees in
+#      examples/projects/ (in git, always bundled; packed
+#      deterministically by examples/pack_projects.py) into
+#      dist/kdb_fst/.
 #   2. Download the lazy assets from the dedicated tools-lazy-vN
 #      GitHub prerelease (scripts/fetch-lazy-tools.py, manifest
 #      web-client/tools/lazy-tools.json): the example KDB/FST data
@@ -47,10 +49,11 @@ fi
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 
-# Demo projects live in the repo and are always bundled. (The
-# projects/ copies inside examples_kdb_waves.tar.xz are ignored;
-# these in-git zips are authoritative.)
-cp "$REPO_ROOT"/examples/projects/*.zip "$OUT_DIR/"
+# Demo projects live in the repo as unzipped trees and are always
+# bundled. (The projects/ copies inside examples_kdb_waves.tar.xz
+# are ignored; these in-git trees are authoritative.)
+python3 "$REPO_ROOT/examples/pack_projects.py" pack \
+  "$REPO_ROOT/examples/projects" "$OUT_DIR"
 
 # Example KDB/FST data + riscv-clang toolchain from the
 # tools-lazy-vN prerelease, sha256-verified. Hard failure on any

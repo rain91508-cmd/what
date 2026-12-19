@@ -1,0 +1,10 @@
+read_verilog src/digital_clock.v
+read_verilog -lib include/synth-gates/cmos_cells.v
+hierarchy -check -top digital_clock
+synth -top digital_clock
+dfflibmap -liberty include/synth-gates/cmos_cells.lib
+abc -liberty include/synth-gates/cmos_cells.lib
+opt_clean
+check -assert
+stat -liberty include/synth-gates/cmos_cells.lib
+write_verilog -noattr build/synth-gates.v

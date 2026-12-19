@@ -1,0 +1,83 @@
+{
+  "format": 1,
+  "name": "cv32e40p-hello",
+  "top": "soc_tb",
+  "generation": "2012",
+  "defines": [],
+  "includeDirs": [
+    "src/core/include",
+    "include/synth-gates"
+  ],
+  "files": [
+    "src/core/cv32e40p_sim_clock_gate.sv",
+    "src/core/include/cv32e40p_apu_core_pkg.sv",
+    "src/core/include/cv32e40p_fpu_pkg.sv",
+    "src/core/include/cv32e40p_pkg.sv",
+    "src/core/cv32e40p_if_stage.sv",
+    "src/core/cv32e40p_cs_registers.sv",
+    "src/core/cv32e40p_register_file_ff.sv",
+    "src/core/cv32e40p_load_store_unit.sv",
+    "src/core/cv32e40p_id_stage.sv",
+    "src/core/cv32e40p_aligner.sv",
+    "src/core/cv32e40p_decoder.sv",
+    "src/core/cv32e40p_compressed_decoder.sv",
+    "src/core/cv32e40p_fifo.sv",
+    "src/core/cv32e40p_prefetch_buffer.sv",
+    "src/core/cv32e40p_hwloop_regs.sv",
+    "src/core/cv32e40p_mult.sv",
+    "src/core/cv32e40p_int_controller.sv",
+    "src/core/cv32e40p_ex_stage.sv",
+    "src/core/cv32e40p_alu_div.sv",
+    "src/core/cv32e40p_alu.sv",
+    "src/core/cv32e40p_ff_one.sv",
+    "src/core/cv32e40p_popcnt.sv",
+    "src/core/cv32e40p_apu_disp.sv",
+    "src/core/cv32e40p_controller.sv",
+    "src/core/cv32e40p_obi_interface.sv",
+    "src/core/cv32e40p_prefetch_controller.sv",
+    "src/core/cv32e40p_sleep_unit.sv",
+    "src/core/cv32e40p_core.sv",
+    "src/core/cv32e40p_top.sv",
+    "src/rtl/soc_tb.sv",
+    "tests/cv32e40p_native_debug_tb.sv"
+  ],
+  "includeFiles": [
+    {
+      "dir": "include/firmware",
+      "name": "hello.c"
+    },
+    {
+      "dir": "include/firmware",
+      "name": "start.S"
+    },
+    {
+      "dir": "include/firmware",
+      "name": "link.ld"
+    },
+    {
+      "dir": "include/synth-gates",
+      "name": "cmos_cells.v"
+    },
+    {
+      "dir": "include/synth-gates",
+      "name": "cmos_cells.lib"
+    },
+    {
+      "dir": ".",
+      "name": "README.md"
+    },
+    {
+      "dir": ".",
+      "name": "Makefile"
+    },
+    {
+      "dir": ".",
+      "name": "synth-gates.ys"
+    },
+    {
+      "dir": "tests",
+      "name": "cv32e40p_native_debug_tb.sv"
+    }
+  ],
+  "createdWith": "WHAT CV32E40P native-debug demo"
+}

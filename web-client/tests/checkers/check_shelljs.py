@@ -14,7 +14,8 @@ from check_splitorigin import menu, wait_for
 from check_shell import show_shell_tab, type_line, term_text, wait_shell_idle
 from check_picodemo import opfs_read, term_has
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "picorv32-hello.zip")
+from project_zip import project_zip
+ZIP = project_zip("picorv32-hello")
 
 GEN_JS = """// checker fixture: report the fib argument and stamp a file.
 const src = fs.readFile('src/hello.c');

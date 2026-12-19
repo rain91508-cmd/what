@@ -21,10 +21,14 @@ each manifest asset from the prerelease via the GitHub API,
 verifies size + sha256 against the manifest, and unpacks it into
 `dist/`: `dist/riscv-clang/` for the toolchain, and the examples
 package flattened (`kdb/*.kdb` + `waves/*.fst` by basename) into
-`dist/kdb_fst/` next to the in-git demo project zips, after which
+`dist/kdb_fst/` next to the demo project zips (packed at bundle
+time from the in-git trees, see below), after which
 `examples/make_static_index.py` writes `what-index.json`. The
 `projects/` copies inside the examples tarball are ignored — the
-in-git `examples/projects/*.zip` are authoritative. Any missing
+in-git demo project trees under `examples/projects/<name>/` are
+authoritative, and the bundle script packs them into
+`dist/kdb_fst/<name>.zip` deterministically
+(`examples/pack_projects.py`). Any missing
 asset, hash mismatch, or network failure fails the build loudly —
 a deploy without them would 404 at firmware-compile time and
 ship no example designs. The one oversized file,

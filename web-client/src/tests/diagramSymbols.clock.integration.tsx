@@ -1,6 +1,11 @@
 import React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import digitalClockDemoUrl from '../../../examples/projects/digital-clock.zip?url';
+import { demoProjectZip } from './demoProject';
+
+const clockTreeFiles = import.meta.glob(
+  '../../../examples/projects/digital-clock/**/*',
+  { query: '?raw', import: 'default', eager: true },
+) as Record<string, string>;
 import { PortDirection } from '../types/kdb';
 import { indexedDBManager } from '../core/storage/indexedDB';
 import { BlockDiagramWindow } from '../components/BlockDiagramWindow';
@@ -44,9 +49,8 @@ async function run(): Promise<void> {
   try {
     await initWasm();
     await indexedDBManager.initialize();
-    const response = await fetch(digitalClockDemoUrl);
-    assert(response.ok, `Cannot read digital-clock demo archive: ${response.status}`);
-    const entries = await store.readZip(new Uint8Array(await response.arrayBuffer()));
+    const entries = await store.readZip(demoProjectZip(
+      clockTreeFiles, '../../../examples/projects/digital-clock/'));
     const manifestEntry = entries.find(entry => entry.name === 'what-project.json');
     assert(manifestEntry, 'Digital-clock demo archive has no manifest');
 

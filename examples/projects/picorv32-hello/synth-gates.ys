@@ -1,0 +1,10 @@
+read_verilog src/picorv32.v src/picorv32_gate_top.v
+read_verilog -lib include/synth-gates/cmos_cells.v
+hierarchy -check -top picorv32_gate_top
+synth -top picorv32_gate_top
+dfflibmap -liberty include/synth-gates/cmos_cells.lib
+abc -liberty include/synth-gates/cmos_cells.lib
+opt_clean
+check -assert
+stat -liberty include/synth-gates/cmos_cells.lib
+write_verilog -noattr build/synth-gates.v

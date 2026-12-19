@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 #
 # gen_kdbs.sh — regenerate all example KDBs (with driver tracing) and package
-# them with waveform (.fst) files and demo project ZIPs into examples_kdb_waves.tar.xz
+# them with waveform (.fst) files and the demo projects (packed
+# from their unzipped trees in examples/projects/) into
+# examples_kdb_waves.tar.xz
 #
 # KDBs produced:
 #   c910.kdb       top openC910        flist C910_asic_rtl.fl            (CODE_BASE_PATH env)
@@ -17,6 +19,7 @@ set -euo pipefail
 HWDA=/home/cp/hwda
 INTERP="$HWDA/build/interpreter/what_interpreter"
 OUT="$HWDA/server/examples/kdb"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 step() { printf '\n==> %s\n' "$*"; }
 
@@ -94,35 +97,35 @@ for k in c910.kdb cv32e40p.kdb cva6.kdb ibex.kdb veer_eh2.kdb xiangshan.kdb; do
 done
 
 # ------------------------------ packaging ---------------------------------
-step "checking script-driven synthesis in packaged demo projects"
-python3 - "$HWDA/examples/projects" <<'PY'
+step "checking script-driven synthesis in demo project trees"
+python3 - "$SCRIPT_DIR/projects" <<'PY'
 import sys
-import zipfile
 from pathlib import Path
 
 projects_dir = Path(sys.argv[1])
 for name in ("digital-clock", "picorv32-hello"):
-    archive = projects_dir / f"{name}.zip"
-    if not archive.is_file():
-        raise SystemExit(f"ERROR: required demo ZIP is missing: {archive}")
-    with zipfile.ZipFile(archive) as project:
-        names = set(project.namelist())
-        if "synth-gates.ys" not in names:
-            raise SystemExit(f"ERROR: {archive} is missing synth-gates.ys")
-        makefile = project.read("Makefile").decode("utf-8")
-        if "yosys -s synth-gates.ys" not in makefile:
-            raise SystemExit(f"ERROR: {archive} does not invoke the standard Yosys script")
-        if "__what_yosys_synth_gates" in makefile:
-            raise SystemExit(f"ERROR: {archive} still invokes the legacy synthesis helper")
-        print(f"OK: {archive.name} includes synth-gates.ys and uses yosys -s")
+    tree = projects_dir / name
+    if not tree.is_dir():
+        raise SystemExit(f"ERROR: required demo project tree is missing: {tree}")
+    if not (tree / "synth-gates.ys").is_file():
+        raise SystemExit(f"ERROR: {tree} is missing synth-gates.ys")
+    makefile = (tree / "Makefile").read_text(encoding="utf-8")
+    if "yosys -s synth-gates.ys" not in makefile:
+        raise SystemExit(f"ERROR: {tree} does not invoke the standard Yosys script")
+    if "__what_yosys_synth_gates" in makefile:
+        raise SystemExit(f"ERROR: {tree} still invokes the legacy synthesis helper")
+    print(f"OK: {name} tree includes synth-gates.ys and uses yosys -s")
 PY
 
 step "packaging kdb/ + waves/ + projects/ into examples_kdb_waves.tar.xz"
-# The KDB/FST payload is produced under server/examples; project ZIPs come
-# from examples/projects and are the source of truth for the bundled demos.
-( cd "$HWDA" && tar -cJf examples/examples_kdb_waves.tar.xz \
-  -C server/examples kdb waves \
-  -C examples projects )
+# The KDB/FST payload is produced under server/examples; the demo
+# projects are packed from the unzipped trees in this repo's
+# examples/projects/ (the single source of truth) by pack_projects.py.
+python3 "$SCRIPT_DIR/pack_projects.py" tarball \
+  "$SCRIPT_DIR/projects" \
+  "$HWDA/server/examples/kdb" \
+  "$HWDA/server/examples/waves" \
+  "$HWDA/examples/examples_kdb_waves.tar.xz"
 
 step "done"
 ls -la "$OUT"

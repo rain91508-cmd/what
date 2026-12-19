@@ -1,0 +1,47 @@
+# synth-gates.ys -- gate-level synthesis of the E203 wrapper
+# for the WHAT e203-hello demo, mirroring picorv32-hello's
+# synth-gates.ys step for step. Run from the project root by
+# `make synth-gates` (the Makefile's yosys line); produces
+# build/synth-gates.v against the demo CMOS library in
+# include/synth-gates/.
+#
+# E203-specific points, all forced by the vendor RTL:
+#
+# - One read_verilog for the whole file list, with
+#   src/what_defines.v first: it carries the configuration
+#   defines (the inlined config.v + e203_defines.v), the same
+#   first-unit arrangement as the functional Icarus build.
+#   src/soc_tb.v, src/e203_dbg_wrap.v and
+#   src/e203_exu_regfile.v are NOT read: the first two are
+#   testbench/debug-contract code (the regfile storage and
+#   the hierarchical taps in them cannot cross a synthesis
+#   front end), and the regfile is replaced by its synthesis
+#   variant (include/gates/e203_exu_regfile_gates.v, local
+#   storage) read last. src/e203_gate_top.v is the
+#   synthesizable wrapper, the picorv32_gate_top counterpart.
+#
+# - -DFPGA_SOURCE: the vendor's own FPGA switch. With the
+#   functional build's DISABLE_SV_ASSERTION (from
+#   what_defines.v) the assertion/xchecker blocks are already
+#   compiled out; FPGA_SOURCE's one live effect here is
+#   e203_clkgate, which becomes a plain pass-through instead
+#   of a latch-based clock gate -- the demo CMOS library has
+#   no latch cell to map the latch to.
+#
+# - sirv_sim_ram (the ITCM/DTCM storage, 64 KiB each) is
+#   marked blackbox: it is a behavioural simulation model,
+#   not gate logic. The netlist instantiates it by name and
+#   the gate-level compile (see the Makefile) links the
+#   vendor's own src/sirv_sim_ram.v as its model, the same
+#   role cmos_cells.v plays for the standard cells.
+read_verilog -DFPGA_SOURCE src/what_defines.v src/e203_gate_top.v src/e203_biu.v src/e203_clk_ctrl.v src/e203_clkgate.v src/e203_core.v src/e203_cpu.v src/e203_cpu_top.v src/e203_dtcm_ctrl.v src/e203_dtcm_ram.v src/e203_extend_csr.v src/e203_exu.v src/e203_exu_alu.v src/e203_exu_alu_bjp.v src/e203_exu_alu_csrctrl.v src/e203_exu_alu_dpath.v src/e203_exu_alu_lsuagu.v src/e203_exu_alu_muldiv.v src/e203_exu_alu_rglr.v src/e203_exu_branchslv.v src/e203_exu_commit.v src/e203_exu_csr.v src/e203_exu_decode.v src/e203_exu_disp.v src/e203_exu_excp.v src/e203_exu_longpwbck.v src/e203_exu_nice.v src/e203_exu_oitf.v src/e203_exu_wbck.v src/e203_ifu.v src/e203_ifu_ifetch.v src/e203_ifu_ift2icb.v src/e203_ifu_litebpu.v src/e203_ifu_minidec.v src/e203_irq_sync.v src/e203_itcm_ctrl.v src/e203_itcm_ram.v src/e203_lsu.v src/e203_lsu_ctrl.v src/e203_reset_ctrl.v src/e203_srams.v src/e203_subsys_nice_core.v src/sirv_1cyc_sram_ctrl.v src/sirv_debug_csr.v src/sirv_gnrl_bufs.v src/sirv_gnrl_dffs.v src/sirv_gnrl_icbs.v src/sirv_gnrl_ram.v src/sirv_gnrl_xchecker.v src/sirv_sim_ram.v src/sirv_sram_icb_ctrl.v include/gates/e203_exu_regfile_gates.v
+read_verilog -lib include/synth-gates/cmos_cells.v
+setattr -mod -set blackbox 1 sirv_sim_ram
+hierarchy -check -top e203_gate_top
+synth -top e203_gate_top
+dfflibmap -liberty include/synth-gates/cmos_cells.lib
+abc -liberty include/synth-gates/cmos_cells.lib
+opt_clean
+check -assert
+stat -liberty include/synth-gates/cmos_cells.lib
+write_verilog -noattr build/synth-gates.v

@@ -1,0 +1,76 @@
+{
+  "format": 1,
+  "name": "ditdah-a1-hello",
+  "top": "soc",
+  "generation": "2012",
+  "files": [
+    "DitDahA1.sv",
+    "DitDahA1AxiPlatformBridge.sv",
+    "DitDahA1Backend.sv",
+    "DitDahA1ChiClusterFabric.sv",
+    "DitDahA1ChiHnf.sv",
+    "DitDahA1ChiIcn.sv",
+    "DitDahA1ChiLinkFsm.sv",
+    "DitDahA1ChiLinkSlice_w135_s1.sv",
+    "DitDahA1ChiLinkSlice_w370_s1.sv",
+    "DitDahA1ChiLinkSlice_w65_s1.sv",
+    "DitDahA1ChiLinkSlice_w96_s1.sv",
+    "DitDahA1ChiRnf_n0.sv",
+    "DitDahA1ChiSnfAxiBridge.sv",
+    "DitDahA1ClusterCrossbar_2h.sv",
+    "DitDahA1ClusterL2Bank_2h.sv",
+    "DitDahA1Cluster_2h.sv",
+    "DitDahA1CoherentLinkSlice.sv",
+    "DitDahA1Commit.sv",
+    "DitDahA1Core.sv",
+    "DitDahA1Csr.sv",
+    "DitDahA1DataCache.sv",
+    "DitDahA1DebugModule.sv",
+    "DitDahA1Decode.sv",
+    "DitDahA1Execute.sv",
+    "DitDahA1Fetch.sv",
+    "DitDahA1FloatLibrary.sv",
+    "DitDahA1Fpu.sv",
+    "DitDahA1Frontend.sv",
+    "DitDahA1Gpr.sv",
+    "DitDahA1InstructionCache.sv",
+    "DitDahA1Issue.sv",
+    "DitDahA1LocalInterrupts.sv",
+    "DitDahA1Lsu.sv",
+    "DitDahA1MulDiv.sv",
+    "DitDahA1Pmp.sv",
+    "DitDahA1Translation.sv",
+    "chiHnfDir_w_512x38.sv",
+    "dataDirty_b_256x8.sv",
+    "dataTags_128x27.sv",
+    "data_b_256x64.sv",
+    "instructions_1024x32.sv",
+    "l2Data_w_256x256.sv",
+    "l2Meta_w_128x9.sv",
+    "l2Tag_w_128x25.sv",
+    "tags_256x26.sv",
+    "what_tier_a_ditdah.sv"
+  ],
+  "includeFiles": [
+    {
+      "dir": "firmware/runtime",
+      "name": "start.S"
+    },
+    {
+      "dir": "firmware/runtime",
+      "name": "console.S"
+    },
+    {
+      "dir": "firmware/runtime",
+      "name": "link.ld"
+    },
+    {
+      "dir": "firmware/tests",
+      "name": "console.c"
+    }
+  ],
+  "verilator": {
+    "firmware": "build/software.elf"
+  },
+  "createdWith": "WHAT ditdah-a1-hello demo (Makefile, Verilator shell toolchain)"
+}

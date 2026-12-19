@@ -20,7 +20,8 @@ from check_splitorigin import menu, wait_for
 from check_reopen import simlog_text
 from playwright.sync_api import sync_playwright
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "digital-clock.zip")
+from project_zip import project_zip
+ZIP = project_zip("digital-clock")
 
 
 def strip_state(pg):

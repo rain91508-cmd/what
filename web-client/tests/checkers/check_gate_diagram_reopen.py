@@ -15,10 +15,8 @@ import harness2
 from harness2 import Checker, start_browser
 
 harness2.URL = harness2.configured_url("http://127.0.0.1:3000/")
-ZIP = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
-    "examples", "projects", "digital-clock.zip",
-)
+from project_zip import project_zip
+ZIP = project_zip("digital-clock")
 
 
 def wait_for(fn, timeout=60, description="condition"):

@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
 import checker_env
+from project_zip import project_zip
 from check_splitorigin import wait_for
 
 
@@ -25,7 +26,7 @@ def main():
         'WHAT_STATIC_KDB', checker_env.REPO_ROOT / 'examples' / 'cva6_test.kdb')
     static_root = checker_env.create_static_fixture(
         kdbs={'demo.kdb': sample_kdb},
-        projects={'picorv32-hello.zip': checker_env.REPO_ROOT / 'examples' / 'projects' / 'picorv32-hello.zip'})
+        projects={'picorv32-hello.zip': project_zip('picorv32-hello')})
     static_url, _static_server = checker_env.start_static_server(static_root, cors=True)
     static_port = str(urlsplit(static_url).port)
     ck = harness2.Checker('staticproj_default')

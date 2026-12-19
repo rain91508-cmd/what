@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "name": "digital-clock",
+  "top": "digital_clock",
+  "generation": "2005",
+  "defines": [],
+  "includeDirs": [],
+  "files": [
+    "digital_clock.v"
+  ],
+  "includeFiles": [
+    {
+      "dir": "synth-gates",
+      "name": "cmos_cells.lib"
+    },
+    {
+      "dir": "synth-gates",
+      "name": "cmos_cells.v"
+    },
+    {
+      "dir": "testbench",
+      "name": "tb_digital_clock.v"
+    }
+  ],
+  "createdWith": "WHAT local simulation demo"
+}

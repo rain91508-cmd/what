@@ -19,6 +19,9 @@ from playwright.sync_api import (
 )
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "checkers"))
+from project_zip import project_zip  # noqa: E402
+
 DEFAULT_BASE_URL = "http://localhost:5180"
 BREAKPOINT_SOURCE = "include/firmware/hello.c:50"
 
@@ -76,10 +79,9 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    repo_root = Path(__file__).resolve().parents[2]
-    demo_zip = repo_root / "examples" / "projects" / "picorv32-hello.zip"
+    demo_zip = Path(project_zip("picorv32-hello"))
     if not demo_zip.is_file():
-        raise FileNotFoundError(f"checked-in PicoRV32 demo is missing: {demo_zip}")
+        raise FileNotFoundError(f"packed PicoRV32 demo is missing: {demo_zip}")
 
     executable = (
         os.environ.get("WHAT_BROWSER_EXECUTABLE")

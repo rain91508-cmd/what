@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
 from harness2 import Checker, start_browser
 import checker_env
+from project_zip import project_zip as packed_project_zip
 
 PORT = ""
 ck = Checker("check_localsim")
@@ -163,7 +164,7 @@ counter_p = os.path.join(tmp, "counter.v")
 tb_p = os.path.join(tmp, "tb.v")
 open(counter_p, "w").write(COUNTER)
 open(tb_p, "w").write(TB)
-with ZipFile(checker_env.REPO_ROOT / "examples" / "projects" / "picorv32-hello.zip") as project_zip:
+with ZipFile(packed_project_zip("picorv32-hello")) as project_zip:
     pico_src = project_zip.read("src/picorv32.v").decode("utf-8")
 pico_p = os.path.join(tmp, "picorv32.v")
 open(pico_p, "w").write(pico_src)

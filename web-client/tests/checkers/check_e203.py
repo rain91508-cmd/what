@@ -20,7 +20,8 @@ from check_splitorigin import menu, wait_for
 from check_reopen import ensure_wave_tab
 from check_shell import show_shell_tab, term_text, type_line
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "e203-hello.zip")
+from project_zip import project_zip
+ZIP = project_zip("e203-hello")
 PROJ = 'e203-hello'
 
 

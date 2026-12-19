@@ -1,4 +1,9 @@
-import demoUrl from '../../../examples/projects/picorv32-hello.zip?url';
+import { demoProjectZip } from './demoProject';
+
+const picoTreeFiles = import.meta.glob(
+  '../../../examples/projects/picorv32-hello/**/*',
+  { query: '?raw', import: 'default', eager: true },
+) as Record<string, string>;
 import cmosSource from '../../../examples/synth-gates/cmos_cells.v?raw';
 import React from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -45,10 +50,9 @@ async function run(): Promise<void> {
   try {
     await initWasm();
     await indexedDBManager.initialize();
-    const response = await fetch(demoUrl);
-    assert(response.ok, `Cannot read demo archive: ${response.status}`);
     const imported = await store.importProjectZip(
-      new Uint8Array(await response.arrayBuffer()), name, 'symbol-integration-test');
+      demoProjectZip(picoTreeFiles, '../../../examples/projects/picorv32-hello/'),
+      name, 'symbol-integration-test');
     name = imported.name;
     kdbId = `${name}.kdb`;
     created = true;

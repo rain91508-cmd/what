@@ -1,0 +1,112 @@
+{
+  "format": 1,
+  "name": "ibex-hello",
+  "top": "soc_tb",
+  "generation": "2012",
+  "defines": [
+    "RVFI"
+  ],
+  "includeDirs": [
+    "ibex-core",
+    "ibex-core/rtl",
+    "ibex-core/prim-rtl",
+    "ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl"
+  ],
+  "files": [
+    "ibex-core/prim-rtl/prim_count_pkg.sv",
+    "ibex-core/prim-rtl/prim_cipher_pkg.sv",
+    "ibex-core/prim-rtl/prim_mubi_pkg.sv",
+    "ibex-core/prim-rtl/prim_secded_pkg.sv",
+    "ibex-core/prim-rtl/prim_util_pkg.sv",
+    "ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl/prim_ram_1p_pkg.sv",
+    "ibex-core/prim-rtl/prim_assert.sv",
+    "ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl/prim_buf.sv",
+    "ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl/prim_flop.sv",
+    "ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl/prim_clock_gating.sv",
+    "ibex-core/prim-rtl/prim_mubi4_sender.sv",
+    "ibex-core/prim-rtl/prim_mubi4_sync.sv",
+    "ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl/prim_ram_1p.sv",
+    "ibex-core/prim-rtl/prim_ram_1p_scr.sv",
+    "ibex-core/prim-rtl/prim_sec_anchor_buf.sv",
+    "ibex-core/prim-rtl/prim_secded_inv_39_32_dec.sv",
+    "ibex-core/prim-rtl/prim_secded_inv_39_32_enc.sv",
+    "ibex-core/prim-rtl/prim_secded_inv_64_57_dec.sv",
+    "ibex-core/prim-rtl/prim_secded_inv_64_57_enc.sv",
+    "ibex-core/rtl/ibex_pkg.sv",
+    "ibex-core/rtl/ibex_cheriot_pkg.sv",
+    "ibex-core/rtl/ibex_alu.sv",
+    "ibex-core/rtl/ibex_compressed_decoder.sv",
+    "ibex-core/rtl/ibex_controller.sv",
+    "ibex-core/rtl/ibex_counter.sv",
+    "ibex-core/rtl/ibex_cs_registers.sv",
+    "ibex-core/rtl/ibex_csr.sv",
+    "ibex-core/rtl/ibex_decoder.sv",
+    "ibex-core/rtl/ibex_ex_block.sv",
+    "ibex-core/rtl/ibex_fetch_fifo.sv",
+    "ibex-core/rtl/ibex_id_stage.sv",
+    "ibex-core/rtl/ibex_if_stage.sv",
+    "ibex-core/rtl/ibex_load_store_unit.sv",
+    "ibex-core/rtl/ibex_multdiv_slow.sv",
+    "ibex-core/rtl/ibex_multdiv_fast.sv",
+    "ibex-core/rtl/ibex_prefetch_buffer.sv",
+    "ibex-core/rtl/ibex_register_file_ff.sv",
+    "ibex-core/rtl/ibex_core.sv",
+    "ibex-core/rtl/ibex_top.sv",
+    "include/rtl/soc_tb.sv"
+  ],
+  "includeFiles": [
+    {
+      "dir": "include/firmware",
+      "name": "hello.S"
+    },
+    {
+      "dir": "include/firmware",
+      "name": "link.ld"
+    },
+    {
+      "dir": "include/rtl",
+      "name": "soc_tb.sv"
+    },
+    {
+      "dir": "include/rtl",
+      "name": "ibex_native_debug_test.sv"
+    },
+    {
+      "dir": "ibex-core/rtl",
+      "name": "dv_fcov_macros.svh"
+    },
+    {
+      "dir": "include/firmware",
+      "name": "debug-test.hex"
+    },
+    {
+      "dir": "include/synth-gates",
+      "name": "cmos_cells.v"
+    },
+    {
+      "dir": "include/synth-gates",
+      "name": "cmos_cells.lib"
+    },
+    {
+      "dir": ".",
+      "name": "README.md"
+    },
+    {
+      "dir": ".",
+      "name": "Makefile"
+    },
+    {
+      "dir": ".",
+      "name": "synth-gates.ys"
+    },
+    {
+      "dir": "ibex-core",
+      "name": "LICENSE"
+    },
+    {
+      "dir": "ibex-core",
+      "name": "NOTICE"
+    }
+  ],
+  "createdWith": "WHAT Ibex Debug demo"
+}

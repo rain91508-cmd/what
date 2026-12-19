@@ -45,7 +45,8 @@ from check_shell import show_shell_tab, term_text, type_line, \
 from check_ditdah import opfs_read, opfs_wait
 from check_ditdah_debug import dbg_status, wait_status
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "ditdah-a1-hello.zip")
+from project_zip import project_zip
+ZIP = project_zip("ditdah-a1-hello")
 PROJ = 'ditdah-a1-hello'
 ROW = '[data-testid=debug-disasm-row]'
 

@@ -236,16 +236,18 @@ future work; picorv32 debugs via Icarus.
 
 ## C910 example (C1)
 
-`examples/projects/c910-hello.zip` is a Makefile project in the
+`examples/projects/c910-hello/` is a Makefile project tree in the
 cva6-hello shape (standard `verilator`/`clang++`/`wasirun` shell
 commands against the seeded `what-verilator/` runtime), brought
 to CVA6's Compile/Simulate/Wave level. C1 is simulate-only; the
 limits below are stated, not silent degradations. Example
 registration needs no registry entry: `bundle-static-data.sh`
-and the deploy workflow copy `examples/projects/*.zip` into
-`dist/kdb_fst/` and `examples/make_static_index.py` lists every
-zip there under `projects` in `what-index.json`, so the example
-appears in the static index as soon as the zip is in the repo.
+and the deploy workflow pack each `examples/projects/<name>/`
+tree into `dist/kdb_fst/<name>.zip` (deterministically, via
+`examples/pack_projects.py`) and `examples/make_static_index.py`
+lists every zip there under `projects` in `what-index.json`, so
+the example appears in the static index as soon as the tree is
+in the repo.
 
 - **Compile scale is desktop-class.** The C910 RTL is far larger
   than CVA6's low-memory config: the first Compile (verilate,

@@ -38,7 +38,8 @@ from check_e203 import opfs_read, opfs_wait
 from check_ditdah_debug import dbg_status, dbg_text, wait_status, loc_is
 from check_bp_source import open_source, gutter_click, bp_marker, bp_row
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "e203-hello.zip")
+from project_zip import project_zip
+ZIP = project_zip("e203-hello")
 PROJ = 'e203-hello'
 C_PATH = 'include/firmware/hello.c'
 C_LINE = 57

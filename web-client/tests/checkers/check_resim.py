@@ -23,7 +23,8 @@ from check_splitorigin import menu, wait_for, show_hierarchy
 from check_reopen import simlog_text, ensure_wave_tab, add_signal
 from playwright.sync_api import sync_playwright
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "digital-clock.zip")
+from project_zip import project_zip
+ZIP = project_zip("digital-clock")
 
 DUT_A = None  # filled from the zip in main
 DUT_B = None

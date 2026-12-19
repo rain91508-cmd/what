@@ -21,7 +21,8 @@ import check_splitorigin as base
 from check_splitorigin import menu, wait_for, show_hierarchy, panel_row
 from playwright.sync_api import sync_playwright
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "digital-clock.zip")
+from project_zip import project_zip
+ZIP = project_zip("digital-clock")
 
 
 def simlog_text(pg):

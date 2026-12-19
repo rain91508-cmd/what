@@ -18,7 +18,8 @@ import harness2
 from check_splitorigin import menu, wait_for
 from check_shell import show_shell_tab, type_line, wait_shell_idle
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "picorv32-hello.zip")
+from project_zip import project_zip
+ZIP = project_zip("picorv32-hello")
 PROJ = 'picorv32-hello'
 
 

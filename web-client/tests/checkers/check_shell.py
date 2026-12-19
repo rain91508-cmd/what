@@ -17,7 +17,8 @@ import harness2
 from harness2 import Checker, start_browser
 from check_splitorigin import menu, wait_for
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "digital-clock.zip")
+from project_zip import project_zip
+ZIP = project_zip("digital-clock")
 
 
 def show_shell_tab(pg):

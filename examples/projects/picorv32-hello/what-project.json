@@ -1,0 +1,35 @@
+{
+  "format": 1,
+  "name": "picorv32-hello",
+  "top": "picorv32_gate_top",
+  "generation": "2005",
+  "defines": [],
+  "includeDirs": [],
+  "files": [
+    "picorv32.v",
+    "picorv32_gate_top.v"
+  ],
+  "includeFiles": [
+    {
+      "dir": "firmware",
+      "name": "hello.c"
+    },
+    {
+      "dir": "gates",
+      "name": "tb_picorv32_gates.v"
+    },
+    {
+      "dir": "rtl",
+      "name": "soc_tb.v"
+    },
+    {
+      "dir": "synth-gates",
+      "name": "cmos_cells.lib"
+    },
+    {
+      "dir": "synth-gates",
+      "name": "cmos_cells.v"
+    }
+  ],
+  "createdWith": "WHAT picorv32-hello demo"
+}

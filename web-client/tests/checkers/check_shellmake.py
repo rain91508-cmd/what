@@ -17,6 +17,7 @@ from check_splitorigin import menu, wait_for
 from check_reopen import ensure_wave_tab, add_signal, sec_value_at_cursor
 from check_shell import show_shell_tab as open_shell, type_line, expect_in_term, wait_shell_idle, term_text
 from check_splitorigin import show_hierarchy
+from project_zip import project_zip
 
 
 def term_has(pg, needle, timeout=30):
@@ -95,7 +96,7 @@ def main():
     menu(pg, 'Import Project...', bar='Project')
     pg.wait_for_timeout(600)
     pg.locator("input[type=file][accept='.zip']").first.set_input_files(
-        os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "digital-clock.zip"))
+        project_zip("digital-clock"))
     ck.report('project-imported',
               wait_for(lambda: 'digital-clock' in pg.content(), 20))
     ck.report('makefile-written', bool(write_makefile(pg)))

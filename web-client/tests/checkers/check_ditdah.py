@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """WHAT ditdah-a1-hello demo gate (ad-hoc, 2026-12-16).
 
-Imports examples/projects/ditdah-a1-hello.zip, builds it from the
+Imports the examples/projects/ditdah-a1-hello tree (packed on
+demand by project_zip), builds it from the
 Shell tab with make (verilator -> what-kdb -> clang++ -> elf2hex),
 runs make sim (wasirun) and checks the console carries both harts'
 "hart N online" lines (the two harts print concurrently, so the
@@ -18,7 +19,8 @@ import harness2
 from check_splitorigin import menu, wait_for
 from check_shell import show_shell_tab, term_text, type_line
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "ditdah-a1-hello.zip")
+from project_zip import project_zip
+ZIP = project_zip("ditdah-a1-hello")
 PROJ = 'ditdah-a1-hello'
 
 

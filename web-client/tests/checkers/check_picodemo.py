@@ -19,7 +19,8 @@ from check_splitorigin import menu, wait_for
 from check_reopen import ensure_wave_tab
 from check_shell import show_shell_tab, term_text, type_line
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "picorv32-hello.zip")
+from project_zip import project_zip
+ZIP = project_zip("picorv32-hello")
 PROJ = 'picorv32-hello'
 
 

@@ -25,7 +25,8 @@ from check_splitorigin import menu, wait_for
 from check_shell import show_shell_tab, term_text, type_line
 from check_ditdah import opfs_read, opfs_wait, is_subseq
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "ditdah-a1-hello.zip")
+from project_zip import project_zip
+ZIP = project_zip("ditdah-a1-hello")
 PROJ = 'ditdah-a1-hello'
 WIN = '[data-testid=debug-window]'
 

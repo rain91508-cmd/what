@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: MIT (this flow file only)
+# The RTL under src/core is distributed under its preserved upstream
+# Solderpad Hardware License; see src/core/LICENSE.
+# Synthesize the native core, not the simulation-only soc_tb wrapper.
+read_verilog -sv src/core/include/cv32e40p_apu_core_pkg.sv src/core/include/cv32e40p_fpu_pkg.sv src/core/include/cv32e40p_pkg.sv
+read_verilog -sv src/core/*.sv
+read_verilog -lib include/synth-gates/cmos_cells.v
+hierarchy -check -top cv32e40p_top
+synth -top cv32e40p_top
+dfflibmap -liberty include/synth-gates/cmos_cells.lib
+abc -liberty include/synth-gates/cmos_cells.lib
+opt_clean
+check -assert
+stat -liberty include/synth-gates/cmos_cells.lib
+write_verilog -noattr build/synth-gates.v

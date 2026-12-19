@@ -61,7 +61,8 @@ from check_shell import show_shell_tab, term_text, type_line, wait_shell_idle
 from check_ditdah import opfs_read, opfs_wait
 from check_ditdah_debug import dbg_status, dbg_text, wait_status, loc_is
 
-ZIP = '/tmp/ditdah-a1-hello.zip'
+from project_zip import project_zip
+ZIP = project_zip("ditdah-a1-hello")
 PROJ = 'ditdah-a1-hello'
 ASM_PATH = 'include/firmware/runtime/start.S'
 ASM_LINE = 8

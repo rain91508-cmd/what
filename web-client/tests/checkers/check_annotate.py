@@ -21,7 +21,8 @@ from check_reopen import ensure_wave_tab, add_signal
 from check_resim import sec_value_at_cursor, simulate_and_pass
 from playwright.sync_api import sync_playwright
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "digital-clock.zip")
+from project_zip import project_zip
+ZIP = project_zip("digital-clock")
 
 
 def open_live_dut(pg):

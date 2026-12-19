@@ -8,7 +8,7 @@ pieces fails with a message naming the missing handles rather
 than silently not debugging. This guide is the practical path
 to that contract. The reference implementation is the
 `picorv32-hello` example project
-(`examples/projects/picorv32-hello.zip`): the Sdext debug-mode
+(`examples/projects/picorv32-hello/`): the Sdext debug-mode
 shim in `src/picorv32.v`, a debug-ready testbench in
 `src/soc_tb.v`. The same testbench serves Simulate and Debug;
 without the debug side module the wiring is inert, and batch

@@ -25,7 +25,8 @@ from check_picodemo import show_cpu_hierarchy
 from check_reopen import ensure_wave_tab
 from check_resim_btn import show_msg_tab, msg_pane_text
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "picorv32-hello.zip")
+from project_zip import project_zip
+ZIP = project_zip("picorv32-hello")
 RENDERS = []
 
 

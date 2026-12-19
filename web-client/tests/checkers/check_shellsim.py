@@ -22,7 +22,8 @@ from check_shell import show_shell_tab, term_text, type_line, expect_in_term
 from check_reopen import ensure_wave_tab, add_signal
 from check_resim import sec_value_at_cursor
 
-ZIP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "examples", "projects", "digital-clock.zip")
+from project_zip import project_zip
+ZIP = project_zip("digital-clock")
 
 
 def wait_idle(pg, timeout=30):
