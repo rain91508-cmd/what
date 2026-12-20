@@ -18,7 +18,7 @@ from project_zip import project_zip
 ZIP = project_zip("picorv32-hello")
 
 GEN_JS = """// checker fixture: report the fib argument and stamp a file.
-const src = fs.readFile('src/hello.c');
+const src = fs.readFile('include/firmware/hello.c');
 const m = src.match(/fib\\((\\d+)\\)/);
 if (!m) { console.error('no fib call found'); exit(2); }
 print('gen: fib arg is', m[1]);

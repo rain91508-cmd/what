@@ -19,37 +19,28 @@ import harness2
 from check_splitorigin import menu, wait_for
 from check_picodemo import show_cpu_hierarchy
 from check_reopen import ensure_wave_tab, add_signal, wave_names
+from check_explorer import reveal_row, show_files
 
 from project_zip import project_zip
 ZIP = project_zip("picorv32-hello")
+HELLO = 'include/firmware/hello.c'
 
 
 def show_msg_tab(pg, kind):
-    # Activate a sim-log message tab (strip button, else the
-    # overflow menu), mirroring check_reopen.simlog_text.
-    pg.evaluate("""(kind) => {
-      if (document.querySelector('.sim-log-' + kind)) return;
+    # Run logs (compile/simulate) now land in the bottom panel's
+    # Console tab (.console-log-pane); the per-kind .sim-log-*
+    # panes this helper was written against no longer exist.
+    pg.evaluate("""() => {
       const btn = document.querySelector(
-        '.message-tab-btn[data-tab="' + kind + '"]');
-      if (btn) { btn.click(); return; }
-      const menuBtn = document.querySelector('.message-tab-menu-btn');
-      if (menuBtn) menuBtn.click();
-    }""", kind)
-    pg.wait_for_timeout(400)
-    pg.evaluate("""(kind) => {
-      if (document.querySelector('.sim-log-' + kind)) return;
-      const item = [...document.querySelectorAll(
-        '.message-tab-menu-item, .tab-overflow-menu button, [role=menuitem]')]
-        .find(e => (e.innerText || '').toLowerCase().includes(kind));
-      if (item) item.click();
-    }""", kind)
+        '.message-tab-btn[data-tab="console"]');
+      if (btn) btn.click();
+    }""")
     pg.wait_for_timeout(400)
 
 
 def msg_pane_text(pg, kind='simulate'):
-    return pg.evaluate("""(kind) =>
-      (document.querySelector('.sim-log-' + kind)?.innerText || '')""",
-                       kind)
+    return pg.evaluate("""() =>
+      (document.querySelector('.console-log-pane')?.innerText || '')""")
 
 
 def term_text(pg):
@@ -148,12 +139,16 @@ def main():
         pg.context.grant_permissions(
             ['clipboard-read', 'clipboard-write'],
             origin=f"{urlsplit(harness2.URL).scheme}://{urlsplit(harness2.URL).netloc}")
-        cur = (opfs_read(pg, 'src/hello.c') or {}).get('text', '')
+        cur = (opfs_read(pg, HELLO) or {}).get('text', '')
         assert 'fib(12)' in cur, 'hello.c source not readable'
         new_text = cur.replace('fib(12)', 'fib(13)')
+        # The compile step left the panel on Hierarchy; the file
+        # rows are unmounted until Files is shown again.
+        show_files(pg)
+        reveal_row(pg, HELLO)
         box = pg.evaluate("""() => {
           const t = document.querySelector(
-            '.project-file-row[data-path="src/hello.c"]');
+            '.project-file-row[data-path="include/firmware/hello.c"]');
           if (!t) return null;
           const r = t.getBoundingClientRect();
           return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
@@ -161,9 +156,9 @@ def main():
         pg.mouse.dblclick(box['x'], box['y'])
         wait_for(lambda: pg.evaluate("""() =>
           document.querySelector(
-            '.project-source-window[data-file="hello.c"]')
+            '.project-source-window[data-file="include/firmware/hello.c"]')
             ? true : null""") or None, timeout=10)
-        pg.click('.project-source-window[data-file="hello.c"] .monaco-editor')
+        pg.click('.project-source-window[data-file="include/firmware/hello.c"] .monaco-editor')
         pg.wait_for_timeout(600)
         pg.keyboard.press('Control+a')
         pg.evaluate('(t) => navigator.clipboard.writeText(t)', new_text)
@@ -172,7 +167,7 @@ def main():
         pg.wait_for_timeout(400)
         pg.keyboard.press('Control+s')
         pg.wait_for_timeout(800)
-        edited = (opfs_read(pg, 'src/hello.c') or {}).get('text', '')
+        edited = (opfs_read(pg, HELLO) or {}).get('text', '')
         ck.report('firmware-edited', 'fib(13)' in edited,
                   'hello.c now computes fib(13)')
 
@@ -180,6 +175,22 @@ def main():
         # FIRST. The run is in flight while the root dump.fst
         # still carries run 1's mtime; any run-1 output visible
         # in the pane during that window is stale.
+        # Issue 1 in the current pane model: the console log is
+        # persistent and each run appends its own segment
+        # ('— simulate … —' … '— simulate ok (make) —'), so the
+        # check is scoped to run 2's segment — while run 2 is in
+        # flight, ITS segment must not show run 1's output, and
+        # it must end with its own ok marker and the new
+        # firmware's output. (If the pane were cleared per run,
+        # the segment is simply the whole pane.)
+        show_msg_tab(pg, 'simulate')
+        before2 = msg_pane_text(pg)
+
+        def seg2():
+            txt = msg_pane_text(pg)
+            return txt[len(before2):] if txt.startswith(
+                before2[:200]) else txt
+
         mtime1 = opfs_mtime(pg, 'dump.fst')
         pg.locator('.toolbar-simulate-btn').click()
         show_msg_tab(pg, 'simulate')
@@ -188,21 +199,21 @@ def main():
             if opfs_mtime(pg, 'dump.fst') != mtime1:
                 break
             # Run 1's signature line: run 2 (fib(13)) can never
-            # produce it, so seeing it mid-run means the tab was
-            # not cleared. (Run 2's own lines stream in live, so
-            # a shared substring like 'Hello' would false-fire.)
-            if 'fib(12) = 144' in msg_pane_text(pg):
+            # produce it, so seeing it in run 2's segment while
+            # run 2 is in flight means stale output is being
+            # presented as the current run's.
+            if 'fib(12) = 144' in seg2():
                 stale_seen = True
                 break
             time.sleep(0.15)
         ck.report('simulate-tab-clears-first',
                   bool(ok1) and not stale_seen,
                   f'stale output visible during run 2: {stale_seen}')
-        ok2 = wait_for(lambda: 'simulate ok (make)' in msg_pane_text(pg)
+        ok2 = wait_for(lambda: 'simulate ok (make)' in seg2()
                        or None, 120)
         ck.report('simulate2-ok', bool(ok2))
         ck.report('simulate2-ran-new-firmware',
-                  'fib(13) = 233' in msg_pane_text(pg),
+                  'fib(13) = 233' in seg2(),
                   'run 2 output is the edited program')
 
         # Issue 2: a NEW wave tab after the second simulate must

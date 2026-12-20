@@ -113,6 +113,20 @@ function MonacoSourceCodeWindow({
   const largeFileWindowReadyRef = useRef(false);
   const initialLargeFileNavigationReadyRef = useRef(false);
   const lastLargeFileViewSyncKeyRef = useRef<string | null>(null);
+  // Scroll-triggered window swaps must preserve the user's place.
+  // The scroll handler records the absolute anchor (first visible +
+  // cursor line) in scrollAnchorRef and clears navigationLoadRef;
+  // navigation loads (initial open, hierarchy/signal jumps) set it.
+  // onContentChange and the highlight effects consult the flag: for a
+  // scroll swap they restore the anchor instead of re-applying the
+  // module highlight, whose reveal otherwise snaps scroll and cursor
+  // back to the module line on every swap — with the window sized so
+  // the visible range + buffer barely fits, a swap triggers after
+  // ~20 lines of scrolling, so the view never advances (the reported
+  // "page basically stuck" for large netlists).
+  const scrollAnchorRef = useRef<{ firstLine: number; cursorLine: number; cursorColumn: number } | null>(null);
+  const navigationLoadRef = useRef(true);
+  const scrollSwapInFlightRef = useRef(false);
   const highlightLineRef = useRef<number | null>(null);
   const internalEditorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
   const editorRef = externalEditorRef || internalEditorRef;
@@ -1303,9 +1317,42 @@ function MonacoSourceCodeWindow({
       const adjustedStart = visibleStart + windowStart - 1;
       const adjustedEnd = visibleEnd + windowStart - 1;
 
+      // Only a scroll that leaves the loaded window's buffered range
+      // swaps the window, and only a swap can lose the user's place
+      // (the read-only value swap resets Monaco's scroll state).
+      // Capture the anchor only then — and never while a swap is in
+      // flight: the swap's own scroll-reset event would otherwise
+      // overwrite the anchor with the new window's top line.
+      if (scrollSwapInFlightRef.current) return;
+      const ws = controller.getWindowState();
+      if (ws.startLine <= adjustedStart - 1000 && ws.endLine >= adjustedEnd + 1000) return;
+
+      const cursorPos = editor.getPosition();
+      navigationLoadRef.current = false;
+      scrollAnchorRef.current = {
+        firstLine: adjustedStart,
+        cursorLine: cursorPos ? cursorPos.lineNumber + windowStart - 1 : adjustedStart,
+        cursorColumn: cursorPos ? cursorPos.column : 1,
+      };
+      scrollSwapInFlightRef.current = true;
+
       try {
-        await controller.ensureWindow(adjustedStart, adjustedEnd);
+        // Ask for +-500 lines beyond the visible range: the
+        // controller adds its own +-1000 buffer, so the loaded
+        // window then covers ~1500 lines past the view and the next
+        // swap is ~500 lines of scrolling away instead of ~3 (the
+        // bare visible range leaves the trailing buffer exactly
+        // consumed, so every further notch would reload the window).
+        await controller.ensureWindow(adjustedStart - 500, adjustedEnd + 500);
+        if (controller.getWindowState().startLine === windowStart &&
+            controller.getWindowState().endLine === ws.endLine) {
+          // No swap happened (a covering load was already in flight):
+          // release the guard and drop the unused anchor.
+          scrollSwapInFlightRef.current = false;
+          scrollAnchorRef.current = null;
+        }
       } catch (error) {
+        scrollSwapInFlightRef.current = false;
         console.error('[MonacoSourceCodeWindow] Failed to load visible large-file window:', error);
       }
     });
@@ -1575,6 +1622,21 @@ function MonacoSourceCodeWindow({
     }
   }, [monacoInstance]);
 
+  // Genuine navigations arrive as prop/state changes (new tab, new
+  // jump sequence, new highlight or declaration line). Track their
+  // key: only an actual change marks the next window load as a
+  // navigation. Effect re-runs from callback-identity churn during
+  // scroll swaps must not — they would re-arm the highlight reveal
+  // that pins the view to the module line.
+  const navKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    const key = `${tabId}|${jumpSeq}|${highlightLine}|${signalDeclarationLine}`;
+    if (navKeyRef.current !== key) {
+      navKeyRef.current = key;
+      navigationLoadRef.current = true;
+    }
+  }, [tabId, jumpSeq, highlightLine, signalDeclarationLine]);
+
   // Apply highlight when highlightLine changes and editor is ready
   // Clear cache after applying highlight to ensure subsequent double-clicks work
   useEffect(() => {
@@ -1600,6 +1662,10 @@ function MonacoSourceCodeWindow({
     if (isLargeFileModeRef.current && largeFileControllerRef.current) {
       largeFileControllerRef.current.ensureWindow(highlightLine - 50, highlightLine + 50)
         .then(() => {
+          // A scroll-triggered swap can satisfy this ensureWindow too;
+          // only a genuine navigation (flag set by the nav-key tracker
+          // below or by the initial load) may re-apply the highlight.
+          if (!navigationLoadRef.current) return;
           applyHighlight(editor, highlightLine, shouldRevealInCenter);
           if (moduleStartLine && moduleEndLine) {
             applyGrayOutDecoration(editor, moduleStartLine, moduleEndLine, 0);
@@ -1616,6 +1682,7 @@ function MonacoSourceCodeWindow({
   // Handle signalDeclarationLine change (when jumping to different signal in same file)
   // Always reveal in center when user explicitly jumps to a signal (double-click)
   useEffect(() => {
+    if (!navigationLoadRef.current) return;
     if (editorRef.current && signalDeclarationLine && content) {
       // For an instance, signalDeclarationLine is its VpiLineNo = the instance-name
       // line (e.g. `) u_inst (`). That is the exact line the user wants highlighted,
@@ -1664,6 +1731,14 @@ function MonacoSourceCodeWindow({
       // If the editor mounted after the content commit, this is the first
       // point where both its live model and the loaded source window are ready.
       if (!initialLargeFileNavigationReadyRef.current) syncLargeFileEditorView(editor);
+
+      if (!navigationLoadRef.current) {
+        // Scroll-triggered window swap: onContentChange restores the
+        // user's scroll anchor; re-applying the module highlight here
+        // would snap the view back to the module line.
+        initialLargeFileNavigationReadyRef.current = true;
+        return;
+      }
 
       if (!line) {
         initialLargeFileNavigationReadyRef.current = true;
@@ -1718,6 +1793,9 @@ function MonacoSourceCodeWindow({
   const loadSourceFile = async () => {
     largeFileWindowReadyRef.current = false;
     initialLargeFileNavigationReadyRef.current = false;
+    scrollSwapInFlightRef.current = false;
+    scrollAnchorRef.current = null;
+    navigationLoadRef.current = true;
     lastLargeFileViewSyncKeyRef.current = null;
     windowStartLineRef.current = 1;
 
@@ -1834,20 +1912,44 @@ function MonacoSourceCodeWindow({
                 }
 
                 syncLargeFileEditorView(editor, true);
+                scrollSwapInFlightRef.current = false;
                 const targetLine = signalDeclarationLine ?? (startFromLine1 ? 1 : null) ??
                   highlightLineRef.current ?? highlightLine ?? moduleStartLine;
                 const windowEnd = startLine + model.getLineCount() - 1;
                 if (moduleStartLine && moduleEndLine) {
                   applyGrayOutDecoration(editor, moduleStartLine, moduleEndLine, 0);
                 }
-                if (targetLine && targetLine >= startLine && targetLine <= windowEnd) {
+                const scrollAnchor = navigationLoadRef.current ? null : scrollAnchorRef.current;
+                if (scrollAnchor) {
+                  // Scroll-triggered swap: put the user back on the
+                  // absolute lines they were reading. (The read-only
+                  // value swap resets Monaco's scroll; the highlight
+                  // re-apply below would then reveal the module line
+                  // and pin the view there.) The anchor is NOT
+                  // consumed: one scroll gesture can produce several
+                  // content changes (a swap, then extension loads as
+                  // the window's trailing buffer is exactly the
+                  // visible range + 1000), and every one of them must
+                  // restore the same place. The scroll handler
+                  // refreshes the anchor on the next uncovered scroll.
+                  const lineCount = model.getLineCount();
+                  const firstModelLine = scrollAnchor.firstLine - startLine + 1;
+                  if (firstModelLine >= 1 && firstModelLine <= lineCount) {
+                    editor.setScrollTop(editor.getTopForLineNumber(firstModelLine));
+                  }
+                  const cursorModelLine = scrollAnchor.cursorLine - startLine + 1;
+                  if (cursorModelLine >= 1 && cursorModelLine <= lineCount) {
+                    editor.setPosition({ lineNumber: cursorModelLine, column: scrollAnchor.cursorColumn });
+                  }
+                  initialLargeFileNavigationReadyRef.current = true;
+                } else if (navigationLoadRef.current && targetLine && targetLine >= startLine && targetLine <= windowEnd) {
                   const cachedState = editorStateCache.get(tabId);
                   const shouldReveal = !initialLargeFileNavigationReadyRef.current ||
                     !cachedState || cachedState.jumpSeq !== jumpSeq;
                   applyHighlight(editor, targetLine, shouldReveal);
                   syncLargeFileEditorView(editor, true);
                   initialLargeFileNavigationReadyRef.current = true;
-                } else if (!targetLine) {
+                } else if (!navigationLoadRef.current || !targetLine) {
                   initialLargeFileNavigationReadyRef.current = true;
                 }
               };
@@ -1883,6 +1985,7 @@ function MonacoSourceCodeWindow({
         // Load initial window around target line
         const visibleStart = Math.max(1, targetLine - 50);
         const visibleEnd = Math.min(fileInfo.totalLines, targetLine + 50);
+        navigationLoadRef.current = true;
         await controller.ensureWindow(visibleStart, visibleEnd);
         
         // Set highlight

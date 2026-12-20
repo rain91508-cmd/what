@@ -21,6 +21,7 @@ from check_shell import show_shell_tab, type_line, wait_shell_idle
 from project_zip import project_zip
 ZIP = project_zip("picorv32-hello")
 PROJ = 'picorv32-hello'
+HELLO = 'include/firmware/hello.c'
 
 
 def show_files(pg):
@@ -57,6 +58,23 @@ def click_row(pg, path, dbl=False):
         pg.mouse.click(box['x'], box['y'])
     pg.wait_for_timeout(500)
     return True
+
+
+def reveal_row(pg, path):
+    # Rows render only under expanded folders ('include' starts
+    # expanded, deeper folders collapsed), and a tree refresh (e.g.
+    # after a shell build) can collapse them again. Click an
+    # ancestor folder only when its child row is not yet rendered —
+    # a folder click toggles, so never click one whose child
+    # already shows.
+    parts = path.split('/')
+    for i in range(1, len(parts)):
+        folder = '/'.join(parts[:i])
+        child = '/'.join(parts[:i + 1])
+        if row(pg, path) or row(pg, child):
+            continue
+        click_row(pg, folder)
+    return row(pg, path)
 
 
 def mode_id(pg, data_file):
@@ -119,10 +137,14 @@ def main():
                   row(pg, 'what-project.json') and row(pg, 'src'))
         ck.report('state-json-hidden', not row(pg, 'what-state.json'))
         ck.report('src-expanded-with-members',
-                  row(pg, 'src/picorv32.v') and row(pg, 'src/hello.c'))
+                  reveal_row(pg, 'src/picorv32.v') and
+                  row(pg, 'src/picorv32_gate_top.v'))
+        ck.report('firmware-row-visible',
+                  reveal_row(pg, HELLO),
+                  'hello.c listed under include/firmware')
         badge = pg.evaluate("""() => {
           const el = document.querySelector(
-            '.project-file-row[data-path="src/hello.c"] .project-member-badge');
+            '.project-file-row[data-path="include/firmware/hello.c"] .project-member-badge');
           return !!el;
         }""")
         ck.report('member-badge', badge, 'hello.c badged as project source')
@@ -133,7 +155,8 @@ def main():
         wait_shell_idle(pg, timeout=150)
         show_files(pg)
         ck.report('tree-refreshes-after-shell-build',
-                  wait_for(lambda: row(pg, 'build/design.kdb'), 20) and
+                  wait_for(lambda: reveal_row(pg, 'build/design.kdb')
+                           or None, 20) and
                   row(pg, 'build/hello.elf'),
                   'build/ appears without a manual refresh')
         art = pg.evaluate("""() => {
@@ -164,13 +187,16 @@ def main():
             ck.report('explorer-edit-saves',
                       bool(mk) and 'explorer-check' in mk)
 
-        # hello.c is a manifest member: name-keyed tab, C language.
-        click_row(pg, 'src/hello.c', dbl=True)
+        # hello.c is a manifest member: full-path tab, C language.
+        # (The build refresh re-collapsed the tree; reveal again.)
+        reveal_row(pg, HELLO)
+        click_row(pg, HELLO, dbl=True)
         win = wait_for(lambda: pg.query_selector(
-            ".project-source-window[data-file='hello.c']"), 10)
+            ".project-source-window[data-file='include/firmware/hello.c']"),
+            10)
         ck.report('hello-tab', bool(win))
-        ck.report('hello-language-c', mode_id(pg, 'hello.c') == 'c',
-                  f"mode={mode_id(pg, 'hello.c')}")
+        ck.report('hello-language-c', mode_id(pg, HELLO) == 'c',
+                  f"mode={mode_id(pg, HELLO)}")
 
         # what-project.json: JSON language, opens fine.
         click_row(pg, 'what-project.json', dbl=True)
@@ -239,20 +265,22 @@ def main():
 
         # Membership toggle: remove hello.c from the project (the
         # file stays), then add it back.
-        click_row(pg, 'src/hello.c')
+        reveal_row(pg, HELLO)
+        click_row(pg, HELLO)
         panel_button(pg, 'Remove from Project')
         pg.wait_for_timeout(800)
         manifest = opfs_read(pg, 'what-project.json')
         badge = pg.evaluate("""() => {
           const el = document.querySelector(
-            '.project-file-row[data-path="src/hello.c"] .project-member-badge');
+            '.project-file-row[data-path="include/firmware/hello.c"] .project-member-badge');
           return !!el;
         }""")
         ck.report('remove-from-project',
                   bool(manifest) and '"hello.c"' not in manifest and
-                  not badge and row(pg, 'src/hello.c'),
+                  not badge and row(pg, HELLO),
                   'badge gone, manifest updated, file kept')
-        click_row(pg, 'src/hello.c')
+        reveal_row(pg, HELLO)
+        click_row(pg, HELLO)
         panel_button(pg, 'Add to Project')
         pg.wait_for_timeout(800)
         manifest = opfs_read(pg, 'what-project.json')

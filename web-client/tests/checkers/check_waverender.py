@@ -54,7 +54,7 @@ def add_clk(pg, ck):
     if cpu:
         pg.mouse.click(cpu['x'], cpu['y'])
         pg.wait_for_timeout(1200)
-    for _ in range(3):
+    for _ in range(20):
         row = pg.evaluate("""() => {
           const rows = [...document.querySelectorAll(
             '.signal-panel [data-signal-global-id]')];
@@ -64,9 +64,24 @@ def add_clk(pg, ck):
           return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
         }""")
         if not row:
-            break
+            # The panel populates asynchronously from the KDB;
+            # poll for the row instead of giving up at once.
+            pg.wait_for_timeout(1000)
+            continue
         pg.mouse.dblclick(row['x'], row['y'])
         pg.wait_for_timeout(1500)
+        # Adding a signal whose KDB path needs a prefix
+        # adjustment pops a confirmation dialog (the FST top
+        # scope lacks the KDB's work@ prefix); confirm it like
+        # check_picodemo / check_reopen.add_signal.
+        pg.evaluate("""() => {
+          const b = [...document.querySelectorAll(
+            '.dialog button, .dialog-overlay button')]
+            .find(x => ['Confirm', 'OK']
+              .includes((x.innerText || '').trim()));
+          if (b) b.click();
+        }""")
+        pg.wait_for_timeout(800)
         names = pg.evaluate("""() =>
           [...document.querySelectorAll('.waveform-signal-name')]
             .map(e => e.textContent)""")
@@ -238,13 +253,14 @@ def main():
         # 7) Main tab away and back: latency + viewport kept.
         # Open a source tab first (the flow so far has only the
         # wave tab), then switch with real mouse clicks.
-        from check_explorer import show_files
+        from check_explorer import show_files, reveal_row
         show_files(pg)
+        reveal_row(pg, 'include/rtl/soc_tb.v')
         opened = False
         for _try in range(3):
             rowpt = pg.evaluate("""() => {
               const r = document.querySelector(
-                '.project-file-row[data-path="src/soc_tb.v"]');
+                '.project-file-row[data-path="include/rtl/soc_tb.v"]');
               if (!r) return null;
               r.scrollIntoView();
               const b = r.getBoundingClientRect();

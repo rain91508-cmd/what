@@ -41,7 +41,7 @@ def main():
                   wait_for(lambda: 'picorv32-hello' in pg.content(), 25))
         show_shell_tab(pg)
 
-        type_line(pg, "sed 's/fib(12)/fib(13)/' src/hello.c > src/renamed.c")
+        type_line(pg, "sed 's/fib(12)/fib(13)/' include/firmware/hello.c > src/renamed.c")
         wait_shell_idle(pg)
         ck.report('setup-copy-written',
                   'fib(13)' in (opfs_text(pg, 'src/renamed.c') or ''))
@@ -53,20 +53,20 @@ def main():
                   'fib(13)' in (opfs_text(pg, 'src/moved.c') or '')
                   and opfs_text(pg, 'src/renamed.c') is None)
 
-        type_line(pg, 'mv src/moved.c src/hello.c')
+        type_line(pg, 'mv src/moved.c include/firmware/hello.c')
         wait_shell_idle(pg)
         pg.wait_for_timeout(400)
         ck.report('mv-over-existing-persists',
-                  'fib(13)' in (opfs_text(pg, 'src/hello.c') or '')
+                  'fib(13)' in (opfs_text(pg, 'include/firmware/hello.c') or '')
                   and opfs_text(pg, 'src/moved.c') is None)
 
-        type_line(pg, "sed -i 's/fib(13)/fib(14)/' src/hello.c")
+        type_line(pg, "sed -i 's/fib(13)/fib(14)/' include/firmware/hello.c")
         wait_shell_idle(pg)
         pg.wait_for_timeout(400)
         ck.report('sed-i-persists',
-                  'fib(14)' in (opfs_text(pg, 'src/hello.c') or ''))
+                  'fib(14)' in (opfs_text(pg, 'include/firmware/hello.c') or ''))
 
-        type_line(pg, 'mkdir -p sub/deep && cp src/hello.c sub/deep/x.c && mv sub sub2')
+        type_line(pg, 'mkdir -p sub/deep && cp include/firmware/hello.c sub/deep/x.c && mv sub sub2')
         wait_shell_idle(pg)
         pg.wait_for_timeout(400)
         ck.report('mv-directory-persists',
