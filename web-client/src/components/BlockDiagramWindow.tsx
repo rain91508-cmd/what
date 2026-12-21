@@ -28,6 +28,7 @@ import {
   getConnections, busLabel, nextPinId, pinSeqValue, normalizeDiagramState,
   slideRoutePoints, routeSequenceAligned,
   subtreeIds, isAncestor, blockDepth, placeInside, resolveChildOverlaps,
+  ancestorIdsOf,
   shiftNeighboursAside, CHILD_INSET_X, CHILD_INSET_Y,
   orthogonalPath, orthogonalPoints, pathsWithCrossingHops, wireEndpointsFor,
   arrangeBlockPins, patternDashArray, connectedWireIds,
@@ -905,7 +906,16 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       }
       const parentIds = new Set<number>(deferred.map(d => d.parentId));
       if (side === 'inner') parentIds.add(block.moduleId);
-      for (const pid of parentIds) blocks = resolveChildOverlaps(blocks, pid);
+      // A block that grew inside its container can also cover the
+      // container's OTHER children (its siblings one level up, and
+      // so on up the chain) — re-check every ancestor container,
+      // deepest first, not just the direct parents.
+      for (const pid of ancestorIdsOf(blocks, [block.moduleId, ...fresh])) {
+        parentIds.add(pid);
+      }
+      const orderedParents = [...parentIds]
+        .sort((a, b) => blockDepth(blocks, b) - blockDepth(blocks, a));
+      for (const pid of orderedParents) blocks = resolveChildOverlaps(blocks, pid);
       const rootOf = (id: number): number => {
         let cur: number | null = id;
         const seen = new Set<number>();
@@ -967,7 +977,12 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     const pos2 = placeInside(blocks, parent, cs2.w, cs2.h, childId);
     blocks = blocks.map(b => (b.moduleId === childId
       ? { ...b, x: pos2.x, y: pos2.y } : b));
-    blocks = resolveChildOverlaps(blocks, parentId);
+    // The placed child can grow the parent over the parent's own
+    // siblings — re-check every ancestor container, deepest first
+    // (the chain includes parentId itself).
+    for (const pid of ancestorIdsOf(blocks, [childId])) {
+      blocks = resolveChildOverlaps(blocks, pid);
+    }
     const rootOf = (id: number): number => {
       let cur: number | null = id;
       const seen = new Set<number>();

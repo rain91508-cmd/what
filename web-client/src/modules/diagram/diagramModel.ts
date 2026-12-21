@@ -685,6 +685,25 @@ export function resolveChildOverlaps(
   return out;
 }
 
+/** Every container on the parent chain of any of `ids`, deepest
+ *  first — the containers whose child layout a placement or growth
+ *  of `ids` can invalidate (a child that grows can cover the
+ *  container's other children, whose container then grows too). */
+export function ancestorIdsOf(blocks: DiagramBlock[], ids: number[]): number[] {
+  const byId = new Map(blocks.map(b => [b.moduleId, b]));
+  const out = new Set<number>();
+  for (const id of ids) {
+    let cur = byId.get(id)?.parentId ?? null;
+    const seen = new Set<number>();
+    while (cur != null && !seen.has(cur)) {
+      seen.add(cur);
+      out.add(cur);
+      cur = byId.get(cur)?.parentId ?? null;
+    }
+  }
+  return [...out].sort((a, b) => blockDepth(blocks, b) - blockDepth(blocks, a));
+}
+
 /** When a top-level block's rect has grown over an unrelated canvas
  *  neighbour (round-11 issue 6), shift the neighbour — with its whole
  *  subtree — right until it clears the grown block, cascading past
@@ -1494,8 +1513,9 @@ const THROUGH_BLOCK_COST = 5;
 
 /**
  * Arrange one block's IO spots to minimize wire crossings: a barycenter
- * seed (each pin to the edge facing the average of its wires' far
- * endpoints, ordered along the edge by the targets' positions), then a
+ * seed (each pin to the left or right edge its wires' far endpoints
+ * lean toward — default placement never uses the top/bottom edges),
+ * ordered along the edge by the targets' positions, then a
  * local-search polish (adjacent swaps and cross-edge moves) scored on
  * the actual orthogonal routes — crossings against every other wire
  * plus through-block passes at a heavier weight. A bus's direction
@@ -1545,9 +1565,13 @@ export function arrangeBlockPins(
     }
     const tx = sx / n, ty = sy / n;
     const dx = tx - (tRect0.x + tRect0.w / 2);
-    const dy = ty - (tRect0.y + tRect0.h / 2);
-    const edge: DiagramEdge = Math.abs(dx) >= Math.abs(dy)
-      ? (dx < 0 ? 'left' : 'right') : (dy < 0 ? 'top' : 'bottom');
+    // Default placement is left/right only (user ruling): a pin whose
+    // wires leave mostly vertically still takes the side its targets
+    // lean toward horizontally. Top/bottom spots arise only from
+    // manual drags or saved states, never from arrangement.
+    const edge: DiagramEdge = dx < 0 ? 'left'
+      : dx > 0 ? 'right'
+      : (homeSpot.edge === 'right' ? 'right' : 'left');
     units.push({ pin, movable: true, tx, ty, homeEdge: edge });
   }
   const movable = units.filter(u => u.movable);
@@ -1564,6 +1588,7 @@ export function arrangeBlockPins(
 
   const applyLayout = (lay: Layout): DiagramBlock => {
     const spotsByPin = new Map<string, Partial<Record<PortDirection, PinSpot>>>();
+    const mergedByEdge = new Map<DiagramEdge, Unit[]>();
     for (const e of ARRANGE_EDGES) {
       const merged: Unit[] = [...lay.get(e)!];
       for (const f of units.filter(u => !u.movable && u.homeEdge === e)) {
@@ -1572,15 +1597,32 @@ export function arrangeBlockPins(
         if (idx < 0) idx = merged.length;
         merged.splice(idx, 0, f);
       }
+      mergedByEdge.set(e, merged);
+    }
+    const knobCount = (list: Unit[]) =>
+      list.reduce((n, u) => n + pinDirections(u.pin).length, 0);
+    // Side positions are laid out over the segment the FINAL rect
+    // will have — max(left, right) knob rows at PIN_ROW_H, the same
+    // convention buildBlock's default arrangement and contentSize
+    // use — not over the pre-arrangement rect. Scaling to the old
+    // rect left knobs past the bottom edge whenever arrangement
+    // moved knobs off a side and the block shrank to its new counts.
+    const sideLen = Math.max(
+      knobCount(mergedByEdge.get('left')!),
+      knobCount(mergedByEdge.get('right')!), 1) * PIN_ROW_H;
+    for (const e of ARRANGE_EDGES) {
+      const merged = mergedByEdge.get(e)!;
       const items: Array<{ pin: DiagramPin; dir: PortDirection }> = [];
       for (const u of merged) {
         for (const dir of pinDirections(u.pin)) items.push({ pin: u.pin, dir });
       }
+      const segLen = (e === 'left' || e === 'right')
+        ? sideLen : edgeSegLen(tRect0, e);
       items.forEach((it, i) => {
         const rec = spotsByPin.get(it.pin.id) ?? {};
         rec[it.dir] = {
           edge: e,
-          pos: (i + 0.5) / Math.max(1, items.length) * edgeSegLen(tRect0, e),
+          pos: (i + 0.5) / Math.max(1, items.length) * segLen,
         };
         spotsByPin.set(it.pin.id, rec);
       });
@@ -1675,7 +1717,7 @@ export function arrangeBlockPins(
       if (stop) break;
       const fromE = ARRANGE_EDGES.find(e => bestLayout.get(e)!.includes(u))!;
       for (const e2 of ARRANGE_EDGES) {
-        if (e2 === fromE || stop) continue;
+        if (e2 === fromE || e2 === 'top' || e2 === 'bottom' || stop) continue;
         const targetLen = bestLayout.get(e2)!.length;
         for (let idx = 0; idx <= targetLen; idx++) {
           const trial = cloneLayout(bestLayout);

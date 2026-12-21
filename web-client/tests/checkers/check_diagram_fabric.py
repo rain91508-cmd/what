@@ -35,6 +35,14 @@ ditdah.kdb), built from the ditdah-a1-hello project,
 `make build/design.kdb`, 2026-12-21; sha256
 aaa98c8425fa890f4a813ff2a8ed1a8296aa70b0ee9f04cf967eec42f096c39a.
 Module ids below are that fixture's.
+Second batch (2026-12-21, same day): the extend-drawn chi_rnf_0
+block was too small for its IO and carried pins on its top edge —
+the IO arrangement scaled pin positions to the pre-arrangement rect
+and seeded pins onto the top/bottom edges — and an inner extend
+that grew a block inside its container could leave the grown block
+on top of the container's other children (fabric over dm inside
+dut), because the overlap re-check never reached the grandparent.
+The geometry assertions and scenario 2 below cover both.
 """
 import os
 import sys
@@ -108,6 +116,70 @@ def wires(pg):
       return { hits, ids };
     }""")
 
+
+GEO_JS = """(title) => {
+  const svgs = [...document.querySelectorAll('svg')];
+  const svg = svgs.find(s => [...s.querySelectorAll('text')]
+    .some(t => t.getAttribute('font-size') === '12.5'));
+  if (!svg) return null;
+  const t = [...svg.querySelectorAll('text')]
+    .filter(x => x.getAttribute('font-size') === '12.5')
+    .find(x => x.textContent === title);
+  if (!t) return null;
+  let g = t;
+  while (g && !(g.tagName === 'g' && g.querySelector('circle'))) {
+    g = g.parentElement;
+  }
+  if (!g) return null;
+  const tr = t.getBoundingClientRect();
+  const cx = tr.left + tr.width / 2, cy = tr.top + tr.height / 2;
+  let best = null;
+  for (const r of svg.querySelectorAll('rect')) {
+    const bb = r.getBoundingClientRect();
+    if (cx >= bb.left && cx <= bb.right && cy >= bb.top && cy <= bb.bottom
+        && bb.width > 100
+        && (!best || bb.width * bb.height < best.width * best.height)) {
+      best = bb;
+    }
+  }
+  if (!best) return null;
+  const knobs = [...g.querySelectorAll('circle')].map(c => {
+    const bb = c.getBoundingClientRect();
+    return { x: bb.left + bb.width / 2, y: bb.top + bb.height / 2,
+             r: bb.width / 2 };
+  });
+  const labels = [...g.querySelectorAll('text')]
+    .filter(x => x.getAttribute('font-size') === '10.5')
+    .map(x => {
+      const bb = x.getBoundingClientRect();
+      return { text: x.textContent, left: bb.left, top: bb.top,
+               right: bb.right, bottom: bb.bottom };
+    });
+  return {
+    rect: { left: best.left, top: best.top, right: best.right,
+            bottom: best.bottom, width: best.width, height: best.height },
+    knobs, labels,
+  };
+}"""
+
+
+def block_geometry(pg, title):
+    return pg.evaluate(GEO_JS, title)
+
+
+def panel_draw(pg, parent_title, child_name):
+    r = block_rect(pg, parent_title)
+    if not r:
+        return False
+    pg.mouse.click(r["left"] + 16, r["top"] + 21)
+    pg.wait_for_timeout(700)
+    btn = pg.locator(
+        f'.subblock-undrawn-item[data-name="{child_name}"] button')
+    if not btn.count():
+        return False
+    btn.first.click()
+    pg.wait_for_timeout(1500)
+    return True
 
 def main():
     ditdah_kdb = checker_env.fixture_path(
@@ -225,6 +297,100 @@ def main():
                   f"pairs={pairs}")
         ck.report("no-phantom-axi-wire", "165:5410" not in w["ids"],
                   f"ids={w['ids']}")
+        # --- chi_rnf_0 geometry (user ruling, 2026-12-21): default
+        # IO lives on the left/right edges only, and the block must
+        # be big enough to contain all of its pins. On the unfixed
+        # build the extend path's IO arrangement scaled pin
+        # positions to the pre-arrangement rect and seeded pins
+        # onto the top edge: chi_rnf_0 came out 236x159 with 2
+        # knobs on top and 2 knob anchors (reset_reset, diagParity)
+        # below the bottom edge.
+        geo = block_geometry(pg, "chi_rnf_0")
+        ck.report("rnf-geometry", geo is not None)
+        if geo:
+            rect, knobs, labels = geo["rect"], geo["knobs"], geo["labels"]
+
+            def knob_outside(k):
+                tol = k["r"] + 2
+                return (k["x"] < rect["left"] - tol
+                        or k["x"] > rect["right"] + tol
+                        or k["y"] < rect["top"] - tol
+                        or k["y"] > rect["bottom"] + tol)
+
+            def label_outside(l):
+                return (l["left"] < rect["left"] - 2
+                        or l["right"] > rect["right"] + 2
+                        or l["top"] < rect["top"] - 2
+                        or l["bottom"] > rect["bottom"] + 2)
+
+            def on_vertical_edge(k):
+                return (abs(k["x"] - rect["left"]) <= k["r"] + 2
+                        or abs(k["x"] - rect["right"]) <= k["r"] + 2)
+
+            ck.report("rnf-pins-contained",
+                      not any(knob_outside(k) for k in knobs)
+                      and not any(label_outside(l) for l in labels),
+                      f"knobs={len(knobs)} labels={len(labels)} "
+                      f"rect={rect['width']:.0f}x{rect['height']:.0f}")
+            ck.report("rnf-pins-left-right",
+                      all(on_vertical_edge(k) for k in knobs),
+                      f"knobs={len(knobs)}")
+        else:
+            ck.report("rnf-pins-contained", False, "no geometry")
+            ck.report("rnf-pins-left-right", False, "no geometry")
+
+        # --- scenario 2 (overlap): seed dut on a fresh page, draw
+        # fabric + dm inside it from the sub-block panel, then
+        # inner-extend fabric -> cluster_0. The extend grows fabric
+        # (191 -> 280 tall); dm, its sibling inside dut, must be
+        # pushed clear, not covered. On the unfixed build the
+        # extend's overlap re-check never reached dut, and fabric
+        # covered dm's top 71 px.
+        ctx2 = b.new_context(viewport={"width": 1600, "height": 950})
+        pg2 = ctx2.new_page()
+        harness2.connect(pg2, port=PORT)
+        harness2.load_kdb(pg2, "ditdah")
+        dismiss_stray_dialogs(pg2)
+        expand(pg2, "soc")
+        pg2.locator('span[title="soc.dut"]').first.click()
+        pg2.wait_for_timeout(600)
+        pg2.locator('button[title="Add Diagram Tab"]').first.click()
+        pg2.wait_for_timeout(3000)
+        ck.report("seed-dut", titles(pg2) == ["dut"],
+                  f"titles={titles(pg2)}")
+        d1 = panel_draw(pg2, "dut", "fabric")
+        d2 = panel_draw(pg2, "dut", "dm")
+        ck.report("draw-fabric-dm", bool(d1 and d2)
+                  and "fabric" in (titles(pg2) or [])
+                  and "dm" in (titles(pg2) or []),
+                  f"titles={titles(pg2)}")
+        k2 = knob_for(pg2, "status_", exact=False, block="fabric")
+        if k2 and open_menu(pg2, k2):
+            btn2 = pg2.locator(
+                f'.extend-menu-btn[data-side="inner"]'
+                f'[data-module="{CLUSTER}"]')
+            if btn2.count():
+                btn2.first.click()
+                for _ in range(30):
+                    pg2.wait_for_timeout(2000)
+                    if "cluster_0" in (titles(pg2) or []):
+                        break
+            else:
+                ck.say("no inner cluster_0 menu button (scenario 2)")
+        ck.report("overlap-cluster-drawn",
+                  "cluster_0" in (titles(pg2) or []),
+                  f"titles={titles(pg2)}")
+        fr2 = block_rect(pg2, "fabric")
+        dmr = block_rect(pg2, "dm")
+        if fr2 and dmr:
+            ox = (min(fr2["right"], dmr["right"])
+                  - max(fr2["left"], dmr["left"]))
+            oy = (min(fr2["bottom"], dmr["bottom"])
+                  - max(fr2["top"], dmr["top"]))
+            ck.report("no-overlap-fabric-dm", ox <= 1 or oy <= 1,
+                      f"overlap={ox:.0f}x{oy:.0f}")
+        else:
+            ck.report("no-overlap-fabric-dm", False, "rects missing")
         ck.summary()
     finally:
         try:
