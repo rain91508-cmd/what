@@ -991,8 +991,17 @@ class KdbManager {
       if (srcModule && srcModule.signalInstsStartId !== module.signalInstsStartId) {
         const srcGlobalId = srcModule.signalInstsStartId + (signalGlobalId - module.signalInstsStartId);
         const srcRec = this.readSignalRecord(srcGlobalId);
-        if (srcRec) await pushDrivers(srcRec.driverStart, srcRec.driverCount, 'def');
-        await pushLoads(this.readLoadIndex(srcGlobalId), 'def');
+        // Merge the def slices only when the counterpart record is
+        // really the def module's own signal. Producers that give
+        // def modules no signal instances of their own (the
+        // Verilator flow: every def's signalInstsStartId is 0) would
+        // otherwise alias the counterpart onto an unrelated instance
+        // signal at that absolute index, polluting the connection
+        // set with its drivers/loads.
+        if (srcRec && srcRec.parentModuleId === module.defModuleId) {
+          await pushDrivers(srcRec.driverStart, srcRec.driverCount, 'def');
+          await pushLoads(this.readLoadIndex(srcGlobalId), 'def');
+        }
       }
     }
     return { drivers, loads };
