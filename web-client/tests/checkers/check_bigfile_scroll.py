@@ -24,6 +24,18 @@ guard section checks the plain project editor tab for the same
 file still scrolls (it was never broken; the fix must not regress
 it). Fails on the unfixed build (0 lines of progress), passes on
 the fixed one.
+
+Second regression (2026-12-20, same view): switching away from the
+Source tab and back showed the wrong line range. The unmount save
+stored the top/cursor lines window-relative (Monaco model lines in
+windowed mode), and the remount applied them to a fresh window
+loaded around the navigation target \u2014 landing at
+freshWindowStart + savedRelative - 1 (probe: left at first line
+184203, returned at 181901; a second round trip degraded to the
+window top, 179951). The tab sections below scroll deep (so the
+live window has swapped away from the navigation window), then
+assert two tab round trips restore the first visible line and the
+cursor within 2 lines.
 """
 import os
 import sys
@@ -212,13 +224,72 @@ def main():
                   and v3['current'] >= v2['current'] + 30,
                   f"cursor {v2['current']} -> {v3 and v3['current']}")
 
+        # --- tab switch away and back must restore the place ---
+        # Scroll deep enough that the loaded window has swapped well
+        # away from the navigation window (~3,000 more lines). Inside
+        # the initial window a return can look right by accident: the
+        # fresh window loaded on remount starts where the first did,
+        # so the window-relative save lands correctly there.
+        for _ in range(65):
+            pg.keyboard.press('PageDown')
+            pg.wait_for_timeout(220)
+        pg.wait_for_timeout(2500)
+        vdeep = src_view(pg)
+        ck.say('deep place before switch:', vdeep)
+        ck.report('deep-scroll-reached',
+                  bool(vdeep) and bool(v3) and vdeep['first'] >= v3['first'] + 2000,
+                  f"first line {v3 and v3['first']} -> {vdeep and vdeep['first']}")
+
+        def tab_index(text_part):
+            tabs = pg.evaluate("""() => [...document.querySelectorAll('.tab-button')]
+              .map((b, i) => ({ i, text: (b.innerText || '').trim() }))""")
+            for tb in tabs:
+                if text_part in tb['text']:
+                    return tb['i']
+            return None
+
+        def back_to_source():
+            idx = tab_index('Source')
+            if idx is None:
+                return None
+            pg.locator('.tab-button').nth(idx).click()
+            pg.wait_for_timeout(1000)
+            wait_for(lambda: src_view(pg), 60)
+            pg.wait_for_timeout(2500)
+            return src_view(pg)
+
+        def range_matches(v, label):
+            ok = bool(v) and bool(vdeep) \
+                and abs(v['first'] - vdeep['first']) <= 2 \
+                and v['current'] is not None and vdeep['current'] is not None \
+                and abs(v['current'] - vdeep['current']) <= 2
+            ck.report(label, ok,
+                      f"first {vdeep and vdeep['first']} -> {v and v['first']}, "
+                      f"cursor {vdeep and vdeep['current']} -> {v and v['current']}")
+
+        # Round trip 1: via a different tab (the Makefile project tab).
+        show_files(pg)
+        mbox = row_box(pg, 'Makefile')
+        if mbox:
+            pg.mouse.dblclick(mbox['x'], mbox['y'])
+        pg.wait_for_timeout(2500)
+        range_matches(back_to_source(), 'tab-return-other-tab')
+
+        # Round trip 2: via the project editor tab for the same file
+        # (it stays open; the guard section below reuses it).
+        opened2 = open_source(pg, 'build/synth-gates.v')
+        ck.report('project-editor-opens', bool(opened2))
+        range_matches(back_to_source(), 'tab-return-second-trip')
+
         rt = roundtrip_ms(pg)
         ck.report('editor-responsive', rt < 1000, f'roundtrip {rt:.0f} ms')
 
         # --- guard: the plain project editor tab still scrolls ---
-        opened2 = open_source(pg, 'build/synth-gates.v')
         win = '.project-source-window[data-file="build/synth-gates.v"]'
-        ck.report('project-editor-opens', bool(opened2))
+        pidx = tab_index('synth-gates')
+        if pidx is not None:
+            pg.locator('.tab-button').nth(pidx).click()
+            pg.wait_for_timeout(1500)
         if opened2:
             pg.wait_for_timeout(2000)
             b = proj_first_line(pg, win)

@@ -42,6 +42,16 @@ interface EditorStateCache {
   expandedLines: number[];
   topLineNumber: number;
   cursorLineNumber: number | null;  // Mouse click line position
+  // Large-file (windowed) mode only: the same place in ABSOLUTE file
+  // lines. The fields above are model-relative (window-relative) in
+  // windowed mode, so they cannot locate the user's place once a
+  // fresh window is loaded around the navigation target on remount.
+  // Recorded only when the mount had completed its initial
+  // navigation — an earlier save is the untouched initial view,
+  // not a place the user chose.
+  absoluteTopLineNumber?: number;
+  absoluteCursorLineNumber?: number | null;
+  absoluteCursorColumn?: number;
 }
 const editorStateCache = new Map<string, EditorStateCache>();
 
@@ -127,6 +137,16 @@ function MonacoSourceCodeWindow({
   const scrollAnchorRef = useRef<{ firstLine: number; cursorLine: number; cursorColumn: number } | null>(null);
   const navigationLoadRef = useRef(true);
   const scrollSwapInFlightRef = useRef(false);
+  // Tab-return restore (large files): loadSourceFile found a
+  // same-jumpSeq cache entry carrying an absolute saved place, so
+  // this mount must put the user back there instead of revealing
+  // the navigation target. While set, window loads restore the
+  // scroll anchor (seeded from the cache) rather than the
+  // highlight, and the reveal paths stand down. Cleared by the
+  // next loadSourceFile run or by a jumpSeq bump (a fresh explicit
+  // jump within the same mount).
+  const tabReturnRestoreRef = useRef(false);
+  const restoreJumpSeqRef = useRef<number | undefined>(undefined);
   const highlightLineRef = useRef<number | null>(null);
   const internalEditorRef = useRef<editor.IStandaloneCodeEditor | null>(null);
   const editorRef = externalEditorRef || internalEditorRef;
@@ -1138,8 +1158,18 @@ function MonacoSourceCodeWindow({
         cursorLineNumber: savedState.cursorLineNumber,
       });
 
-      // Restore view state (includes scroll position and cursor position)
-      editor.restoreViewState(withoutFolding(savedState.viewState));
+      // Large-file tab return: the saved view state's scroll/cursor
+      // coordinates belong to the previous window's model, and the
+      // saved top line below is window-relative — restoring either
+      // lands on the wrong range. loadSourceFile/onContentChange
+      // restore the absolute saved place instead; only the
+      // expanded-line restore in the timeout still applies.
+      const isLargeReturn = isLargeFileModeRef.current &&
+        typeof savedState.absoluteTopLineNumber === 'number';
+      if (!isLargeReturn) {
+        // Restore view state (includes scroll position and cursor position)
+        editor.restoreViewState(withoutFolding(savedState.viewState));
+      }
 
       // Restore expanded lines after a short delay to ensure editor is ready
       setTimeout(async () => {
@@ -1162,12 +1192,15 @@ function MonacoSourceCodeWindow({
 
         // Apply highlight line if exists (from Tab's signalDeclarationLine)
         // Don't reveal in center when restoring from cache (preserve scroll position)
-        if (highlightLine) {
+        // (Skipped on a large-file tab return: both the highlight and
+        // the window-relative top line below would move the view off
+        // the restored absolute place.)
+        if (!isLargeReturn && highlightLine) {
           applyHighlight(editor, highlightLine, false);
         }
 
         // Restore top line position (what was at the top of the viewport)
-        if (savedState.topLineNumber) {
+        if (!isLargeReturn && savedState.topLineNumber) {
           editor.setScrollTop(editor.getTopForLineNumber(savedState.topLineNumber));
           console.log('[State] Restored top line position to:', savedState.topLineNumber);
         }
@@ -1381,7 +1414,7 @@ function MonacoSourceCodeWindow({
       if (isLargeFileModeRef.current && largeFileWindowReadyRef.current &&
           mountedModel?.getValue() === contentRef.current) {
         syncLargeFileEditorView(editor, true);
-        if (initialLargeFileTarget) {
+        if (initialLargeFileTarget && !tabReturnRestoreRef.current) {
           const windowStart = windowStartLineRef.current;
           const windowEnd = windowStart + mountedModel.getLineCount() - 1;
           if (initialLargeFileTarget >= windowStart && initialLargeFileTarget <= windowEnd) {
@@ -1415,6 +1448,19 @@ function MonacoSourceCodeWindow({
       // Get cursor position (mouse click line)
       const cursorPosition = editor.getPosition();
       const cursorLineNumber = cursorPosition?.lineNumber || null;
+      // Windowed mode: the values above are relative to the loaded
+      // window. Record the absolute place too — a tab return loads
+      // a fresh window around the navigation target, where the
+      // relative numbers point at a different range.
+      const absoluteState = isLargeFileModeRef.current && initialLargeFileNavigationReadyRef.current
+        ? {
+            absoluteTopLineNumber: topLineNumber + windowStartLineRef.current - 1,
+            absoluteCursorLineNumber: cursorLineNumber !== null
+              ? cursorLineNumber + windowStartLineRef.current - 1
+              : null,
+            absoluteCursorColumn: cursorPosition?.column ?? 1,
+          }
+        : {};
 
       if (viewState) {
         editorStateCache.set(cacheKey, {
@@ -1423,6 +1469,7 @@ function MonacoSourceCodeWindow({
           expandedLines: expandedLinesArray,
           topLineNumber,
           cursorLineNumber,
+          ...absoluteState,
         });
         console.log('[State] Saved state on unmount for tabId:', cacheKey, {
           expandedLines: expandedLinesArray,
@@ -1460,6 +1507,19 @@ function MonacoSourceCodeWindow({
       const topLineNumber = editor.getVisibleRanges()[0]?.startLineNumber || 1;
       const cursorPosition = editor.getPosition();
       const cursorLineNumber = cursorPosition?.lineNumber || null;
+      // Windowed mode: the values above are relative to the loaded
+      // window. Record the absolute place too — a tab return loads
+      // a fresh window around the navigation target, where the
+      // relative numbers point at a different range.
+      const absoluteState = isLargeFileModeRef.current && initialLargeFileNavigationReadyRef.current
+        ? {
+            absoluteTopLineNumber: topLineNumber + windowStartLineRef.current - 1,
+            absoluteCursorLineNumber: cursorLineNumber !== null
+              ? cursorLineNumber + windowStartLineRef.current - 1
+              : null,
+            absoluteCursorColumn: cursorPosition?.column ?? 1,
+          }
+        : {};
 
       if (viewState) {
         editorStateCache.set(cacheKey, {
@@ -1468,6 +1528,7 @@ function MonacoSourceCodeWindow({
           expandedLines: expandedLinesArray,
           topLineNumber,
           cursorLineNumber,
+          ...absoluteState,
         });
         console.log('[State] Saved state on unmount (useEffect) for tabId:', cacheKey, {
           expandedLines: expandedLinesArray,
@@ -1637,6 +1698,15 @@ function MonacoSourceCodeWindow({
     }
   }, [tabId, jumpSeq, highlightLine, signalDeclarationLine]);
 
+  // A fresh explicit jump (jumpSeq bump) within the same mount ends
+  // a tab-return restore: the jump, not the saved place, owns the
+  // view from here on.
+  useEffect(() => {
+    if (tabReturnRestoreRef.current && restoreJumpSeqRef.current !== jumpSeq) {
+      tabReturnRestoreRef.current = false;
+    }
+  }, [jumpSeq]);
+
   // Apply highlight when highlightLine changes and editor is ready
   // Clear cache after applying highlight to ensure subsequent double-clicks work
   useEffect(() => {
@@ -1660,6 +1730,9 @@ function MonacoSourceCodeWindow({
     // covers the target line before translating it into model coordinates,
     // otherwise the model-relative line is out of range and Monaco clamps it wrong.
     if (isLargeFileModeRef.current && largeFileControllerRef.current) {
+      // Tab return: the saved place owns the view — do not load the
+      // highlight's window or re-apply the highlight over it.
+      if (tabReturnRestoreRef.current) return;
       largeFileControllerRef.current.ensureWindow(highlightLine - 50, highlightLine + 50)
         .then(() => {
           // A scroll-triggered swap can satisfy this ensureWindow too;
@@ -1688,6 +1761,10 @@ function MonacoSourceCodeWindow({
       // line (e.g. `) u_inst (`). That is the exact line the user wants highlighted,
       // and it is identical regardless of hierarchy depth.
       setHighlightLine(signalDeclarationLine);
+      // Tab return (large file): the saved absolute place is being
+      // restored by loadSourceFile/onContentChange; the cached view
+      // state and top line below are window-relative and land wrong.
+      if (isLargeFileModeRef.current && tabReturnRestoreRef.current) return;
       const cached = editorStateCache.get(tabId);
       if (cached && cached.jumpSeq === jumpSeq) {
         // Tab switch back (content just loaded): restore the saved
@@ -1731,6 +1808,26 @@ function MonacoSourceCodeWindow({
       // If the editor mounted after the content commit, this is the first
       // point where both its live model and the loaded source window are ready.
       if (!initialLargeFileNavigationReadyRef.current) syncLargeFileEditorView(editor);
+
+      if (tabReturnRestoreRef.current) {
+        // Tab return: never reveal the navigation target here. Apply
+        // the saved anchor as well — onContentChange's restore races
+        // the editor mount, and this is the first point where the
+        // committed model is known to be in place.
+        const anchor = scrollAnchorRef.current;
+        if (anchor) {
+          const firstModelLine = anchor.firstLine - windowStart + 1;
+          if (firstModelLine >= 1 && firstModelLine <= model.getLineCount()) {
+            editor.setScrollTop(editor.getTopForLineNumber(firstModelLine));
+          }
+          const cursorModelLine = anchor.cursorLine - windowStart + 1;
+          if (cursorModelLine >= 1 && cursorModelLine <= model.getLineCount()) {
+            editor.setPosition({ lineNumber: cursorModelLine, column: anchor.cursorColumn });
+          }
+        }
+        initialLargeFileNavigationReadyRef.current = true;
+        return;
+      }
 
       if (!navigationLoadRef.current) {
         // Scroll-triggered window swap: onContentChange restores the
@@ -1796,6 +1893,8 @@ function MonacoSourceCodeWindow({
     scrollSwapInFlightRef.current = false;
     scrollAnchorRef.current = null;
     navigationLoadRef.current = true;
+    tabReturnRestoreRef.current = false;
+    restoreJumpSeqRef.current = undefined;
     lastLargeFileViewSyncKeyRef.current = null;
     windowStartLineRef.current = 1;
 
@@ -1919,7 +2018,7 @@ function MonacoSourceCodeWindow({
                 if (moduleStartLine && moduleEndLine) {
                   applyGrayOutDecoration(editor, moduleStartLine, moduleEndLine, 0);
                 }
-                const scrollAnchor = navigationLoadRef.current ? null : scrollAnchorRef.current;
+                const scrollAnchor = navigationLoadRef.current && !tabReturnRestoreRef.current ? null : scrollAnchorRef.current;
                 if (scrollAnchor) {
                   // Scroll-triggered swap: put the user back on the
                   // absolute lines they were reading. (The read-only
@@ -1982,9 +2081,32 @@ function MonacoSourceCodeWindow({
           targetLine = targetModuleStartLine;
         }
         
-        // Load initial window around target line
-        const visibleStart = Math.max(1, targetLine - 50);
-        const visibleEnd = Math.min(fileInfo.totalLines, targetLine + 50);
+        // Tab return: a cache entry from this tab's previous mount
+        // with the same jumpSeq and an absolute saved place means
+        // the user is coming back to where they left off. Load the
+        // first window around that place and seed the scroll anchor
+        // from it; onContentChange then restores the anchor instead
+        // of revealing the navigation target.
+        const cachedForLoad = editorStateCache.get(tabId);
+        const restoreEntry = cachedForLoad && cachedForLoad.jumpSeq === jumpSeq &&
+          typeof cachedForLoad.absoluteTopLineNumber === 'number'
+          ? cachedForLoad
+          : null;
+        let visibleStart = Math.max(1, targetLine - 50);
+        let visibleEnd = Math.min(fileInfo.totalLines, targetLine + 50);
+        if (restoreEntry) {
+          const savedTop = restoreEntry.absoluteTopLineNumber!;
+          const savedCursor = restoreEntry.absoluteCursorLineNumber ?? savedTop;
+          tabReturnRestoreRef.current = true;
+          restoreJumpSeqRef.current = jumpSeq;
+          scrollAnchorRef.current = {
+            firstLine: savedTop,
+            cursorLine: savedCursor,
+            cursorColumn: restoreEntry.absoluteCursorColumn ?? 1,
+          };
+          visibleStart = Math.max(1, Math.min(savedTop, savedCursor) - 50);
+          visibleEnd = Math.min(fileInfo.totalLines, Math.max(savedTop, savedCursor) + 50);
+        }
         navigationLoadRef.current = true;
         await controller.ensureWindow(visibleStart, visibleEnd);
         
