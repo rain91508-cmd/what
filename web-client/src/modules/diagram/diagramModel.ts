@@ -742,6 +742,323 @@ export function shiftNeighboursAside(
   return out;
 }
 
+// ---------- movement rules (2026-12-21 rulings Q1-Q8) ----------
+
+const MOVE_EPS = 0.5;
+
+/** Rule 1 (Q1/Q2): clamp a block drag's delta so the dragged block
+ *  never overlaps a sibling — it stops at contact on the blocked
+ *  axis and slides along the obstacle on the free one, live, so
+ *  wherever the pointer is released is already valid. The block is
+ *  judged on its derived rect (a container's rect encloses its
+ *  children; the dragged subtree rides rigidly and is never its own
+ *  obstacle). Siblings are the blocks sharing the dragged block's
+ *  parent (the canvas scope for a top-level block). `blocks` is the
+ *  drag-start state: siblings never move during a block drag (the
+ *  only growth a drag can cause is in ancestors of the dragged
+ *  block, whose push translates blocks OUTSIDE those ancestors —
+ *  never the dragged block's own siblings), so the start geometry
+ *  is exact for the whole gesture. */
+export function clampBlockMove(
+  blocks: DiagramBlock[], moduleId: number, dx: number, dy: number,
+): { dx: number; dy: number } {
+  const rects = computeRects(blocks);
+  const me = blocks.find(b => b.moduleId === moduleId);
+  const r0 = rects.get(moduleId);
+  if (!me || !r0) return { dx, dy };
+  const sub = subtreeIds(blocks, moduleId);
+  const sibs: Rect[] = [];
+  for (const b of blocks) {
+    if (b.parentId !== me.parentId || sub.has(b.moduleId)) continue;
+    const r = rects.get(b.moduleId);
+    if (r) sibs.push(r);
+  }
+  const yOverlap = (y: number, s: Rect) => y < s.y + s.h && y + r0.h > s.y;
+  const xOverlap = (x: number, s: Rect) => x < s.x + s.w && x + r0.w > s.x;
+  // X axis first, at the block's current y; then Y at the resolved
+  // x. The final position is overlap-free by construction, and a
+  // diagonal drag slides along the contacted face.
+  let nx = r0.x + dx;
+  if (dx > 0) {
+    for (const s of sibs) {
+      if (yOverlap(r0.y, s) && s.x >= r0.x + r0.w - MOVE_EPS
+        && nx + r0.w > s.x) {
+        nx = Math.min(nx, s.x - r0.w);
+      }
+    }
+  } else if (dx < 0) {
+    for (const s of sibs) {
+      if (yOverlap(r0.y, s) && s.x + s.w <= r0.x + MOVE_EPS
+        && nx < s.x + s.w) {
+        nx = Math.max(nx, s.x + s.w);
+      }
+    }
+  }
+  let ny = r0.y + dy;
+  if (dy > 0) {
+    for (const s of sibs) {
+      if (xOverlap(nx, s) && s.y >= r0.y + r0.h - MOVE_EPS
+        && ny + r0.h > s.y) {
+        ny = Math.min(ny, s.y - r0.h);
+      }
+    }
+  } else if (dy < 0) {
+    for (const s of sibs) {
+      if (xOverlap(nx, s) && s.y + s.h <= r0.y + MOVE_EPS
+        && ny < s.y + s.h) {
+        ny = Math.max(ny, s.y + s.h);
+      }
+    }
+  }
+  return { dx: nx - r0.x, dy: ny - r0.y };
+}
+
+/** Rule 2 (Q3-Q5): when an operation moves a block's edge outward —
+ *  a manual resize, or automatic growth (placement inside a
+ *  container, a child growing its container) — everything beyond
+ *  that edge's whole line in the same scope translates by the same
+ *  delta: sibling blocks (a block straddling the line moves whole),
+ *  at any height along the line. A container grown by an inner push
+ *  then pushes at its own scope, cascading up the ancestor chain.
+ *  Shrinking moves nothing; pure translations are not growth and
+ *  never push.
+ *
+ *  `before` is the state the operation started from, `after` the
+ *  state it produced; the push is a pure function of the pair, so a
+ *  drag recomputes it from its start state on every move. Growth is
+ *  read off derived rects (computeRects); in every operation this
+ *  product performs, at most one edge per axis of a block moves
+ *  outward, the other edge fixed. `settled` accounts each edge as
+ *  it is processed — deepest growers first — so cascades are
+ *  detected pass by pass and translations are never misread as
+ *  growth. This supersedes shift-on-overlap for growth: the old
+ *  resolveChildOverlaps / shiftNeighboursAside post-passes moved
+ *  only blocks a growth actually overlapped, and only within one
+ *  container / only at the canvas. */
+export function applyGrowthPush(
+  before: DiagramBlock[], after: DiagramBlock[],
+): DiagramBlock[] {
+  if (before === after) return after;
+  interface Edges { l: number; r: number; t: number; b: number }
+  const edgesOf = (r: Rect): Edges =>
+    ({ l: r.x, r: r.x + r.w, t: r.y, b: r.y + r.h });
+  const settled = new Map<number, Edges>();
+  for (const [id, r] of computeRects(before)) settled.set(id, edgesOf(r));
+  let cur = after;
+  {
+    // Fresh blocks (drawn by the operation) start accounted: their
+    // appearance is placement, not growth. The growth they cause
+    // is detected through their containers' derived edges.
+    const r0 = computeRects(cur);
+    for (const [id, r] of r0) {
+      if (!settled.has(id)) settled.set(id, edgesOf(r));
+    }
+  }
+  const translateSubtree = (root: number, axis: 'x' | 'y', d: number) => {
+    const sub = subtreeIds(cur, root);
+    cur = cur.map(b => (sub.has(b.moduleId)
+      ? (axis === 'x' ? { ...b, x: b.x + d } : { ...b, y: b.y + d })
+      : b));
+    for (const id of sub) {
+      const s = settled.get(id);
+      if (!s) continue;
+      if (axis === 'x') { s.l += d; s.r += d; } else { s.t += d; s.b += d; }
+    }
+  };
+  type Event = {
+    id: number; parentId: number | null; depth: number;
+    axis: 'x' | 'y'; dir: 1 | -1; line: number; delta: number;
+  };
+  for (let pass = 0; pass < 1000; pass++) {
+    const rects = computeRects(cur);
+    let best: Event | null = null;
+    for (const b of cur) {
+      const r = rects.get(b.moduleId);
+      const s = settled.get(b.moduleId);
+      if (!r || !s) continue;
+      const e = edgesOf(r);
+      const depth = blockDepth(cur, b.moduleId);
+      const consider = (ev: Event) => {
+        if (!best || ev.depth > best.depth) best = ev;
+      };
+      // Per axis: a translation or a shrink accounts silently;
+      // an outward edge is a growth event. If both edges moved
+      // outward, the right/bottom event goes first and the other
+      // is detected on a later pass.
+      if (e.r - e.l <= (s.r - s.l) + MOVE_EPS) { s.l = e.l; s.r = e.r; }
+      else if (e.r > s.r + MOVE_EPS && e.l >= s.l - MOVE_EPS) {
+        consider({
+          id: b.moduleId, parentId: b.parentId, depth,
+          axis: 'x', dir: 1, line: s.r, delta: e.r - s.r,
+        });
+      } else if (e.l < s.l - MOVE_EPS && e.r <= s.r + MOVE_EPS) {
+        consider({
+          id: b.moduleId, parentId: b.parentId, depth,
+          axis: 'x', dir: -1, line: s.l, delta: s.l - e.l,
+        });
+      }
+      if (e.b - e.t <= (s.b - s.t) + MOVE_EPS) { s.t = e.t; s.b = e.b; }
+      else if (e.b > s.b + MOVE_EPS && e.t >= s.t - MOVE_EPS) {
+        consider({
+          id: b.moduleId, parentId: b.parentId, depth,
+          axis: 'y', dir: 1, line: s.b, delta: e.b - s.b,
+        });
+      } else if (e.t < s.t - MOVE_EPS && e.b <= s.b + MOVE_EPS) {
+        consider({
+          id: b.moduleId, parentId: b.parentId, depth,
+          axis: 'y', dir: -1, line: s.t, delta: s.t - e.t,
+        });
+      }
+    }
+    if (!best) break;
+    const ev: Event = best;
+    // Account the grower's pushed edge (the grower itself is not
+    // translated by its own push).
+    {
+      const s = settled.get(ev.id);
+      const r = rects.get(ev.id);
+      if (s && r) {
+        const e = edgesOf(r);
+        if (ev.axis === 'x') {
+          if (ev.dir > 0) s.r = e.r; else s.l = e.l;
+        } else {
+          if (ev.dir > 0) s.b = e.b; else s.t = e.t;
+        }
+      }
+    }
+    // Everything in the grower's scope with any part beyond the
+    // edge's line translates whole by the delta.
+    const roots: number[] = [];
+    for (const b of cur) {
+      if (b.moduleId === ev.id || b.parentId !== ev.parentId) continue;
+      const sr = rects.get(b.moduleId);
+      if (!sr) continue;
+      const beyond = ev.axis === 'x'
+        ? (ev.dir > 0 ? sr.x + sr.w > ev.line : sr.x < ev.line)
+        : (ev.dir > 0 ? sr.y + sr.h > ev.line : sr.y < ev.line);
+      if (beyond) roots.push(b.moduleId);
+    }
+    for (const root of roots) translateSubtree(root, ev.axis, ev.dir * ev.delta);
+  }
+  return cur;
+}
+
+/** Rule 3 (Q6-Q8): a wire CREATED by an extension gets a stub at
+ *  each end — the route first runs perpendicular out of the pin to
+ *  a clearance point one pin pitch (PIN_ROW_H) past the outermost
+ *  pin/wire on that side of the block, then follows the normal
+ *  orthogonal route between the stub ends. If the two ends face
+ *  each other across a gap smaller than the two stubs combined,
+ *  each stub takes half the gap (Q8: they meet in the middle). The
+ *  stub is stored as the wire's route waypoints at creation time
+ *  only; later re-routes (block moves, pin arrangement, route
+ *  reset) never add one (Q7).
+ *
+ *  Returns route entries for the wires that exist in the after
+ *  state but not in the before state and carry no stored route
+ *  yet. `baseRoutes` is the route record in effect after the
+ *  operation (post route adaptation); it also measures the wires
+ *  already occupying each side. New wires are processed in
+ *  computeWires order, each stub entering the working set so the
+ *  next new wire on the same side clears it. */
+export function createdWireRoutes(
+  beforeBlocks: DiagramBlock[], beforeShown: Set<string> | null,
+  afterBlocks: DiagramBlock[], afterShown: Set<string> | null,
+  cache: ConnCache,
+  baseRoutes: Record<string, Pt[]>,
+): Record<string, Pt[]> {
+  const beforeIds = new Set(
+    computeWires(beforeBlocks, cache, beforeShown).map(w => w.id));
+  const afterWires = computeWires(afterBlocks, cache, afterShown);
+  const fresh = afterWires.filter(w =>
+    !beforeIds.has(w.id) && !(w.id in baseRoutes) && w.toPin != null);
+  if (fresh.length === 0) return {};
+  const rects = computeRects(afterBlocks);
+  const byId = new Map(afterBlocks.map(b => [b.moduleId, b]));
+  const working: Record<string, Pt[]> = { ...baseRoutes };
+  const out: Record<string, Pt[]> = {};
+  const renderedOf = (w: DiagramWire): Pt[] | null => {
+    const ep = wireEndpointsFor(w, byId, rects);
+    if (!ep) return null;
+    return routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge, working[w.id]);
+  };
+  const normal = (edge: string): Pt =>
+    edge === 'left' ? { x: -1, y: 0 } : edge === 'right' ? { x: 1, y: 0 }
+      : edge === 'top' ? { x: 0, y: -1 } : { x: 0, y: 1 };
+  // Clearance length for one end: how far beyond the block's edge
+  // the outermost point of any OTHER wire on the same block and
+  // edge reaches (within the block's span on the cross axis), plus
+  // one pin pitch. With nothing else on the side, the edge itself
+  // is the outermost feature: one pitch past it.
+  const clearance = (blockId: number, edge: string, selfId: string): number => {
+    const rect = rects.get(blockId);
+    if (!rect) return PIN_ROW_H;
+    const base = edge === 'left' ? rect.x
+      : edge === 'right' ? rect.x + rect.w
+        : edge === 'top' ? rect.y : rect.y + rect.h;
+    let extreme = base;
+    for (const ow of afterWires) {
+      if (ow.id === selfId) continue;
+      const ep = wireEndpointsFor(ow, byId, rects);
+      if (!ep) continue;
+      const touches = (ow.fromBlock === blockId && ep.aEdge === edge)
+        || (ow.toBlock === blockId && ep.bEdge === edge);
+      if (!touches) continue;
+      const pts = renderedOf(ow);
+      if (!pts) continue;
+      for (const p of pts) {
+        if (edge === 'left' && p.x < rect.x
+          && p.y >= rect.y && p.y <= rect.y + rect.h) {
+          extreme = Math.min(extreme, p.x);
+        } else if (edge === 'right' && p.x > rect.x + rect.w
+          && p.y >= rect.y && p.y <= rect.y + rect.h) {
+          extreme = Math.max(extreme, p.x);
+        } else if (edge === 'top' && p.y < rect.y
+          && p.x >= rect.x && p.x <= rect.x + rect.w) {
+          extreme = Math.min(extreme, p.y);
+        } else if (edge === 'bottom' && p.y > rect.y + rect.h
+          && p.x >= rect.x && p.x <= rect.x + rect.w) {
+          extreme = Math.max(extreme, p.y);
+        }
+      }
+    }
+    return Math.abs(extreme - base) + PIN_ROW_H;
+  };
+  for (const w of fresh) {
+    const ep = wireEndpointsFor(w, byId, rects);
+    if (!ep) continue;
+    let lenA = clearance(w.fromBlock, ep.aEdge, w.id);
+    let lenB = clearance(w.toBlock, ep.bEdge, w.id);
+    const na = normal(ep.aEdge);
+    const nb = normal(ep.bEdge);
+    if (na.x !== 0 && nb.x === -na.x) {
+      const gap = Math.abs(ep.b.x - ep.a.x);
+      if ((ep.b.x - ep.a.x) * na.x > 0 && lenA + lenB > gap) {
+        lenA = gap / 2;
+        lenB = gap / 2;
+      }
+    } else if (na.y !== 0 && nb.y === -na.y) {
+      const gap = Math.abs(ep.b.y - ep.a.y);
+      if ((ep.b.y - ep.a.y) * na.y > 0 && lenA + lenB > gap) {
+        lenA = gap / 2;
+        lenB = gap / 2;
+      }
+    }
+    const sa = { x: ep.a.x + na.x * lenA, y: ep.a.y + na.y * lenA };
+    const sb = { x: ep.b.x + nb.x * lenB, y: ep.b.y + nb.y * lenB };
+    const mid = orthogonalPoints(sa, ep.aEdge, sb, ep.bEdge);
+    const wps: Pt[] = [];
+    for (const p of [sa, ...mid.slice(1, -1), sb]) {
+      const last = wps[wps.length - 1];
+      if (!last || last.x !== p.x || last.y !== p.y) wps.push(p);
+    }
+    if (wps.length === 0) continue;
+    out[w.id] = wps;
+    working[w.id] = wps;
+  }
+  return out;
+}
+
 // ---------- session migration ----------
 
 /** Migrate a state saved by an older build (pins carried a single

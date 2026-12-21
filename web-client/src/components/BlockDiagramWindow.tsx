@@ -27,8 +27,8 @@ import {
   buildBlock, extensionTargets, computeWires,
   getConnections, busLabel, nextPinId, pinSeqValue, normalizeDiagramState,
   slideRoutePoints, routeSequenceAligned,
-  subtreeIds, isAncestor, blockDepth, placeInside, resolveChildOverlaps,
-  ancestorIdsOf,
+  subtreeIds, isAncestor, blockDepth, placeInside,
+  clampBlockMove, applyGrowthPush, createdWireRoutes,
   shiftNeighboursAside, CHILD_INSET_X, CHILD_INSET_Y,
   orthogonalPath, orthogonalPoints, pathsWithCrossingHops, wireEndpointsFor,
   arrangeBlockPins, patternDashArray, connectedWireIds,
@@ -77,6 +77,7 @@ type Drag =
   | {
       kind: 'block'; moduleId: number; dx: number; dy: number; moved: boolean;
       startPos: Map<number, { x: number; y: number }>;
+      startBlocks: DiagramBlock[];
       startAdapt: AdaptSnap;
       startInternal: Map<string, { x: number; y: number }[]>;
       parentRect: Rect | null; selfRect: Rect;
@@ -105,7 +106,8 @@ type Drag =
   | {
       kind: 'resize'; moduleId: number; handle: string;
       sx: number; sy: number; origX: number; origY: number;
-      origRect: Rect; childBox: { minX: number; minY: number; maxX: number; maxY: number } | null;
+      origRect: Rect; startBlocks: DiagramBlock[];
+      childBox: { minX: number; minY: number; maxX: number; maxY: number } | null;
       parentRect: Rect | null;
       origSpots: Map<string, PinSpot>;
       startAdapt: AdaptSnap;
@@ -671,6 +673,12 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     onlyModule?: number,
   ) => {
     const cache = connCacheRef.current;
+    // State at extension start: the growth-push settle (Rule 2)
+    // and the created-wire detection (Rule 3) are both computed
+    // against it.
+    const startBlocks = stateRef.current.blocks;
+    const startShown = stateRef.current.shownConns
+      ? new Set(stateRef.current.shownConns) : null;
     // Round 21 (ruling a): blocks this extension moves (overlap
     // resolution, neighbour shifts, re-placement) carry their
     // routed wires with them — snapshot the endpoints now, adapt
@@ -865,6 +873,13 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       onMessage(`All modules connected to ${pinDisplayName(pin)} are already drawn`);
       return;
     }
+    // Rule 2 (Q3): placement growth — containers grown by what
+    // was just placed or rehomed inside them, cascading up the
+    // ancestor chain — pushes everything beyond each grown edge's
+    // line at that scope, before arrangement runs on the settled
+    // geometry.
+    blocks = applyGrowthPush(startBlocks, blocks);
+    const placedBlocks = blocks;
     // Arrange each freshly drawn block's IOs (round 3, ruled (b)):
     // barycenter seed + local-search polish against the routed wires.
     if (fresh.length > 0) {
@@ -889,11 +904,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       for (const id of fresh) blocks = arrangeBlockPins(blocks, id, cache, nextShown);
     }
     // Round-11 issue 6: IO arrangement can change a fresh block's
-    // size after it was placed, so re-place the deferred children at
-    // their final size, re-check the affected parents for sibling
-    // overlaps, and shift canvas neighbours aside when a grown
-    // top-level block now covers them — creating a sub-block must
-    // leave nothing overlapping.
+    // size after it was placed, so re-place the deferred children
+    // at their final size; the growth that leaves is settled by
+    // the Rule-2 push below — creating a sub-block must leave
+    // nothing overlapping.
     if (deferred.length > 0 || fresh.length > 0) {
       for (const d of deferred) {
         const parent = blocks.find(b => b.moduleId === d.parentId);
@@ -904,18 +918,14 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         blocks = blocks.map(b => (b.moduleId === d.moduleId
           ? { ...b, x: pos.x, y: pos.y } : b));
       }
-      const parentIds = new Set<number>(deferred.map(d => d.parentId));
-      if (side === 'inner') parentIds.add(block.moduleId);
-      // A block that grew inside its container can also cover the
-      // container's OTHER children (its siblings one level up, and
-      // so on up the chain) — re-check every ancestor container,
-      // deepest first, not just the direct parents.
-      for (const pid of ancestorIdsOf(blocks, [block.moduleId, ...fresh])) {
-        parentIds.add(pid);
-      }
-      const orderedParents = [...parentIds]
-        .sort((a, b) => blockDepth(blocks, b) - blockDepth(blocks, a));
-      for (const pid of orderedParents) blocks = resolveChildOverlaps(blocks, pid);
+      // Rule 2 (Q3): arrangement-driven growth of the fresh
+      // blocks (and of the containers enclosing them) pushes the
+      // half-plane at each grown edge, exactly like placement
+      // growth above. This supersedes the 11b2fda
+      // resolveChildOverlaps ancestor-chain re-check, which
+      // shoved only the siblings a growth actually overlapped,
+      // and only downward.
+      blocks = applyGrowthPush(placedBlocks, blocks);
       const rootOf = (id: number): number => {
         let cur: number | null = id;
         const seen = new Set<number>();
@@ -929,12 +939,28 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       };
       const roots = new Set<number>([rootOf(block.moduleId)]);
       for (const f of fresh) roots.add(rootOf(f));
+      // Retained ONLY for fresh top-level placement: a block just
+      // drawn at the canvas level (an outer sibling at a fixed
+      // offset, a wrap parent taking the extending block's place)
+      // can land on an existing neighbour — placement, not growth,
+      // so the Rule-2 push does not claim it; the covered
+      // neighbours shift aside as before. After the pushes above
+      // this is a no-op whenever the overlap came from growth.
       for (const r of roots) blocks = shiftNeighboursAside(blocks, r);
     }
     const extendRoutes = adaptRoutes(extendSnap, blocks);
+    // Rule 3 (Q6-Q8): wires this extension CREATED get their
+    // creation stub routes. Pre-existing wires keep whatever the
+    // route adaptation gave them — re-routes never gain a stub
+    // (Q7).
+    const baseRoutes = extendRoutes ?? stateRef.current.wireRoutes ?? {};
+    const stubRoutes = createdWireRoutes(
+      startBlocks, startShown, blocks, nextShown, cache, baseRoutes);
+    const hasStubs = Object.keys(stubRoutes).length > 0;
     commitState({
       blocks, shownConns: [...nextShown],
-      ...(extendRoutes ? { wireRoutes: extendRoutes } : {}),
+      ...((extendRoutes || hasStubs)
+        ? { wireRoutes: { ...baseRoutes, ...stubRoutes } } : {}),
       ...(nextHidden !== stateRef.current.hiddenWires
         ? { hiddenWires: nextHidden } : {}),
     });
@@ -977,28 +1003,25 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     const pos2 = placeInside(blocks, parent, cs2.w, cs2.h, childId);
     blocks = blocks.map(b => (b.moduleId === childId
       ? { ...b, x: pos2.x, y: pos2.y } : b));
-    // The placed child can grow the parent over the parent's own
-    // siblings — re-check every ancestor container, deepest first
-    // (the chain includes parentId itself).
-    for (const pid of ancestorIdsOf(blocks, [childId])) {
-      blocks = resolveChildOverlaps(blocks, pid);
-    }
-    const rootOf = (id: number): number => {
-      let cur: number | null = id;
-      const seen = new Set<number>();
-      while (cur != null && !seen.has(cur)) {
-        seen.add(cur);
-        const b = blocks.find(x => x.moduleId === cur);
-        if (!b || b.parentId == null) return cur;
-        cur = b.parentId;
-      }
-      return id;
-    };
-    blocks = shiftNeighboursAside(blocks, rootOf(parentId));
+    // Rule 2 (Q3): the placed child can grow the parent, and the
+    // parent its own parent in cascade; every grown edge pushes
+    // the half-plane at its scope. This supersedes the old
+    // resolveChildOverlaps ancestor re-check and the
+    // shiftNeighboursAside on the top-level root.
+    blocks = applyGrowthPush(st.blocks, blocks);
     const routes = adaptRoutes(snap, blocks);
+    // Rule 3: drawing the missing endpoint of a pre-shown pair
+    // creates that wire here too — it gets its creation stub.
+    const baseRoutes = routes ?? st.wireRoutes ?? {};
+    const stubRoutes = createdWireRoutes(
+      st.blocks, st.shownConns ? new Set(st.shownConns) : null,
+      blocks, st.shownConns ? new Set(st.shownConns) : null,
+      cache, baseRoutes);
+    const hasStubs = Object.keys(stubRoutes).length > 0;
     commitState({
       blocks,
-      ...(routes ? { wireRoutes: routes } : {}),
+      ...((routes || hasStubs)
+        ? { wireRoutes: { ...baseRoutes, ...stubRoutes } } : {}),
     });
   }, [commitState]);
 
@@ -1081,30 +1104,42 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     } else if (drag.kind === 'block') {
       const block = blocksById.get(drag.moduleId);
       if (!block) return;
-      let nx = pt.x - drag.dx;
-      let ny = pt.y - drag.dy;
       const startSelf = drag.startPos.get(drag.moduleId);
       if (!startSelf) return;
+      let ddx = pt.x - drag.dx - startSelf.x;
+      let ddy = pt.y - drag.dy - startSelf.y;
+      // Rule 1 (Q1, 2026-12-21): a move never overlaps — the block
+      // stops at contact with a sibling and slides along it, live,
+      // so the position it is released at is already valid. This
+      // replaces the old drag-freely behaviour (a block could be
+      // dropped on top of a sibling and stayed there).
+      const clamped = clampBlockMove(
+        drag.startBlocks, drag.moduleId, ddx, ddy);
+      ddx = clamped.dx;
+      ddy = clamped.dy;
       if (drag.parentRect) {
-        // Nested blocks stay inside their parent (Grill 9's bound,
-        // literal under nesting).
+        // Q2: a child stays inside its parent on the top/left —
+        // the parent's header and label inset bound the interior
+        // the geometry model gives children. Toward the
+        // bottom/right there is no clamp: the parent GROWS to
+        // keep the child in (computeRects encloses children),
+        // and the growth pushes the parent's scope (Rule 2,
+        // applied below). No drag-out reparenting.
         const pr = drag.parentRect;
-        const minX = pr.x + 6;
-        const maxX = pr.x + pr.w - 6 - drag.selfRect.w;
-        const minY = pr.y + HEADER_H + 4;
-        const maxY = pr.y + pr.h - 6 - drag.selfRect.h;
-        if (maxX >= minX) nx = Math.min(maxX, Math.max(minX, nx));
-        if (maxY >= minY) ny = Math.min(maxY, Math.max(minY, ny));
+        ddx = Math.max(ddx, pr.x + 6 - startSelf.x);
+        ddy = Math.max(ddy, pr.y + HEADER_H + 4 - startSelf.y);
       }
-      const ddx = nx - startSelf.x;
-      const ddy = ny - startSelf.y;
       if (Math.abs(ddx) + Math.abs(ddy) > 0.5) drag.moved = true;
       if (ddx || ddy) {
         const pos = drag.startPos;
-        const movedBlocks = stateRef.current.blocks.map(b => {
+        let movedBlocks = drag.startBlocks.map(b => {
           const s = pos.get(b.moduleId);
           return s ? { ...b, x: s.x + ddx, y: s.y + ddy } : b;
         });
+        // Rule 2: growth this drag causes (a container grown by
+        // the child pressed out of it, cascading up the ancestor
+        // chain) pushes everything beyond each grown edge's line.
+        movedBlocks = applyGrowthPush(drag.startBlocks, movedBlocks);
         let wireRoutes = adaptRoutes(drag.startAdapt, movedBlocks);
         if (drag.startInternal.size) {
           // Round 21 (ruling a): internal wires follow the block —
@@ -1388,8 +1423,14 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         }
         return { ...b, x: nx, y: ny, w: nw, h: nh, pins };
       };
-      const newBlocks = stateRef.current.blocks.map(b =>
+      const resizedBlocks = drag.startBlocks.map(b =>
         b.moduleId === drag.moduleId ? buildResized(b) : b);
+      // Rule 2 (Q3): an outward edge movement pushes everything
+      // beyond that edge's line in the block's scope by the delta
+      // (and cascades through ancestors the growth reaches). A
+      // shrink pushes nothing. Recomputed from the drag-start
+      // state on every move, like the resize itself.
+      const newBlocks = applyGrowthPush(drag.startBlocks, resizedBlocks);
       const rsRoutes = adaptRoutes(drag.startAdapt, newBlocks);
       if (rsRoutes) commitState({ blocks: newBlocks, wireRoutes: rsRoutes });
       else commit(newBlocks);
@@ -1794,27 +1835,22 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       if (sub.has(bb.moduleId)) startPos.set(bb.moduleId, { x: bb.x, y: bb.y });
     }
     const parentRect = b.parentId != null ? rects.get(b.parentId) ?? null : null;
-    const anc = new Set<number>();
-    {
-      let p = b.parentId;
-      while (p != null && !anc.has(p)) {
-        anc.add(p);
-        p = blocksById.get(p)?.parentId ?? null;
-      }
-    }
-    const inScope = (mid: number) => sub.has(mid) || anc.has(mid);
     const startInternal = new Map<string, { x: number; y: number }[]>();
     for (const w of wires) {
       if (!sub.has(w.fromBlock) || !sub.has(w.toBlock)) continue;
       const pts = state.wireRoutes?.[w.id];
       if (pts && pts.length) startInternal.set(w.id, pts.map(q => ({ ...q })));
     }
-    const startAdapt = snapshotAdapt(w =>
-      (inScope(w.fromBlock) || inScope(w.toBlock)) && !startInternal.has(w.id));
+    // Round 21 generalized (2026-12-21, Rule 2): a drag can also
+    // move blocks OUTSIDE the dragged subtree — a child pressing
+    // out of its container grows the container, whose growth push
+    // translates the container's siblings. Every routed wire is
+    // snapshotted so the pushed blocks' routes follow too.
+    const startAdapt = snapshotAdapt(w => !startInternal.has(w.id));
     dragRef.current = {
       kind: 'block', moduleId: b.moduleId,
       dx: pt.x - b.x, dy: pt.y - b.y, moved: false,
-      startPos, startAdapt, startInternal,
+      startPos, startBlocks: state.blocks, startAdapt, startInternal,
       parentRect, selfRect: rects.get(b.moduleId) ?? { x: b.x, y: b.y, w: 0, h: 0 },
     };
     (e.target as Element).setPointerCapture(e.pointerId);
@@ -2561,11 +2597,14 @@ export const BlockDiagramWindow: React.FC<Props> = ({
                         dragRef.current = {
                           kind: 'resize', moduleId: selBlock, handle: hd.id,
                           sx: pt.x, sy: pt.y, origX: block.x, origY: block.y,
-                          origRect: rect, childBox, parentRect,
+                          origRect: rect, startBlocks: state.blocks,
+                          childBox, parentRect,
                           origSpots, pinAbs,
-                          startAdapt: snapshotAdapt(w =>
-                            w.fromBlock === selBlock
-                            || w.toBlock === selBlock),
+                          // Rule 2: a resize's growth push can move
+                          // blocks the resize does not touch; every
+                          // routed wire is snapshotted so theirs
+                          // follow too.
+                          startAdapt: snapshotAdapt(() => true),
                         };
                         (e.target as Element).setPointerCapture(e.pointerId);
                       }}

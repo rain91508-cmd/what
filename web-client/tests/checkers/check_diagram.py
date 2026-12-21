@@ -1523,13 +1523,49 @@ def main():
 
         refuse_ok = False
         hp = handle_pts()
-        if hp:
-            n_before = len(hp)
-            pg.mouse.click(hp[0]["x"], hp[0]["y"])
-            pg.wait_for_timeout(300)
-            pg.keyboard.press("Delete")
-            pg.wait_for_timeout(500)
-            refuse_ok = len(handle_pts()) == n_before
+        if len(hp) >= 3:
+            # Re-base (2026-12-21): under the current left/right
+            # pin arrangement the segment slide above stacks the
+            # round-28 pair onto hp[0], so after the collinear
+            # delete hp[0] still has a coincident twin — and a
+            # coincident knob is redundant under the same ruling,
+            # so its delete is correctly NOT refused. Build the
+            # genuine corner the neighbouring cases' way: drag
+            # the twin off hp[0] along the channel — the twin's
+            # hit rect paints on top of the stack, so a bare
+            # drag grabs it directly, while hp[0] cannot follow
+            # (its straight pin leg declines the vertical
+            # component, round 20). hp[0] stays where the
+            # horizontal pin leg meets the vertical channel
+            # segment — a true corner, whose delete the case
+            # then asserts.
+            base = hp[0]
+            corner_ok = False
+            for _try in range(3):
+                hp = handle_pts()
+                at_base = [p for p in hp
+                           if abs(p["x"] - base["x"]) <= 2
+                           and abs(p["y"] - base["y"]) <= 2]
+                lifted = any(abs(p["x"] - base["x"]) <= 2
+                             and p["y"] < base["y"] - 15
+                             for p in hp)
+                if len(at_base) == 1 and lifted:
+                    corner_ok = True
+                    break
+                pg.mouse.move(base["x"], base["y"])
+                pg.mouse.down()
+                for i in range(1, 7):
+                    pg.mouse.move(base["x"], base["y"] - 5 * i)
+                    pg.wait_for_timeout(30)
+                pg.mouse.up()
+                pg.wait_for_timeout(500)
+            if corner_ok:
+                n_before = len(handle_pts())
+                pg.mouse.click(base["x"], base["y"])
+                pg.wait_for_timeout(300)
+                pg.keyboard.press("Delete")
+                pg.wait_for_timeout(500)
+                refuse_ok = len(handle_pts()) == n_before
         ck.report("r26-delete-corner-refused", refuse_ok,
                   "a corner knob's delete leaves the route untouched")
 
@@ -2077,10 +2113,61 @@ def main():
             ck.report("arrange-ios", False, "skipped: fan setup failed")
             st0 = st1 = st2 = None
             arranged = False
+        if not fan_broken:
+            # Re-base (Q6/Q7, 2026-12-21): the fan wires now
+            # carry creation stub routes. This case's subject is
+            # pin arrangement, not wire creation, so clear every
+            # wire in the diagram back to its plain route first
+            # (Reset route, the product's own gesture — a
+            # re-route carries no stub). On the stub routes the
+            # arrange pass slides the stub knobs instead of
+            # re-routing from the rearranged pins, and the
+            # crossings grow instead of shrinking. The menu is
+            # opened by dispatching on the wire's own element
+            # (its id selects the wire); the coordinates are
+            # clamped into the viewport — they only position
+            # the menu.
+            for wid in pg2.evaluate("""() => {
+              const svgs = [...document.querySelectorAll('svg')];
+              const svg = svgs.find(s => [...s.querySelectorAll('text')]
+                .some(t => t.getAttribute('font-size') === '12.5'));
+              if (!svg) return [];
+              return [...svg.querySelectorAll('.wire-hit')]
+                .map(h => h.getAttribute('data-wire-id'));
+            }""") or []:
+                pg2.evaluate("""(wireId) => {
+                  const svgs = [...document.querySelectorAll('svg')];
+                  const svg = svgs.find(s => [...s.querySelectorAll('text')]
+                    .some(t => t.getAttribute('font-size') === '12.5'));
+                  const hit = [...svg.querySelectorAll('.wire-hit')]
+                    .find(h => h.getAttribute('data-wire-id') === wireId);
+                  if (!hit) return;
+                  const sr = svg.getBoundingClientRect();
+                  const r = hit.getBoundingClientRect();
+                  const cx = Math.max(sr.left + 60,
+                    Math.min(sr.right - 60, r.left + r.width / 2));
+                  const cy = Math.max(sr.top + 60,
+                    Math.min(sr.bottom - 60, r.top + r.height / 2));
+                  hit.dispatchEvent(new MouseEvent('contextmenu',
+                    { bubbles: true, cancelable: true,
+                      clientX: cx, clientY: cy }));
+                }""", wid)
+                try:
+                    pg2.wait_for_selector('.style-reset-route-btn',
+                                          timeout=1500)
+                    pg2.locator('.style-reset-route-btn').click()
+                    pg2.wait_for_timeout(300)
+                except Exception:
+                    bd2 = pg2.locator('.style-menu-backdrop')
+                    if bd2.count():
+                        bd2.first.click()
+                    pg2.wait_for_timeout(200)
+
         st0 = fan_stats(pg2) if not fan_broken else None
         if st0 is not None and st0["crossings"] == 0:
             # Force crossings only if the natural fan has none. In
-            # the stub-free geometry (round 11) the crossings live
+            # the plain-route geometry (round 11; the fan wires'
+            # creation stubs were reset away above) the crossings live
             # while rst_ni sits in the band below clk_i on the
             # parent, where the two nets' fan wires interleave in
             # the channel; dragging rst DOWN keeps/enters that
@@ -2360,9 +2447,15 @@ def main():
                   f"k0={k0} k3={k3}")
 
 
-        # Issue 4: extend clk_i inward; the wire's first vertex after
-        # the seed-end knob must not step OUTWARD (the old 16 px stub
-        # put it 16 px outside the seed's left edge).
+        # Issue 4, re-based under the Q6 ruling (2026-12-21):
+        # round 11 removed the creation stub; Q6 reinstates it.
+        # Extend clk_i inward: the created wire's first vertex
+        # after the seed-end knob steps OUTWARD by the clearance
+        # stub — one pin pitch past the seed's left edge (no
+        # other wire occupies that side yet). The stub is an
+        # ordinary wire segment, not part of the block; the
+        # drag after the geometry check proves its end knob is
+        # a plain route knob (see below).
         kk = knob_for(pg3, "clk_i", block="id_stage_i")
         pg3.mouse.click(kk["x"], kk["y"])
         pg3.wait_for_selector('.extend-menu', timeout=5000)
@@ -2394,9 +2487,86 @@ def main():
                 e0, e1 = wire["pts"][0], wire["pts"][1]
             else:
                 e0, e1 = wire["pts"][-1], wire["pts"][-2]
-            stub_ok = e1[0] >= e0[0] - 0.5
+            stub_ok = (abs(e1[0] - (e0[0] - 19)) <= 3
+                       and abs(e1[1] - e0[1]) <= 1.5)
             stub_detail = f"seedEnd={e0} next={e1}"
-        ck.report("r11-stub-free-wire", stub_ok, stub_detail)
+        # The stub-end knob drags like any route knob: select
+        # the wire and drag that knob diagonally — the straight
+        # stub leg (a plain pin leg, round 20) takes the
+        # along-axis component and declines the perpendicular.
+        adj_ok = False
+        adj_detail = ""
+        if wire:
+            wpt = pg3.evaluate("""() => {
+              const svgs = [...document.querySelectorAll('svg')];
+              const svg = svgs.find(s => [...s.querySelectorAll('text')]
+                .some(t => t.getAttribute('font-size') === '12.5'));
+              if (!svg) return null;
+              const hit = [...svg.querySelectorAll('.wire-hit')].find(h => {
+                const f = h.getAttribute('data-from-block');
+                const t = h.getAttribute('data-to-block');
+                return (f === '216' && t === '218')
+                  || (f === '218' && t === '216');
+              });
+              if (!hit) return null;
+              const g = svg.querySelector('g');
+              const tf = (g.getAttribute('transform') || '')
+                .replace(/[a-z()]/g, ' ').trim()
+                .split(/[\s,]+/).filter(s => s.length).map(Number);
+              const sr = svg.getBoundingClientRect();
+              const L = hit.getTotalLength();
+              for (const f of [0.5, 0.35, 0.65, 0.2, 0.8, 0.1, 0.9]) {
+                const p = hit.getPointAtLength(L * f);
+                const pt = { x: sr.left + tf[0] + p.x * tf[2],
+                             y: sr.top + tf[1] + p.y * tf[2] };
+                if (document.elementFromPoint(pt.x, pt.y) === hit) {
+                  return pt;
+                }
+              }
+              return null;
+            }""")
+            if wpt:
+                pg3.mouse.click(wpt["x"], wpt["y"])
+                pg3.wait_for_timeout(500)
+
+            def stub_handles():
+                return pg3.evaluate("""() => {
+                  const svgs = [...document.querySelectorAll('svg')];
+                  const svg = svgs.find(s => [...s.querySelectorAll('text')]
+                    .some(t => t.getAttribute('font-size') === '12.5'));
+                  if (!svg) return [];
+                  return [...svg.querySelectorAll('.route-point')].map(e => {
+                    const r = e.getBoundingClientRect();
+                    return { x: r.left + r.width / 2,
+                             y: r.top + r.height / 2,
+                             i: +(e.getAttribute('data-point-index') || 0) };
+                  }).sort((a, b) => a.i - b.i);
+                }""")
+
+            hs0 = stub_handles()
+            if hs0:
+                knob = hs0[0] if wire["from"] == "216" else hs0[-1]
+                x0, y0 = knob["x"], knob["y"]
+                pg3.mouse.move(x0, y0)
+                pg3.mouse.down()
+                for i in range(1, 7):
+                    pg3.mouse.move(x0 - 25 * i / 6, y0 + 20 * i / 6)
+                    pg3.wait_for_timeout(30)
+                pg3.mouse.up()
+                pg3.wait_for_timeout(500)
+                hs1 = stub_handles()
+                if len(hs1) == len(hs0):
+                    knob1 = hs1[0] if wire["from"] == "216" else hs1[-1]
+                    adj_ok = (abs((knob1["x"] - x0) + 25) <= 7
+                              and abs(knob1["y"] - y0) <= 3)
+                    adj_detail = (f"knob ({x0:.0f},{y0:.0f}) -> "
+                                  f"({knob1['x']:.0f},{knob1['y']:.0f})")
+                else:
+                    adj_detail = f"handles {len(hs0)} -> {len(hs1)}"
+            else:
+                adj_detail = "no route handles after select"
+        ck.report("r11-creation-stub", stub_ok and adj_ok,
+                  f"{stub_detail} adj: {adj_detail}")
 
         # Round 12 issue 1: dragging the wire's FIRST or LAST
         # segment must not create new segments — those legs are
@@ -2520,6 +2690,37 @@ def main():
             page.mouse.up()
             page.wait_for_timeout(600)
             return True
+
+        # Re-base (Q7, 2026-12-21): r15 edits segments; it
+        # does not test creation.
+        # Clear the wire's creation stub route first (Reset
+        # route, the product's own gesture; a re-route carries
+        # no stub), restoring the plain route the construction
+        # below was built on. The menu is opened by dispatching
+        # on the wire's element (page 1's route-reset pattern).
+        pg3.evaluate("""() => {
+          const svgs = [...document.querySelectorAll('svg')];
+          const svg = svgs.find(s => [...s.querySelectorAll('text')]
+            .some(t => t.getAttribute('font-size') === '12.5'));
+          const hit = svg && svg.querySelector('.wire-hit');
+          if (!hit) return false;
+          const r = hit.getBoundingClientRect();
+          hit.dispatchEvent(new MouseEvent('contextmenu',
+            { bubbles: true, cancelable: true,
+              clientX: r.left + r.width / 2,
+              clientY: r.top + r.height / 2 }));
+          return true;
+        }""")
+        try:
+            pg3.wait_for_selector('.style-reset-route-btn',
+                                   timeout=3000)
+            pg3.locator('.style-reset-route-btn').click()
+            pg3.wait_for_timeout(500)
+        except Exception:
+            _bd = pg3.locator('.style-menu-backdrop')
+            if _bd.count():
+                _bd.first.click()
+            pg3.wait_for_timeout(300)
 
         wA = wire_pts3(pg3)
         seg_ok = False
@@ -3510,6 +3711,37 @@ def main():
             pg7.locator('.extend-menu-btn[data-side="inner"]'
                         '[data-module="218"]').click()
             pg7.wait_for_timeout(1500)
+        # Re-base (Q7, 2026-12-21): the round-18/20 cases
+        # edit a classic 3-knob route.
+        # Clear the wire's creation stub route first (Reset
+        # route, the product's own gesture; a re-route carries
+        # no stub), restoring the plain route the construction
+        # below was built on. The menu is opened by dispatching
+        # on the wire's element (page 1's route-reset pattern).
+        pg7.evaluate("""() => {
+          const svgs = [...document.querySelectorAll('svg')];
+          const svg = svgs.find(s => [...s.querySelectorAll('text')]
+            .some(t => t.getAttribute('font-size') === '12.5'));
+          const hit = svg && svg.querySelector('.wire-hit');
+          if (!hit) return false;
+          const r = hit.getBoundingClientRect();
+          hit.dispatchEvent(new MouseEvent('contextmenu',
+            { bubbles: true, cancelable: true,
+              clientX: r.left + r.width / 2,
+              clientY: r.top + r.height / 2 }));
+          return true;
+        }""")
+        try:
+            pg7.wait_for_selector('.style-reset-route-btn',
+                                   timeout=3000)
+            pg7.locator('.style-reset-route-btn').click()
+            pg7.wait_for_timeout(500)
+        except Exception:
+            _bd = pg7.locator('.style-menu-backdrop')
+            if _bd.count():
+                _bd.first.click()
+            pg7.wait_for_timeout(300)
+
         gp7 = grabbable3(pg7, 1)
         if gp7:
             pg7.mouse.dblclick(gp7["x"], gp7["y"])
@@ -3684,6 +3916,37 @@ def main():
                 page.locator('.extend-menu-btn[data-side="inner"]'
                              '[data-module="218"]').click()
                 page.wait_for_timeout(1500)
+            # Re-base (Q7, 2026-12-21): the pg8/pg9
+            # cases edit a classic 3-knob route.
+            # Clear the wire's creation stub route first (Reset
+            # route, the product's own gesture; a re-route carries
+            # no stub), restoring the plain route the construction
+            # below was built on. The menu is opened by dispatching
+            # on the wire's element (page 1's route-reset pattern).
+            page.evaluate("""() => {
+              const svgs = [...document.querySelectorAll('svg')];
+              const svg = svgs.find(s => [...s.querySelectorAll('text')]
+                .some(t => t.getAttribute('font-size') === '12.5'));
+              const hit = svg && svg.querySelector('.wire-hit');
+              if (!hit) return false;
+              const r = hit.getBoundingClientRect();
+              hit.dispatchEvent(new MouseEvent('contextmenu',
+                { bubbles: true, cancelable: true,
+                  clientX: r.left + r.width / 2,
+                  clientY: r.top + r.height / 2 }));
+              return true;
+            }""")
+            try:
+                page.wait_for_selector('.style-reset-route-btn',
+                                       timeout=3000)
+                page.locator('.style-reset-route-btn').click()
+                page.wait_for_timeout(500)
+            except Exception:
+                _bd = page.locator('.style-menu-backdrop')
+                if _bd.count():
+                    _bd.first.click()
+                page.wait_for_timeout(300)
+
             gp = grabbable3(page, 1)
             if gp:
                 page.mouse.dblclick(gp["x"], gp["y"])
@@ -4722,6 +4985,37 @@ def main():
         two_ok = False
         stretch_ok = False
         slide_ok = False
+        # Re-base (Q7, 2026-12-21): round 27 builds its
+        # knobs on the plain route.
+        # Clear the wire's creation stub route first (Reset
+        # route, the product's own gesture; a re-route carries
+        # no stub), restoring the plain route the construction
+        # below was built on. The menu is opened by dispatching
+        # on the wire's element (page 1's route-reset pattern).
+        pg17.evaluate("""() => {
+          const svgs = [...document.querySelectorAll('svg')];
+          const svg = svgs.find(s => [...s.querySelectorAll('text')]
+            .some(t => t.getAttribute('font-size') === '12.5'));
+          const hit = svg && svg.querySelector('.wire-hit');
+          if (!hit) return false;
+          const r = hit.getBoundingClientRect();
+          hit.dispatchEvent(new MouseEvent('contextmenu',
+            { bubbles: true, cancelable: true,
+              clientX: r.left + r.width / 2,
+              clientY: r.top + r.height / 2 }));
+          return true;
+        }""")
+        try:
+            pg17.wait_for_selector('.style-reset-route-btn',
+                                   timeout=3000)
+            pg17.locator('.style-reset-route-btn').click()
+            pg17.wait_for_timeout(500)
+        except Exception:
+            _bd = pg17.locator('.style-menu-backdrop')
+            if _bd.count():
+                _bd.first.click()
+            pg17.wait_for_timeout(300)
+
         gp17 = grabbable3(pg17, 1)
         if gp17:
             pg17.mouse.dblclick(gp17["x"], gp17["y"])
