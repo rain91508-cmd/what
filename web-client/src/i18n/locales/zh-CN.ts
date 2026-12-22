@@ -77,6 +77,7 @@ const translations: Translations = {
     autoCheckOff: '自动检查: 关闭',
     previousLocation: '上一个位置',
     nextLocation: '下一个位置',
+    parentInstanceLocation: '转到上级模块实例',
     pattern: '模式...',
     value: '值',
     edge: '边沿',

@@ -77,6 +77,7 @@ const translations: Translations = {
     autoCheckOff: '自動檢查: 關閉',
     previousLocation: '上一個位置',
     nextLocation: '下一個位置',
+    parentInstanceLocation: '前往上一層模組實例',
     pattern: '模式...',
     value: '值',
     edge: '邊緣',

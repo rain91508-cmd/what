@@ -31,3 +31,34 @@ export function resolveHierarchySourceTarget(moduleIndex: number): HierarchySour
 
   return { displayModuleId, fileId, highlightLine, displayRange };
 }
+
+/** Resolve the parent source location where the current module instance is declared. */
+export function resolveParentInstanceSourceTarget(
+  moduleIndex: number | null | undefined,
+  displayModuleIndex: number | null | undefined,
+  sourceFileId?: number | null,
+): HierarchySourceTarget | null {
+  const displayedModule = displayModuleIndex ? kdbManager.getModuleById(displayModuleIndex) : null;
+  const selectedModule = moduleIndex ? kdbManager.getModuleById(moduleIndex) : null;
+  const instanceId = displayedModule?.isInstance
+    ? displayModuleIndex
+    : selectedModule?.isInstance && selectedModule.defModuleId === displayModuleIndex
+      ? moduleIndex
+      : null;
+  const instance = instanceId ? kdbManager.getModuleById(instanceId) : null;
+  if (!instance?.parentModuleId || !instance.definition?.fileId || !instance.definition.startLine) return null;
+
+  const currentRange = kdbManager.getDisplayRange(instanceId!);
+  if (sourceFileId != null && currentRange?.fileId !== sourceFileId) return null;
+
+  const displayRange = kdbManager.getDisplayRange(instance.parentModuleId);
+  if (!displayRange || displayRange.fileId !== instance.definition.fileId) return null;
+  if (instance.definition.startLine < displayRange.startLine || instance.definition.startLine > displayRange.endLine) return null;
+
+  return {
+    displayModuleId: instance.parentModuleId,
+    fileId: instance.definition.fileId,
+    highlightLine: instance.definition.startLine,
+    displayRange,
+  };
+}

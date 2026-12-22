@@ -77,6 +77,7 @@ const translations: Translations = {
     autoCheckOff: 'Автопроверка: ВЫКЛ',
     previousLocation: 'Предыдущее местоположение',
     nextLocation: 'Следующее местоположение',
+    parentInstanceLocation: 'Перейти к родительскому экземпляру',
     pattern: 'Шаблон...',
     value: 'Значение',
     edge: 'Фронт',

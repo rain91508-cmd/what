@@ -31,7 +31,7 @@ import { isOpfsAvailable } from './utils/opfsUtils'
 
 // Modules
 import { kdbManager } from './modules/knowledge/kdbManager'
-import { resolveHierarchySourceTarget } from './modules/knowledge/sourceNavigation'
+import { resolveHierarchySourceTarget, resolveParentInstanceSourceTarget } from './modules/knowledge/sourceNavigation'
 import { traceManager } from './modules/knowledge/traceManager'
 import { waveManager } from './modules/wSignal'
 import { searchManager } from './modules/search/searchManager'
@@ -1272,6 +1272,7 @@ function App() {
   // the live jump landed; false when it must fall back to the snapshot.
   const tryLiveJump = useCallback(async (
     fileId: number, snapshotLine: number, forceNewTab = false,
+    sourceContext?: Tab['projectSourceContext'],
   ): Promise<boolean> => {
     const projNow = projectService.getCurrent()
     if (!projNow?.kdbFileMap) return false
@@ -1284,7 +1285,7 @@ function App() {
     const diff = getLineDiff(projFile, snapshot, live.content)
     const liveLine = diff.mapSnapshotLine(snapshotLine)
     if (liveLine === null) return false
-    openProjectFileTab(projFile, liveLine, forceNewTab)
+    openProjectFileTab(projFile, liveLine, forceNewTab, sourceContext)
     return true
   }, [])
 
@@ -1302,6 +1303,8 @@ function App() {
       if (fid) {
         const landed = await tryLiveJump(
           fid, options.startFromLine ?? 1, options.forceNewTab,
+          { moduleIndex: options.selectedModuleId ?? options.displayModuleId,
+            displayModuleIndex: options.displayModuleId, fileId: fid },
         )
         if (landed) return
         const projNow = projectService.getCurrent()
@@ -1519,6 +1522,26 @@ function App() {
     const history = activeTabData.navigationHistory || [];
     return pointer < history.length;
   }, [activeTab, tabs]);
+  const navigateToParentInstance = useCallback(async () => {
+    const sourceTab = tabs.find(t => t.id === activeTab);
+    if (!sourceTab || sourceTab.type !== 'source') return;
+    const context = sourceTab.projectFile ? sourceTab.projectSourceContext : sourceTab;
+    const target = resolveParentInstanceSourceTarget(context?.moduleIndex, context?.displayModuleIndex, context?.fileId);
+    if (!target) return;
+
+    const fullName = kdbManager.calculateModuleFullName(target.displayModuleId);
+    setSelectedModuleIndex(target.displayModuleId);
+    setMenuBarInfoText(fullName);
+    await setSourceDisplay({
+      displayModuleId: target.displayModuleId,
+      selectedModuleId: target.displayModuleId,
+      fileId: target.fileId,
+      startFromLine: target.highlightLine,
+      displayRangeOverride: target.displayRange ?? undefined,
+      addToHistory: true,
+    });
+    addMessage(`Go up one level to ${fullName}`);
+  }, [activeTab, tabs, setSourceDisplay, addMessage]);
 
   // ============================================
   // Bookmark Management
@@ -2786,6 +2809,10 @@ function App() {
     if (kdbLoaded || currentKdbName) {
       // Light close: replace the KDB data without touching open tabs —
       // live project tabs must survive a recompile (§6.2 debug loop).
+      // Their module IDs belong to the old KDB and must not be reused.
+      setTabs(prev => prev.map(tab => tab.projectSourceContext
+        ? { ...tab, projectSourceContext: undefined }
+        : tab))
       await kdbManager.clear()
       setKdbLoaded(false)
       setCurrentKdbName(null)
@@ -3646,6 +3673,7 @@ function App() {
   // Open (or focus) the live editor tab for a project file (§3.5).
   const openProjectFileTab = useCallback((
     name: string, line?: number, forceNewTab = false,
+    sourceContext?: Tab['projectSourceContext'],
   ) => {
     const projNow = projectService.getCurrent()
     if (!projNow) return
@@ -3655,7 +3683,7 @@ function App() {
       setActiveTab(existing.id)
       if (line !== undefined) {
         setTabs(prev => prev.map(tb => tb.id === existing.id
-          ? { ...tb, projectLine: line, projectJumpSeq: (tb.projectJumpSeq ?? 0) + 1 }
+          ? { ...tb, projectLine: line, projectJumpSeq: (tb.projectJumpSeq ?? 0) + 1, projectSourceContext: sourceContext }
           : tb))
       }
       return
@@ -3668,6 +3696,7 @@ function App() {
       projectFile: { project: projNow.name, path: name },
       projectLine: line ?? 1,
       projectJumpSeq: 1,
+      projectSourceContext: sourceContext,
     }
     setTabs(prev => [...prev, newTab])
     setActiveTab(newTab.id)
@@ -7167,8 +7196,13 @@ function App() {
         onAddWaveformTab={() => handleAddTab('waveform')}
         onNavigatePrevious={navigatePrevious}
         onNavigateNext={navigateNext}
+        onNavigateToParentInstance={navigateToParentInstance}
         canNavigatePrevious={canNavigatePrevious()}
         canNavigateNext={canNavigateNext()}
+        canNavigateToParentInstance={activeTabData?.type === 'source' && (() => {
+          const context = activeTabData.projectFile ? activeTabData.projectSourceContext : activeTabData;
+          return !!resolveParentInstanceSourceTarget(context?.moduleIndex, context?.displayModuleIndex, context?.fileId);
+        })()}
         timeConfig={initTimeConfig(currentWaveDisplayUnitPerLoD0)}
         onTimeConfigChange={(config) => handleTimeConfigChange(activeTab, config)}
         waveformTimeUnit={activeTabData?.waveformTimeUnit ?? currentWaveTimeUnit} // Use tab's or current waveform's time unit

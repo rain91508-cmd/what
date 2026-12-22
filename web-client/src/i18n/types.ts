@@ -91,6 +91,7 @@ export interface Translations {
     autoCheckOff: string;
     previousLocation: string;
     nextLocation: string;
+    parentInstanceLocation: string;
     pattern: string;
     value: string;
     edge: string;

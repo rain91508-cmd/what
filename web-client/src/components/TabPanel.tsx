@@ -272,6 +272,7 @@ export interface Tab {
   signalDeclarationLine?: number; // For source tabs - jump to signal declaration line
   jumpSeq?: number;             // For source tabs - bumped on every explicit jump, so a repeat jump to the SAME line still re-reveals it
   projectFile?: { project: string; path: string };  // For source tabs - live local-project file (path = project-relative src name)
+  projectSourceContext?: { moduleIndex?: number; displayModuleIndex?: number; fileId: number }; // Compile-time hierarchy context for a live jump
   hexFile?: { project: string; path: string };  // For hex tabs - binary project file shown in the hex viewer
   projectLine?: number;         // For project source tabs - reveal target line (1-based)
   projectJumpSeq?: number;      // For project source tabs - bumped on every explicit jump to re-reveal

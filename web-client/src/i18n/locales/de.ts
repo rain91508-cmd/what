@@ -77,6 +77,7 @@ const translations: Translations = {
     autoCheckOff: 'Automatische Prüfung: AUS',
     previousLocation: 'Vorherige Position',
     nextLocation: 'Nächste Position',
+    parentInstanceLocation: 'Zur übergeordneten Instanz',
     pattern: 'Muster...',
     value: 'Wert',
     edge: 'Flanke',

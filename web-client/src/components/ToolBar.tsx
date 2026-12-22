@@ -54,6 +54,7 @@ const TbRefresh = () => (<svg {...tbIconProps}><polyline points="22.5 4 22.5 9.5
 const TbClock = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>);
 const TbClockOff = () => (<svg {...tbIconProps}><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /><path d="M4.5 4.5l15 15" /></svg>);
 const TbBack = () => (<svg {...tbIconProps}><path d="M19 12H5" /><polyline points="12 19 5 12 12 5" /></svg>);
+const TbUpLevel = () => (<svg {...tbIconProps}><path d="M12 19V5" /><polyline points="5 12 12 5 19 12" /><path d="M5 19h14" /></svg>);
 const TbFolderOpen = () => (<svg {...tbIconProps}><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2H5a2 2 0 0 1-2-2Z" /><path d="M3 9h18l-1.7 9.2A2 2 0 0 1 17.3 20H6.2a2 2 0 0 1-2-2.4L3 9Z" /></svg>);
 const TbSave = () => (<svg {...tbIconProps}><path d="M5 3h11l3 3v15H5Z" /><path d="M8 3v5h7V3" /><path d="M8 21v-7h8v7" /></svg>);
 const TbPlay = () => (<svg {...tbIconProps}><path d="M7 4.5v15l13-7.5Z" /></svg>);
@@ -74,8 +75,10 @@ interface ToolBarProps {
   onAddWaveformTab?: () => void;
   onNavigatePrevious?: () => void;
   onNavigateNext?: () => void;
+  onNavigateToParentInstance?: () => void;
   canNavigatePrevious?: boolean;
   canNavigateNext?: boolean;
+  canNavigateToParentInstance?: boolean;
   timeConfig?: TimeConfig;
   onTimeConfigChange?: (config: TimeConfig) => void;
   waveformTimeUnit?: number;
@@ -162,8 +165,10 @@ export function ToolBar({
   onAddWaveformTab,
   onNavigatePrevious,
   onNavigateNext,
+  onNavigateToParentInstance,
   canNavigatePrevious = false,
   canNavigateNext = false,
+  canNavigateToParentInstance = false,
   timeConfig,
   onTimeConfigChange,
   waveformTimeUnit = 2,
@@ -1394,6 +1399,17 @@ export function ToolBar({
       </button>
 
       <div className="tool-bar-separator"></div>
+      {currentTabType === 'source' && (
+        <button
+          className="tool-bar-button"
+          title={t('toolbar.parentInstanceLocation')}
+          onClick={onNavigateToParentInstance}
+          disabled={!canNavigateToParentInstance}
+          style={{ opacity: canNavigateToParentInstance ? 1 : 0.3 }}
+        >
+          <TbUpLevel />
+        </button>
+      )}
       <button
         className="tool-bar-button"
         title={t('toolbar.previousLocation')}

@@ -77,6 +77,7 @@ const translations: Translations = {
     autoCheckOff: 'Auto Check: OFF',
     previousLocation: 'Previous Location',
     nextLocation: 'Next Location',
+    parentInstanceLocation: 'Go to Parent Instance',
     pattern: 'Pattern...',
     value: 'Value',
     edge: 'Edge',
