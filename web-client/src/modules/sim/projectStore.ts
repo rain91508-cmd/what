@@ -508,13 +508,13 @@ export async function exportProjectZip(project: string): Promise<Uint8Array> {
     { name: MANIFEST_FILE, data: new TextEncoder().encode(JSON.stringify(m.raw, null, 2)) },
   ];
   for (const f of m.files) {
-    const text = await readProjectFile(project, srcRelPath(f));
-    if (text !== null) entries.push({ name: srcRelPath(f), data: new TextEncoder().encode(text) });
+    const data = await readProjectBytes(project, srcRelPath(f));
+    if (data !== null) entries.push({ name: srcRelPath(f), data });
   }
   for (const inc of m.includeFiles) {
-    const text = await readProjectFile(project, includeRelPath(inc.dir, inc.name));
-    if (text !== null) {
-      entries.push({ name: includeRelPath(inc.dir, inc.name), data: new TextEncoder().encode(text) });
+    const data = await readProjectBytes(project, includeRelPath(inc.dir, inc.name));
+    if (data !== null) {
+      entries.push({ name: includeRelPath(inc.dir, inc.name), data });
     }
   }
   // A root Makefile travels with the project: the shell's make and
@@ -735,7 +735,7 @@ export async function importProjectZip(
     for (const f of m.files) {
       const e = byName.get(srcRelPath(f)) ?? byName.get(f);
       if (e) {
-        await writeProjectFile(name, srcRelPath(f), dec.decode(e.data));
+        await writeProjectBytes(name, srcRelPath(f), e.data);
         kept.push(f);
         handledEntries.add(e.name);
       }
@@ -745,7 +745,7 @@ export async function importProjectZip(
     for (const inc of m.includeFiles) {
       const e = byName.get(includeRelPath(inc.dir, inc.name));
       if (e) {
-        await writeProjectFile(name, includeRelPath(inc.dir, inc.name), dec.decode(e.data));
+        await writeProjectBytes(name, includeRelPath(inc.dir, inc.name), e.data);
         keptInc.push(inc);
         handledEntries.add(e.name);
       }
