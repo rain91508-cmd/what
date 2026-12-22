@@ -2,6 +2,7 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { PortDirection, SignalType, type Module, type SignalDef } from '../types/kdb';
 import { kdbManager } from '../modules/knowledge/kdbManager';
+import { resolveParentInstanceSourceTarget } from '../modules/knowledge/sourceNavigation';
 import {
   CMOS_SYMBOLS, diagramSymbolPortsMatch, diagramSymbolForDefinitionName,
 } from '../modules/diagram/diagramSymbolDescriptors';
@@ -9,7 +10,7 @@ import {
   diagramSymbolForModule, resolveDiagramSymbols, verifiedDiagramSymbolForDefinition,
 } from '../modules/diagram/diagramSymbols';
 import {
-  computeRects, computeWires, connPairKey, routedPoints, wireEndpointsFor, wireStubSides,
+  computeRects, computeWires, connPairKey, createdWireRoutes, routedPoints, wireEndpointsFor, wireStubSides,
   type ConnCache, type DiagramWire,
 } from '../modules/diagram/diagramModel';
 import {
@@ -192,6 +193,89 @@ async function run(): Promise<void> {
   };
   kdbManager.getSourceFileContent = async (id: number) => sourceTexts.get(id) ?? null;
   kdbManager.getSignalConnections = async () => ({ drivers: [], loads: [] });
+
+  const hierarchyDefinitions = [
+    { id: 511, name: 'Top', fileId: 11 },
+    { id: 512, name: 'Mid', fileId: 12 },
+    { id: 513, name: 'Inner', fileId: 13 },
+    { id: 514, name: 'Leaf', fileId: 14 },
+  ];
+  hierarchyDefinitions.forEach(({ id, name, fileId }) => {
+    moduleMap.set(id, {
+      ...makeModule(name, false, 0, fileId),
+      definition: { fileId, startLine: 1, endLine: 80 },
+    });
+  });
+  const hierarchyInstances = [
+    { id: 501, name: 'top_i', parentId: 0, defId: 511, fileId: 11, line: 1 },
+    { id: 502, name: 'mid_i', parentId: 501, defId: 512, fileId: 21, line: 31 },
+    { id: 503, name: 'inner_i', parentId: 502, defId: 513, fileId: 22, line: 41 },
+    { id: 504, name: 'leaf_i', parentId: 503, defId: 514, fileId: 23, line: 51 },
+  ];
+  hierarchyInstances.forEach(({ id, name, parentId, defId, fileId, line }) => {
+    moduleMap.set(id, {
+      ...makeModule(name, true, defId, fileId),
+      parentModuleId: parentId,
+      definition: { fileId, startLine: line, endLine: line },
+    });
+  });
+  const climbed: number[] = [];
+  let navigationModuleId = 504;
+  let navigationDisplayModuleId = 514;
+  while (true) {
+    const target = resolveParentInstanceSourceTarget(navigationModuleId, navigationDisplayModuleId);
+    if (!target) break;
+    climbed.push(target.displayModuleId);
+    assert(target.displayRange === null,
+      'declaration in a separate include file must use a file-mode source range');
+    navigationModuleId = target.displayModuleId;
+    navigationDisplayModuleId = target.displayModuleId;
+  }
+  assert(JSON.stringify(climbed) === JSON.stringify([503, 502, 501]),
+    `parent navigation stopped before the hierarchy top: ${climbed.join(' -> ')}`);
+  assert(resolveParentInstanceSourceTarget(501, 501) === null,
+    'top-level module incorrectly offered another parent navigation step');
+  passed.push('PASS parent-instance navigation climbs through three cross-file levels and stops at the top');
+
+  const routePin = (gid: number, edge: 'left' | 'right'): DiagramPin => ({
+    id: `route-pin-${gid}`,
+    members: [{ gid, name: 'P', direction: PortDirection.OUTPUT, msb: 0, lsb: 0 }],
+    autoName: 'P',
+    spots: { [PortDirection.OUTPUT]: { edge, pos: 40 } },
+  });
+  const routeBlock = (
+    moduleId: number, parentId: number | null, x: number, y: number, gid: number,
+    edge: 'left' | 'right',
+  ): DiagramBlock => ({
+    moduleId, parentId, x, y, w: 260, h: 190,
+    labelDx: 0, labelDy: 0, pins: [routePin(gid, edge)], hiddenPins: [], groupRoot: 0,
+  });
+  const deepRouteBlocks = [
+    routeBlock(801, null, 0, 0, 101, 'left'),
+    routeBlock(802, 801, 110, 70, 202, 'left'),
+    routeBlock(803, 802, 190, 130, 303, 'right'),
+  ];
+  const routeConnection = (signalGlobalId: number, moduleId: number) => ({
+    signalGlobalId, moduleId, line: 1, kind: 0, edgeTriggered: false, origin: 'own' as const,
+  });
+  const routeCache: ConnCache = new Map([
+    [303, { drivers: [], loads: [routeConnection(202, 802)] }],
+    [202, { drivers: [], loads: [routeConnection(101, 801)] }],
+  ]);
+  const deepWires = computeWires(deepRouteBlocks, routeCache);
+  assert(deepWires.length === 2 && deepWires.every(wire => wire.fromStub && !wire.toStub),
+    'deep child-to-ancestor connections must mark only the child endpoint as an outward stub');
+  const deepRoutes = createdWireRoutes([], null, deepRouteBlocks, null, routeCache, {});
+  const deepRects = computeRects(deepRouteBlocks);
+  const deepBlockMap = new Map(deepRouteBlocks.map(block => [block.moduleId, block]));
+  for (const wire of deepWires) {
+    const endpoints = wireEndpointsFor(wire, deepBlockMap, deepRects);
+    const route = deepRoutes[wire.id];
+    assert(!!endpoints && !!route, `created route missing for deep wire ${wire.id}`);
+    assert(samePoint(route[route.length - 1], endpoints.b),
+      `inner endpoint on ${wire.id} has an unwanted creation-time clearance stub`);
+  }
+  passed.push('PASS created routes preserve direct inner endpoints across deep hierarchy segments');
 
   let reactRoot: ReturnType<typeof createRoot> | null = null;
   try {

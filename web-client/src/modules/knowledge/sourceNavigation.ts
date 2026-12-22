@@ -36,7 +36,6 @@ export function resolveHierarchySourceTarget(moduleIndex: number): HierarchySour
 export function resolveParentInstanceSourceTarget(
   moduleIndex: number | null | undefined,
   displayModuleIndex: number | null | undefined,
-  sourceFileId?: number | null,
 ): HierarchySourceTarget | null {
   const displayedModule = displayModuleIndex ? kdbManager.getModuleById(displayModuleIndex) : null;
   const selectedModule = moduleIndex ? kdbManager.getModuleById(moduleIndex) : null;
@@ -47,18 +46,21 @@ export function resolveParentInstanceSourceTarget(
       : null;
   const instance = instanceId ? kdbManager.getModuleById(instanceId) : null;
   if (!instance?.parentModuleId || !instance.definition?.fileId || !instance.definition.startLine) return null;
-
-  const currentRange = kdbManager.getDisplayRange(instanceId!);
-  if (sourceFileId != null && currentRange?.fileId !== sourceFileId) return null;
-
   const displayRange = kdbManager.getDisplayRange(instance.parentModuleId);
-  if (!displayRange || displayRange.fileId !== instance.definition.fileId) return null;
-  if (instance.definition.startLine < displayRange.startLine || instance.definition.startLine > displayRange.endLine) return null;
+  // An instance can be declared in an included file outside the parent
+  // module's display range. Open that declaration file while retaining the
+  // parent instance as the source context so the next climb still works.
+  const matchingRange = displayRange
+    && displayRange.fileId === instance.definition.fileId
+    && instance.definition.startLine >= displayRange.startLine
+    && instance.definition.startLine <= displayRange.endLine
+    ? displayRange
+    : null;
 
   return {
     displayModuleId: instance.parentModuleId,
     fileId: instance.definition.fileId,
     highlightLine: instance.definition.startLine,
-    displayRange,
+    displayRange: matchingRange,
   };
 }

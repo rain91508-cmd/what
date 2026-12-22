@@ -944,10 +944,11 @@ export function applyGrowthPush(
 }
 
 /** Rule 3 (Q6-Q8): a wire CREATED by an extension gets a stub at
- *  each end — the route first runs perpendicular out of the pin to
- *  a clearance point one pin pitch (PIN_ROW_H) past the outermost
+ *  each endpoint whose wire leaves its block — the route first runs
+ *  perpendicular out of the pin to a clearance point one pin pitch
+ *  (PIN_ROW_H) past the outermost
  *  pin/wire on that side of the block, then follows the normal
- *  orthogonal route between the stub ends. If the two ends face
+ *  orthogonal route between the stub ends. If both ends face
  *  each other across a gap smaller than the two stubs combined,
  *  each stub takes half the gap (Q8: they meet in the middle). The
  *  stub is stored as the wire's route waypoints at creation time
@@ -980,7 +981,8 @@ export function createdWireRoutes(
   const renderedOf = (w: DiagramWire): Pt[] | null => {
     const ep = wireEndpointsFor(w, byId, rects);
     if (!ep) return null;
-    return routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge, working[w.id]);
+    return routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge, working[w.id],
+      !!w.fromStub, !!w.toStub);
   };
   const normal = (edge: string): Pt =>
     edge === 'left' ? { x: -1, y: 0 } : edge === 'right' ? { x: 1, y: 0 }
@@ -1027,17 +1029,17 @@ export function createdWireRoutes(
   for (const w of fresh) {
     const ep = wireEndpointsFor(w, byId, rects);
     if (!ep) continue;
-    let lenA = clearance(w.fromBlock, ep.aEdge, w.id);
-    let lenB = clearance(w.toBlock, ep.bEdge, w.id);
+    let lenA = w.fromStub ? clearance(w.fromBlock, ep.aEdge, w.id) : 0;
+    let lenB = w.toStub ? clearance(w.toBlock, ep.bEdge, w.id) : 0;
     const na = normal(ep.aEdge);
     const nb = normal(ep.bEdge);
-    if (na.x !== 0 && nb.x === -na.x) {
+    if (w.fromStub && w.toStub && na.x !== 0 && nb.x === -na.x) {
       const gap = Math.abs(ep.b.x - ep.a.x);
       if ((ep.b.x - ep.a.x) * na.x > 0 && lenA + lenB > gap) {
         lenA = gap / 2;
         lenB = gap / 2;
       }
-    } else if (na.y !== 0 && nb.y === -na.y) {
+    } else if (w.fromStub && w.toStub && na.y !== 0 && nb.y === -na.y) {
       const gap = Math.abs(ep.b.y - ep.a.y);
       if ((ep.b.y - ep.a.y) * na.y > 0 && lenA + lenB > gap) {
         lenA = gap / 2;

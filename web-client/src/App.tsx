@@ -1526,10 +1526,18 @@ function App() {
     const sourceTab = tabs.find(t => t.id === activeTab);
     if (!sourceTab || sourceTab.type !== 'source') return;
     const context = sourceTab.projectFile ? sourceTab.projectSourceContext : sourceTab;
-    const target = resolveParentInstanceSourceTarget(context?.moduleIndex, context?.displayModuleIndex, context?.fileId);
-    if (!target) return;
+    const target = resolveParentInstanceSourceTarget(context?.moduleIndex, context?.displayModuleIndex);
+    if (!target || target.fileId == null) return;
 
     const fullName = kdbManager.calculateModuleFullName(target.displayModuleId);
+    const totalLines = target.displayRange
+      ? target.displayRange.endLine
+      : await kdbManager.getSourceFileTotalLines(target.fileId);
+    const displayRange = target.displayRange ?? {
+      fileId: target.fileId,
+      startLine: 1,
+      endLine: Math.max(totalLines, target.highlightLine),
+    };
     setSelectedModuleIndex(target.displayModuleId);
     setMenuBarInfoText(fullName);
     await setSourceDisplay({
@@ -1537,7 +1545,7 @@ function App() {
       selectedModuleId: target.displayModuleId,
       fileId: target.fileId,
       startFromLine: target.highlightLine,
-      displayRangeOverride: target.displayRange ?? undefined,
+      displayRangeOverride: displayRange,
       addToHistory: true,
     });
     addMessage(`Go up one level to ${fullName}`);
@@ -7201,7 +7209,7 @@ function App() {
         canNavigateNext={canNavigateNext()}
         canNavigateToParentInstance={activeTabData?.type === 'source' && (() => {
           const context = activeTabData.projectFile ? activeTabData.projectSourceContext : activeTabData;
-          return !!resolveParentInstanceSourceTarget(context?.moduleIndex, context?.displayModuleIndex, context?.fileId);
+          return !!resolveParentInstanceSourceTarget(context?.moduleIndex, context?.displayModuleIndex);
         })()}
         timeConfig={initTimeConfig(currentWaveDisplayUnitPerLoD0)}
         onTimeConfigChange={(config) => handleTimeConfigChange(activeTab, config)}
