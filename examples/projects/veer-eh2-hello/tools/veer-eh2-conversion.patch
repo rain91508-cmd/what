@@ -1,0 +1,47 @@
+--- a/design/lsu/eh2_lsu_dccm_mem.sv
++++ b/design/lsu/eh2_lsu_dccm_mem.sv
+@@ -159,7 +159,7 @@
+       logic [(pt.DCCM_ADDR_OFF+pt.DCCM_BANK_BITS-1):pt.DCCM_ADDR_OFF]  dccm_rd_addr_hi_q2;
+ 
+       // Mux out the read data
+-      assign dccm_rd_data_lo[pt.DCCM_FDATA_WIDTH-1:0]  = dccm_bank_dout_q[dccm_rd_addr_lo_q2[pt.pt.DCCM_ADDR_OFF+:pt.DCCM_BANK_BITS]][pt.DCCM_FDATA_WIDTH-1:0];
++      assign dccm_rd_data_lo[pt.DCCM_FDATA_WIDTH-1:0]  = dccm_bank_dout_q[dccm_rd_addr_lo_q2[pt.DCCM_ADDR_OFF+:pt.DCCM_BANK_BITS]][pt.DCCM_FDATA_WIDTH-1:0];
+       assign dccm_rd_data_hi[pt.DCCM_FDATA_WIDTH-1:0]  = dccm_bank_dout_q[dccm_rd_addr_hi_q2[pt.DCCM_ADDR_OFF+:pt.DCCM_BANK_BITS]][pt.DCCM_FDATA_WIDTH-1:0];
+ 
+       for (genvar i=0; i<pt.DCCM_NUM_BANKS; i++) begin: GenBanks
+--- a/design/exu/eh2_exu_alu_ctl.sv
++++ b/design/exu/eh2_exu_alu_ctl.sv
+@@ -321,14 +321,16 @@
+         bitmanip_dw_lzd_enc[pt.XLENW:0]=  {pt.XLEN+1{1'b0}};
+         found = 1'b0;
+ 
+-        for (int bitmanip_clzctz_i=0; bitmanip_clzctz_i<pt.XLEN && found==0; bitmanip_clzctz_i++) begin
+-           if (bitmanip_lzd_os[pt.XLEN-1] == 1'b0) begin
+-              bitmanip_dw_lzd_enc[pt.XLENW:0] =  bitmanip_dw_lzd_enc[pt.XLENW:0] + {{pt.XLENW{1'b0}}, 1'b1};
+-              bitmanip_lzd_os[pt.XLEN-1:0]    =  bitmanip_lzd_os[pt.XLEN-1:0] << 1;
+-           end
+-           else
+-              found=1'b1;
+-        end
++       for (int bitmanip_clzctz_i=0; bitmanip_clzctz_i<32; bitmanip_clzctz_i++) begin
++          if (found == 1'b0) begin
++             if (bitmanip_lzd_os[pt.XLEN-1] == 1'b0) begin
++                bitmanip_dw_lzd_enc[pt.XLENW:0] =  bitmanip_dw_lzd_enc[pt.XLENW:0] + {{pt.XLENW{1'b0}}, 1'b1};
++                bitmanip_lzd_os[pt.XLEN-1:0]    =  bitmanip_lzd_os[pt.XLEN-1:0] << 1;
++             end
++             else
++                found=1'b1;
++          end
++       end
+      end
+ 
+ 
+@@ -349,7 +351,7 @@
+      begin
+        bitmanip_cpop[pt.XLENW:0]               =  {pt.XLENW{1'b0}};
+ 
+-       for (bitmanip_cpop_i=0; bitmanip_cpop_i<pt.XLEN; bitmanip_cpop_i++)
++       for (bitmanip_cpop_i=0; bitmanip_cpop_i<32; bitmanip_cpop_i++)
+          begin
+             bitmanip_cpop[pt.XLENW:0]          =  bitmanip_cpop[pt.XLENW:0] + {{pt.XLENW{1'b0}},a_ff[bitmanip_cpop_i]};
+          end      // FOR    bitmanip_cpop_i

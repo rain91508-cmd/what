@@ -1,70 +1,78 @@
 {
   "format": 1,
   "name": "cv32e40p-hello",
-  "top": "soc_tb",
+  "top": "soc",
   "generation": "2012",
   "defines": [],
   "includeDirs": [
-    "src/core/include",
-    "include/synth-gates"
+    "synth-gates"
   ],
   "files": [
-    "src/core/cv32e40p_sim_clock_gate.sv",
-    "src/core/include/cv32e40p_apu_core_pkg.sv",
-    "src/core/include/cv32e40p_fpu_pkg.sv",
-    "src/core/include/cv32e40p_pkg.sv",
-    "src/core/cv32e40p_if_stage.sv",
-    "src/core/cv32e40p_cs_registers.sv",
-    "src/core/cv32e40p_register_file_ff.sv",
-    "src/core/cv32e40p_load_store_unit.sv",
-    "src/core/cv32e40p_id_stage.sv",
-    "src/core/cv32e40p_aligner.sv",
-    "src/core/cv32e40p_decoder.sv",
-    "src/core/cv32e40p_compressed_decoder.sv",
-    "src/core/cv32e40p_fifo.sv",
-    "src/core/cv32e40p_prefetch_buffer.sv",
-    "src/core/cv32e40p_hwloop_regs.sv",
-    "src/core/cv32e40p_mult.sv",
-    "src/core/cv32e40p_int_controller.sv",
-    "src/core/cv32e40p_ex_stage.sv",
-    "src/core/cv32e40p_alu_div.sv",
-    "src/core/cv32e40p_alu.sv",
-    "src/core/cv32e40p_ff_one.sv",
-    "src/core/cv32e40p_popcnt.sv",
-    "src/core/cv32e40p_apu_disp.sv",
-    "src/core/cv32e40p_controller.sv",
-    "src/core/cv32e40p_obi_interface.sv",
-    "src/core/cv32e40p_prefetch_controller.sv",
-    "src/core/cv32e40p_sleep_unit.sv",
-    "src/core/cv32e40p_core.sv",
-    "src/core/cv32e40p_top.sv",
-    "src/rtl/soc_tb.sv",
-    "tests/cv32e40p_native_debug_tb.sv"
+    "core/cv32e40p_sim_clock_gate.sv",
+    "core/include/cv32e40p_apu_core_pkg.sv",
+    "core/include/cv32e40p_fpu_pkg.sv",
+    "core/include/cv32e40p_pkg.sv",
+    "core/cv32e40p_if_stage.sv",
+    "core/cv32e40p_cs_registers.sv",
+    "core/cv32e40p_register_file_ff.sv",
+    "core/cv32e40p_load_store_unit.sv",
+    "core/cv32e40p_id_stage.sv",
+    "core/cv32e40p_aligner.sv",
+    "core/cv32e40p_decoder.sv",
+    "core/cv32e40p_compressed_decoder.sv",
+    "core/cv32e40p_fifo.sv",
+    "core/cv32e40p_prefetch_buffer.sv",
+    "core/cv32e40p_hwloop_regs.sv",
+    "core/cv32e40p_mult.sv",
+    "core/cv32e40p_int_controller.sv",
+    "core/cv32e40p_ex_stage.sv",
+    "core/cv32e40p_alu_div.sv",
+    "core/cv32e40p_alu.sv",
+    "core/cv32e40p_ff_one.sv",
+    "core/cv32e40p_popcnt.sv",
+    "core/cv32e40p_apu_disp.sv",
+    "core/cv32e40p_controller.sv",
+    "core/cv32e40p_obi_interface.sv",
+    "core/cv32e40p_prefetch_controller.sv",
+    "core/cv32e40p_sleep_unit.sv",
+    "core/cv32e40p_core.sv",
+    "core/cv32e40p_top.sv",
+    "rtl/what_soc.sv",
+    "rtl/soc_tb.sv",
+    "cv32e40p_gate_top.sv"
   ],
   "includeFiles": [
     {
-      "dir": "include/firmware",
+      "dir": "firmware",
       "name": "hello.c"
     },
     {
-      "dir": "include/firmware",
+      "dir": "firmware",
       "name": "start.S"
     },
     {
-      "dir": "include/firmware",
+      "dir": "firmware",
       "name": "link.ld"
     },
     {
-      "dir": "include/synth-gates",
+      "dir": "firmware",
+      "name": "hello.elf"
+    },
+    {
+      "dir": "synth-gates",
       "name": "cmos_cells.v"
     },
     {
-      "dir": "include/synth-gates",
+      "dir": "synth-gates",
       "name": "cmos_cells.lib"
     },
     {
+      "dir": "gates",
+      "name": "tb_cv32e40p_gates.sv"
+    },
+    {
       "dir": ".",
-      "name": "README.md"
+      "name": "synth-gates.ys"
     },
     {
       "dir": ".",
@@ -72,12 +80,19 @@
     },
     {
       "dir": ".",
-      "name": "synth-gates.ys"
-    },
-    {
-      "dir": "tests",
-      "name": "cv32e40p_native_debug_tb.sv"
+      "name": "README.md"
     }
   ],
-  "createdWith": "WHAT CV32E40P native-debug demo"
+  "createdWith": "WHAT CV32E40P browser Verilator demo; native-debug regression retained; importer-normalized paths",
+  "backend": "verilator",
+  "verilator": {
+    "trace": true,
+    "traceDepth": 99,
+    "timeoutCycles": 200000,
+    "resetCycles": 10,
+    "template": "",
+    "firmware": "",
+    "ramBase": 0,
+    "ramSize": 131072
+  }
 }

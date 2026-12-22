@@ -32,8 +32,43 @@
 `ifdef VERILATOR
 module soc_tb (
     input bit                   core_clk,
+`ifdef WHAT_BROWSER
+    input logic                 browser_reset,
+`endif
     input bit [31:0]            mem_signature_begin,
     input bit [31:0]            mem_signature_end
+`ifdef WHAT_BROWSER
+    , output logic              uart_valid,
+    output logic [7:0]          uart_data,
+    output logic                done,
+    input logic                 dbg_debug_req,
+    input logic                 dbg_jtag_tck,
+    input logic                 dbg_jtag_tms,
+    input logic                 dbg_jtag_tdi,
+    input logic                 dbg_mbox_we,
+    input logic [31:0]          dbg_mbox_wdata,
+    output logic [31:0]         dbg_mbox_rdata,
+    input logic [4:0]           dbg_reg_addr,
+    input logic                 dbg_reg_we,
+    input logic [63:0]          dbg_reg_wdata,
+    output logic [63:0]         dbg_reg_rdata,
+    input logic [31:0]          dbg_ram_addr,
+    input logic                 dbg_ram_we,
+    input logic [7:0]           dbg_ram_wstrb,
+    input logic [63:0]          dbg_ram_wdata,
+    output logic [63:0]         dbg_ram_rdata,
+    output logic                dbg_debug_mode,
+    output logic [31:0]         dbg_dpc,
+    output logic [31:0]         dbg_dcsr,
+    output logic [31:0]         dbg_pc,
+    output logic                dbg_pc_valid,
+    output logic [31:0]         dbg_pc_commit,
+    output logic [1:0]          dbg_commit_ack,
+    output logic [31:0]         dbg_mem_addr,
+    output logic                dbg_mem_valid,
+    output logic [3:0]          dbg_mem_wstrb,
+    output logic [31:0]         dbg_mem_wdata
+`endif
 );
 `else
 module soc_tb;
@@ -44,7 +79,10 @@ module soc_tb;
     // observable state without replacing that implementation.
     reg dbg_vpi_halt_r /*verilator public_flat_rw*/ = 1'b0;
     reg resume_flag /*verilator public_flat_rw*/ = 1'b0;
-    reg [31:0] rom [0:63] /*verilator public_flat_rw*/;
+    reg [31:0] rom [0:1023] /*verilator public_flat_rw*/;
+`ifdef WHAT_BROWSER
+    initial begin uart_valid = 1'b0; uart_data = 8'b0; done = 1'b0; end
+`endif
     reg [31:0] memory [0:32767] /*verilator public_flat_rw*/;
     string firmware_file;
     // Packed textual path consumed by shared-VPI integrations.  The live
@@ -52,8 +90,13 @@ module soc_tb;
     reg [8*192-1:0] dbg_gpr_path /*verilator public_flat_rd*/ = "soc_tb.cpu.veer.dec.arf[0].arf.gpr[%d].gprff.genblock.dff.dffs.dout";
     // WHAT halt is level-sensitive at the VPI boundary. VeeR synchronizes
     // this request and generates the native MPC halt acknowledgement.
-    wire dbg_halt_req_w = dbg_vpi_halt_r;
+    wire dbg_halt_req_w = dbg_vpi_halt_r
+`ifdef WHAT_BROWSER
+                        | dbg_debug_req
+`endif
+                        ;
     wire resetn /*verilator public_flat_rd*/ = rst_l;
+`ifndef WHAT_BROWSER
     wire dbg_debug_mode /*verilator public_flat_rd*/ = o_debug_mode_status;
     wire [31:0] dbg_dcsr /*verilator public_flat_rd*/ = {16'h4000, cpu.veer.dec.tlu.tlumt[0].tlu.dcsr, 2'b11};
     wire [2:0] dbg_dcsr_cause /*verilator public_flat_rd*/ = dbg_dcsr[8:6];
@@ -67,6 +110,42 @@ module soc_tb;
     wire dbg_mem_valid /*verilator public_flat_rd*/ = lsu_axi_awvalid & lsu_axi_wvalid;
     wire [3:0] dbg_mem_wstrb /*verilator public_flat_rd*/ = lsu_axi_wstrb[3:0];
     wire [31:0] dbg_mem_wdata /*verilator public_flat_rd*/ = lsu_axi_wdata[31:0];
+`else
+    assign dbg_debug_mode = o_debug_mode_status;
+    assign dbg_dcsr = {16'h4000, cpu.veer.dec.tlu.tlumt[0].tlu.dcsr, 2'b11};
+    assign dbg_dpc = {cpu.veer.dec.tlu.tlumt[0].tlu.dpc[31:1], 1'b0};
+    assign dbg_pc = trace_rv_i_address_ip[0][31:0];
+    assign dbg_pc_valid = |trace_rv_i_valid_ip[0];
+    assign dbg_pc_commit = trace_rv_i_address_ip[0][31:0];
+    assign dbg_commit_ack = trace_rv_i_valid_ip[0];
+    assign dbg_mem_addr = lsu_axi_awaddr;
+    assign dbg_mem_valid = lsu_axi_awvalid & lsu_axi_wvalid;
+    assign dbg_mem_wstrb = lsu_axi_wstrb[3:0];
+    assign dbg_mem_wdata = lsu_axi_wdata[31:0];
+    assign dbg_mbox_rdata = rom['h900/4];
+    assign dbg_reg_rdata = {32'b0, (dbg_reg_addr == 0 ? 32'b0 : cpu.veer.dec.arf[0].arf.gpr_out[dbg_reg_addr])};
+    always_comb begin
+        dbg_ram_rdata = 64'b0;
+        if (dbg_ram_addr + 32'd4 < 32'h00020000)
+            dbg_ram_rdata = {memory[(dbg_ram_addr + 32'd4) >> 2], memory[dbg_ram_addr >> 2]};
+        else if (dbg_ram_addr >= 32'h40000000 && dbg_ram_addr + 32'd4 < 32'h40001000)
+            dbg_ram_rdata = {rom[(dbg_ram_addr - 32'h40000000 + 32'd4) >> 2],
+                             rom[(dbg_ram_addr - 32'h40000000) >> 2]};
+    end
+    always @(posedge core_clk) begin
+        if (dbg_mbox_we) rom['h900/4] <= dbg_mbox_wdata;
+        if (dbg_ram_we) begin
+            for (integer b=0; b<8; b=b+1) begin
+                if (dbg_ram_wstrb[b]) begin
+                    if (dbg_ram_addr + b < 32'h00020000)
+                        memory[(dbg_ram_addr+b)>>2][((dbg_ram_addr+b)&3)*8 +: 8] <= dbg_ram_wdata[b*8 +: 8];
+                    else if (dbg_ram_addr+b >= 32'h40000000 && dbg_ram_addr+b < 32'h40001000)
+                        rom[(dbg_ram_addr+b-32'h40000000)>>2][((dbg_ram_addr+b)&3)*8 +: 8] <= dbg_ram_wdata[b*8 +: 8];
+                end
+            end
+        end
+    end
+`endif
     wire dbg_mem_instr /*verilator public_flat_rd*/ = |trace_rv_i_valid_ip[0];
     // VeeR's trace exception bits are the commit-time trap indication.
     wire trap /*verilator public_flat_rd*/ = |trace_rv_i_exception_ip[0];
@@ -156,7 +235,7 @@ module soc_tb;
     logic                       mpc_debug_run_ack;
     logic                       debug_brkpt_status;
 
-    bit        [31:0]           cycleCnt;
+    bit        [31:0]           cycleCnt = 32'd0;
     logic                       mailbox_data_val;
 
     int                         commit_count[2];
@@ -558,11 +637,54 @@ module soc_tb;
         nmi_vector   = {8'hee, {`RV_XLEN-8{1'b0}}};
         nmi_int   = 0;
 
+`ifdef WHAT_BROWSER
+        // The WHAT browser harness does not call Verilated::commandArgs, so
+        // do not query simulator plusargs in the browser build.
+        firmware_file = "firmware.hex";
+`else
         if (!$value$plusargs("firmware=%s", firmware_file)) firmware_file = "program.hex";
+`endif
         $readmemh(firmware_file, memory);
+`ifdef WHAT_BROWSER
+        // Browser simulations use the shared RV32 interactive debug ROM.
+        for (int r = 0; r < 1024; r++) rom[r] = 32'b0;
+        rom[512] = 32'h0200006f;
+        rom[514] = 32'h00100073;
+        rom[520] = 32'h7b241073;
+        rom[521] = 32'h40001437;
+        rom[522] = 32'h90040413;
+        rom[523] = 32'h00542423;
+        rom[524] = 32'h00642823;
+        rom[525] = 32'h7b2022f3;
+        rom[526] = 32'h00542c23;
+        rom[527] = 32'h00042283;
+        rom[528] = 32'hfe028ee3;
+        rom[529] = 32'h00100313;
+        rom[530] = 32'h00628a63;
+        rom[531] = 32'h00200313;
+        rom[532] = 32'h00628c63;
+        rom[533] = 32'h00042023;
+        rom[534] = 32'hfe5ff06f;
+        rom[535] = 32'h7b0022f3;
+        rom[536] = 32'h0042e293;
+        rom[537] = 32'h00c0006f;
+        rom[538] = 32'h7b0022f3;
+        rom[539] = 32'hffb2f293;
+        rom[540] = 32'h00008337;
+        rom[541] = 32'h0062e2b3;
+        rom[542] = 32'h7b029073;
+        rom[543] = 32'h00042023;
+        rom[544] = 32'h0ff0000f;
+        rom[545] = 32'h0000100f;
+        rom[546] = 32'h00842283;
+        rom[547] = 32'h01042303;
+        rom[548] = 32'h01842403;
+        rom[549] = 32'h7b200073;
+`else
         if (!$test$plusargs("dbg_romdep")) begin
-            for (int r = 0; r < 64; r++) rom[r] = 32'b0;
+            for (int r = 0; r < 1024; r++) rom[r] = 32'b0;
         end
+`endif
         tp = $fopen("trace_port.csv","w");
         el = $fopen("exec.log","w");
         $fwrite (el, "//   Cycle : #inst  hart   pc    opcode    reg=value   ; mnemonic\n");
@@ -574,13 +696,19 @@ module soc_tb;
 `endif
 
 `ifndef VERILATOR
+`ifndef WHAT_BROWSER
         if($test$plusargs("dumpon")) $dumpvars;
+`endif
         forever  core_clk = #5 ~core_clk;
 `endif
     end
 
 
+`ifdef WHAT_BROWSER
+    assign rst_l = cycleCnt > 5 && srstn && !browser_reset;
+`else
     assign rst_l = cycleCnt > 5 && srstn;
+`endif
     assign porst_l = cycleCnt > 2;
 
    //=========================================================================-
@@ -896,32 +1024,22 @@ eh2_veer_wrapper cpu (
 
 );
 
+`ifdef WHAT_BROWSER
+// The browser Debug harness drives native VeeR DMI over JTAG.
+assign tck = dbg_jtag_tck;
+assign tms = dbg_jtag_tms;
+assign tdi = dbg_jtag_tdi;
+assign trstn = 1'b1;
+assign srstn = 1'b1;
+`else
 bit openocd;
-initial begin
-    openocd = $test$plusargs("openocd");
-end
-
+initial begin openocd = $test$plusargs("openocd"); end
 SimJTAG #2 jtag_drv(
-
-    .clock(core_clk),
-    .reset(~porst_l),
-
-    .enable(openocd),
-    .init_done(porst_l),
-
-    .jtag_TCK(tck),
-    .jtag_TMS(tms),
-    .jtag_TDI(tdi),
-    .jtag_TRSTn(trstn),
-
-    .jtag_TDO_data(tdo),
-    .jtag_TDO_driven(1'b1),
-    .srstn(srstn),
-
-    .exit()
+    .clock(core_clk), .reset(~porst_l), .enable(openocd), .init_done(porst_l),
+    .jtag_TCK(tck), .jtag_TMS(tms), .jtag_TDI(tdi), .jtag_TRSTn(trstn),
+    .jtag_TDO_data(tdo), .jtag_TDO_driven(1'b1), .srstn(srstn), .exit()
 );
-
-
+`endif
 function string dmi_reg_name ( int ra);
     case(ra)
     'h4:  return "DATA0    ";

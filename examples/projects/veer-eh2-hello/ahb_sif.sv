@@ -74,8 +74,15 @@ wire mailbox_write = write && HSEL && HREADY && laddr==MAILBOX_ADDR;
 
 
 initial begin
+`ifdef WHAT_BROWSER
+    // Browser simulations cannot consume simulator plusargs; use the normal
+    // zero-wait-state defaults.
+    iws = 0;
+    dws = 0;
+`else
     if ($value$plusargs("iws=%d", iws));
     if ($value$plusargs("dws=%d", dws));
+`endif
     dws_rand = dws < 0;
     iws_rand = iws < 0;
 end
@@ -154,7 +161,7 @@ output reg bvalid, input bready, output reg [1:0] bresp, output reg [TAGW-1:0] b
   assign rlast = 1'b1;
   function automatic [31:0] what_read(input [31:0] a);
     begin
-      if (a >= 32'h40000000 && a < 32'h40000100)
+      if (a >= 32'h40000000 && a < 32'h40001000)
         what_read = soc_tb.rom[(a - 32'h40000000) >> 2];
       else if (a == 32'h2000000c)
         what_read = {31'b0, soc_tb.resume_flag};
@@ -167,25 +174,54 @@ output reg bvalid, input bready, output reg [1:0] bresp, output reg [TAGW-1:0] b
   always @(posedge aclk or negedge rst_l) begin
     if (!rst_l) begin rvalid<=0; bvalid<=0; rdata<=0; rresp<=0; bresp<=0; rid<=0; bid<=0; end
     else begin
-      rvalid <= arvalid; rid <= arid; rresp <= 0;
-      if (arvalid) begin
+      // Register the response payload on the AR handshake, then advertise it
+      // on the following cycle.  The LSU samples RDATA when RVALID/RREADY
+      // meet at the clock edge; asserting RVALID in the same edge that
+      // updates RDATA otherwise lets it capture the previous (zero) value.
+      if (rvalid && rready)
+        rvalid <= 1'b0;
+      if (arvalid && arready) begin
         // IFU requests are 8-byte aligned and consume both 32-bit lanes.
-        if (IFU) rdata <= {what_read(araddr[31:0] + 32'd4), what_read(araddr[31:0])};
-        else rdata <= what_read(araddr[31:0]);
+        // Both IFU and LSU use a 64-bit AXI data beat.  LSU ARADDR is
+        // aligned to the beat, so the byte/half/word lane is selected by
+        // the core from both returned 32-bit words.
+        rdata <= {what_read(araddr[31:0] + 32'd4), what_read(araddr[31:0])};
+        rid <= arid;
+        rresp <= 0;
+        rvalid <= 1'b1;
       end
       bvalid <= awvalid & wvalid; bid <= awid; bresp <= 0;
     end
   end
   always @(negedge aclk) begin
+`ifdef WHAT_BROWSER
+    soc_tb.uart_valid = 1'b0;
+`endif
     if (awvalid && wvalid) begin
       if (awaddr == 32'h10000000) begin
+`ifdef WHAT_BROWSER
+        soc_tb.uart_valid = 1'b1;
+        soc_tb.uart_data = wdata[7:0];
+`else
         $write("%c", wdata[7:0]);
+`endif
       end else if (awaddr == 32'h20000000) begin
-        if (wdata[7:0] == 8'hff) begin $display("TEST_PASSED"); $finish; end
-        else if (wdata[7:0] == 8'h01) begin $display("TEST_FAILED"); $finish; end
+        if (wdata[7:0] == 8'hff) begin
+`ifdef WHAT_BROWSER
+          soc_tb.done = 1'b1;
+`else
+          $display("TEST_PASSED"); $finish;
+`endif
+        end else if (wdata[7:0] == 8'h01) begin
+`ifdef WHAT_BROWSER
+          soc_tb.done = 1'b1;
+`else
+          $display("TEST_FAILED"); $finish;
+`endif
+        end
       end else if (awaddr == 32'h2000000c) begin
         soc_tb.resume_flag = wdata[0];
-      end else if (awaddr >= 32'h40000000 && awaddr < 32'h40000100) begin
+      end else if (awaddr >= 32'h40000000 && awaddr < 32'h40001000) begin
         soc_tb.rom[(awaddr - 32'h40000000) >> 2] = wdata[31:0];
       end else if (awaddr < 32'h00020000) begin
         for (integer b=0; b<`RV_BUS_BYTES; b=b+1)

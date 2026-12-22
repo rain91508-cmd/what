@@ -1,29 +1,31 @@
 # Ibex WHAT demo
 
-This project packages the pinned Ibex RTL, required lowRISC primitives, the firmware system wrapper, and WHAT Debug aliases. The testbench's instruction and data buses return requests with a one-cycle response, and the firmware is linked at `0x80`, Ibex's reset PC when `boot_addr_i` is zero.
+This project packages the pinned Ibex RTL, required lowRISC primitives, a cycle-based WHAT browser wrapper, the firmware system wrapper, and the existing native Debug regression.
 
-## Build and run
+## Browser Verilator flow
 
-Use the Verilator targets for this pinned RTL revision:
+The default flow is the same shell-toolchain pattern as `cva6-hello`:
 
 ```sh
-make build/firmware.hex
+make compile
+make sim
+```
+
+`compile` runs Verilator `--cc` and `--json-only`, creates `build/design.kdb` with `what-kdb`, and compiles the generated model plus the WHAT runtime/harness to `build/sim.wasm` with `clang++`. `sim` seeds `firmware.hex`, runs it with `wasirun`, and moves the generated FST to `dump.fst`. The wrapper uses the real `ibex_top`, a one-cycle request/response RAM, UART at `0x10000000`, and done at `0x20000000`; it has no delay controls or host-only subprocesses.
+
+A prebuilt `include/firmware/hello.elf` is included because the browser's shell assembler cannot reliably build this bare-metal startup. It is an ELF32 RV32I executable with DWARF debug sections and entry point `0x80`. Rebuild it with a RISC-V GCC toolchain if desired.
+
+## Native regression and Debug scope
+
+The old native commands remain available:
+
+```sh
 make verilator-lint
 make verilator-sim
 make native-debug
 ```
 
-The smoke firmware prints `Hello from Ibex!` and signals completion. The native Debug test checks halt entry (cause 3, DPC `0x80`), one DCSR-step instruction (cause 4, DPC `0x84`, x5 becomes 17), and normal DRET resume (x5 becomes 18). It reads the live FF register-file storage at `soc_tb.cpu.gen_regfile_ff.register_file_i.g_plain_rf.rf_reg_q`; x0 is hard-wired to zero.
+`native-debug` checks Ibex's native halt, single-step, DPC, GPR, and DRET resume behavior. This is deliberately separate from the browser flow. WHAT Debug is unsupported by the upstream Verilator backend; this demo does **not** claim browser Debug support or end-to-end browser Debug parity.
 
-## Debug scope
-
-The Verilator test drives Ibex's native debug request and ROM directly. It validates core-native halt, single-step, PC/DPC, GPR, and resume behavior, but does **not** run the WHAT WASM/VPI host control path. An isolated Verilator probe with a synthetic testbench and mocked SharedArrayBuffer transport exercised the shared adapter's pause, register-poke, and resume callbacks; it did not use Ibex or the WebAssembly host. End-to-end Ibex/host debugger parity remains unverified.
-
-Icarus 12.0 still rejects upstream `inside` expressions and assertion syntax in this pinned RTL. Yosys gate synthesis is provided by `synth-gates.ys`; it was not available in the validation environment.
-
-## Shared Make target names
-
-Every demo exposes the same project entrypoints: `make all`, `make compile`, `make sim`, `make synth-gates`, `make compile-gates`, and `make sim-gates`. The first three cover the native RTL build and simulation; `synth-gates` writes `build/synth-gates.v`. Gate compilation and simulation are available when a gate-level testbench is bundled. Otherwise the standardized `compile-gates` and `sim-gates` targets report that the harness is unavailable and exit nonzero.
-
-Ibex provides `make native-debug` as the canonical name for its native Verilator Debug regression; `make verilator-debug-test` remains as a compatibility alias. Its `compile-gates` and `sim-gates` targets report that no Ibex gate-level testbench is bundled. This pinned RTL revision is not supported by Icarus 12; use the project-specific `make verilator-sim` for the Verilator simulation flow.
-
+## Gate-level flow
+`make synth-gates` maps the parameterized `ibex_gate_top` through Yosys and the bundled CMOS cell library to `build/synth-gates.v`. `make compile-gates` creates `build/gates.kdb` and `build/gates.vvp`; `make sim-gates` runs the bus-driven firmware testbench with `+firmware=...`, prints UART writes, stops at `0x20000000`, and fails after 200000 cycles. Requires Yosys, Icarus Verilog, and the existing firmware image.

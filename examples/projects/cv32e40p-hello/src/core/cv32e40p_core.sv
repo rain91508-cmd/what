@@ -97,7 +97,8 @@ module cv32e40p_core
 
     // CPU Control Signals
     input  logic fetch_enable_i,
-    output logic core_sleep_o
+    output logic core_sleep_o,
+    output logic debug_instr_valid_o
 );
 
   import cv32e40p_pkg::*;
@@ -1278,6 +1279,7 @@ module cv32e40p_core
   // Single Step only decodes one instruction in non debug mode and next instruction decode is in debug mode
   logic inst_taken;
   assign inst_taken = id_valid && is_decoding;
+  assign debug_instr_valid_o = inst_taken;
 
   a_single_step :
   assert property

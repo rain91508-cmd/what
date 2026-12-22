@@ -24,7 +24,8 @@ module ahb_to_axi4
 import eh2_pkg::*;
 #(
    TAG = 1,
-   `include "eh2_param.vh",
+   `include "eh2_param.vh"
+   ,
    parameter  unsigned BUS_WIDTH = 64,
    localparam unsigned BUS_BYTES = BUS_WIDTH / 8
 )

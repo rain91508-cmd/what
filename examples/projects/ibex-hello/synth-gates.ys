@@ -1,8 +1,8 @@
 # Reusable native Ibex CMOS-mapped synthesis flow.
 read_verilog -lib include/synth-gates/cmos_cells.v
-read_verilog -sv -Iibex-core -Iibex-core/rtl -Iibex-core/prim-rtl -Iibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl ibex-core/prim-rtl/prim_count_pkg.sv ibex-core/prim-rtl/prim_cipher_pkg.sv ibex-core/prim-rtl/prim_mubi_pkg.sv ibex-core/prim-rtl/prim_secded_pkg.sv ibex-core/prim-rtl/prim_util_pkg.sv ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl/prim_ram_1p_pkg.sv ibex-core/prim-rtl/prim_assert.sv ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl/prim_buf.sv ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl/prim_flop.sv ibex-core/prim-rtl/prim_mubi4_sender.sv ibex-core/prim-rtl/prim_mubi4_sync.sv ibex-core/vendor/lowrisc_ip/ip/prim_generic/rtl/prim_ram_1p.sv ibex-core/prim-rtl/prim_ram_1p_scr.sv ibex-core/prim-rtl/prim_sec_anchor_buf.sv ibex-core/prim-rtl/prim_secded_inv_39_32_dec.sv ibex-core/prim-rtl/prim_secded_inv_39_32_enc.sv ibex-core/prim-rtl/prim_secded_inv_64_57_dec.sv ibex-core/prim-rtl/prim_secded_inv_64_57_enc.sv ibex-core/rtl/ibex_pkg.sv ibex-core/rtl/ibex_cheriot_pkg.sv ibex-core/rtl/ibex_alu.sv ibex-core/rtl/ibex_compressed_decoder.sv ibex-core/rtl/ibex_controller.sv ibex-core/rtl/ibex_counter.sv ibex-core/rtl/ibex_cs_registers.sv ibex-core/rtl/ibex_csr.sv ibex-core/rtl/ibex_decoder.sv ibex-core/rtl/ibex_ex_block.sv ibex-core/rtl/ibex_fetch_fifo.sv ibex-core/rtl/ibex_id_stage.sv ibex-core/rtl/ibex_if_stage.sv ibex-core/rtl/ibex_load_store_unit.sv ibex-core/rtl/ibex_multdiv_slow.sv ibex-core/rtl/ibex_multdiv_fast.sv ibex-core/rtl/ibex_prefetch_buffer.sv ibex-core/rtl/ibex_register_file_ff.sv ibex-core/rtl/ibex_core.sv ibex-core/rtl/ibex_top.sv
-hierarchy -check -top ibex_top
-synth -top ibex_top
+read_verilog src/ibex-converted.v
+hierarchy -check -top ibex_gate_top
+synth -top ibex_gate_top
 dfflibmap -liberty include/synth-gates/cmos_cells.lib
 abc -liberty include/synth-gates/cmos_cells.lib
 opt_clean

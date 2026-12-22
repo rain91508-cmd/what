@@ -1,7 +1,7 @@
 {
   "format": 1,
   "name": "ibex-hello",
-  "top": "soc_tb",
+  "top": "soc",
   "generation": "2012",
   "defines": [
     "RVFI"
@@ -52,7 +52,9 @@
     "ibex-core/rtl/ibex_register_file_ff.sv",
     "ibex-core/rtl/ibex_core.sv",
     "ibex-core/rtl/ibex_top.sv",
-    "include/rtl/soc_tb.sv"
+    "include/rtl/soc_tb.sv",
+    "include/rtl/what_soc.sv",
+    "ibex_gate_top.sv"
   ],
   "includeFiles": [
     {
@@ -106,7 +108,50 @@
     {
       "dir": "ibex-core",
       "name": "NOTICE"
+    },
+    {
+      "dir": "include/firmware",
+      "name": "hello.elf"
+    },
+    {
+      "dir": "include/firmware",
+      "name": "hello.hex"
+    },
+    {
+      "dir": "gates",
+      "name": "tb_ibex_gates.sv"
+    },
+    {
+      "dir": "synth-gates",
+      "name": "cmos_cells.v"
+    },
+    {
+      "dir": "synth-gates",
+      "name": "cmos_cells.lib"
+    },
+    {
+      "dir": ".",
+      "name": "synth-gates.ys"
+    },
+    {
+      "dir": ".",
+      "name": "Makefile"
+    },
+    {
+      "dir": ".",
+      "name": "README.md"
     }
   ],
-  "createdWith": "WHAT Ibex Debug demo"
+  "createdWith": "WHAT Ibex demo (browser Verilator shell toolchain)",
+  "backend": "verilator",
+  "verilator": {
+    "trace": true,
+    "traceDepth": 99,
+    "timeoutCycles": 1000000,
+    "resetCycles": 10,
+    "template": "",
+    "firmware": "build/firmware.elf",
+    "ramBase": 0,
+    "ramSize": 131072
+  }
 }

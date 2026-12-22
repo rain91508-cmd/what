@@ -32,9 +32,9 @@
         ".fst"
       ],
       "name": "examples_kdb_waves.tar.xz",
-      "provenance": "kdb/ + waves/ flattened from the maintainer examples set; projects/ carries the in-git demo zips (tar projects/ is ignored at bundle time). Repacked in place on tools-lazy-v2 2026-12-18: ditdah-a1-hello.zip refreshed (software breakpoints in the DMI debug harness: EBREAK patching via a hart-executed store gadget). Repacked in place on tools-lazy-v2 2026-12-19: projects/e203-hello.zip added (E203 Hummingbird v2 demo: Icarus functional + debug, Yosys gate-level synthesis/simulation).",
-      "sha256": "e4361e6a07775efb003e5187211d21a4feb2e311ba9902eec357769e1c438c6e",
-      "size": 38546572,
+      "provenance": "kdb/ + waves/ flattened from the maintainer examples set; projects/ carries the in-git demo zips (tar projects/ is ignored at bundle time). Repacked in place on tools-lazy-v2 2026-12-18: ditdah-a1-hello.zip refreshed (software breakpoints in the DMI debug harness: EBREAK patching via a hart-executed store gadget). Repacked in place on tools-lazy-v2 2026-12-19: projects/e203-hello.zip added (E203 Hummingbird v2 demo: Icarus functional + debug, Yosys gate-level synthesis/simulation). Repacked in place on tools-lazy-v2 2026-12-22: CV32E40P, Ibex, and VeeR EH2 project ZIPs refreshed; existing KDB and waveform payloads preserved.",
+      "sha256": "1a9d4555c05277269d74e55d6b876ac8b662f051e4532bf52c2193063c5af458",
+      "size": 39288372,
       "skipOversized": true,
       "tool": "examples-kdb-waves",
       "unpackTo": "kdb_fst",

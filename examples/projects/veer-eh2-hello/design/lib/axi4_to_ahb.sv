@@ -23,7 +23,9 @@
 //********************************************************************************
 module axi4_to_ahb
 import eh2_pkg::*;
-#(`include "eh2_param.vh",
+#(
+   `include "eh2_param.vh"
+   ,
    parameter   TAG  = 1,
                NUM_THREADS = 1,
                BUS_WIDTH = 64,

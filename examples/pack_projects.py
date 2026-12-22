@@ -53,7 +53,9 @@ def project_trees(projects_dir: Path):
 def pack_tree(tree: Path, out_zip: Path) -> Path:
     """Pack one project tree into a deterministic zip."""
     files = sorted(
-        (p for p in tree.rglob("*") if p.is_file()),
+        (p for p in tree.rglob("*")
+         if p.is_file() and not (len(p.relative_to(tree).parts) > 1
+                                 and p.relative_to(tree).parts[0] == "build")),
         key=lambda p: p.relative_to(tree).as_posix())
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED,

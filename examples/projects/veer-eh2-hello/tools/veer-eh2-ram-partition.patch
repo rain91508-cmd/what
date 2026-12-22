@@ -1,0 +1,144 @@
+--- veer-eh2-converted-core.v
++++ veer-eh2-converted-core.v
+@@ -44957,51 +44957,98 @@
+ 	assign SE = 0;
+ 	assign l1clk = clk;
+ endmodule
++module eh2_ram_bank (
++ADR,
++D,
++WE,
++CLK,
++Q
++);
++parameter depth = 256;
++parameter width = 1;
++input wire [$clog2(depth) - 1:0] ADR;
++input wire [width - 1:0] D;
++input wire WE;
++input wire CLK;
++output wire [width - 1:0] Q;
++reg [width - 1:0] ram_core [depth - 1:0];
++always @(posedge CLK) begin
++if (WE)
++ram_core[ADR] <= D;
++end
++assign Q = ram_core[ADR];
++endmodule
++
++// Partitioned replacement for the generated eh2_ram.  BANK_DEPTH is a
++// synthesis/elaboration knob; the default keeps each inferred RAM small.
+ module eh2_ram (
+-	ADR,
+-	D,
+-	Q,
+-	WE,
+-	ME,
+-	CLK,
+-	TEST1,
+-	RME,
+-	RM,
+-	LS,
+-	DS,
+-	SD,
+-	TEST_RNM,
+-	BC1,
+-	BC2,
+-	ROP
++ADR,
++D,
++Q,
++WE,
++ME,
++CLK,
++TEST1,
++RME,
++RM,
++LS,
++DS,
++SD,
++TEST_RNM,
++BC1,
++BC2,
++ROP
+ );
+-	parameter depth = 2;
+-	parameter width = 1;
+-	input wire [$clog2(depth) - 1:0] ADR;
+-	input wire [width - 1:0] D;
+-	output reg [width - 1:0] Q;
+-	input wire WE;
+-	input wire ME;
+-	input wire CLK;
+-	input wire TEST1;
+-	input wire RME;
+-	input wire [3:0] RM;
+-	input wire LS;
+-	input wire DS;
+-	input wire SD;
+-	input wire TEST_RNM;
+-	input wire BC1;
+-	input wire BC2;
+-	output wire ROP;
+-	reg [width - 1:0] ram_core [depth - 1:0];
+-	always @(posedge CLK) begin
+-		if (ME && WE) begin
+-			ram_core[ADR] <= D;
+-			Q <= 1'sbx;
+-		end
+-		if (ME && ~WE)
+-			Q <= ram_core[ADR];
+-	end
++parameter depth = 2;
++parameter width = 1;
++parameter BANK_DEPTH = 256;
++input wire [$clog2(depth) - 1:0] ADR;
++input wire [width - 1:0] D;
++output reg [width - 1:0] Q;
++input wire WE;
++input wire ME;
++input wire CLK;
++input wire TEST1;
++input wire RME;
++input wire [3:0] RM;
++input wire LS;
++input wire DS;
++input wire SD;
++input wire TEST_RNM;
++input wire BC1;
++input wire BC2;
++output wire ROP;
++localparam integer ACTUAL_BANK_DEPTH = (depth < BANK_DEPTH) ? depth : BANK_DEPTH;
++localparam integer BANKS = (depth + ACTUAL_BANK_DEPTH - 1) / ACTUAL_BANK_DEPTH;
++localparam integer BANK_ADDR_WIDTH = (ACTUAL_BANK_DEPTH > 1) ? $clog2(ACTUAL_BANK_DEPTH) : 1;
++localparam integer BANK_SEL_WIDTH = (BANKS > 1) ? $clog2(BANKS) : 1;
++wire [BANK_SEL_WIDTH - 1:0] bank_sel;
++wire [BANK_ADDR_WIDTH - 1:0] bank_addr;
++wire [width - 1:0] bank_q [0:BANKS - 1];
++assign bank_sel = ADR / ACTUAL_BANK_DEPTH;
++assign bank_addr = ADR % ACTUAL_BANK_DEPTH;
++genvar bank_i;
++generate
++for (bank_i = 0; bank_i < BANKS; bank_i = bank_i + 1) begin : g_bank
++  eh2_ram_bank #(
++    .depth(ACTUAL_BANK_DEPTH),
++    .width(width)
++  ) bank (
++    .ADR(bank_addr),
++    .D(D),
++    .WE(ME && WE && (bank_sel == bank_i)),
++    .CLK(CLK),
++    .Q(bank_q[bank_i])
++  );
++end
++endgenerate
++always @(posedge CLK) begin
++if (ME && WE) begin
++Q <= 1'sbx;
++end
++if (ME && ~WE)
++Q <= bank_q[bank_sel];
++end
+ endmodule
+ module ram_32768x39 (
+ 	ADR,

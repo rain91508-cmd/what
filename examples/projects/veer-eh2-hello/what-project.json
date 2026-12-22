@@ -69,23 +69,24 @@
     "axi_lsu_dma_bridge.sv",
     "ahb_lsu_dma_bridge.sv",
     "ahb_sif.sv",
-    "SimJTAG.v"
+    "SimJTAG.v",
+    "what_verilator_veer.sv"
   ],
   "includeFiles": [
     {
-      "dir": "include/firmware",
+      "dir": "firmware",
       "name": "hello.S"
     },
     {
-      "dir": "include/firmware",
+      "dir": "firmware",
       "name": "debug-test.S"
     },
     {
-      "dir": "include/firmware",
+      "dir": "firmware",
       "name": "link.ld"
     },
     {
-      "dir": "include/firmware",
+      "dir": "firmware",
       "name": "debug-test.hex"
     },
     {
@@ -101,11 +102,15 @@
       "name": "SimJTAG.v"
     },
     {
-      "dir": "include/synth-gates",
+      "dir": "synth-gates",
       "name": "cmos_cells.v"
     },
     {
-      "dir": "include/synth-gates",
+      "dir": "gates",
+      "name": "tb_veer_gates.sv"
+    },
+    {
+      "dir": "synth-gates",
       "name": "cmos_cells.lib"
     },
     {
@@ -123,6 +128,10 @@
     {
       "dir": "veer_gen",
       "name": "pd_defines.vh"
+    },
+    {
+      "dir": "veer_gen",
+      "name": "pic_map_auto.svh"
     },
     {
       "dir": "veer_gen",
@@ -147,7 +156,54 @@
     {
       "dir": ".",
       "name": "synth-gates.ys"
+    },
+    {
+      "dir": "firmware",
+      "name": "hello.elf"
+    },
+    {
+      "dir": "synth",
+      "name": "veer-eh2-converted-core.v"
+    },
+    {
+      "dir": "tools",
+      "name": "veer-eh2-source-list.txt"
+    },
+    {
+      "dir": "tools",
+      "name": "veer-eh2-conversion.patch"
+    },
+    {
+      "dir": "tools",
+      "name": "veer-eh2-ram-partition.patch"
+    },
+    {
+      "dir": "tools",
+      "name": "regenerate-veer-eh2-converted.sh"
+    },
+    {
+      "dir": "tools",
+      "name": "check-veer-synth-inputs.sh"
+    },
+    {
+      "dir": "tools",
+      "name": "source-hashes"
+    },
+    {
+      "dir": "tools",
+      "name": "check-veer-synth-inputs.js"
     }
   ],
-  "createdWith": "WHAT VeeR EH2 demo"
+  "createdWith": "WHAT VeeR EH2 demo",
+  "backend": "verilator",
+  "verilator": {
+    "trace": true,
+    "traceDepth": 2,
+    "timeoutCycles": 1000000,
+    "resetCycles": 10,
+    "template": "",
+    "firmware": "include/firmware/hello.elf",
+    "ramBase": 0,
+    "ramSize": 131072
+  }
 }

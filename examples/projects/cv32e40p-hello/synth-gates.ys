@@ -1,12 +1,10 @@
-# SPDX-License-Identifier: MIT (this flow file only)
-# The RTL under src/core is distributed under its preserved upstream
-# Solderpad Hardware License; see src/core/LICENSE.
-# Synthesize the native core, not the simulation-only soc_tb wrapper.
-read_verilog -sv src/core/include/cv32e40p_apu_core_pkg.sv src/core/include/cv32e40p_fpu_pkg.sv src/core/include/cv32e40p_pkg.sv
-read_verilog -sv src/core/*.sv
+# The checked-in synth/cv32e40p-gate-rtl.v is generated with sv2v v0.0.13.
+# Run sh tools/regenerate-synth-gates.sh after changing any listed input.
+# See tools/SV2V-REGEN.md for the source list and freshness check.
+read_verilog synth/cv32e40p-gate-rtl.v
 read_verilog -lib include/synth-gates/cmos_cells.v
-hierarchy -check -top cv32e40p_top
-synth -top cv32e40p_top
+hierarchy -check -top cv32e40p_gate_top
+synth -top cv32e40p_gate_top -noabc
 dfflibmap -liberty include/synth-gates/cmos_cells.lib
 abc -liberty include/synth-gates/cmos_cells.lib
 opt_clean
