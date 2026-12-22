@@ -1256,9 +1256,44 @@ export interface DiagramWire {
    *  nested block without passing through a parent IO terminates within
    *  the parent (issue round 2, item 4a). Absent: dot on the block edge. */
   terminateInside?: boolean;
+  /** Draw a short lead only when this endpoint's wire leaves its block. */
+  fromStub?: boolean;
+  toStub?: boolean;
 }
 
 export interface Pt { x: number; y: number }
+export interface WireStubSides { from: boolean; to: boolean }
+function stubSidesFor(
+  fromBlockId: number, toBlockId: number, byId: Map<number, DiagramBlock>,
+): WireStubSides {
+  const isAncestor = (ancestorId: number, descendantId: number): boolean => {
+    let current = byId.get(descendantId);
+    while (current) {
+      if (current.moduleId === ancestorId) return true;
+      current = current.parentId == null ? undefined : byId.get(current.parentId);
+    }
+    return false;
+  };
+  return {
+    from: !isAncestor(fromBlockId, toBlockId),
+    to: !isAncestor(toBlockId, fromBlockId),
+  };
+}
+export function wireStubSides(
+  fromBlockId: number, toBlockId: number, blocks: DiagramBlock[],
+): WireStubSides {
+  return stubSidesFor(fromBlockId, toBlockId,
+    new Map(blocks.map(block => [block.moduleId, block])));
+}
+const IO_STUB_LENGTH = 8;
+function offsetFromPin(pt: Pt, edge: string, length: number): Pt {
+  switch (edge) {
+    case 'left': return { x: pt.x - length, y: pt.y };
+    case 'right': return { x: pt.x + length, y: pt.y };
+    case 'top': return { x: pt.x, y: pt.y - length };
+    default: return { x: pt.x, y: pt.y + length };
+  }
+}
 
 /** SVG stroke-dasharray for a user-chosen line pattern (Round-4 ruling). */
 export function patternDashArray(pattern?: DiagramLinePattern): string | undefined {
@@ -1282,40 +1317,66 @@ export function patternDashArray(pattern?: DiagramLinePattern): string | undefin
  *  user knob — round 15). */
 export function routedPointsTagged(
   a: Pt, aEdge: string, b: Pt, bEdge: string, waypoints: Pt[] | undefined,
+  fromStub = false, toStub = false,
 ): { pts: Pt[]; segLeg: number[]; seqIdx: number[] } {
+  const start = fromStub ? offsetFromPin(a, aEdge, IO_STUB_LENGTH) : a;
+  const end = toStub ? offsetFromPin(b, bEdge, IO_STUB_LENGTH) : b;
+  let core: { pts: Pt[]; segLeg: number[]; seqIdx: number[] };
   if (!waypoints || waypoints.length === 0) {
-    return { pts: orthogonalPoints(a, aEdge, b, bEdge), segLeg: [], seqIdx: [] };
+    core = { pts: orthogonalPoints(start, aEdge, end, bEdge), segLeg: [], seqIdx: [] };
+  } else {
+    const seq = [start, ...waypoints, end];
+    const pts: Pt[] = [start];
+    const segLeg: number[] = [];
+    const seqIdx: number[] = [0];
+    const pushPt = (p: Pt, leg: number, sIdx: number) => {
+      const last = pts[pts.length - 1];
+      if (last.x === p.x && last.y === p.y) return;
+      pts.push(p);
+      segLeg.push(leg);
+      seqIdx.push(sIdx);
+    };
+    for (let i = 0; i + 1 < seq.length; i++) {
+      const p = seq[i], q = seq[i + 1];
+      if (p.x !== q.x && p.y !== q.y) {
+        const first = i === 0, lastLeg = i + 1 === seq.length - 1;
+        let corner: Pt;
+        if (first && (aEdge === 'top' || aEdge === 'bottom')) corner = { x: p.x, y: q.y };
+        else if (lastLeg && (bEdge === 'left' || bEdge === 'right')) corner = { x: p.x, y: q.y };
+        else corner = { x: q.x, y: p.y };
+        pushPt(corner, i, -1);
+      }
+      pushPt(q, i, i + 1);
+    }
+    core = { pts, segLeg, seqIdx };
   }
-  const seq = [a, ...waypoints, b];
+  if (!fromStub && !toStub) return core;
+
   const pts: Pt[] = [a];
   const segLeg: number[] = [];
   const seqIdx: number[] = [0];
-  const pushPt = (p: Pt, leg: number, sIdx: number) => {
+  const append = (pt: Pt, leg: number, sIdx: number) => {
     const last = pts[pts.length - 1];
-    if (last.x === p.x && last.y === p.y) return;
-    pts.push(p);
+    if (last.x === pt.x && last.y === pt.y) return;
+    pts.push(pt);
     segLeg.push(leg);
     seqIdx.push(sIdx);
   };
-  for (let i = 0; i + 1 < seq.length; i++) {
-    const p = seq[i], q = seq[i + 1];
-    if (p.x !== q.x && p.y !== q.y) {
-      const first = i === 0, lastLeg = i + 1 === seq.length - 1;
-      let corner: Pt;
-      if (first && (aEdge === 'top' || aEdge === 'bottom')) corner = { x: p.x, y: q.y };
-      else if (lastLeg && (bEdge === 'left' || bEdge === 'right')) corner = { x: p.x, y: q.y };
-      else corner = { x: q.x, y: p.y };
-      pushPt(corner, i, -1);
-    }
-    pushPt(q, i, i + 1);
+  if (fromStub) append(start, 0, -1);
+  for (let i = 1; i < core.pts.length; i++) {
+    const isEnd = i === core.pts.length - 1;
+    append(core.pts[i], core.segLeg[i - 1] ?? 0,
+      toStub && isEnd ? -1 : (core.seqIdx[i] ?? -1));
   }
+  if (toStub) append(b, waypoints?.length ?? 0, (waypoints?.length ?? 0) + 1);
   return { pts, segLeg, seqIdx };
 }
 
 export function routedPoints(
   a: Pt, aEdge: string, b: Pt, bEdge: string, waypoints: Pt[] | undefined,
+  fromStub = false, toStub = false,
 ): Pt[] {
-  return routedPointsTagged(a, aEdge, b, bEdge, waypoints).pts;
+  return routedPointsTagged(a, aEdge, b, bEdge, waypoints, fromStub, toStub).pts;
 }
 
 /** Ids of every wire in the same drawn net as `id`: segments chain
@@ -1500,10 +1561,12 @@ export function computeWires(
     tb: DiagramBlock, tp: DiagramPin, tGid: number, netName: string | null,
   ) => {
     const key = [Math.min(fGid, tGid), Math.max(fGid, tGid)].join(':');
+    const stubs = stubSidesFor(fb.moduleId, tb.moduleId, byModule);
     push({
       id: key, fromGid: fGid, toGid: tGid,
       fromBlock: fb.moduleId, fromPin: fp.id, fromDir: dirOf(fp, fGid),
       toBlock: tb.moduleId, toPin: tp.id, toDir: dirOf(tp, tGid), netName,
+      fromStub: stubs.from, toStub: stubs.to,
     }, key);
   };
 

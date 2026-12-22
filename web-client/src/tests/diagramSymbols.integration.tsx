@@ -9,7 +9,7 @@ import {
   diagramSymbolForModule, resolveDiagramSymbols, verifiedDiagramSymbolForDefinition,
 } from '../modules/diagram/diagramSymbols';
 import {
-  computeRects, computeWires, connPairKey, routedPoints, wireEndpointsFor,
+  computeRects, computeWires, connPairKey, routedPoints, wireEndpointsFor, wireStubSides,
   type ConnCache, type DiagramWire,
 } from '../modules/diagram/diagramModel';
 import {
@@ -51,6 +51,35 @@ function assertion(name: string, condition: unknown): void {
 }
 
 async function run(): Promise<void> {
+  const hierarchy = [
+    { moduleId: 1, parentId: null },
+    { moduleId: 2, parentId: 1 },
+    { moduleId: 3, parentId: 1 },
+    { moduleId: 4, parentId: 2 },
+  ] as unknown as DiagramBlock[];
+  const childToParent = wireStubSides(2, 1, hierarchy);
+  assert(childToParent.from && !childToParent.to,
+    'child-to-parent wire must stub only at the child endpoint');
+  const parentToChild = wireStubSides(1, 2, hierarchy);
+  assert(!parentToChild.from && parentToChild.to,
+    'parent-to-child wire must stub only at the child endpoint');
+  const siblings = wireStubSides(2, 3, hierarchy);
+  assert(siblings.from && siblings.to,
+    'sibling connection must leave both endpoint blocks');
+  const outward = routedPoints(
+    { x: 20, y: 20 }, 'right', { x: 60, y: 20 }, 'left', undefined, true, false,
+  );
+  assert(samePoint(outward[1], { x: 28, y: 20 })
+    && samePoint(outward[outward.length - 1], { x: 60, y: 20 }),
+  'external endpoint must get an 8px outward lead while the internal end remains direct');
+  const direct = routedPoints(
+    { x: 20, y: 20 }, 'right', { x: 60, y: 20 }, 'left', undefined, false, false,
+  );
+  assert(samePoint(direct[0], { x: 20, y: 20 })
+    && !samePoint(direct[1], { x: 28, y: 20 }),
+  'internal wire endpoint must not get an outward lead');
+  passed.push('PASS hierarchy-aware I/O stubs appear only at block-external wire ends');
+
   const expectedPortNames: Record<string, string[]> = {
     BUF: ['A', 'Y'], NOT: ['A', 'Y'], NAND: ['A', 'B', 'Y'],
     NOR: ['A', 'B', 'Y'], DFF: ['C', 'D', 'Q'], DFFSR: ['C', 'D', 'Q', 'S', 'R'],

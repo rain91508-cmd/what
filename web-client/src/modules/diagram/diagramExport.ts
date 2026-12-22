@@ -120,7 +120,8 @@ export async function buildDiagramSvg(state: DiagramState, wires: DiagramWire[])
   }
   const svgEps = wires.map(w => wireEndpoints(state, rects, w));
   const svgPts = svgEps.map((ep, i) =>
-    ep ? routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge, state.wireRoutes?.[wires[i].id]) : []);
+    ep ? routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge,
+      state.wireRoutes?.[wires[i].id], !!wires[i].fromStub, !!wires[i].toStub) : []);
   const svgHopped = pathsWithCrossingHops(svgPts);
   wires.forEach((w, wi) => {
     const ep = svgEps[wi];

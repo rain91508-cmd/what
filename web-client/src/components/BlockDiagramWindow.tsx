@@ -30,7 +30,7 @@ import {
   subtreeIds, isAncestor, blockDepth, placeInside,
   clampBlockMove, applyGrowthPush, createdWireRoutes,
   shiftNeighboursAside, CHILD_INSET_X, CHILD_INSET_Y,
-  orthogonalPath, orthogonalPoints, pathsWithCrossingHops, wireEndpointsFor,
+  pathsWithCrossingHops, wireEndpointsFor,
   arrangeBlockPins, patternDashArray, connectedWireIds,
   connPairKey, allDrawnPairs,
   routedPoints, routedPointsTagged, polylinePath, PIN_EDGE_MARGIN, PIN_ROW_H,
@@ -595,9 +595,14 @@ export const BlockDiagramWindow: React.FC<Props> = ({
     const ep = wireEndpointsFor(w, blocksById, rects);
     if (!ep) return null;
     const stored = (stateRef.current.wireRoutes ?? {})[w.id];
+    const fromStub = !!w.fromStub, toStub = !!w.toStub;
+    const autoPath = routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge,
+      undefined, fromStub, toStub);
     const base = stored
-      ?? orthogonalPoints(ep.a, ep.aEdge, ep.b, ep.bEdge).slice(1, -1);
-    return { ep, base, tagged: routedPointsTagged(ep.a, ep.aEdge, ep.b, ep.bEdge, base) };
+      ?? autoPath.slice(fromStub ? 2 : 1, toStub ? -2 : -1);
+    return { ep, base, tagged: routedPointsTagged(
+      ep.a, ep.aEdge, ep.b, ep.bEdge, base, fromStub, toStub,
+    ) };
   };
 
   const nearestSeg = (pts: Pt[], pt: Pt) => {
@@ -1754,14 +1759,16 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   const wirePath = (
     a: { x: number; y: number }, aEdge: string,
     b: { x: number; y: number }, bEdge: string,
-  ): string => orthogonalPath(a, aEdge, b, bEdge);
+    fromStub = false, toStub = false,
+  ): string => polylinePath(routedPoints(a, aEdge, b, bEdge,
+    undefined, fromStub, toStub));
 
   // Round 14 (issue 2, ruling a): when a block drag moves only
   // ONE end of a routed wire, the turn points at the moved end
   // follow it — the maximal run of stored points sharing that
   // end's routing channel translates by the drag delta,
   // absorbing any fixed point the run sweeps past; the interior
-  // and the far end stay put, so no stub forms at the moved pin.
+  // and far end stay put, so the moved pin remains joined to its route.
   const wireEndpoints = (w: (typeof wires)[number]) =>
     wireEndpointsFor(w, blocksById, rects);
 
@@ -1926,7 +1933,8 @@ export const BlockDiagramWindow: React.FC<Props> = ({
   {
     const geoms = visibleWires.map(w => {
       const ep = wireEndpoints(w);
-      const pts = ep ? routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge, wireRoutes[w.id]) : [];
+      const pts = ep ? routedPoints(ep.a, ep.aEdge, ep.b, ep.bEdge,
+        wireRoutes[w.id], !!w.fromStub, !!w.toStub) : [];
       polyByWireId.set(w.id, pts);
       return pts;
     });
@@ -2225,7 +2233,9 @@ export const BlockDiagramWindow: React.FC<Props> = ({
             return (
               <g key={w.id}>
                 <path
-                  d={hoppedByWireId.get(w.id) ?? wirePath(ep.a, ep.aEdge, ep.b, ep.bEdge)}
+                  d={hoppedByWireId.get(w.id) ?? wirePath(
+                    ep.a, ep.aEdge, ep.b, ep.bEdge, !!w.fromStub, !!w.toStub,
+                  )}
                   fill="none"
                   stroke={isSel ? '#58a6ff' : (wireStyles[w.id]?.color ?? (w.netName ? '#7d8590' : '#9aa4b0'))}
                   strokeWidth={w.memberCount && w.memberCount > 1
