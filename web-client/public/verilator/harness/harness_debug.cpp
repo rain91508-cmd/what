@@ -14,8 +14,7 @@
 // Wrapper contract: the simulate ports (clk/rst/uart_valid/
 // uart_data/done) plus the dbg_* ports in docs/debug-contract.md
 // ("Verilator backend"). A wrapper without them fails this build;
-// that is the honest missing-contract refusal. XLEN=64 only for now
-// (CVA6 Tier A); WHAT_XLEN other than 64 is a build error.
+// that is the honest missing-contract refusal.
 //
 // Host imports (env.*), provided by the debug sim worker; their
 // presence in the module is what marks an artifact debug-capable:
@@ -91,7 +90,7 @@
 // and notifies ring[0] to snapshot the current pause).
 //
 // Semantics (docs/debug-contract.md has the contract version):
-// - Entry: dbg_debug_req held through reset; pause at e_entry,
+// - Entry: dbg_debug_req asserted as reset is released; pause at e_entry,
 //   nothing executed, cause 2 (shim dcsr.cause 3).
 // - Breakpoints: decode-stage PC match (dbg_pc gated by
 //   dbg_pc_valid) asserts debug_req; exact because the decoder tags
@@ -164,8 +163,8 @@
 #ifndef WHAT_XLEN
 #define WHAT_XLEN 64
 #endif
-#if WHAT_XLEN != 64
-#error "harness_debug.cpp supports WHAT_XLEN=64 only (CVA6 Tier A); RV32 Verilator debug is future work"
+#if WHAT_XLEN != 32 && WHAT_XLEN != 64
+#error "harness_debug.cpp supports WHAT_XLEN=32 or 64"
 #endif
 #ifndef WHAT_RAM_BASE
 #define WHAT_RAM_BASE 0x80000000ull
@@ -177,15 +176,21 @@
 #define WHAT_ENTRY WHAT_RAM_BASE
 #endif
 // Debug ROM contract addresses (template ROM; see debug-contract.md).
+#ifndef WHAT_ROM_BASE
+#define WHAT_ROM_BASE 0ull
+#endif
+#ifndef WHAT_ROM_SIZE
+#define WHAT_ROM_SIZE 0x1000ull
+#endif
 #ifndef WHAT_ROM_POLL_LO
-#define WHAT_ROM_POLL_LO 0x83cull
+#define WHAT_ROM_POLL_LO (WHAT_ROM_BASE + 0x83cull)
 #endif
 #ifndef WHAT_ROM_POLL_HI
-#define WHAT_ROM_POLL_HI 0x844ull
+#define WHAT_ROM_POLL_HI (WHAT_ROM_BASE + 0x844ull)
 #endif
-#define WHAT_SAVE_T0 0x908ull
-#define WHAT_SAVE_T1 0x910ull
-#define WHAT_SAVE_S0 0x918ull
+#define WHAT_SAVE_T0 (WHAT_ROM_BASE + 0x908ull)
+#define WHAT_SAVE_T1 (WHAT_ROM_BASE + 0x910ull)
+#define WHAT_SAVE_S0 (WHAT_ROM_BASE + 0x918ull)
 #define WHAT_FST_SNAPSHOT_CAP (32u * 1024u * 1024u)
 
 // WASI libc++ has no exception runtime; Verilator runtime references
@@ -337,7 +342,9 @@ struct Harness {
         addr + size <= WHAT_RAM_BASE + WHAT_RAM_SIZE &&
         addr + size >= addr)
       return true;
-    return addr < 0x1000 && addr + size <= 0x1000;
+    return addr >= WHAT_ROM_BASE &&
+           addr + size <= WHAT_ROM_BASE + WHAT_ROM_SIZE &&
+           addr + size >= addr;
   }
   // Byte-granular memory access over the aligned word port.
   uint64_t mem_read(uint64_t addr, int size) {
@@ -749,7 +756,7 @@ int main(int argc, char** argv) {
 
   top->rst = 1;
   top->clk = 0;
-  top->dbg_debug_req = 1;  // entry halt: held through reset
+  top->dbg_debug_req = 0;
   top->dbg_mbox_we = 0;
   top->dbg_mbox_wdata = 0;
   top->dbg_reg_addr = 0;
@@ -769,9 +776,10 @@ int main(int argc, char** argv) {
   h.tfp->open("wave.fst");
   h.tfp->dump(0);
 
-  // Reset, then entry halt.
+  // Reset, then entry halt at reset release.
   for (uint64_t i = 0; i < (uint64_t)WHAT_RESET_CYCLES; ++i) h.tick();
   top->rst = 0;
+  top->dbg_debug_req = 1;
   top->eval();
   while (!top->dbg_debug_mode && !h.timed_out()) h.tick();
   if (!top->dbg_debug_mode) {

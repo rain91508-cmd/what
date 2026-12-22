@@ -316,7 +316,10 @@ export function srcRelPath(name: string): string {
   return `src/${name}`;
 }
 export function includeRelPath(dir: string, name: string): string {
-  return `include/${dir}/${name}`;
+  const cleanDir = dir.replace(/^\/+|\/+$/g, '');
+  return cleanDir && cleanDir !== '.'
+    ? `include/${cleanDir}/${name}`
+    : `include/${name}`;
 }
 
 // ---------- build artifacts ----------
@@ -692,6 +695,23 @@ export interface ImportResult {
   hasManifest: boolean;
 }
 
+/** Resolve current and older demo include member layouts. */
+function findIncludeEntry(
+  inc: { dir: string; name: string },
+  byName: Map<string, ZipEntry>,
+): { entry: ZipEntry; dir: string; legacy: boolean } | null {
+  const rawDir = inc.dir.replace(/^\/+|\/+$/g, '');
+  // The exact current-format path wins: "include" may itself be part of
+  // a legitimate directory name, not necessarily a legacy prefix.
+  const current = byName.get(includeRelPath(rawDir, inc.name));
+  if (current) return { entry: current, dir: rawDir, legacy: false };
+  const normalizedDir = rawDir.replace(/^include\//, '');
+  const candidate = !rawDir || rawDir === '.' ? inc.name : `${rawDir}/${inc.name}`;
+  const legacy = byName.get(candidate);
+  if (legacy) return { entry: legacy, dir: normalizedDir || '.', legacy: true };
+  return null;
+}
+
 /**
  * Import a zip as a new project. A zip carrying what-project.json at its
  * root restores manifest + files; other safe entries outside build/ are
@@ -743,11 +763,13 @@ export async function importProjectZip(
     m.files = kept;
     const keptInc: Array<{ dir: string; name: string }> = [];
     for (const inc of m.includeFiles) {
-      const e = byName.get(includeRelPath(inc.dir, inc.name));
-      if (e) {
-        await writeProjectBytes(name, includeRelPath(inc.dir, inc.name), e.data);
-        keptInc.push(inc);
-        handledEntries.add(e.name);
+      const resolved = findIncludeEntry(inc, byName);
+      if (resolved) {
+        const canonicalInc = { dir: resolved.dir, name: inc.name };
+        await writeProjectBytes(name, includeRelPath(canonicalInc.dir, canonicalInc.name), resolved.entry.data);
+        keptInc.push(canonicalInc);
+        // Keep legacy members at their original paths in the safe-entry pass.
+        if (!resolved.legacy) handledEntries.add(resolved.entry.name);
       }
     }
     m.includeFiles = keptInc;
