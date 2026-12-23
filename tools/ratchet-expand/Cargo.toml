@@ -1,0 +1,26 @@
+[package]
+name = "ratchet-expand"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Syntactic pre-expansion of Ratchet proc macros to plain Rust, for WHAT's in-browser rustc (no proc-macro support in wasm rustc)"
+
+# Standalone workspace: never absorbed into a parent workspace, and the
+# vendored ratchet-derive below is a plain path dependency, not a member.
+[workspace]
+
+[dependencies]
+# Vendored copy of crates/ratchet-derive from the ratchet repo; see
+# vendor/ratchet-derive/README.md. Keep in sync with the seed pin in
+# web-client/public/ratchet/PIN.json.
+ratchet-derive = { path = "vendor/ratchet-derive" }
+# Exact pins: the shipped wasm must be reproducible from Cargo.lock.
+syn = { version = "=2.0.119", features = ["full", "parsing", "printing", "visit-mut"] }
+quote = "=1.0.47"
+proc-macro2 = "=1.0.107"
+
+[profile.release]
+# Match ratchet's pinned plain-integer overflow semantics.
+overflow-checks = true
+# The wasm is shipped to the browser; symbols are dead weight there.
+strip = "symbols"

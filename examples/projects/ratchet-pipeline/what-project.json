@@ -1,0 +1,14 @@
+{
+  "format": 1,
+  "name": "ratchet-pipeline",
+  "top": "pipeline",
+  "generation": "2005",
+  "backend": "ratchet",
+  "defines": [],
+  "includeDirs": [],
+  "files": [
+    "main.rs"
+  ],
+  "includeFiles": [],
+  "createdWith": "WHAT ratchet-pipeline demo (Makefile, ratchet backend)"
+}

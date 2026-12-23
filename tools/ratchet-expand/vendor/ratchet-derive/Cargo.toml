@@ -1,0 +1,13 @@
+[package]
+name = "ratchet-derive"
+version = "0.1.0"
+edition = "2021"
+# Upstream: workspace license "MIT OR Apache-2.0"; texts in
+# LICENSE-MIT / LICENSE-APACHE beside this file. See README.md.
+license = "MIT OR Apache-2.0"
+description = "Syntactic summary derivation, body analysis, and code generation for Ratchet (no proc-macro dependency; reusable by a future compiler driver)"
+
+[dependencies]
+proc-macro2 = "=1.0.107"
+quote = "=1.0.47"
+syn = { version = "=2.0.119", features = ["full", "parsing", "printing"] }

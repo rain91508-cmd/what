@@ -216,8 +216,9 @@ export function ProjectSettingsDialog({
           <select value={backendV} onChange={(e) => setBackendV(e.target.value)} style={inputStyle} disabled={hasMakefile}>
             <option value="icarus">Icarus Verilog</option>
             <option value="verilator">Verilator (WASM)</option>
+            <option value="ratchet">Ratchet (Rust, Makefile)</option>
           </select>
-          <div style={{ color: '#888', fontSize: '11px' }}>{hasMakefile ? t('project.backendMakefileHint') : t('project.backendHint')}</div>
+          <div style={{ color: '#888', fontSize: '11px' }}>{hasMakefile ? t('project.backendMakefileHint') : backendV === 'ratchet' ? t('project.ratchetHint') : t('project.backendHint')}</div>
           {backendV === 'verilator' && !hasMakefile && (
             <>
               <label style={labelStyle}>{t('project.verilatorTemplate')}</label>

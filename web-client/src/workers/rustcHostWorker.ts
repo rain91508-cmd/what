@@ -102,6 +102,11 @@ self.onmessage = async (e: MessageEvent<RunRequest>) => {
         'TMPDIR=/tmp',
         'PWD=/work',
         'RUST_MIN_STACK=16777216',
+        // Cargo normally sets this; there is no cargo in the
+        // browser, and Ratchet's sim.rs reads
+        // env!("CARGO_PKG_VERSION") for the FST header — without
+        // it the crate fails to compile. Placeholder version.
+        'CARGO_PKG_VERSION=0.1.0',
       ],
       fds,
     );

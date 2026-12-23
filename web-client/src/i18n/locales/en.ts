@@ -370,6 +370,7 @@ const translations: Translations = {
     backend: 'Simulate backend',
     backendHint: 'Verilator is cycle-based (no #delay timing, 2-state); first use downloads the ~29 MB toolchain, compiles are cached.',
     backendMakefileHint: 'This project has a Makefile; the Makefile settings always win.',
+    ratchetHint: 'Ratchet is a cycle-level Rust model compiled in the browser (rustc to WASM) and needs a Makefile — see the ratchet-pipeline demo. First use downloads the rustc toolchain; the ratchet driver check is not run in the browser.',
     verilatorTemplate: 'Tier A template',
     verilatorTemplateNone: 'None (Tier B wrapper top)',
     verilatorFirmware: 'Firmware (ELF/hex path)',

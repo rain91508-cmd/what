@@ -800,6 +800,16 @@ function useVerilatorBackend(proj: OpenProject): boolean {
   return proj.manifest.backend === 'verilator' && !hasMakefileFile(proj);
 }
 
+/** Ratchet is Makefile-based only (docs/ratchet-backend.md): a
+ *  ratchet project without a Makefile refuses by name instead of
+ *  falling through to the Icarus pipeline. With a Makefile the
+ *  make delegation above has already handled (or refused) it. */
+const RATCHET_NO_MAKEFILE =
+  'ratchet backend needs a Makefile — see ratchet-pipeline demo';
+function ratchetWithoutMakefile(proj: OpenProject): boolean {
+  return proj.manifest.backend === 'ratchet' && !hasMakefileFile(proj);
+}
+
 async function readIncludeFilesText(proj: OpenProject) {
   const out: Array<{ dir: string; name: string; content: string }> = [];
   for (const inc of proj.manifest.includeFiles) {
@@ -866,6 +876,16 @@ export async function compile(): Promise<RunResult> {
         notify();
         return { ok: false, error: `make did not run: ${reason}` };
       }
+    }
+    if (ratchetWithoutMakefile(proj)) {
+      proj.compileLog.push({
+        stream: 'stderr',
+        text: `— compile failed: ${RATCHET_NO_MAKEFILE} —`,
+      });
+      finishProjectRun(proj, 'compile', false);
+      await persistLogs();
+      notify();
+      return { ok: false, error: RATCHET_NO_MAKEFILE };
     }
     if (useVerilatorBackend(proj)) {
       const { compileProjectVerilator } = await import('./verilatorProject');
@@ -1086,6 +1106,17 @@ export async function simulate(): Promise<RunResult> {
       notify();
       return { ok: false, error: 'make did not run' };
     }
+  }
+  if (ratchetWithoutMakefile(proj)) {
+    proj.simulateLog.push({
+      stream: 'stderr',
+      text: `— simulate failed: ${RATCHET_NO_MAKEFILE} —`,
+    });
+    finishProjectRun(proj, 'simulate', false);
+    await persistLogs();
+    proj.simulating = false;
+    notify();
+    return { ok: false, error: RATCHET_NO_MAKEFILE };
   }
   if (await isStale()) {
     const r = await compile();

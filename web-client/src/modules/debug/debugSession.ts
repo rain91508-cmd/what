@@ -533,6 +533,17 @@ class DebugSessionManager {
         const tree = proj.tree ?? [];
         const hasMakefile = tree.some(
           (e) => e.path === 'Makefile' || e.path === 'makefile');
+        if (proj.manifest.backend === 'ratchet' ||
+            tree.some((e) => e.path === 'what-ratchet' ||
+              e.path.startsWith('what-ratchet/'))) {
+          // Ratchet Makefile projects build build/sim.wasm too, but
+          // there is no Debug support (no debug target, no DM
+          // contract) — refuse by name, never route to Verilator
+          // debug or fall through to Icarus.
+          throw new Error(
+            'ratchet backend has no Debug support — use Compile/Simulate ' +
+            'and the waveform tab (docs/ratchet-backend.md)');
+        }
         if (!hasMakefile && proj.manifest.backend === 'verilator') {
           if (proj.manifest.verilator.template !== 'cva6') {
             throw new Error(

@@ -368,6 +368,7 @@ const translations: Translations = {
     backend: '模擬後端',
     backendHint: 'Verilator 為週期級模擬（無 #delay 時序，2 態）；首次使用下載約 29 MB 工具鏈，編譯結果會被快取。',
     backendMakefileHint: '此專案包含 Makefile；始終以 Makefile 設定為準。',
+    ratchetHint: 'Ratchet 是在瀏覽器中編譯的週期級 Rust 模型（rustc 編譯為 WASM），需要 Makefile — 見 ratchet-pipeline 範例。首次使用會下載 rustc 工具鏈；瀏覽器中不執行 ratchet driver 檢查。',
     verilatorTemplate: 'Tier A 範本',
     verilatorTemplateNone: '無（Tier B 包裝頂層）',
     verilatorFirmware: '韌體（ELF/hex 路徑）',

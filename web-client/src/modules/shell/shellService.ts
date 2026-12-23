@@ -32,6 +32,7 @@ const COMMANDS = [
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
   'iverilog', 'vvp', 'make', 'yosys', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
   'verilator', 'clang', 'clang++', 'riscv-clang', 'wasirun', 'what-kdb', 'rustc',
+  'ratchet-expand',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -428,6 +429,10 @@ const TOOLS: ToolDef[] = [
   },
   {
     id: 'rustc', label: 'Rustc 1.98.1', commands: ['rustc'],
+    assets: [], lazy: true,
+  },
+  {
+    id: 'ratchet', label: 'Ratchet', commands: ['ratchet-expand'],
     assets: [], lazy: true,
   },
 ];
@@ -919,6 +924,21 @@ const RUSTC_SHELL_HELP = `[rustc] usage: rustc [options] <source.rs> [-o <out.wa
   Default target wasm32-wasip1; run the result with wasirun.
   No cargo, proc-macros, or external dependencies in v1 — refused
   by name. Driver check is not run in the browser.
+  Referencing what-ratchet/ in the arguments seeds the vendored
+  Ratchet sources there (inputs only, not written back).
+  --crate-type rlib -o <out.rlib> results are OPFS-cached by
+  source/args hash; a hit skips the compile.
+`;
+
+const RATCHET_EXPAND_SHELL_HELP = `[ratchet-expand] usage: ratchet-expand --out-dir <dir> <files...>
+  Expands Ratchet derive macros without a proc-macro host
+  (ratchet-expand.wasm, lazy-loaded on first use, HTTP-cached);
+  arguments pass through to the expander and files it writes are
+  written back to the project. Referencing what-ratchet/ in the
+  arguments seeds the vendored Ratchet sources there (inputs only,
+  not written back), e.g. for a following rustc --extern against
+  the seeded crate. Driver check is not run in the browser
+  (syntactic checks only).
 `;
 
 /** Resolve a path argument against the shell cwd when it exists there. */
@@ -1009,7 +1029,87 @@ function rewriteToolArgs(
   return out;
 }
 
-type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'riscv-clang' | 'wasirun' | 'what-kdb' | 'rustc';
+/**
+ * Resolve the path values rewriteToolArgs does not know:
+ * --extern name=path and -L [kind=]dir are inputs (resolved under
+ * the shell cwd when they exist there, like other inputs);
+ * --out-dir is an output (lands under the cwd, like -o; rustc and
+ * ratchet-expand both take it). Result is still project-relative;
+ * remapRustcArgs puts rustc's under /work.
+ */
+function resolveToolPathArgs(
+  argv: string[],
+  files: Record<string, Uint8Array>,
+): string[] {
+  const rel = cwd.replace(/^\//, '');
+  const resolveInput = (value: string): string => {
+    const eq = value.indexOf('=');
+    if (eq < 0) return resolveToolArg(value, files);
+    return `${value.slice(0, eq + 1)}${resolveToolArg(value.slice(eq + 1), files)}`;
+  };
+  const resolveOutputDir = (value: string): string =>
+    rel && !value.startsWith('/') && !value.startsWith(`${rel}/`)
+      ? `${rel}/${value.replace(/^\.\//, '')}`
+      : value;
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if ((arg === '--extern' || arg === '-L') && i + 1 < argv.length) {
+      out.push(arg, resolveInput(argv[++i]));
+    } else if (arg === '--out-dir' && i + 1 < argv.length) {
+      out.push(arg, resolveOutputDir(argv[++i]));
+    } else if (arg.startsWith('--extern=')) {
+      out.push(`--extern=${resolveInput(arg.slice('--extern='.length))}`);
+    } else if (arg.startsWith('--out-dir=')) {
+      out.push(`--out-dir=${resolveOutputDir(arg.slice('--out-dir='.length))}`);
+    } else if (arg.startsWith('-L') && arg.length > 2) {
+      out.push(`-L${resolveInput(arg.slice(2))}`);
+    } else {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
+/**
+ * Remap project-relative rustc path arguments into the /work
+ * preopen: -o and --out-dir values, --extern name=path, -L
+ * [kind=]dir, and bare source/artifact paths. Absolute paths and
+ * non-path arguments pass through.
+ */
+function remapRustcArgs(argv: string[]): string[] {
+  const work = (value: string): string =>
+    value && !value.startsWith('/') ? `/work/${value.replace(/^\.\//, '')}` : value;
+  const workValue = (value: string): string => {
+    const eq = value.indexOf('=');
+    if (eq < 0) return work(value);
+    return `${value.slice(0, eq + 1)}${work(value.slice(eq + 1))}`;
+  };
+  const out: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if ((arg === '-o' || arg === '--out-dir') && i + 1 < argv.length) {
+      out.push(arg, work(argv[++i]));
+    } else if ((arg === '--extern' || arg === '-L') && i + 1 < argv.length) {
+      out.push(arg, workValue(argv[++i]));
+    } else if (arg.startsWith('--extern=')) {
+      out.push(`--extern=${workValue(arg.slice('--extern='.length))}`);
+    } else if (arg.startsWith('--out-dir=')) {
+      out.push(`--out-dir=${work(arg.slice('--out-dir='.length))}`);
+    } else if (arg.startsWith('-L') && arg.length > 2) {
+      out.push(`-L${workValue(arg.slice(2))}`);
+    } else if (arg.startsWith('-o') && arg.length > 2) {
+      out.push(`-o${work(arg.slice(2))}`);
+    } else if (!arg.startsWith('/') && !arg.startsWith('-') && /\.(?:rs|wasm|rlib|rmeta)$/.test(arg)) {
+      out.push(work(arg));
+    } else {
+      out.push(arg);
+    }
+  }
+  return out;
+}
+
+type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'riscv-clang' | 'wasirun' | 'what-kdb' | 'rustc' | 'ratchet-expand';
 
 async function runToolchainCommand(
   command: ToolchainCommand,
@@ -1040,6 +1140,10 @@ async function runToolchainCommand(
     report(RUSTC_SHELL_HELP, capture);
     return argv.length ? 0 : 1;
   }
+  if (command === 'ratchet-expand' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
+    report(RATCHET_EXPAND_SHELL_HELP, capture);
+    return argv.length ? 0 : 1;
+  }
   if (command === 'what-kdb' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
     report(WHAT_KDB_SHELL_HELP, capture);
     return argv.length ? 0 : 1;
@@ -1061,6 +1165,7 @@ async function runToolchainCommand(
     command === 'verilator' ? 'verilator'
     : command === 'riscv-clang' ? 'riscv-clang'
     : command === 'rustc' ? 'rustc'
+    : command === 'ratchet-expand' ? 'ratchet'
     : command === 'wasirun' || command === 'what-kdb' ? null
     : 'clang';
   try {
@@ -1071,6 +1176,8 @@ async function runToolchainCommand(
     const files = await readShellToolFiles(root, TOOLCHAIN_IGNORED_FILE_RE);
     const { runVerilatorToolTask, fetchVerilatorSeed, convertKdbViaWorker, VERILATOR_SEED_PREFIX } =
       await import('../sim/verilatorToolchain');
+    const { fetchRatchetSeed, runRatchetExpand, RATCHET_SEED_PREFIX } =
+      await import('./ratchetCommand');
     // Seed the vendored runtime/harness/templates when referenced, so
     // a Makefile can compile generated C++ with standard commands.
     if (
@@ -1078,6 +1185,15 @@ async function runToolchainCommand(
       argv.some((a) => a.includes(VERILATOR_SEED_PREFIX))
     ) {
       Object.assign(files, await fetchVerilatorSeed(undefined, signal));
+    }
+    // Seed the vendored Ratchet sources when referenced, so a
+    // Makefile can expand/compile against what-ratchet/ with
+    // standard ratchet-expand/rustc commands.
+    if (
+      (command === 'rustc' || command === 'ratchet-expand') &&
+      argv.some((a) => a.includes(RATCHET_SEED_PREFIX))
+    ) {
+      Object.assign(files, await fetchRatchetSeed(import.meta.env.BASE_URL, signal));
     }
     if (toolId && toolStates.get(toolId)!.status !== 'ready') {
       setToolState(toolId, { status: 'downloading', loaded: 0, total: 0 });
@@ -1090,12 +1206,18 @@ async function runToolchainCommand(
 
     // The tool VFS creates output dirs but not their parents; seed a
     // placeholder so -Mdir build/obj and -o build/x.wasm work.
+    // --out-dir names the directory itself, so seed inside it.
     const seedOutputDirs = (args: string[]) => {
       for (let i = 0; i < args.length; i++) {
+        const outDir = /^--out-dir=(.+)$/.exec(args[i])?.[1]
+          ?? (args[i] === '--out-dir' ? args[i + 1] : undefined);
         const m = /^(?:-Mdir|--Mdir=|-o)(.+)$/.exec(args[i]);
         const value = m ? m[1] : ['-Mdir', '--Mdir', '-o'].includes(args[i]) ? args[i + 1] : undefined;
-        if (!value || !value.includes('/')) continue;
-        const dir = value.slice(0, value.lastIndexOf('/'));
+        const dir = outDir
+          ? outDir.replace(/\/$/, '')
+          : value && value.includes('/')
+            ? value.slice(0, value.lastIndexOf('/'))
+            : undefined;
         if (dir && !Object.keys(files).some((p) => p.startsWith(`${dir}/`))) {
           files[`${dir}/.what-keep`] = new Uint8Array();
         }
@@ -1177,8 +1299,18 @@ async function runToolchainCommand(
         signal,
       );
       if (result.error) report(`[wasirun] trap: ${result.error}\n`, capture);
+    } else if (command === 'ratchet-expand') {
+      const args = resolveToolPathArgs(rewriteToolArgs(command, argv, files), files);
+      seedOutputDirs(args);
+      report('[ratchet] driver check not run in browser (syntactic checks only)\n', capture);
+      result = await runRatchetExpand(args, files, {
+        base: import.meta.env.BASE_URL,
+        onLog,
+        signal,
+      });
+      if (result.error) report(`[ratchet-expand] trap: ${result.error}\n`, capture);
     } else if (command === 'rustc') {
-      const args = rewriteToolArgs(command, argv, files);
+      const args = resolveToolPathArgs(rewriteToolArgs(command, argv, files), files);
       seedOutputDirs(args);
       // v1 refusals, by name: cargo manifests with dependencies,
       // proc-macro attributes/crates in the sources being compiled.
@@ -1193,25 +1325,138 @@ async function runToolchainCommand(
         }
       }
       report('[rustc] driver check not run in browser (syntactic checks only)\n', capture);
-      const { runRustc } = await import('./rustcCommand');
+      const { runRustc, RUSTC_VERSION } = await import('./rustcCommand');
       const hasTarget = args.some((a) => a === '--target' || a.startsWith('--target='));
       const rustcArgs = [
         'rustc',
         ...(hasTarget ? [] : ['--target', 'wasm32-wasip1']),
-        ...args.map((a, i) =>
-          !a.startsWith('/') &&
-          (args[i - 1] === '-o' || /\.(?:rs|wasm|rlib|rmeta)$/.test(a))
-            ? `/work/${a}`
-            : a,
-        ),
+        ...remapRustcArgs(args),
       ];
-      result = await runRustc(rustcArgs, files, {
-        base: import.meta.env.BASE_URL,
-        onLog,
-        onProgress: onProgress ?? (() => {}),
-        signal,
-      });
-      if (result.error) report(`[rustc] trap: ${result.error}\n`, capture);
+
+      // OPFS rlib cache (optimization only): --crate-type rlib with
+      // an -o *.rlib output is keyed by rustc version, the
+      // normalized args (sans -o value), the crate-root source and
+      // its sibling .rs tree, and the extern/-L rlib bytes. A hit
+      // skips the compile entirely; any cache failure is a miss.
+      const crateTypes: string[] = [];
+      let outPath: string | undefined;
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        if (a === '--crate-type' && i + 1 < args.length) crateTypes.push(...args[++i].split(','));
+        else if (a.startsWith('--crate-type=')) crateTypes.push(...a.slice('--crate-type='.length).split(','));
+        else if (a === '-o' && i + 1 < args.length) outPath = args[++i];
+        else if (a.startsWith('-o') && a.length > 2) outPath = a.slice(2);
+      }
+      let cacheKey: string | null = null;
+      if (crateTypes.includes('rlib') && outPath?.endsWith('.rlib')) {
+        try {
+          const { rlibCacheKey, getCachedRlib } = await import('./rlibCache');
+          const normalized: string[] = [];
+          for (let i = 1; i < rustcArgs.length; i++) {
+            const a = rustcArgs[i];
+            if (a === '-o') { i++; continue; }
+            if (a.startsWith('-o') && a.length > 2) continue;
+            // Lint levels don't change the rlib; excluding them
+            // keeps --cap-lints allow from invalidating the cache.
+            if (a === '--cap-lints') { i++; continue; }
+            if (a.startsWith('--cap-lints=')) continue;
+            if (/^-[AWDF]/.test(a)) continue;
+            normalized.push(a);
+          }
+          const keyFiles = new Map<string, Uint8Array>();
+          // Crate root: first bare .rs argument present in the VFS
+          // (flag values like --extern name=path.rs carry '=').
+          const source = args.find(
+            (a) => a.endsWith('.rs') && !a.includes('=') && files[a],
+          );
+          if (source) {
+            const dir = source.includes('/')
+              ? source.slice(0, source.lastIndexOf('/'))
+              : '';
+            for (const [path, data] of Object.entries(files)) {
+              if (path.endsWith('.rs') && (!dir || path.startsWith(`${dir}/`))) {
+                keyFiles.set(path, data);
+              }
+            }
+          }
+          for (let i = 0; i < args.length; i++) {
+            const a = args[i];
+            const externValue = a === '--extern' ? args[++i]
+              : a.startsWith('--extern=') ? a.slice('--extern='.length)
+              : undefined;
+            if (externValue) {
+              const path = externValue.slice(externValue.indexOf('=') + 1);
+              if (files[path]) keyFiles.set(path, files[path]);
+              continue;
+            }
+            const libValue = a === '-L' ? args[++i]
+              : a.startsWith('-L') && a.length > 2 ? a.slice(2)
+              : undefined;
+            if (libValue) {
+              // [kind=]dir; transitive deps resolve from -L dirs, so
+              // every rlib there is part of the key, not just the
+              // named --extern ones.
+              const kind = /^(?:dependency|crate|native|all)=/.exec(libValue);
+              const dir = (kind ? libValue.slice(kind[0].length) : libValue).replace(/\/$/, '');
+              for (const [path, data] of Object.entries(files)) {
+                if (path.endsWith('.rlib') && path.startsWith(`${dir}/`)) {
+                  keyFiles.set(path, data);
+                }
+              }
+            }
+          }
+          cacheKey = await rlibCacheKey({
+            rustcVersion: RUSTC_VERSION,
+            args: normalized,
+            files: [...keyFiles],
+          });
+          const hit = await getCachedRlib(cacheKey);
+          if (hit) {
+            report(`[rustc] rlib cache hit ${outPath}\n`, capture);
+            result = { exitCode: 0, files: { [outPath]: hit } };
+          } else {
+            report(`[rustc] rlib cache miss ${outPath}\n`, capture);
+          }
+        } catch (error) {
+          if ((error as Error)?.name === 'AbortError') throw error;
+          cacheKey = null; // cache unavailable: compile uncached
+        }
+      }
+      if (!result) {
+        // Heartbeat: a full stdlib crate compiles for minutes in
+        // the browser; name the wait instead of going silent.
+        const started = Date.now();
+        const heartbeat = setInterval(() => {
+          report(
+            `[rustc] still compiling (${Math.round((Date.now() - started) / 1000)}s)…\n`,
+            capture,
+          );
+        }, 60000);
+        try {
+          result = await runRustc(rustcArgs, files, {
+            base: import.meta.env.BASE_URL,
+            onLog,
+            onProgress: onProgress ?? (() => {}),
+            signal,
+          });
+        } finally {
+          clearInterval(heartbeat);
+        }
+        if (result.error) report(`[rustc] trap: ${result.error}\n`, capture);
+        if (cacheKey && outPath && result.exitCode === 0 && result.files[outPath]) {
+          const { putCachedRlib } = await import('./rlibCache');
+          const stored = await putCachedRlib(cacheKey, result.files[outPath], {
+            out: outPath,
+            rustcVersion: RUSTC_VERSION,
+          });
+          report(
+            stored
+              ? `[rustc] rlib cache stored ${outPath} (${result.files[outPath].byteLength} bytes)\n`
+              : `[rustc] rlib cache store skipped ${outPath}\n`,
+            capture,
+          );
+        }
+      }
     } else if (command === 'verilator') {
       const args = rewriteToolArgs(command, argv, files);
       seedOutputDirs(args);
@@ -1241,6 +1486,7 @@ async function runToolchainCommand(
     const outputs = Object.entries(result.files).filter(
       ([path, data]) => !path.endsWith('/.what-keep') &&
         !path.startsWith(VERILATOR_SEED_PREFIX) &&
+        !path.startsWith(RATCHET_SEED_PREFIX) &&
         (!files[path] || files[path].byteLength !== data.byteLength ||
           files[path].some((byte, i) => byte !== data[i])),
     );
@@ -1275,7 +1521,7 @@ async function runToolchainCommand(
   }
 }
 
-const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|riscv-clang|wasirun|what-kdb|rustc)(?:\s+(.*))?$/;
+const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|riscv-clang|wasirun|what-kdb|rustc|ratchet-expand)(?:\s+(.*))?$/;
 
 async function runMakeCommand(
   line: string,

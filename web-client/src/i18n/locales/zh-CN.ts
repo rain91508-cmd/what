@@ -370,6 +370,7 @@ const translations: Translations = {
     backend: '仿真后端',
     backendHint: 'Verilator 为周期级仿真（无 #delay 时序，2 态）；首次使用下载约 29 MB 工具链，编译结果会被缓存。',
     backendMakefileHint: '此项目包含 Makefile；始终以 Makefile 设置为准。',
+    ratchetHint: 'Ratchet 是在浏览器中编译的周期级 Rust 模型（rustc 编译为 WASM），需要 Makefile — 见 ratchet-pipeline 示例。首次使用会下载 rustc 工具链；浏览器中不运行 ratchet driver 检查。',
     verilatorTemplate: 'Tier A 模板',
     verilatorTemplateNone: '无（Tier B 包装顶层）',
     verilatorFirmware: '固件（ELF/hex 路径）',

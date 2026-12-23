@@ -16,8 +16,10 @@ export interface ProjectManifest {
   name: string;
   top: string;
   generation: string; // "2005" default
-  /** Simulate backend: "icarus" (default) or "verilator" (cycle-based
-   *  WASM toolchain). Makefile projects always follow the Makefile. */
+  /** Simulate backend: "icarus" (default), "verilator" (cycle-based
+   *  WASM toolchain) or "ratchet" (cycle-level Rust model, compiled
+   *  in-browser via rustc; Makefile-based, see docs/ratchet-backend.md).
+   *  Makefile projects always follow the Makefile. */
   backend: string;
   /** Verilator backend options (additive; absent = defaults). */
   verilator: {
@@ -176,7 +178,8 @@ function manifestFromRaw(raw: Record<string, unknown>): ProjectManifest {
     name: str(raw.name, ''),
     top: str(raw.top, ''),
     generation: str(raw.generation, '2005'),
-    backend: raw.backend === 'verilator' ? 'verilator' : 'icarus',
+    backend: raw.backend === 'verilator' ? 'verilator'
+      : raw.backend === 'ratchet' ? 'ratchet' : 'icarus',
     verilator: (() => {
       const v = (raw.verilator && typeof raw.verilator === 'object' ? raw.verilator : {}) as Record<string, unknown>;
       const num = (x: unknown, d: number) => (typeof x === 'number' && Number.isFinite(x) && x > 0 ? Math.floor(x) : d);

@@ -405,6 +405,7 @@ export interface Translations {
     backend: string;
     backendHint: string;
     backendMakefileHint: string;
+    ratchetHint: string;
     verilatorTemplate: string;
     verilatorTemplateNone: string;
     verilatorFirmware: string;

@@ -1,12 +1,14 @@
-# Browser rustc (phase 1: shell command)
+# Browser rustc (phase 1: shell command; phase 2: ratchet backend)
 
 Stable rustc 1.98.1 compiled to `wasm32-wasip1-threads`
 (light.yukibana.dev rust pack; LLVM 22 + lld inside), exposed as
 the shell `rustc` command. Grill G1–G6 (2026-12-23): shell
-command + ratchet backend (backend is phase 2), lazy-tools
-prerelease split assets, ratchet-derive expansion (phase 2),
-driver check stated not run, OPFS rlib cache (phase 2), stdlib
-pipeline demo (phase 2).
+command + ratchet backend, lazy-tools prerelease split assets,
+ratchet-derive expansion, driver check stated not run, OPFS rlib
+cache, stdlib pipeline demo. Phase 2 (the Makefile-based ratchet
+backend, `ratchet-expand`, the `what-ratchet/` seed and the
+ratchet-pipeline demo) is docs/ratchet-backend.md; this doc stays
+the rustc toolchain itself.
 
 ## Assets
 
@@ -44,3 +46,14 @@ external dependencies in v1 — a `Cargo.toml` with a dependencies
 section, or proc-macro attributes in a compiled source, refuse
 by name. Every run states: driver check not run in browser
 (syntactic checks only); the ratchet driver stays native/CI.
+
+## Phase 2 status
+
+Shipped on top of this toolchain: `ratchet-expand` (ratchet
+proc-macros rewritten to plain Rust, since the browser has no
+cargo/proc-macro support), the OPFS rlib cache for `rustc`
+outputs, the seeded `what-ratchet/` sources, backend `ratchet` in
+project settings (Makefile-based; without a Makefile it refuses by
+name), and the ratchet-pipeline demo. See
+docs/ratchet-backend.md for the architecture, the driver-not-run
+notice, and the limits.

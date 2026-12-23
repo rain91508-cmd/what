@@ -368,6 +368,7 @@ const translations: Translations = {
     backend: 'Simulations-Backend',
     backendHint: 'Verilator ist zyklusbasiert (kein #delay-Timing, 2-wertig); beim ersten Einsatz werden ca. 29 MB Toolchain geladen, Builds werden gecacht.',
     backendMakefileHint: 'Dieses Projekt hat ein Makefile; die Makefile-Einstellungen gelten immer.',
+    ratchetHint: 'Ratchet ist ein zyklusgenaues Rust-Modell, das im Browser kompiliert wird (rustc nach WASM) und ein Makefile braucht — siehe die ratchet-pipeline-Demo. Beim ersten Einsatz wird die rustc-Toolchain geladen; die Ratchet-Driver-Prüfung läuft nicht im Browser.',
     verilatorTemplate: 'Tier-A-Vorlage',
     verilatorTemplateNone: 'Keine (Tier-B-Wrapper-Top)',
     verilatorFirmware: 'Firmware (ELF/Hex-Pfad)',
