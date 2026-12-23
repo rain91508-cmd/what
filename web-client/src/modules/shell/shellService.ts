@@ -31,7 +31,7 @@ const COMMANDS = [
   'readlink', 'realpath', 'seq', 'yes', 'tee', 'od', 'hexdump', 'strings',
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
   'iverilog', 'vvp', 'make', 'yosys', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
-  'verilator', 'clang', 'clang++', 'riscv-clang', 'wasirun', 'what-kdb',
+  'verilator', 'clang', 'clang++', 'riscv-clang', 'wasirun', 'what-kdb', 'rustc',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -425,6 +425,10 @@ const TOOLS: ToolDef[] = [
   {
     id: 'riscv-clang', label: 'Clang (RISC-V firmware)',
     commands: ['riscv-clang'], assets: [], lazy: true,
+  },
+  {
+    id: 'rustc', label: 'Rustc 1.98.1', commands: ['rustc'],
+    assets: [], lazy: true,
   },
 ];
 
@@ -909,6 +913,14 @@ const WASIRUN_SHELL_HELP = `[wasirun] usage: wasirun <file.wasm> [args...]
   are written back to the project. No stdin.
 `;
 
+const RUSTC_SHELL_HELP = `[rustc] usage: rustc [options] <source.rs> [-o <out.wasm>]
+  Stable rustc 1.98.1 in the browser (wasm32-wasip1-threads host),
+  lazy-loaded on first use (~63 MB gzip parts, OPFS-cached).
+  Default target wasm32-wasip1; run the result with wasirun.
+  No cargo, proc-macros, or external dependencies in v1 — refused
+  by name. Driver check is not run in the browser.
+`;
+
 /** Resolve a path argument against the shell cwd when it exists there. */
 function resolveToolArg(
   arg: string,
@@ -997,7 +1009,7 @@ function rewriteToolArgs(
   return out;
 }
 
-type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'riscv-clang' | 'wasirun' | 'what-kdb';
+type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'riscv-clang' | 'wasirun' | 'what-kdb' | 'rustc';
 
 async function runToolchainCommand(
   command: ToolchainCommand,
@@ -1024,6 +1036,10 @@ async function runToolchainCommand(
     report(WASIRUN_SHELL_HELP, capture);
     return argv.length ? 0 : 1;
   }
+  if (command === 'rustc' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
+    report(RUSTC_SHELL_HELP, capture);
+    return argv.length ? 0 : 1;
+  }
   if (command === 'what-kdb' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
     report(WHAT_KDB_SHELL_HELP, capture);
     return argv.length ? 0 : 1;
@@ -1044,6 +1060,7 @@ async function runToolchainCommand(
   const toolId =
     command === 'verilator' ? 'verilator'
     : command === 'riscv-clang' ? 'riscv-clang'
+    : command === 'rustc' ? 'rustc'
     : command === 'wasirun' || command === 'what-kdb' ? null
     : 'clang';
   try {
@@ -1160,6 +1177,41 @@ async function runToolchainCommand(
         signal,
       );
       if (result.error) report(`[wasirun] trap: ${result.error}\n`, capture);
+    } else if (command === 'rustc') {
+      const args = rewriteToolArgs(command, argv, files);
+      seedOutputDirs(args);
+      // v1 refusals, by name: cargo manifests with dependencies,
+      // proc-macro attributes/crates in the sources being compiled.
+      const manifest = files['Cargo.toml'] ?? files[`${cwd.replace(/^\//, '')}/Cargo.toml`];
+      if (manifest && /^\s*\[(?:dependencies|dev-dependencies|build-dependencies)\]/m.test(new TextDecoder().decode(manifest))) {
+        return fail('Cargo.toml dependencies are not supported by browser rustc v1 (no cargo); compile a single crate with vendored sources');
+      }
+      for (const a of args) {
+        const data = files[a];
+        if (data && /\.rs$/.test(a) && /#\[proc_macro|extern crate proc_macro/.test(new TextDecoder().decode(data))) {
+          return fail(`${a}: proc-macros are not supported by browser rustc v1; pre-expand the model first`);
+        }
+      }
+      report('[rustc] driver check not run in browser (syntactic checks only)\n', capture);
+      const { runRustc } = await import('./rustcCommand');
+      const hasTarget = args.some((a) => a === '--target' || a.startsWith('--target='));
+      const rustcArgs = [
+        'rustc',
+        ...(hasTarget ? [] : ['--target', 'wasm32-wasip1']),
+        ...args.map((a, i) =>
+          !a.startsWith('/') &&
+          (args[i - 1] === '-o' || /\.(?:rs|wasm|rlib|rmeta)$/.test(a))
+            ? `/work/${a}`
+            : a,
+        ),
+      ];
+      result = await runRustc(rustcArgs, files, {
+        base: import.meta.env.BASE_URL,
+        onLog,
+        onProgress: onProgress ?? (() => {}),
+        signal,
+      });
+      if (result.error) report(`[rustc] trap: ${result.error}\n`, capture);
     } else if (command === 'verilator') {
       const args = rewriteToolArgs(command, argv, files);
       seedOutputDirs(args);
@@ -1223,7 +1275,7 @@ async function runToolchainCommand(
   }
 }
 
-const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|riscv-clang|wasirun|what-kdb)(?:\s+(.*))?$/;
+const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|riscv-clang|wasirun|what-kdb|rustc)(?:\s+(.*))?$/;
 
 async function runMakeCommand(
   line: string,
