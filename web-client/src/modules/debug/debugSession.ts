@@ -246,9 +246,10 @@ function deriveRamGeometry(
   hintBase: number,
   hintSize: number,
 ): { ramBase: number; ramSize: number } {
-  const ramBase = hintBase > 0 ? hintBase : Math.floor(info.minVaddr / 0x1000) * 0x1000;
+  const hasHint = hintSize > 0;
+  const ramBase = hasHint ? hintBase : Math.floor(info.minVaddr / 0x1000) * 0x1000;
   const extent = info.maxEnd - ramBase;
-  const ramSize = hintBase > 0 && hintSize > 0
+  const ramSize = hasHint
     ? hintSize
     : Math.max(1024 * 1024, Math.ceil(extent / 65536) * 65536);
   return { ramBase, ramSize };
@@ -953,18 +954,19 @@ class DebugSessionManager {
         '(link harness_debug.cpp with --allow-undefined; a plain sim.wasm cannot debug)');
     }
 
-    // ELF -> RAM geometry + firmware image. Manifest ramBase/ramSize
-    // win when configured (backend); otherwise derive from PT_LOAD
-    // (cva6-hello: base 0x80000000, 1 MiB).
+    // ELF -> RAM geometry + firmware image. Explicit manifest RAM
+    // hints also apply to Makefile demos; otherwise derive from PT_LOAD.
     const info = parseElfInfo(elf.bytes);
-    if (info.xlen !== 64) {
-      throw new Error(
-        `Verilator debug scope is CVA6/RV64; firmware ELF ${elf.path} is RV32`);
-    }
+    const rawVerilator = manifest.raw.verilator;
+    const rawRamSize = rawVerilator && typeof rawVerilator === 'object'
+      ? (rawVerilator as Record<string, unknown>).ramSize
+      : undefined;
+    const useManifestRamHint = kind === 'backend' ||
+      (typeof rawRamSize === 'number' && Number.isFinite(rawRamSize) && rawRamSize > 0);
     const { ramBase, ramSize } = deriveRamGeometry(
       info,
-      kind === 'backend' ? manifest.verilator.ramBase : 0,
-      kind === 'backend' ? manifest.verilator.ramSize : 0);
+      useManifestRamHint ? manifest.verilator.ramBase : 0,
+      useManifestRamHint ? manifest.verilator.ramSize : 0);
     if (info.entry < ramBase || info.entry >= ramBase + ramSize || (info.entry & 1) !== 0) {
       throw new Error(
         `ELF entry 0x${info.entry.toString(16)} is outside design RAM ` +
@@ -980,8 +982,9 @@ class DebugSessionManager {
         },
       };
       const seed = firmwareSeedFiles(seedManifest, elf.bytes);
-      firmwareHex = seed['firmware64.hex'];
-      if (!firmwareHex) throw new Error('firmware64.hex derivation produced nothing');
+      const imageName = info.xlen === 64 ? 'firmware64.hex' : 'firmware.hex';
+      firmwareHex = seed[imageName] ?? seed['firmware.hex'];
+      if (!firmwareHex) throw new Error(`${imageName} derivation produced nothing`);
     } catch (e: any) {
       throw new Error(
         `cannot derive firmware image from ${elf.path}: ${e?.message ?? e}` +
@@ -1079,7 +1082,7 @@ class DebugSessionManager {
       {
         type: 'run-verilator',
         baseUrl: baseUrl(),
-        verilator: { xlen: 64, ramBase, ramSize, entryPc: info.entry },
+        verilator: { xlen: info.xlen, ramBase, ramSize, entryPc: info.entry },
         ringSab,
         bpSab,
         optionsSab,

@@ -68,7 +68,7 @@ const RAM_SIZE = 131072;
 // v1: RAM 0..RAM_SIZE, 32-bit addresses, CMD-RAM step path.
 // Every v2 branch below is gated on this; v1 behaviour is
 // unchanged. Addresses are JS numbers, exact below 2^53.
-let verilator: { xlen: 64; ramBase: number; ramSize: number } | null = null;
+let verilator: { xlen: 32 | 64; ramBase: number; ramSize: number } | null = null;
 const isV2 = () => verilator !== null;
 const ramBase = () => (verilator ? verilator.ramBase : 0);
 const ramSize = () => (verilator ? verilator.ramSize : RAM_SIZE);
@@ -186,9 +186,9 @@ function walkCallStack(
   // Frame layout: RV32 saved ra [s0-4], saved s0 [s0-8] (4-byte
   // slots); RV64 saved ra [s0-8], saved s0 [s0-16] (8-byte
   // slots, read with one 64-bit SBA access each).
-  const ptrSize = isV2() ? 8 : 4;
+  const ptrSize = verilator?.xlen === 64 ? 8 : 4;
   const readSlot = (addr: number): number | null =>
-    isV2() ? sbaRead64(addr) : sbaReadWord(addr);
+    ptrSize === 8 ? sbaRead64(addr) : sbaReadWord(addr);
   const frames: DebugFrame[] = [{
     index: 0,
     pc,
@@ -267,11 +267,13 @@ function snapshot(terminal: boolean): DebugSnapshot {
       : 0;
     regs.push(lo >>> 0);
     regsFull.push(join64(lo, hi));
-    regsHex.push(hex64(lo, hi));
+    regsHex.push(verilator?.xlen === 64
+      ? hex64(lo, hi)
+      : `0x${(lo >>> 0).toString(16).padStart(8, '0')}`);
   }
   regs[0] = 0;
   regsFull[0] = 0;
-  regsHex[0] = '0x0000000000000000';
+  regsHex[0] = verilator?.xlen === 64 ? '0x0000000000000000' : '0x00000000';
   return {
     pc,
     cause: dm.dm_cause(),
@@ -991,7 +993,8 @@ function writeRegister(
   reg: number,
   valueHex: string,
 ): { result: DebugRegisterWrite; snapshot?: DebugSnapshot } {
-  const digits = isV2() ? 16 : 8;
+  const target64 = verilator?.xlen === 64;
+  const digits = target64 ? 16 : 8;
   const fmt = (v: bigint) => '0x' + v.toString(16).padStart(digits, '0');
   const fail = (
     error: string, cmderr: number | null = null,
@@ -1011,10 +1014,10 @@ function writeRegister(
   const m = /^(?:0x)?([0-9a-fA-F]{1,16})$/.exec(valueHex.trim());
   if (!m) return fail(`invalid register value ${JSON.stringify(valueHex)} (hex)`);
   const value = BigInt('0x' + m[1]);
-  if (!isV2() && value > 0xffffffffn) {
+  if (!target64 && value > 0xffffffffn) {
     return fail(`value ${fmt(value)} exceeds 32 bits (RV32 session)`, null, value);
   }
-  const aarsize = isV2() ? 3 : 2;
+  const aarsize = target64 ? 3 : 2;
   const regno = 0x1000 + reg;
   const command = (write: boolean) =>
     (aarsize << 20) | (1 << 17) | (write ? 1 << 16 : 0) | regno;
@@ -1022,7 +1025,7 @@ function writeRegister(
   const readCmderr = () => (dm.dm_read_dmreg(0x16) >>> 8) & 7;
 
   clearCmderr();
-  if (isV2()) dm.dm_write_dmreg(0x05, Number((value >> 32n) & 0xffffffffn) | 0); // data1
+  if (target64) dm.dm_write_dmreg(0x05, Number((value >> 32n) & 0xffffffffn) | 0); // data1
   dm.dm_write_dmreg(0x04, Number(value & 0xffffffffn) | 0); // data0
   dm.dm_write_dmreg(0x17, command(true) | 0); // command: write x<reg>
   let cmderr = readCmderr();
@@ -1044,7 +1047,7 @@ function writeRegister(
       cmderr, value);
   }
   const lo = BigInt(dm.dm_read_dmreg(0x04) >>> 0);
-  const hi = isV2() ? BigInt(dm.dm_read_dmreg(0x05) >>> 0) : 0n;
+  const hi = target64 ? BigInt(dm.dm_read_dmreg(0x05) >>> 0) : 0n;
   const readback = lo | (hi << 32n);
   if (readback !== value) {
     return fail(
@@ -1452,7 +1455,7 @@ async function init(req: Extract<DmWorkerRequest, { type: 'init' }>): Promise<vo
     // ring and bounds SBA; entry lo/hi [116]/[117] for the
     // harness. Must precede dmactive and breakpoint arming.
     const rc = dm.dm_attach_width(
-      64,
+      verilator.xlen,
       lo32(verilator.ramBase), hi32(verilator.ramBase),
       lo32(verilator.ramSize), hi32(verilator.ramSize),
     );

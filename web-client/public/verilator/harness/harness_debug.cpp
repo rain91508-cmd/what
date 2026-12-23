@@ -182,6 +182,9 @@
 #ifndef WHAT_ROM_SIZE
 #define WHAT_ROM_SIZE 0x1000ull
 #endif
+#ifndef WHAT_ROM_SETTLE_FIXED_CYCLES
+#define WHAT_ROM_SETTLE_FIXED_CYCLES 0
+#endif
 #ifndef WHAT_ROM_POLL_LO
 #define WHAT_ROM_POLL_LO (WHAT_ROM_BASE + 0x83cull)
 #endif
@@ -295,6 +298,64 @@ struct Harness {
     tfp->dump(ctx->time());
     ++cycles;
   }
+#ifdef WHAT_VEER_DMI
+  // Browser-side JTAG transport for VeeR's native Debug Module. Keep each
+  // TCK phase stable across a core cycle, matching the native testbench.
+  void jtag_cycle(bool tms_value, bool tdi_value) {
+    top->dbg_jtag_tck = 0;
+    top->dbg_jtag_tms = tms_value;
+    top->dbg_jtag_tdi = tdi_value;
+    top->eval();
+    tick();
+    top->dbg_jtag_tck = 1;
+    top->eval();
+    tick();
+    top->dbg_jtag_tck = 0;
+    top->eval();
+  }
+  void jtag_select_dmi() {
+    const uint8_t instruction = 0x11;  // DMI instruction, LSB first.
+    jtag_cycle(true, false);
+    jtag_cycle(true, false);
+    jtag_cycle(false, false);
+    jtag_cycle(false, false);
+    for (int bit = 0; bit < 5; ++bit)
+      jtag_cycle(bit == 4, (instruction >> bit) & 1);
+    jtag_cycle(true, false);
+    jtag_cycle(false, false);
+  }
+  void dmi_write(uint8_t address, uint32_t data) {
+    const uint64_t payload = ((uint64_t)(address & 0x7f) << 34) |
+                             ((uint64_t)data << 2) | 2u;
+    for (int bit = 0; bit < 5; ++bit) jtag_cycle(true, false);
+    jtag_cycle(false, false);  // Test-Logic-Reset -> Run-Test/Idle.
+    jtag_select_dmi();
+    jtag_cycle(true, false);
+    jtag_cycle(false, false);
+    jtag_cycle(false, false);
+    for (int bit = 0; bit < 41; ++bit)
+      jtag_cycle(bit == 40, (payload >> bit) & 1);
+    jtag_cycle(true, false);
+    jtag_cycle(false, false);
+    // Allow the DTM's synchronized write pulse to reach the Debug Module.
+    for (int i = 0; i < 16; ++i) tick();
+  }
+  bool dmi_set_step(bool enabled) {
+    dmi_write(0x04, enabled ? 0x00000004u : 0u);  // DATA0 = DCSR.step.
+    dmi_write(0x17, 0x002307b0u);                 // Abstract CSR write.
+    for (int i = 0; i < 300; ++i) {
+      if (((top->dbg_dcsr >> 2) & 1) == (unsigned)enabled) return true;
+      tick();
+    }
+    return false;
+  }
+  void request_halt() { dmi_write(0x10, 0x80000001u); }
+#else
+  void request_halt() {
+    top->dbg_debug_req = 1;
+    top->eval();
+  }
+#endif
   bool timed_out() const {
     return cycles >= (uint64_t)WHAT_TIMEOUT_CYCLES;
   }
@@ -520,17 +581,29 @@ struct Harness {
   // the only AXI traffic while halted); bounded overall, and on
   // timeout the snapshot is published anyway (ROM broken / parked).
   void settle_rom() {
-    int poll_cycles = 0;
+#if WHAT_ROM_SETTLE_FIXED_CYCLES > 0
+    // Some cores omit Debug ROM instructions from their commit trace.
+    // Their project may request a bounded fixed wait instead.
+    for (int i = 0; i < WHAT_ROM_SETTLE_FIXED_CYCLES; ++i) tick();
+#else
+    // Count poll-loop observations, not consecutive PC samples: a core
+    // may expose a speculative PC just beyond the loop on each branch.
+    int poll_samples = 0;
     for (int i = 0; i < 100000; ++i) {
       uint64_t pc = top->dbg_pc_commit;
-      if (pc >= WHAT_ROM_POLL_LO && pc < WHAT_ROM_POLL_HI &&
+      uint64_t decode_pc = top->dbg_pc;
+      bool poll_pc = (pc >= WHAT_ROM_POLL_LO && pc < WHAT_ROM_POLL_HI) ||
+                     (top->dbg_pc_valid && decode_pc >= WHAT_ROM_POLL_LO &&
+                      decode_pc < WHAT_ROM_POLL_HI);
+      if (poll_pc &&
           top->dbg_mbox_rdata == 0) {
-        if (++poll_cycles >= 500) return;
-      } else {
-        poll_cycles = 0;
+        if (++poll_samples >= 500) return;
+      } else if (top->dbg_mbox_rdata != 0) {
+        poll_samples = 0;
       }
       tick();
     }
+#endif
   }
   // substitute=true while halted in the ROM (s0/t0/t1 live cells
   // hold ROM scratch); false for terminal reports while running,
@@ -542,9 +615,11 @@ struct Harness {
     store64(R_PC_LO, R_PC_HI, pc);
     for (int r = 0; r < 32; ++r) {
       uint64_t v = read_reg(r);
+#ifndef WHAT_VEER_DMI
       if (substitute && r == 8) v = read_word(WHAT_SAVE_S0);
       if (substitute && r == 5) v = read_word(WHAT_SAVE_T0);
       if (substitute && r == 6) v = read_word(WHAT_SAVE_T1);
+#endif
       if (r == 0) v = 0;
       store64(R_REGS_LO + r, R_REGS_HI + r, v);
     }
@@ -571,6 +646,10 @@ struct Harness {
         if (arg1 > 31) break;
         if (size != 1 && size != 2 && size != 4 && size != 8) break;
         int r = (int)arg1;
+#ifdef WHAT_VEER_DMI
+        // The VeeR wrapper exposes GPR reads, but its write port is not wired.
+        if (r != 0) { status = POKE_UNSUPPORTED; break; }
+#endif
         uint64_t mask = size == 8 ? ~0ull : ((1ull << (size * 8)) - 1);
         if (r == 0) {
           status = POKE_OK; readback = 0;
@@ -605,9 +684,14 @@ struct Harness {
         if (arg1 == 0x7b0) { readback = top->dbg_dcsr; status = POKE_OK; }
         else if (arg1 == 0x7b1) { readback = top->dbg_dpc; status = POKE_OK; }
         else if (arg1 == 0x7b2) {
+#ifdef WHAT_VEER_DMI
+          // VeeR EH2 has no dscratch0 and does not use the Debug ROM.
+          status = POKE_UNSUPPORTED;
+#else
           // Saved s0; the ROM restores from this slot, so it is the
           // value dscratch0 semantics promise the host.
           readback = read_word(WHAT_SAVE_S0); status = POKE_OK;
+#endif
         } else status = POKE_UNSUPPORTED;
         break;
       }
@@ -710,7 +794,7 @@ struct Harness {
   }
 
   // Resume/step out of a pause: deassert debug_req first, then the
-  // ROM mailbox command, then wait for debug-mode exit. Returns
+  // core-specific resume command, then wait for debug-mode exit. Returns
   // false if the ROM never exits (bounded).
   bool exit_debug(int resume_mode) {
     top->dbg_debug_req = 0;
@@ -725,9 +809,20 @@ struct Harness {
     reload_bps_if_changed();
     suppress_pc = top->dbg_dpc;
     wp_suppress = top->dbg_mem_valid != 0;
+#ifdef WHAT_VEER_DMI
+    if (resume_mode == 1 && !dmi_set_step(true)) return false;
+    dmi_write(0x10, 0x40000001u);  // resumereq=1, haltreq=0, dmactive=1.
+#else
     mbox_cmd(resume_mode == 1 ? 1 : 2);
+#endif
     for (int i = 0; i < 1000000; ++i) {
       if (!top->dbg_debug_mode) return true;
+#ifdef WHAT_VEER_DMI
+      // VeeR can transition from the native Debug Module halt directly
+      // back to Debug mode on the single-step trap without exposing a
+      // full sampled cycle with dbg_debug_mode low.
+      if (resume_mode == 1 && ((top->dbg_dcsr >> 6) & 7) == 4) return true;
+#endif
       tick();
     }
     return !top->dbg_debug_mode;
@@ -757,6 +852,11 @@ int main(int argc, char** argv) {
   top->rst = 1;
   top->clk = 0;
   top->dbg_debug_req = 0;
+#ifdef WHAT_VEER_DMI
+  top->dbg_jtag_tck = 0;
+  top->dbg_jtag_tms = 1;
+  top->dbg_jtag_tdi = 0;
+#endif
   top->dbg_mbox_we = 0;
   top->dbg_mbox_wdata = 0;
   top->dbg_reg_addr = 0;
@@ -776,10 +876,18 @@ int main(int argc, char** argv) {
   h.tfp->open("wave.fst");
   h.tfp->dump(0);
 
-  // Reset, then entry halt at reset release.
+  // Reset, then entry halt.
   for (uint64_t i = 0; i < (uint64_t)WHAT_RESET_CYCLES; ++i) h.tick();
+#ifdef WHAT_VEER_DMI
+  // Activate VeeR's DMI and request reset-halt before releasing the core.
+  h.dmi_write(0x10, 0x00000001u);
+  h.dmi_write(0x10, 0x80000001u);
+  top->dbg_debug_req = 0;
+#else
   top->rst = 0;
   top->dbg_debug_req = 1;
+#endif
+  top->rst = 0;
   top->eval();
   while (!top->dbg_debug_mode && !h.timed_out()) h.tick();
   if (!top->dbg_debug_mode) {
@@ -824,6 +932,14 @@ int main(int argc, char** argv) {
       }
       pause_time = ctx->time();
       h.settle_rom();
+#ifdef WHAT_VEER_DMI
+      if (!h.dmi_set_step(false)) {
+        h.publish_terminal(CAUSE_TIMEOUT, ctx->time(), true);
+        final_line = "WHAT_TIMEOUT";
+        result = 2;
+        break;
+      }
+#endif
       action = h.pause_wait(CAUSE_STEP, -1, 0, pause_time);
       continue;
     }
@@ -896,8 +1012,7 @@ int main(int argc, char** argv) {
             pending_cause = CAUSE_BP;
             pending_hit = i;
             pending_addr = h.bps[i];
-            top->dbg_debug_req = 1;
-            top->eval();
+            h.request_halt();
             break;
           }
         }
@@ -912,8 +1027,7 @@ int main(int argc, char** argv) {
           pending_addr = arm;
           store64(R_WP_HIT_DATA_LO, R_WP_HIT_DATA_HI,
                   top->dbg_mem_wdata);
-          top->dbg_debug_req = 1;
-          top->eval();
+          h.request_halt();
         }
       }
       // Halt request from the main thread: any sequence past the
@@ -925,8 +1039,7 @@ int main(int argc, char** argv) {
         pending_cause = CAUSE_HALT;
         pending_hit = -1;
         pending_addr = 0;
-        top->dbg_debug_req = 1;
-        top->eval();
+        h.request_halt();
       }
     }
     if (terminal) break;

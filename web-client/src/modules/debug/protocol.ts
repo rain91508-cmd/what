@@ -211,7 +211,7 @@ export type DmWorkerRequest =
        *  stored before the sim starts, so a write before the
        *  entry pause is caught too). Null = none. */
       watchpoint: DebugWatchpoint | null;
-      /** Verilator/RV64 session (ring v2, 192 slots; BP SAB 96):
+      /** Verilator session (ring v2, 192 slots; BP SAB 96):
        *  present only for a Verilator debug session. Entry is
        *  always reset-halt (debug_req held through reset; no
        *  entry breakpoint slot is consumed) regardless of
@@ -219,7 +219,7 @@ export type DmWorkerRequest =
        *  walk, and memory/disassembly ranges. Addresses are JS
        *  numbers, exact below 2^53. Absent = Icarus ring v1,
        *  behaviour unchanged. */
-      verilator?: { xlen: 64; ramBase: number; ramSize: number };
+      verilator?: { xlen: 32 | 64; ramBase: number; ramSize: number };
     }
   | { type: 'set-breakpoints'; breakpoints: DebugBreakpoint[] }
   // Live watchpoint change: posted only while paused (the
@@ -318,7 +318,7 @@ export interface SimWorkerRunVerilatorRequest {
    *  seeding / ring publication); the DM worker publishes
    *  ram base/size/entry into ring [112..117] itself. */
   verilator?: {
-    xlen: 64;
+    xlen: 32 | 64;
     ramBase: number;
     ramSize: number;
     entryPc: number;

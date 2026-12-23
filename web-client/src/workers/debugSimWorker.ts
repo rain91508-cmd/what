@@ -17,7 +17,7 @@
 // compact WASI preview1 shim (duplicated from verilatorWorker's
 // runSim shim, which is not importable — it owns its worker's
 // onmessage). Firmware hex is seeded in the preopen as
-// firmware64.hex (and firmware.hex); UART stdout streams to the
+// firmware.hex / firmware64.hex; UART stdout streams to the
 // main thread chunk by chunk; wave.fst is read back at done.
 import type { SimWorkerEvent, SimWorkerRequest } from '../modules/debug/protocol';
 
@@ -30,7 +30,7 @@ const post = (e: SimWorkerEvent, transfer?: Transferable[]) =>
 interface RunVerilatorRequest {
   type: 'run-verilator';
   baseUrl?: string;
-  verilator?: { xlen: 64; ramBase: number; ramSize: number; entryPc: number };
+  verilator?: { xlen: 32 | 64; ramBase: number; ramSize: number; entryPc: number };
   ringSab: SharedArrayBuffer;
   bpSab: SharedArrayBuffer;
   optionsSab: SharedArrayBuffer;

@@ -268,9 +268,10 @@ pub(crate) struct DmState {
     // register cache (refreshed at each new pause, updated by pokes)
     regs: [u64; 32],
     pc: u64,
-    // width mode (ring v2): xlen 32 = v1 Icarus ring, 64 = v2.
-    // ram_base/ram_size bound SBA in v2 (v1 RAM is 0..0x20000).
+    // Target XLEN and ring layout are independent: RV32 Verilator uses
+    // ring v2, while legacy Icarus uses RV32 with ring v1.
     xlen: u32,
+    ring_v2: bool,
     ram_base: u64,
     ram_size: u64,
     // pause tracking
@@ -315,6 +316,7 @@ impl DmState {
             regs: [0; 32],
             pc: 0,
             xlen: 32,
+            ring_v2: false,
             ram_base: 0,
             ram_size: poke::RAM_SIZE as u64,
             last_seq: -1,
@@ -333,9 +335,11 @@ impl DmState {
     /// not DM register state, and dmactive toggling must not
     /// silently revert a v2 session to the 64-slot ring.
     fn reset(&mut self) {
-        let (xlen, ram_base, ram_size) = (self.xlen, self.ram_base, self.ram_size);
+        let (xlen, ring_v2, ram_base, ram_size) =
+            (self.xlen, self.ring_v2, self.ram_base, self.ram_size);
         *self = DmState::new();
         self.xlen = xlen;
+        self.ring_v2 = ring_v2;
         self.ram_base = ram_base;
         self.ram_size = ram_size;
     }
@@ -352,18 +356,17 @@ pub(crate) fn is_session_fatal() -> bool {
     state().session_fatal
 }
 
-/// True in ring-v2 (RV64/Verilator) mode. Extended ring/BP slots
+/// True in ring-v2 Verilator mode, independent of architectural XLEN. Extended ring/BP slots
 /// are touched only when this holds.
 pub(crate) fn is_v2() -> bool {
-    state().xlen == 64
+    state().ring_v2
 }
 
-/// Set the width mode. xlen 32 = ring v1 (Icarus, unchanged);
-/// xlen 64 = ring v2 with SBA bounded to
-/// ram_base..ram_base+ram_size. In v2 the mode is also published
-/// into the ring ([79] xlen, [112..115] ram base/size lo/hi) for
-/// the harness. Returns 0, -1 for an unsupported xlen, -2 for a
-/// zero ram_size in v2. Call before dmactive/BP arming.
+/// Attach a target width and ring mode. A zero ram_size preserves the
+/// legacy RV32 ring-v1 mode; nonzero geometry selects ring v2 for either
+/// XLEN. In v2, SBA is bounded to ram_base..ram_base+ram_size and the
+/// geometry is published to the harness. Returns 0, -1 for unsupported
+/// XLEN, -2 for zero ram_size in v2. Call before dmactive/BP arming.
 #[no_mangle]
 pub extern "C" fn dm_attach_width(
     xlen: i32,
@@ -377,15 +380,17 @@ pub extern "C" fn dm_attach_width(
     }
     let ram_base = (ram_base_lo as u32 as u64) | ((ram_base_hi as u32 as u64) << 32);
     let ram_size = (ram_size_lo as u32 as u64) | ((ram_size_hi as u32 as u64) << 32);
-    if xlen == 64 && ram_size == 0 {
+    let ring_v2 = xlen == 64 || ram_size != 0;
+    if ring_v2 && ram_size == 0 {
         return -2;
     }
     let s = state();
     s.xlen = xlen as u32;
+    s.ring_v2 = ring_v2;
     s.ram_base = ram_base;
-    s.ram_size = if xlen == 64 { ram_size } else { poke::RAM_SIZE as u64 };
-    if xlen == 64 {
-        store(slot::XLEN, 64);
+    s.ram_size = if ring_v2 { ram_size } else { poke::RAM_SIZE as u64 };
+    if ring_v2 {
+        store(slot::XLEN, xlen);
         store(slot::RAM_BASE_LO, ram_base_lo);
         store(slot::RAM_BASE_HI, ram_base_hi);
         store(slot::RAM_SIZE_LO, ram_size_lo);
@@ -835,7 +840,7 @@ fn exec_command(cmd: u32) {
     // v1: only 32-bit accesses (the poke protocol is word-only).
     // v2: 32-bit (data0, zero-extended) and 64-bit (data1:data0).
     // (Checked after the transfer=0 early return, per the spec note.)
-    if aarsize != 2 && !(is_v2() && aarsize == 3) {
+    if aarsize != 2 && !(state().xlen == 64 && aarsize == 3) {
         set_cmderr(cmderr::NOTSUP);
         return;
     }
@@ -886,12 +891,13 @@ fn exec_transfer(regno: u16, write: bool, aarsize: u32) -> Result<(), u32> {
                     // x0 writes are an architectural no-op (per 3.2).
                     return Ok(());
                 }
-                // In v2 always poke the full 64-bit register
-                // (aarsize=2 value is zero-extended above), so the
-                // register and the DM cache agree regardless of
-                // how the harness treats a 4-byte REG poke.
-                let size = if wide || is_v2() { 8 } else { 4 };
+                // Full-width register write; RV32 ring-v2 targets still
+                // use a 4-byte architectural register.
+                let size = if wide || state().xlen == 64 { 8 } else { 4 };
                 let (status, readback) = issue_poke64(poke::REG, idx as u64, value, size);
+                if status == poke::ST_NOTSUP {
+                    return Err(cmderr::NOTSUP);
+                }
                 if status != poke::ST_OK && status != poke::ST_FORCEOK {
                     return Err(cmderr::OTHER);
                 }
