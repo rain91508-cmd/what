@@ -516,3 +516,230 @@ ring; addresses in the UI stay JS numbers (< 2^53, stated).
 - Restart/stop terminate the sim worker; restart is a fresh
   instantiate with breakpoints/watchpoint persisted per project,
   as Icarus. UART output goes to the Simulate message tab.
+
+## Ratchet backend
+
+A ratchet RISC-V model debugs through the same DM, protocol
+causes and Debug tab as the Verilator backend, over the same
+ring v2. There is no Sdext shim, debug ROM or mailbox: the
+model's own harness pauses the tick loop between ticks and
+publishes the architectural state directly. Batch Simulate
+(`build/sim.wasm`) never contains debug code; the debug build is
+a separate artifact. This section is the generic contract: any
+ratchet RISC-V model whose harness implements it is debuggable,
+with no WHAT-side change and nothing declared in project
+metadata beyond the ratchet backend / Makefile shape that routes
+the session here.
+
+Scope in v1: Makefile projects only (ratchet is Makefile-based,
+docs/ratchet-backend.md), RV32, RAM 128 KiB at address 0. A
+ratchet project without a Makefile, a Makefile without a
+`debug` target, or a `build/sim-debug.wasm` missing the env
+imports below each refuse by name at Debug start — never a
+fall-through to Icarus or a session that silently does not
+debug.
+
+### Build and launch
+
+- Debug start runs `make debug`, which must produce
+  `build/sim-debug.wasm` and the firmware ELF
+  `build/hello.elf`. The debug artifact is the model plus a
+  debug harness (the ratchet equivalent of `harness_debug.cpp`);
+  keep it a separate binary from `build/sim.wasm` so Simulate is
+  untouched and pays nothing.
+- The ELF is the firmware source, as on every backend: WHAT
+  derives the RAM image from `build/hello.elf` (PT_LOAD
+  segments at their virtual addresses, gaps/bss zero-filled, no
+  entry trampoline) and seeds it into the debug worker's preopen
+  as `build/firmware.hex` (also `firmware.hex` /
+  `firmware64.hex`). The project's own `build/firmware.hex`
+  file is not read, so RAM and symbols cannot come from
+  different builds. Format is the elf2hex word image the
+  Simulate flow already loads: an optional `//` comment line,
+  then one 8-hex-digit word per line from address 0. Segments
+  outside `[0, 128 KiB)` and a non-RV32 ELF refuse by name.
+- The harness is a WASI command module (`_start`), argv
+  `sim-debug timeout_cycles=<n>`: `<n>` is the run watchdog in
+  model ticks (paused time does not count). UART output goes to
+  stdout and streams to the Simulate message tab. The final FST
+  is read back from `build/dump.fst` (or `wave.fst`) at done,
+  as under Simulate.
+- Entry is reset-halt: pause at the ELF `e_entry` before any
+  instruction executes, cause 2 (halt), no breakpoint slot
+  consumed. A model that resets to a fixed address different
+  from `e_entry` must still present the entry pause at
+  `e_entry` with nothing executed — set the initial PC from the
+  ring entry slots ([116]/[117], below) or link the firmware so
+  reset address and `e_entry` coincide.
+
+### Env imports and ring v2
+
+The artifact is detected from its imports. The harness must
+declare exactly these `env` imports (in Rust, an
+`extern "C"` block with `#[link(wasm_import_module = "env")]`);
+the debug sim worker provides them over the ring/BP/options
+SharedArrayBuffers:
+
+```
+i32  ring_load(i32 idx)              Atomics.load(ring, idx)
+void ring_store(i32 idx, i32 val)    Atomics.store(ring, idx, val)
+i32  ring_wait(i32 idx, i32 val)     Atomics.wait once; returns
+                                     0 ok / 1 not-equal /
+                                     2 timed-out, NOT the slot
+                                     value — ring_load after
+void ring_notify(i32 idx)            Atomics.notify(ring, idx)
+i32  bp_load(i32 idx)                Atomics.load(bpTable, idx)
+i32  options_load(i32 idx)           Atomics.load(options, idx)
+void fst_snapshot(i32 ptr, i32 len, i32 cause, i32 seq,
+                                     i32 time_lo, i32 time_hi)
+                                     host copies len bytes of a
+                                     complete FST out of wasm
+                                     memory and registers it
+```
+
+The ring is ring v2 (192 Int32 slots, BP table 96, options 2)
+with the slot map in "Ring v2" above, unchanged. Ratchet
+specifics: XLEN is 32, so every hi slot is stored 0; the DM
+publishes xlen [79] = 32, RAM base/size [112..115] =
+0/131072 and entry [116]/[117] before launch, and the harness
+must not clear host presets (breakpoint table, watchpoint arm,
+halt counter). Pause time [2]/[65] is the model tick count at
+the pause; retired-instruction count [55]/[66] is exact where
+the model counts retirements. `dcsr` [72] may be 0 — there is
+no debug CSR state behind it (CSR reads below).
+
+### Pause semantics
+
+The pause point is **between ticks, at an instruction
+boundary**: the harness checks triggers after a tick completes
+(and before the first tick, for entry), never mid-tick. At a
+published pause, `pc` [3] is the next instruction to execute,
+registers [7..38] and memory are the retired architectural
+state, and nothing of the instruction at `pc` has run. A model
+whose tick retires more than one instruction, or whose PC is
+only observable mid-pipeline, must still present this boundary
+state; if it cannot, it does not implement the contract.
+
+- **Breakpoints**: 32 PC-match slots in the BP table
+  ([0..31] pc, 0 = empty, [32] generation; hi slots unused).
+  Re-read the table when the generation changes, checked on
+  every resume. Pause before executing an instruction whose pc
+  matches an enabled slot: cause 1, hit id = slot index, hit
+  address [67] = the pc. Resuming suppresses a re-match at the
+  resume pc exactly once (the resumed instruction executes), so
+  loops and recursion re-trigger on the next arrival. A step
+  landing on a breakpoint reports step-complete (below), and
+  the next resume suppresses that pc once.
+- **Halt request**: ring [41] is a sequence counter the host
+  increments per request, never a level. Baseline it at each
+  pause publish into [119]: `[41] != [119]` while running means
+  a halt is outstanding — pause at the next instruction
+  boundary, cause 2. A request raised before the publish is
+  satisfied by that pause; one raised after it, including a
+  Halt tapped right after Resume, stays outstanding and lands.
+  A Halt tapped during the `make debug` build is queued by the
+  session and satisfied by the entry pause.
+- **Step/resume**: while paused the harness blocks in
+  `ring_wait(0, 2)` after publishing control [0] = 2 and
+  notifying. Control 1 resumes with resume_mode [76] (0 resume,
+  1 step; the DM sets it before control), control 3 aborts,
+  control 5 is a poke (below), a notify with control still 2 is
+  an immediate-snapshot request. A step executes exactly one
+  instruction and pauses at the next pc with cause 3, even if
+  that pc has a breakpoint or a halt is outstanding (the halt
+  then lands after the next resume).
+- **`ebreak` pauses as a breakpoint**: executing `ebreak`
+  (including `c.ebreak` where the model has C) pauses before it
+  traps or retires, cause 1, hit id -1, pc at the `ebreak`.
+  Resume and step both skip it exactly once — pc advances past
+  it without a trap and without re-pausing — so a program
+  `ebreak` is a usable breakpoint, never a trap to `mtvec`.
+- **Watchpoint**: one write watchpoint, armed address in ring
+  [50] (0 = disabled, so address 0 cannot be watched), re-read
+  on every resume. Exact address match with byte-lane-0 written
+  (word-aligned, as Icarus/Verilator); reads, unaligned writes
+  and other byte lanes do not trigger. The pause lands after
+  the store retires — at the next instruction boundary, pc at
+  the next instruction — cause 8, hit address [67] and stored
+  data [51] reported. Preventing the store is not possible at
+  tick granularity and is not promised.
+- **Terminal**: done (the model's done indication) cause 4,
+  trap cause 6 where the model exposes a trap indication (a
+  model that cannot distinguish a trap from a hang ends by
+  timeout or halt request instead — say so in its README, do
+  not fake cause 6), watchdog expiry cause 5, host abort cause
+  7; publish the final snapshot with control [0] = 4. UART
+  output already printed stays printed.
+- **Pokes while paused** (control 5; handshake as ring v2:
+  status [60], readback [61], clear request [57], bump count
+  [62], control back to 2, notify): register write (req 1,
+  x0 reads/writes as 0), memory write (req 2) and read (req 6)
+  at the access width in [118] (1/2/4 bytes at XLEN 32; accept
+  8 as two words rather than refusing a width the DM chose),
+  CSR read (req 4) of `dpc` (0x7b1, the pause pc) only —
+  `dcsr`/`dscratch0` and every other CSR return not-supported
+  (status 2), as do PC writes (req 3/7/8) and out-of-RAM
+  addresses. Pokes are applied to the model state between
+  ticks and must be visible to subsequent execution: a memory
+  poke the core cannot see (a private cache the harness cannot
+  invalidate) must refuse by status, never report ok. There is
+  no cache caveat in v1 because the contract requires poke
+  visibility, not RAM-array truth.
+- **Waveform snapshot on halt** (v1): at a pause with options
+  [0] set (step pauses excepted, as Icarus/Verilator), or on an
+  immediate-snapshot request while paused (options [1] counter
+  or ring [77] changed; honored even at a step pause), hand a
+  **complete, finalized** FST to `env.fst_snapshot` before
+  publishing the pause (control = 2), so wave refresh and pause
+  land together. Complete means readable standalone — header,
+  hierarchy and value changes closed out; a flushed prefix of
+  an open trace is not a snapshot. If the trace writer cannot
+  finalize-and-continue, close and reopen per snapshot and
+  merge segments host-side of the harness, as the Verilator
+  harness does. The time argument is the FST end time in the
+  units the host displays (picoseconds): convert tick count by
+  the FST timescale. A snapshot too large to transfer is
+  reported by calling `fst_snapshot` with len -1 (the host
+  notes it and keeps the previous waveform); never truncate
+  silently. The final `build/dump.fst` at done still registers
+  afterwards and replaces any snapshot.
+
+### Limits (ratchet v1)
+
+- RV32 only, RAM 128 KiB at 0, firmware `build/hello.elf`;
+  other geometries refuse by name rather than being guessed
+  from the ELF or manifest.
+- 32 breakpoint slots, one write watchpoint (word-aligned
+  byte-lane-0, address 0 unwatchable), pause granularity one
+  tick / one instruction boundary, single hart.
+- No PC or CSR writes, no `dcsr`/`dscratch0`, no reverse
+  execution, no debug ROM/mailbox semantics to emulate.
+- The driver check is still not run in the browser
+  (docs/ratchet-backend.md); a model that debugs here can fail
+  it in CI.
+
+### Implementing it in another ratchet RISC-V model
+
+1. Expose from the model, readable between ticks: next pc,
+   x0..x31, RAM read/write, retired-instruction count, and
+   per-tick events — instruction retired (with its pc), memory
+   write (address, byte strobes, data), `ebreak` about to
+   execute, done, trap. If `ebreak` traps inside the tick,
+   intercept it in the harness by decoding the instruction at
+   pc before ticking.
+2. Add a debug harness binary beside the Simulate binary: same
+   model, plus the env imports above and a run loop that loads
+   `build/firmware.hex`, publishes the entry pause, then ticks
+   checking breakpoint/halt/watchpoint/`ebreak`/done/trap/
+   watchdog after each tick, blocking in `ring_wait` at pauses
+   and servicing pokes and snapshot requests there.
+3. Makefile: a `debug` target building `build/sim-debug.wasm`
+   (harness included) and `build/hello.elf`; `compile`/`sim`
+   keep building the debug-free `build/sim.wasm`.
+4. Verify against the semantics above, in order: entry pause
+   at `e_entry` with nothing executed, breakpoint exactness
+   (pause before the instruction, resume executes it once,
+   loop re-triggers), single-step over a call and onto a
+   breakpoint, `ebreak` pause/resume, watchpoint hit data,
+   halt while running, register/memory poke visibility after
+   resume, snapshot at a halt and its absence at a step.

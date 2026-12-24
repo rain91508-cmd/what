@@ -32,9 +32,9 @@
         ".fst"
       ],
       "name": "examples_kdb_waves.tar.xz",
-      "provenance": "kdb/ + waves/ flattened from the maintainer examples set; projects/ carries the in-git demo zips (tar projects/ is ignored at bundle time). Repacked in place on tools-lazy-v2 2026-12-18: ditdah-a1-hello.zip refreshed (software breakpoints in the DMI debug harness: EBREAK patching via a hart-executed store gadget). Repacked in place on tools-lazy-v2 2026-12-19: projects/e203-hello.zip added (E203 Hummingbird v2 demo: Icarus functional + debug, Yosys gate-level synthesis/simulation). Repacked in place on tools-lazy-v2 2026-12-22: CV32E40P, Ibex, and VeeR EH2 project ZIPs refreshed; existing KDB and waveform payloads preserved.",
-      "sha256": "1a9d4555c05277269d74e55d6b876ac8b662f051e4532bf52c2193063c5af458",
-      "size": 39288372,
+      "provenance": "kdb/ + waves/ flattened from the maintainer examples set; projects/ carries the in-git demo zips (tar projects/ is ignored at bundle time). Repacked in place on tools-lazy-v2 2026-12-18: ditdah-a1-hello.zip refreshed (software breakpoints in the DMI debug harness: EBREAK patching via a hart-executed store gadget). Repacked in place on tools-lazy-v2 2026-12-19: projects/e203-hello.zip added (E203 Hummingbird v2 demo: Icarus functional + debug, Yosys gate-level synthesis/simulation). Repacked in place on tools-lazy-v2 2026-12-22: CV32E40P, Ibex, and VeeR EH2 project ZIPs refreshed; existing KDB and waveform payloads preserved. Repacked in place on tools-lazy-v2 2026-12-24: projects/ repacked from in-git trees (10 demos incl. ratchet-picorv32 with debug/CRG/formal and picorv32-hello); kdb/waves preserved byte-identical.",
+      "sha256": "c8bcfdfea7970e32fc76a19de17f09795ba7ac085c09b36f32b2e8d58dc4b702",
+      "size": 41127044,
       "skipOversized": true,
       "tool": "examples-kdb-waves",
       "unpackTo": "kdb_fst",
@@ -56,6 +56,22 @@
       "tool": "rustc",
       "unpackTo": ".",
       "version": "1.98.1"
+    },
+    {
+      "expect": [
+        "z3/z3-built.js",
+        "z3/z3-built.wasm.gz.part00",
+        "z3/wrapper.__GENERATED__.js",
+        "z3/PIN.json",
+        "z3/LICENSE.txt"
+      ],
+      "name": "z3-5.5.0.tar.xz",
+      "provenance": "Official npm z3-solver@5.5.0 tarball (Z3Prover/z3, MIT): build/z3-built.js + build/low-level/wrapper.__GENERATED__.js + LICENSE.txt byte-identical, build/z3-built.wasm gzip-split under Pages 25MiB limit; PIN.json inside records hashes/licenses/update. High-level API/async-mutex not shipped; WHAT uses eval_smtlib2_string on persistent contexts (docs/z3.md). Uploaded in place to tools-lazy-v2 2026-12-24.",
+      "sha256": "fa4f95052c38b44e9e8a46cb6fc992b44a8824b947483afb8dd3b7b7535e1b80",
+      "size": 9337000,
+      "tool": "z3",
+      "unpackTo": ".",
+      "version": "5.5.0"
     }
   ],
   "comment": "Lazy-download assets are NOT in git. They live in one dedicated GitHub prerelease of this repo (tools-lazy-vN, prerelease, never 'latest') and the Cloudflare Pages build downloads + sha256-verifies + unpacks them into dist/ via scripts/fetch-lazy-tools.py (folded into scripts/bundle-static-data.sh, so the Pages build command is unchanged). This manifest is the source of truth: bump the release tag and hashes here in the same commit that expects the new assets. The repo is public, so GH_TOKEN is optional (used when set, e.g. the Cloudflare Pages secret, to avoid unauthenticated API rate limits). See docs/lazy-tools.md. Phase 2 (not yet): verilator-wasm, @yowasp/clang and @yowasp/yosys still load from jsDelivr CDN; moving them here needs the .gzdata shim generalised (raw llvm.core.wasm exceeds Pages' 25 MiB/file limit) and a model-compile re-verification.",

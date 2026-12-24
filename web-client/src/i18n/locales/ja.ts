@@ -368,7 +368,7 @@ const translations: Translations = {
     backend: 'シミュレーションバックエンド',
     backendHint: 'Verilator はサイクルベース（#delay タイミングなし、2値）；初回使用時に約29 MBのツールチェーンをダウンロードし、コンパイル結果はキャッシュされます。',
     backendMakefileHint: 'このプロジェクトには Makefile があります。Makefile の設定が常に優先されます。',
-    ratchetHint: 'Ratchet はブラウザ内でコンパイルされるサイクルレベルの Rust モデル（rustc から WASM）で、Makefile が必要です — ratchet-pipeline デモを参照。初回使用時に rustc ツールチェーンをダウンロードします。ratchet のドライバチェックはブラウザでは実行されません。',
+    ratchetHint: 'Ratchet はブラウザ内でコンパイルされるサイクルレベルの Rust モデル（rustc から WASM）で、Makefile が必要です — ratchet-picorv32 デモを参照。初回使用時に rustc ツールチェーンをダウンロードします。ratchet のドライバチェックはブラウザでは実行されません。',
     verilatorTemplate: 'Tier A テンプレート',
     verilatorTemplateNone: 'なし（Tier B ラッパートップ）',
     verilatorFirmware: 'ファームウェア（ELF/hex パス）',

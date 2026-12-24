@@ -10,15 +10,17 @@
 // globalThis.__dbg_sab for the module's EM_JS glue; the module
 // stalls this worker in Atomics.wait at each pause.
 //
-// Verilator ('run-verilator', phase 4): instantiates sim-debug.wasm
-// (a WASI command module whose harness_debug.cpp plays the dbg_vpi
-// role) with env.ring_*/bp_*/options_*/fst_snapshot imports over
-// ring v2 (192 Int32) + BP SAB (96 Int32) + options SAB, plus a
-// compact WASI preview1 shim (duplicated from verilatorWorker's
-// runSim shim, which is not importable — it owns its worker's
+// Ring v2 ('run-verilator', phase 4; Verilator and ratchet):
+// instantiates sim-debug.wasm (a WASI command module whose debug
+// harness plays the dbg_vpi role) with
+// env.ring_*/bp_*/options_*/fst_snapshot imports over ring v2
+// (192 Int32) + BP SAB (96 Int32) + options SAB, plus a compact
+// WASI preview1 shim (duplicated from verilatorWorker's runSim
+// shim, which is not importable — it owns its worker's
 // onmessage). Firmware hex is seeded in the preopen as
-// firmware.hex / firmware64.hex; UART stdout streams to the
-// main thread chunk by chunk; wave.fst is read back at done.
+// firmware.hex / firmware64.hex (Verilator) and build/firmware.hex
+// (ratchet contract path); UART stdout streams to the main thread
+// chunk by chunk; the final FST is read back at done.
 import type { SimWorkerEvent, SimWorkerRequest } from '../modules/debug/protocol';
 
 const post = (e: SimWorkerEvent, transfer?: Transferable[]) =>
@@ -141,6 +143,11 @@ async function runVerilator(req: RunVerilatorRequest): Promise<void> {
     const firmware = new Uint8Array(req.firmwareHexBytes);
     seed('firmware64.hex', firmware);
     seed('firmware.hex', firmware);
+    // Ratchet contract path (docs/debug-contract.md): the model
+    // loads build/firmware.hex, as under Simulate. Seeding it for
+    // Verilator too is inert (that harness reads firmware64.hex).
+    dirs.add('build');
+    seed('build/firmware.hex', firmware);
 
     const fds = new Map<number, OpenFd>([
       [0, { kind: 'stdin', path: '', offset: 0, append: false }],
@@ -610,7 +617,10 @@ async function runVerilator(req: RunVerilatorRequest): Promise<void> {
     if (tailOut) post({ type: 'stdout', text: tailOut });
     const tailErr = stderrDecoder.decode();
     if (tailErr) post({ type: 'stderr', text: tailErr });
-    const wave = files.get('wave.fst') ?? files.get('dump.fst');
+    // Final FST: Verilator harness writes wave.fst; ratchet
+    // models write build/dump.fst (as under Simulate).
+    const wave = files.get('wave.fst') ?? files.get('dump.fst') ??
+      files.get('build/dump.fst') ?? files.get('build/wave.fst');
     const fst = wave && wave.size > 0
       ? (wave.data.slice(0, wave.size).buffer as ArrayBuffer)
       : null;

@@ -32,7 +32,7 @@ const COMMANDS = [
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
   'iverilog', 'vvp', 'make', 'yosys', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
   'verilator', 'clang', 'clang++', 'riscv-clang', 'wasirun', 'what-kdb', 'rustc',
-  'ratchet-expand',
+  'ratchet-expand', 'z3',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -449,6 +449,10 @@ const TOOLS: ToolDef[] = [
   },
   {
     id: 'ratchet', label: 'Ratchet', commands: ['ratchet-expand'],
+    assets: [], lazy: true,
+  },
+  {
+    id: 'z3', label: 'Z3 5.5.0', commands: ['z3'],
     assets: [], lazy: true,
   },
 ];
@@ -931,7 +935,9 @@ const RISCV_CLANG_SHELL_HELP = `[riscv-clang] usage: riscv-clang [clang options]
 const WASIRUN_SHELL_HELP = `[wasirun] usage: wasirun <file.wasm> [args...]
   Runs a WASI preview1 program (clang output, compiled sim model)
   with the project tree as its working directory; files it writes
-  are written back to the project. No stdin.
+  are written back to the project. No stdin. A guest importing
+  env.smt_eval gets the z3 host bridge (docs/z3.md), lazy-loaded
+  on first such run; other env imports refuse by name.
 `;
 
 const RUSTC_SHELL_HELP = `[rustc] usage: rustc [options] <source.rs> [-o <out.wasm>]
@@ -944,6 +950,17 @@ const RUSTC_SHELL_HELP = `[rustc] usage: rustc [options] <source.rs> [-o <out.wa
   Ratchet sources there (inputs only, not written back).
   --crate-type rlib -o <out.rlib> results are OPFS-cached by
   source/args hash; a hit skips the compile.
+`;
+
+const Z3_SHELL_HELP = `[z3] usage: z3 <file.smt2>... | z3 - < file.smt2 | z3 --version
+  Z3 5.5.0 SMT solver (official z3-solver build, docs/z3.md),
+  lazy-loaded on first use (~9.4 MB gzip parts, OPFS-cached).
+  Files evaluate in order on one fresh context; output is z3's
+  verbatim. stdin is a redirection target file (no interactive
+  stdin or pipe into intercepted commands). Exit 1 when z3
+  prints an (error ...) line. Needs cross-origin isolation
+  (COOP/COEP); refused by name without it. wasirun guests
+  importing env.smt_eval get the same solver as a host bridge.
 `;
 
 const RATCHET_EXPAND_SHELL_HELP = `[ratchet-expand] usage: ratchet-expand --out-dir <dir> <files...>
@@ -1125,7 +1142,7 @@ function remapRustcArgs(argv: string[]): string[] {
   return out;
 }
 
-type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'riscv-clang' | 'wasirun' | 'what-kdb' | 'rustc' | 'ratchet-expand';
+type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'riscv-clang' | 'wasirun' | 'what-kdb' | 'rustc' | 'ratchet-expand' | 'z3';
 
 async function runToolchainCommand(
   command: ToolchainCommand,
@@ -1160,6 +1177,10 @@ async function runToolchainCommand(
     report(RATCHET_EXPAND_SHELL_HELP, capture);
     return argv.length ? 0 : 1;
   }
+  if (command === 'z3' && argv.length === 1 && ['-h', '--help'].includes(argv[0])) {
+    report(Z3_SHELL_HELP, capture);
+    return 0;
+  }
   if (command === 'what-kdb' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
     report(WHAT_KDB_SHELL_HELP, capture);
     return argv.length ? 0 : 1;
@@ -1182,6 +1203,7 @@ async function runToolchainCommand(
     : command === 'riscv-clang' ? 'riscv-clang'
     : command === 'rustc' ? 'rustc'
     : command === 'ratchet-expand' ? 'ratchet'
+    : command === 'z3' ? 'z3'
     : command === 'wasirun' || command === 'what-kdb' ? null
     : 'clang';
   try {
@@ -1293,14 +1315,21 @@ async function runToolchainCommand(
       // debug sim worker provides. Refuse by name instead of
       // trapping on instantiation. Any env.* import is unprovidable
       // by the WASI shim, so name them all.
+      let wantsSmt = false;
       try {
         const mod = await WebAssembly.compile(wasm as BufferSource);
         const envImports = WebAssembly.Module.imports(mod)
           .filter((i) => i.module === 'env')
           .map((i) => `env.${i.name}`);
-        if (envImports.length) {
+        // env.smt_eval is the one providable env import: the
+        // generic SMT host bridge (docs/z3.md), backed by the
+        // same z3 worker as the shell `z3` command. Every other
+        // env import is still a debug artifact, refused by name.
+        wantsSmt = envImports.includes('env.smt_eval');
+        const unprovidable = envImports.filter((n) => n !== 'env.smt_eval');
+        if (unprovidable.length) {
           return fail(
-            `${argv[0]} is a debug artifact (imports ${envImports.join(', ')}); ` +
+            `${argv[0]} is a debug artifact (imports ${unprovidable.join(', ')}); ` +
               'wasirun cannot provide the debug ring — run it from the Debug tab instead',
           );
         }
@@ -1309,11 +1338,38 @@ async function runToolchainCommand(
       }
       const seed = { ...files };
       delete seed[wasmPath];
-      result = await runVerilatorToolTask(
-        'runSim',
-        { args: argv.slice(1), files: seed, wasm, toolchainBase: base, onLog },
-        signal,
-      );
+      if (wantsSmt) {
+        const { createSmtBridge } = await import('./z3Command');
+        if (toolStates.get('z3')!.status !== 'ready') {
+          setToolState('z3', { status: 'downloading', loaded: 0, total: 0 });
+        }
+        const bridge = createSmtBridge({
+          base: import.meta.env.BASE_URL,
+          onLog,
+          onProgress: (done, total) =>
+            setToolState('z3', { loaded: done, total }),
+          signal,
+        });
+        try {
+          result = await runVerilatorToolTask(
+            'runSim',
+            {
+              args: argv.slice(1), files: seed, wasm,
+              toolchainBase: base, onLog, smtSab: bridge.sab,
+            },
+            signal,
+          );
+        } finally {
+          bridge.close();
+          setToolState('z3', { status: 'ready' });
+        }
+      } else {
+        result = await runVerilatorToolTask(
+          'runSim',
+          { args: argv.slice(1), files: seed, wasm, toolchainBase: base, onLog },
+          signal,
+        );
+      }
       if (result.error) report(`[wasirun] trap: ${result.error}\n`, capture);
     } else if (command === 'ratchet-expand') {
       const args = resolveToolPathArgs(rewriteToolArgs(command, argv, files), files);
@@ -1336,6 +1392,13 @@ async function runToolchainCommand(
       }
       for (const a of args) {
         const data = files[a];
+        // Seeded what-ratchet/deps/ sources are exempt: the vendored
+        // proc-macro2/quote/syn chain (crg/formal, docs/z3.md) only
+        // mentions proc_macro in doc comments and
+        // #[cfg(feature = "proc-macro")]-gated externs, and the
+        // Makefile compiles it with that feature off (fallback
+        // implementation; no libproc_macro in wasm32-wasip1).
+        if (/(^|\/)what-ratchet\/deps\//.test(a)) continue;
         if (data && /\.rs$/.test(a) && /#\[proc_macro|extern crate proc_macro/.test(new TextDecoder().decode(data))) {
           return fail(`${a}: proc-macros are not supported by browser rustc v1; pre-expand the model first`);
         }
@@ -1473,6 +1536,16 @@ async function runToolchainCommand(
           );
         }
       }
+    } else if (command === 'z3') {
+      const { runZ3Command } = await import('./z3Command');
+      result = await runZ3Command(argv, files, {
+        base: import.meta.env.BASE_URL,
+        onLog,
+        onProgress: onProgress ?? (() => {}),
+        signal,
+        resolveArg: (arg) => resolveToolArg(arg, files),
+        report: (text) => report(text, capture),
+      });
     } else if (command === 'verilator') {
       const args = rewriteToolArgs(command, argv, files);
       seedOutputDirs(args);
@@ -1537,7 +1610,7 @@ async function runToolchainCommand(
   }
 }
 
-const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|riscv-clang|wasirun|what-kdb|rustc|ratchet-expand)(?:\s+(.*))?$/;
+const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|riscv-clang|wasirun|what-kdb|rustc|ratchet-expand|z3)(?:\s+(.*))?$/;
 
 async function runMakeCommand(
   line: string,

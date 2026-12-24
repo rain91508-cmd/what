@@ -7,7 +7,7 @@ command + ratchet backend, lazy-tools prerelease split assets,
 ratchet-derive expansion, driver check stated not run, OPFS rlib
 cache, stdlib pipeline demo. Phase 2 (the Makefile-based ratchet
 backend, `ratchet-expand`, the `what-ratchet/` seed and the
-ratchet-pipeline demo) is docs/ratchet-backend.md; this doc stays
+ratchet-picorv32 demo) is docs/ratchet-backend.md; this doc stays
 the rustc toolchain itself.
 
 ## Assets
@@ -54,6 +54,6 @@ proc-macros rewritten to plain Rust, since the browser has no
 cargo/proc-macro support), the OPFS rlib cache for `rustc`
 outputs, the seeded `what-ratchet/` sources, backend `ratchet` in
 project settings (Makefile-based; without a Makefile it refuses by
-name), and the ratchet-pipeline demo. See
+name), and the ratchet-picorv32 demo. See
 docs/ratchet-backend.md for the architecture, the driver-not-run
 notice, and the limits.

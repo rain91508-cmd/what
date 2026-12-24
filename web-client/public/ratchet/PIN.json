@@ -14,6 +14,8 @@
         "externs": [
           "fst_writer"
         ],
+        "cfg": [],
+        "expand": true,
         "env": {
           "CARGO_PKG_VERSION": "0.1.0"
         },
@@ -28,6 +30,8 @@
         "externs": [
           "ratchet"
         ],
+        "cfg": [],
+        "expand": true,
         "extraFiles": []
       },
       {
@@ -39,6 +43,75 @@
         "externs": [
           "ratchet"
         ],
+        "cfg": [],
+        "expand": true,
+        "extraFiles": []
+      },
+      {
+        "name": "ratchet-sv",
+        "version": "0.1.0",
+        "seedDir": "src/ratchet_sv",
+        "crateName": "ratchet_sv",
+        "edition": "2021",
+        "externs": [
+          "ratchet",
+          "syn",
+          "proc_macro2",
+          "quote"
+        ],
+        "cfg": [],
+        "expand": false,
+        "patched": true,
+        "extraFiles": []
+      },
+      {
+        "name": "ratchet-formal",
+        "version": "0.1.0",
+        "seedDir": "src/ratchet_formal",
+        "crateName": "ratchet_formal",
+        "edition": "2021",
+        "externs": [
+          "ratchet_sv",
+          "syn",
+          "proc_macro2",
+          "quote"
+        ],
+        "cfg": [],
+        "expand": false,
+        "patched": true,
+        "extraFiles": [
+          "ratchet-stdlib/src/helpers.rs",
+          "ratchet-stdlib/src/packet.rs",
+          "ratchet-stdlib/src/lib.rs",
+          "ratchet-stdlib/src/elastic.rs",
+          "ratchet-stdlib/src/counters.rs",
+          "ratchet-stdlib/src/crc_ecc.rs",
+          "ratchet-stdlib/src/fifo_flagship.rs",
+          "ratchet-stdlib/src/gearbox.rs",
+          "ratchet-stdlib/src/lfsr.rs",
+          "ratchet-stdlib/src/arbiters.rs",
+          "ratchet-stdlib/src/pipeline.rs",
+          "ratchet-stdlib/src/replacement.rs",
+          "ratchet-stdlib/src/sync_fifo.rs",
+          "ratchet-stdlib/src/m_unit.rs",
+          "ratchet-stdlib/src/fp_divsqrt.rs"
+        ]
+      },
+      {
+        "name": "ratchet-verify",
+        "version": "0.1.0",
+        "seedDir": "src/ratchet_verify",
+        "crateName": "ratchet_verify",
+        "edition": "2021",
+        "externs": [
+          "ratchet",
+          "ratchet_formal"
+        ],
+        "cfg": [
+          "feature=\"crg\""
+        ],
+        "expand": true,
+        "patched": true,
         "extraFiles": []
       }
     ]
@@ -128,15 +201,125 @@
       ],
       "patched": true,
       "extraFiles": []
+    },
+    {
+      "name": "unicode-ident",
+      "version": "1.0.27",
+      "checksum": "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563",
+      "license": "(MIT OR Apache-2.0) AND Unicode-3.0",
+      "seedDir": "deps/unicode-ident/src",
+      "edition": "2021",
+      "crateName": "unicode_ident",
+      "cfg": [],
+      "externs": [],
+      "patched": false,
+      "extraFiles": []
+    },
+    {
+      "name": "proc-macro2",
+      "version": "1.0.107",
+      "checksum": "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9",
+      "license": "MIT OR Apache-2.0",
+      "seedDir": "deps/proc-macro2/src",
+      "edition": "2021",
+      "crateName": "proc_macro2",
+      "cfg": [
+        "feature=\"span-locations\"",
+        "span_locations"
+      ],
+      "externs": [
+        "unicode_ident"
+      ],
+      "patched": false,
+      "note": "proc-macro feature omitted (no libproc_macro in wasm32-wasip1; fallback implementation); span_locations is the cfg its build.rs emits for the span-locations feature, passed by hand",
+      "extraFiles": []
+    },
+    {
+      "name": "quote",
+      "version": "1.0.47",
+      "checksum": "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001",
+      "license": "MIT OR Apache-2.0",
+      "seedDir": "deps/quote/src",
+      "edition": "2021",
+      "crateName": "quote",
+      "cfg": [],
+      "externs": [
+        "proc_macro2"
+      ],
+      "patched": false,
+      "note": "proc-macro feature omitted (see proc-macro2)",
+      "extraFiles": []
+    },
+    {
+      "name": "syn",
+      "version": "2.0.119",
+      "checksum": "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297",
+      "license": "MIT OR Apache-2.0",
+      "seedDir": "deps/syn/src",
+      "edition": "2021",
+      "crateName": "syn",
+      "cfg": [
+        "feature=\"clone-impls\"",
+        "feature=\"derive\"",
+        "feature=\"full\"",
+        "feature=\"parsing\"",
+        "feature=\"printing\""
+      ],
+      "externs": [
+        "proc_macro2",
+        "quote",
+        "unicode_ident"
+      ],
+      "patched": false,
+      "note": "proc-macro feature omitted (see proc-macro2); src/gen/token.css (doc stylesheet) not vendored",
+      "ignore": [
+        "gen/token.css"
+      ],
+      "extraFiles": []
     }
   ],
   "patches": [
     {
       "crate": "fst-writer 0.3.2",
       "file": "deps/fst-writer/src/lib.rs",
-      "description": "Removed the thiserror::Error derive on FstWriteError (proc macros are unavailable to the in-browser rustc) and replaced it with hand-written Display, std::error::Error, and From<std::io::Error> impls producing identical messages. Applied by web-client/scripts/vendor-ratchet.py; no other vendored file is modified."
+      "description": "Removed the thiserror::Error derive on FstWriteError (proc macros are unavailable to the in-browser rustc) and replaced it with hand-written Display, std::error::Error, and From<std::io::Error> impls producing identical messages."
+    },
+    {
+      "crate": "ratchet-formal",
+      "file": "src/ratchet_formal/smt.rs",
+      "description": "Solver discharge rewired from subprocesses to the env.smt_eval host import (single-solver z3, docs/z3.md): host_smt_eval bridge with 1 MiB request chunking and held-response drain, (reset) before each query for isolation on the shared host context, per-query timeout as z3's :timeout option, non-z3 engines refused by name, check_both/check_both_strict no longer claim two-solver agreement (second slot is the named no-second-engine Unknown). Native (non-wasm32) builds compile but every discharge is a named error; use upstream natively."
+    },
+    {
+      "crate": "ratchet-formal",
+      "file": "src/ratchet_formal/crg.rs",
+      "description": "CRG Session rewired from a persistent solver subprocess to transcript replay over env.smt_eval: declarations and base assertions are kept as a transcript, push/pop are guest-side transcript truncation (bounded transcript), and each check-sat(-assuming)/get-value/get-unsat-core replays (reset)+transcript+query (get-* also replays the last check) on the single host z3. No cvc5 fallback; non-z3 sessions refused by name. declare/push/pop/assert/check/get method bodies are upstream verbatim."
+    },
+    {
+      "crate": "ratchet-formal",
+      "file": "src/ratchet_formal/solver.rs",
+      "description": "Solver configuration pinned to the browser's single engine: default is single-engine z3 (default_pair name retained, body replaced), and check_shape refuses pair policy, multiple engines, and non-z3 engines by name, so RATCHET_FORMAL_SOLVERS/AGREEMENT cannot smuggle a two-solver claim into a browser run. Capability probing runs through the host bridge. lib.rs header updated to match (no two-solver agreement)."
+    },
+    {
+      "crate": "ratchet-formal",
+      "file": "src/ratchet_formal/{contract,ts,refine}.rs",
+      "description": "Single-solver leg semantics: contract leg_unsat/leg_sat count the host z3 verdict alone (upstream required both solvers, which could never pass in the browser), leg/safety summaries label results by their actual solver names instead of hardcoded z3/cvc5, and the trusted-base / refinement docs state that pair agreement and the yosys/sby leg do not run in the browser."
+    },
+    {
+      "crate": "ratchet-verify",
+      "file": "src/ratchet_verify/crg.rs",
+      "description": "Doc only: CRG adapter states the single host z3 (env.smt_eval) instead of a preferred solver with a path override. No code change."
+    },
+    {
+      "crate": "ratchet-sv",
+      "file": "src/ratchet_sv/fuzz.rs",
+      "description": "env!(\"CARGO_MANIFEST_DIR\") in repo_root() replaced with option_env! + project-root fallback: the shell rustc has no cargo manifest dir, and the SV fuzz tools are absent in the browser, so those legs skip/refuse by name as upstream."
     }
   ],
+  "solver": {
+    "engine": "z3 (single solver; no cvc5/bitwuzla, no two-solver agreement claim in the browser)",
+    "hostImport": "env.smt_eval(ptr, len, outPtr, outCap) -> len (i32; docs/z3.md)",
+    "protocol": "Request is UTF-8 SMT-LIB evaluated on the guest's persistent host z3 context; response is z3's verbatim output. |return| > outCap means the full response (negative: host-error message) is held by the host and drained with smt_eval(0, 0, outPtr, biggerCap) without re-evaluating. Requests chunk at command boundaries under the host's 1 MiB buffer cap. Every discharge/CRG query starts with (reset) and replays its declarations/assertions, so the shared context never leaks state between users. Binaries using it link with --allow-undefined so env.smt_eval stays an import; wasirun provides it, Simulate does not."
+  },
   "ratchetExpandWasm": {
     "file": "ratchet-expand.wasm",
     "size": 1921974,
@@ -144,14 +327,14 @@
   },
   "seedFiles": {
     "manifest": "seed-files.json",
-    "count": 101
+    "count": 232
   },
   "updateProcedure": [
     "Update the ratchet checkout to the commit to vendor.",
     "Re-copy crates/ratchet-derive from that checkout into tools/ratchet-expand/vendor/ratchet-derive/ (src/lib.rs and LICENSE-MIT/LICENSE-APACHE verbatim; keep the pinned Cargo.toml and README.md there).",
     "Rebuild the expander: tools/ratchet-expand/build.sh (installs web-client/public/ratchet/ratchet-expand.wasm).",
     "Re-vendor the seed: python3 web-client/scripts/vendor-ratchet.py <ratchet-checkout> (refreshes src/, deps/, seed-files.json, PIN.json including the new wasm sha256, README.md, THIRD-PARTY-NOTICES.txt).",
-    "Verify: expand the vendored stdlib tree with the new ratchet-expand.wasm and check no ratchet macro tokens remain; build a model end to end in the browser shell.",
+    "Verify: expand the vendored stdlib/verify trees with the new ratchet-expand.wasm and check no ratchet macro tokens remain; build a model end to end in the browser shell, including `make crg` and `make formal` in ratchet-picorv32 (single-solver z3 via env.smt_eval).",
     "Commit the seed, PIN.json, ratchet-expand.wasm, and the vendored ratchet-derive together so the pin always matches the tree."
   ]
 }

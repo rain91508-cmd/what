@@ -1,10 +1,14 @@
 # Ratchet backend (cycle-level Rust models, Makefile-based)
 
-Status: phase 2. Grill G1–G6 (2026-12-23): shell `rustc` command +
-ratchet backend, lazy-tools prerelease split assets, ratchet-derive
-expansion, driver check stated not run, OPFS rlib cache, stdlib
-pipeline demo. Phase 1 (the `rustc` shell command) is
-docs/rustc-wasm.md; this doc is the backend built on it.
+Status: phase 2 + Debug. Grill G1–G6 (2026-12-23): shell `rustc`
+command + ratchet backend, lazy-tools prerelease split assets,
+ratchet-derive expansion, driver check stated not run, OPFS rlib
+cache, stdlib pipeline demo (superseded same day by the
+ratchet-picorv32 demo). Debug support routes ratchet Makefile
+projects into the ring-v2 debug session (generic contract in
+docs/debug-contract.md, "Ratchet backend"). Phase 1 (the `rustc`
+shell command) is docs/rustc-wasm.md; this doc is the backend
+built on it.
 
 Ratchet is a cycle-level hardware modeling library in plain Rust
 (components, interfaces, tick simulator, FST tracing, KDB emission
@@ -20,10 +24,12 @@ ratchet projects are Makefile projects. Selecting backend
 `ratchet` in project settings records intent (and the manifest
 value round-trips), but Compile/Simulate delegate to the project's
 `compile`/`sim` make targets exactly as for any Makefile project
-(G6: Makefile settings always win). A `ratchet` project **without**
-a Makefile refuses by name — `ratchet backend needs a Makefile —
-see ratchet-pipeline demo` — instead of falling through to Icarus.
-Copy the demo's Makefile as the starting point for a new design.
+(G6: Makefile settings always win), and Debug delegates to its
+`debug` target (below). A `ratchet` project **without** a Makefile
+refuses by name — `ratchet backend needs a Makefile — see
+ratchet-picorv32 demo` — instead of falling through to Icarus, for
+Debug as for Compile/Simulate. Copy the demo's Makefile as the
+starting point for a new design.
 
 ## Architecture
 
@@ -52,13 +58,21 @@ what-ratchet/
   src/ratchet/*.rs          ratchet crate
   src/ratchet_stdlib/*.rs   ratchet-stdlib crate
   src/ratchet_kdb/*.rs      ratchet-kdb crate (KDB writer)
+  src/ratchet_sv/*.rs       ratchet-sv (formal's dependency)
+  src/ratchet_formal/*.rs   ratchet-formal (SMT encoding, CRG,
+                            discharge; patched, see below)
+  src/ratchet_verify/*.rs   ratchet-verify, `crg` feature
+                            (patched doc only)
+  ratchet-stdlib/src/*.rs   duplicates for formal corpus.rs's
+                            ../../ratchet-stdlib/src include_str!s
   deps/<crate>/src/...      adler2, miniz_oxide, twox-hash,
-                            lz4_flex, fst-writer
+                            lz4_flex, fst-writer, unicode-ident,
+                            proc-macro2, quote, syn
 ```
 
 The seed is pinned in `web-client/public/ratchet/PIN.json`
-(ratchet @140f569, dependency versions/checksums, the one
-fst-writer thiserror patch, the ratchet-expand.wasm hash, and the
+(ratchet @140f569, dependency versions/checksums, every patch,
+the solver-bridge protocol, the ratchet-expand.wasm hash, and the
 update procedure via `web-client/scripts/vendor-ratchet.py`);
 updating WHAT reseeds it. Because the make planner only
 tracks project files, seed paths appear only in Makefile recipes,
@@ -68,11 +82,22 @@ expansions/rlibs against the new seed.
 
 Each crate compiles by hand in dependency order (no cargo):
 adler2 → miniz_oxide, twox_hash → lz4_flex, then fst_writer
-(edition 2024; the rest edition 2021), then the three ratchet
-crates (expanded first), then the model binary. Feature cfgs match
-the upstream dependency graph (e.g. miniz_oxide `with-alloc`,
-lz4_flex `std`/`frame`/…); the demo Makefile is the reference
-recipe, with `-O -C overflow-checks=on` throughout.
+(edition 2024; the rest edition 2021), unicode_ident →
+proc_macro2 → quote → syn, then the ratchet crates, then the
+model binary. ratchet/ratchet-stdlib/ratchet-kdb/ratchet-verify
+pass through `ratchet-expand` first; ratchet-sv and
+ratchet-formal contain no ratchet macros and compile straight
+from the seed. Feature cfgs match the upstream dependency graph
+(e.g. miniz_oxide `with-alloc`, lz4_flex `std`/`frame`/…, syn
+`full`/`parsing`/`printing`/`derive`/`clone-impls`) with one
+deliberate divergence: the `proc-macro` feature of
+proc-macro2/quote/syn is off (no libproc_macro in
+wasm32-wasip1; proc-macro2's fallback implementation runs).
+The demo Makefile is the reference recipe, with
+`-O -C overflow-checks=on` throughout. The syn/formal/sv/verify
+rlibs are large and slow to compile first time; they are only
+built for targets that depend on them (`make crg`/`make formal`
+in the demo), never for Simulate/Debug.
 
 ## Driver check: not run in the browser
 
@@ -83,19 +108,73 @@ multiple-driver / interface discipline check) stays native/CI. A
 model that compiles and simulates here can still fail the driver
 check there; treat the browser as the fast loop, CI as the gate.
 
-## Demo: ratchet-pipeline
+## Solver discharge: single-solver z3 via `env.smt_eval`
 
-`examples/projects/ratchet-pipeline/` — the ratchet-stdlib pipeline
-(fetch → decode → execute → retire, redirect/flush) running
-`demo_program()` for 64 ticks. `src/main.rs` constructs
-`TopPipelineCL`, elaborates, writes `build/design.kdb`, traces
-`build/dump.fst` over `tick_reset()` + 64 ticks, and prints the
-final `pc`/`halted`/`retired` plus artifact sizes. Compile builds
-`build/sim.wasm`; Simulate runs it and WHAT adopts the KDB/FST for
-hierarchy browsing, waveform and driver tracing (execute →
-redirect → fetch first). The harness is expanded too, so defining
-your own components in `main.rs` works; the Makefile comments walk
-the whole flow.
+ratchet-formal's SMT discharge and CRG sampling, and
+ratchet-verify's CRG adapter over them, run in the browser on
+exactly one solver: z3 behind the synchronous host import
+`env.smt_eval(ptr, len, outPtr, outCap) -> len` (docs/z3.md),
+provided by `wasirun` and not by Simulate. Upstream discharges
+through solver subprocesses with z3+cvc5 pair agreement; the
+vendored seed patches that out (PIN.json lists every patch):
+`smt.rs` discharge, `crg.rs`'s incremental Session (now a
+bounded transcript replayed per query), and `solver.rs`
+configuration (default single-engine z3; pair/non-z3 shapes
+refuse by name, including via `RATCHET_FORMAL_SOLVERS`/
+`RATCHET_FORMAL_AGREEMENT`). **No two-solver agreement is
+claimed from a browser run** — a verdict is z3's alone, and
+summaries label it single-solver. The host z3 context is shared
+per guest run, so every query starts with `(reset)` and replays
+its declarations/assertions for isolation; CRG push/pop are
+guest-side transcript truncation. Per-query timeouts are z3's
+`:timeout` option (the host call cannot be interrupted from the
+guest); `unknown` is never a proof. Binaries using the bridge
+link with `--allow-undefined` so `env.smt_eval` stays an import.
+The formal SV-tool legs (yosys/sby subprocesses, CL↔SV
+refinement) have no browser equivalent and skip/refuse by name.
+Native builds of the vendored seed compile, but discharge is a
+named error there — use upstream ratchet-formal natively.
+
+## Demo: ratchet-picorv32
+
+`examples/projects/ratchet-picorv32/` — PicoRV32 converted to
+ratchet CL components, running the same `hello.c` firmware as the
+picorv32-hello RTL demo (`Hello from PicoRV32! fib(12) = 144`).
+`Picorv32CL` transliterates `picorv32.v` at that demo's
+configuration (slow PCPI mul/div, no compressed ISA, dualport
+regs, two-stage shift); `SocTbCL` mirrors `soc_tb.v` (128 KB RAM,
+UART at `0x10000000`, done at `0x20000000`, 10-cycle reset,
+watchdog, trap watcher; debug ROM omitted). The Makefile builds
+the firmware with `riscv-clang` + `elf2hex` (dense layout at 0) and the model as
+`build/sim.wasm`; Simulate runs it and WHAT adopts the KDB/FST
+for hierarchy browsing, waveform and driver tracing (try
+`TOP.cpu.reg_pc[31:0]`). Trace-compared against the RTL under
+Verilator: 29905/29905 cycles identical (state, pc, memory
+interface, trap, count_instr), plus one final cycle acknowledging
+the DONE write that soc_tb `$finish`es on. The model does not use
+ratchet-stdlib, so its Makefile skips that rlib. Testbench RAM is
+a 128-word code array plus a sparse 128-word write overlay —
+larger firmware/write footprints refuse by name.
+
+`make crg` runs `src/crg_main.rs`: constrained-random OP-IMM
+stimulus (ratchet-verify CRG adapter; hard legality, `dist`,
+soft, solve-before) printed with encodings, legality re-checked
+per sample. `make formal` runs `src/formal_main.rs`: three
+PicoRV32-shaped properties proved by negation plus a SAT model
+check, single-solver z3 as above. Both build the
+verify/formal/sv/syn rlib chain on first use (minutes, OPFS-cached
+after) and run under `wasirun` with the `env.smt_eval` bridge.
+
+Debug works on the demo: the Makefile `debug` target builds
+`build/sim-debug.wasm` (the same model plus a debug harness
+implementing the ring-v2 contract) and `build/hello.elf`, and the
+Debug tab pauses at the firmware entry, with breakpoints,
+single-step, halt, one write watchpoint, register/memory pokes
+and a waveform snapshot on halt. `ebreak` in firmware pauses as a
+breakpoint. The contract is generic — docs/debug-contract.md
+"Ratchet backend" is what another ratchet RISC-V model implements
+to get the same Debug tab; nothing demo-specific is wired into
+WHAT.
 
 ## Honest limits
 
@@ -103,13 +182,21 @@ the whole flow.
   the seeded set, compiled as explicit rlib rules; adding a crate
   means seeding its source and writing its rule (feature cfgs and
   `--extern`s by hand). Other proc-macro attributes refuse by name.
-- **No Debug support.** There is no debug target or DM contract;
-  the Debug tab refuses ratchet projects by name. Compile,
-  Simulate and the waveform tab only.
+- **Debug is contract-scoped.** Debug needs a Makefile `debug`
+  target building `build/sim-debug.wasm` with the ring-v2 env
+  imports plus `build/hello.elf`; without a Makefile, without
+  that target, or with missing imports the Debug tab refuses by
+  name. V1 geometry is fixed: RV32, RAM 128 KiB at 0, pause
+  between ticks at an instruction boundary, 32 breakpoints, one
+  write watchpoint, no PC/CSR writes (docs/debug-contract.md
+  "Ratchet backend").
 - **Compile time.** First build downloads the rustc toolchain
   (split lazy-tools assets, cached in OPFS after) and compiles
-  nine crates — minutes. The OPFS rlib cache makes repeat builds
-  fast; editing `main.rs` recompiles only the model.
+  the dependency crates — minutes. The OPFS rlib cache makes
+  repeat builds fast; editing `main.rs` recompiles only the
+  model. `make crg`/`make formal` add the large
+  syn/formal/sv/verify chain on first use, and the first solver
+  call downloads the z3 assets (docs/z3.md).
 - **Cross-origin isolation required** (SharedArrayBuffer for the
   rustc host, as in docs/rustc-wasm.md): without COOP/COEP —
   notably in-app WebViews and some Safari contexts — the toolchain
