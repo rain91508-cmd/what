@@ -41,6 +41,7 @@ import { exportDiagramDrawio, exportDiagramSvg } from '../modules/diagram/diagra
 import {
   diagramSymbolForModule, resolveDiagramSymbols,
 } from '../modules/diagram/diagramSymbols';
+import { getCompatibleSignalConnections } from '../modules/diagram/diagramConnectionCompatibility';
 
 const KNOB_COLORS: Record<number, string> = {
   [PortDirection.INPUT]: '#58a6ff',
@@ -389,7 +390,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
       }
       let grew = false;
       for (const gid of gids) {
-        if (!cache.has(gid)) { await getConnections(gid, cache); grew = true; }
+        if (!cache.has(gid)) {
+          cache.set(gid, await getCompatibleSignalConnections(gid));
+          grew = true;
+        }
       }
       const nets = new Set<number>();
       for (const gid of gids) {
@@ -400,7 +404,10 @@ export const BlockDiagramWindow: React.FC<Props> = ({
         }
       }
       for (const gid of nets) {
-        if (!cache.has(gid)) { await getConnections(gid, cache); grew = true; }
+        if (!cache.has(gid)) {
+          cache.set(gid, await getCompatibleSignalConnections(gid));
+          grew = true;
+        }
       }
       if (!cancelled && grew) setConnVersion(v => v + 1);
     })();

@@ -262,6 +262,14 @@ async function noteArtifacts(
     simVvpPresent: pathCache.includes('build/sim.vvp'),
     fst,
   });
+  if (fst) {
+    const writtenRel = `build/${fst.name}`;
+    const writtenSig = await readArtifactSignature(root, writtenRel);
+    if (writtenSig) {
+      artifactBaseline?.set(writtenRel, writtenSig);
+      adoptedArtifacts.set(writtenRel, writtenSig);
+    }
+  }
   // noteShellArtifacts mirrors an imported KDB to build/design.kdb. If
   // that file was not part of this scan (e.g. the shell produced
   // build/gates.kdb), mark the mirrored copy as already observed so the
@@ -313,6 +321,14 @@ async function adoptChangedArtifacts(before: ArtifactScan): Promise<void> {
     simVvpPresent: pathCache.includes('build/sim.vvp'),
     fst,
   });
+  if (fst) {
+    const writtenRel = `build/${fst.name}`;
+    const writtenSig = await readArtifactSignature(root, writtenRel);
+    if (writtenSig) {
+      artifactBaseline?.set(writtenRel, writtenSig);
+      adoptedArtifacts.set(writtenRel, writtenSig);
+    }
+  }
   // noteShellArtifacts mirrors the KDB onto build/design.kdb,
   // bumping its mtime; re-baseline baseline + adopted with the
   // canonical signature so a later scan does not re-adopt it.

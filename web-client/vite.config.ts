@@ -36,6 +36,14 @@ export default defineConfig(({ mode }) => {
     },
     build: {
       target: 'es2022',
+      // ZenFS's Async mixin detects replayed calls from stack frame names
+      // (__patched__ / __replay__). esbuild's keepNames only sets the
+      // function's .name property, not the stack frame name, so production
+      // deadlocks rmdir/mv. Terser's keep_fnames preserves the real names.
+      minify: 'terser',
+      terserOptions: {
+        keep_fnames: true,
+      },
       rollupOptions: {
         output: {
           manualChunks: {

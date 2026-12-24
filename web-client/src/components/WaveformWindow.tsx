@@ -372,6 +372,21 @@ export function WaveformWindow({
   useEffect(() => {
     if (sharedProvider && providerInstanceRef.current && sharedProvider !== providerInstanceRef.current) {
       providerInstanceRef.current = sharedProvider;
+      // A recreated provider means a brand-new worker with no canvas or
+      // signal state. The canvas remount below must redraw even when the
+      // viewport/signal params are unchanged from the previous worker.
+      lastRenderParamsRef.current = {
+        signalPrefix: '',
+        spaceBeforeBracket: false,
+        viewportTimeStart: 0,
+        viewportTimeEnd: 0,
+        canvasWidth: 0,
+        canvasHeight: 0,
+        signalListHash: '',
+        timeConfigHash: '',
+        visibleStartRow: -1,
+        visibleEndRow: -1,
+      };
       if (canvasTransferredRef.current) {
         console.log(`[WaveformWindow] Provider recreated — remounting canvas for the new worker: ${canvasIdRef.current}`);
         canvasTransferredRef.current = false;

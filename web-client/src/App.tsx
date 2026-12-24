@@ -1279,10 +1279,24 @@ function App() {
     const projFile = projNow.kdbFileMap.get(fileId)
     if (!projFile) return false
     const live = projNow.files.find(f => f.name === projFile)
-    if (!live) return false
+    let liveContent: string | undefined
+    if (live) {
+      liveContent = live.content
+    } else {
+      const opened = projNow.explorerFiles.find(f => f.path === projFile)
+      if (opened) {
+        liveContent = opened.content
+      } else {
+        try {
+          liveContent = (await projectService.openExplorerFile(projFile)).content
+        } catch {
+          return false
+        }
+      }
+    }
     const snapshot = await kdbManager.getSourceFileContent(fileId)
     if (snapshot === null) return false
-    const diff = getLineDiff(projFile, snapshot, live.content)
+    const diff = getLineDiff(projFile, snapshot, liveContent)
     const liveLine = diff.mapSnapshotLine(snapshotLine)
     if (liveLine === null) return false
     openProjectFileTab(projFile, liveLine, forceNewTab, sourceContext)
@@ -2802,9 +2816,26 @@ function App() {
 
   const buildProjectKdbFileMap = useCallback(async () => {
     const infos = await kdbManager.getAllSourceFileInfo()
+    const proj = projectService.getCurrent()
+    const projectPaths = new Set<string>()
+    if (proj) {
+      for (const entry of proj.tree) {
+        if (entry.kind === 'file') projectPaths.add(entry.path)
+      }
+      for (const file of proj.files) projectPaths.add(projectStore.srcRelPath(file.name))
+      for (const file of proj.explorerFiles) projectPaths.add(file.path)
+    }
     const map = new Map<number, string>()
     for (const info of infos) {
-      if (info.path.startsWith('/src/')) map.set(info.id, info.path.slice('/src/'.length))
+      const path = info.path.replace(/^\/+/, '')
+      if (path.startsWith('src/')) {
+        const name = path.slice('src/'.length)
+        if (!proj || projectPaths.has(path) || proj.files.some(f => f.name === name)) {
+          map.set(info.id, name)
+        }
+      } else if (path && (!proj || projectPaths.has(path))) {
+        map.set(info.id, path)
+      }
     }
     projectService.setKdbFileMap(map)
   }, [])
