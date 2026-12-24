@@ -17,7 +17,7 @@ def report(tag, ok, detail=""):
     print(f"[{'PASS' if ok else 'FAIL'}] {tag} {detail if not ok else ''}", flush=True)
 
 with sync_playwright() as p:
-    b = p.chromium.launch(args=["--use-gl=swiftshader", "--enable-unsafe-swiftshader"])
+    b = p.chromium.launch(headless=True, args=["--headless=new", "--use-gl=swiftshader", "--enable-unsafe-swiftshader"])
     pg = b.new_page(viewport={"width": 1700, "height": 1050})
     pg.on("pageerror", lambda e: print("PAGEERROR:", str(e)[:200], flush=True))
     load_dtype(pg)

@@ -49,7 +49,7 @@ def drag(pg, x, y, dx):
 def main():
     ck = harness2.Checker("msgtabs")
     with sync_playwright() as pw:
-        browser = pw.chromium.launch()
+        browser = pw.chromium.launch(headless=True, args=["--headless=new"])
         ctx = browser.new_context(viewport={"width": 1600, "height": 950})
         pg = ctx.new_page()
         pg.goto(harness2.URL)

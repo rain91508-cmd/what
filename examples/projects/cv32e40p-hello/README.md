@@ -28,7 +28,7 @@ The first browser compile downloads the pinned Verilator/Clang packages; subsequ
 
 `make native-debug` remains the existing native Verilator regression for CV32E40P's direct Sdext debug interface. It checks external halt, DRET, single-step, DCSR cause/DPC, and the stepped architectural register result. This target is deliberately separate from the browser wrapper and is not part of the default browser flow.
 
-WHAT browser Debug is **not claimed**: upstream's Verilator backend does not currently support browser Debug/VPI, so this project does not alter the shared backend or pretend that browser Debug works. The browser deliverable is Compile/Simulate plus KDB/FST.
+Browser Debug is supported: the wrapper drives `dbg_pc_valid` and `dbg_commit_ack` from the core's `id_valid && is_decoding` signals, so breakpoints resolve and hit in the browser Debug session. `web-client/tests/checkers/check_cv32e40p_debug.py` covers breakpoint set/hit, single-step, resume and restart.
 
 ## Other targets
 

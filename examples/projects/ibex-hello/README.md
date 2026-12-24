@@ -25,7 +25,7 @@ make verilator-sim
 make native-debug
 ```
 
-`native-debug` checks Ibex's native halt, single-step, DPC, GPR, and DRET resume behavior. This is deliberately separate from the browser flow. WHAT Debug is unsupported by the upstream Verilator backend; this demo does **not** claim browser Debug support or end-to-end browser Debug parity.
+`native-debug` checks Ibex's native halt, single-step, DPC, GPR, and DRET resume behavior. Browser Debug is also supported: the wrapper reports `pc_if` and `if_stage_i.if_instr_valid` so breakpoints match the PC saved on debug entry. `web-client/tests/checkers/check_ibex_debug.py` covers breakpoint set/hit, single-step, resume and restart.
 
 ## Gate-level flow
 `make synth-gates` maps the parameterized `ibex_gate_top` through Yosys and the bundled CMOS cell library to `build/synth-gates.v`. `make compile-gates` creates `build/gates.kdb` and `build/gates.vvp`; `make sim-gates` runs the bus-driven firmware testbench with `+firmware=...`, prints UART writes, stops at `0x20000000`, and fails after 200000 cycles. Requires Yosys, Icarus Verilog, and the existing firmware image.
