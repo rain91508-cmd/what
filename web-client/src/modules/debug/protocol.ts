@@ -211,9 +211,9 @@ export type DmWorkerRequest =
        *  stored before the sim starts, so a write before the
        *  entry pause is caught too). Null = none. */
       watchpoint: DebugWatchpoint | null;
-      /** Verilator session (ring v2, 192 slots; BP SAB 96):
-       *  present only for a Verilator debug session. Entry is
-       *  always reset-halt (debug_req held through reset; no
+      /** Ring-v2 session (Verilator or ratchet; 192 slots, BP
+       *  SAB 96): present only for a ring-v2 debug session.
+       *  Entry is always reset-halt (pause at e_entry; no
        *  entry breakpoint slot is consumed) regardless of
        *  `entryMode`. ramBase/ramSize bound SBA, the call-stack
        *  walk, and memory/disassembly ranges. Addresses are JS
@@ -295,7 +295,8 @@ export interface SimWorkerRunRequest {
   bpSab: SharedArrayBuffer;
 }
 
-/** Verilator debug sim (phase 4): `designBytes` is
+/** Ring-v2 debug sim (phase 4; Verilator or ratchet):
+ *  `designBytes` is
  *  build/sim-debug.wasm (the debug harness variant with
  *  env.ring_* and env.bp_load imports — their presence is the
  *  debug-capable artifact check), `firmwareHexBytes` the

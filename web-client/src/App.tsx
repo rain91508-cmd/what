@@ -3441,7 +3441,10 @@ function App() {
       /what-verilator|sim-debug\.wasm|build\/sim\.wasm/.test(makefileText) ||
       (debugMakefileVerilator?.project === projNow?.name &&
         debugMakefileVerilator?.verilator) ||
-      projNow?.manifest.backend === 'verilator'
+      projNow?.manifest.backend === 'verilator' ||
+      // Ratchet Makefile projects debug via build/sim-debug.wasm
+      // too (ring v2, RV32); default the picker there as well.
+      projNow?.manifest.backend === 'ratchet'
     const defaultDesign = verilatorShaped ? 'build/sim-debug.wasm' : 'build/sim.vvp'
     const byDefaultFirst = (def: string) => (a: string, b: string) =>
       a === def ? -1 : b === def ? 1 : a.localeCompare(b)

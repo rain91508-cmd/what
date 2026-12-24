@@ -13,6 +13,15 @@ import {
   type VerilatorWorkerResult,
 } from '../modules/sim/verilatorToolchain';
 import { convertVerilatorJsonToKdb } from '../modules/sim/verilatorKdb';
+import {
+  SMT_BRIDGE_MAX_PAYLOAD,
+  SMT_STATE_CLOSED,
+  SMT_STATE_ERROR,
+  SMT_STATE_REQUEST,
+  SMT_STATE_RESPONSE,
+  smtBridgeControl,
+  smtBridgePayload,
+} from '../modules/sim/smtBridgeProtocol';
 
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
@@ -755,9 +764,78 @@ async function runSim(
     get: (target, prop) =>
       (target as Record<string, unknown>)[prop as string] ?? (() => ERRNO.NOSYS),
   });
-  const instance = await WebAssembly.instantiate(module, {
-    wasi_snapshot_preview1: wasiProxy,
-  });
+  // Generic SMT host bridge (docs/z3.md): a guest importing
+  // env.smt_eval gets exactly that one env import, backed by the
+  // page-side z3 session over the request's SAB. Synchronous from
+  // the guest's perspective (this worker blocks in Atomics.wait),
+  // asynchronous JS on the other side. Guests without the import
+  // are unaffected; other env imports still fail instantiation
+  // (the shell refuses them by name before this runs).
+  const imports: WebAssembly.Imports = { wasi_snapshot_preview1: wasiProxy };
+  const wantsSmt = WebAssembly.Module.imports(module).some(
+    (i) => i.module === 'env' && i.name === 'smt_eval',
+  );
+  if (wantsSmt) {
+    if (!request.smtSab) {
+      throw new Error(
+        'guest imports env.smt_eval but no SMT bridge was provided ' +
+          '(run it with wasirun in a cross-origin-isolated origin)',
+      );
+    }
+    const control = smtBridgeControl(request.smtSab);
+    const payload = smtBridgePayload(request.smtSab);
+    // Full response held for the drain call when outCap was too
+    // small (return value > outCap): smt_eval(0, 0, outPtr, cap)
+    // copies it without re-evaluating (evaluation has side
+    // effects: push/pop/assert must not run twice).
+    let pending: Uint8Array | null = null;
+    let pendingError = false;
+    const deliver = (outPtr: number, outCap: number): number => {
+      const bytes = pending!;
+      const n = Math.min(bytes.byteLength, Math.max(outCap, 0));
+      if (n > 0) memBytes(outPtr, n).set(bytes.subarray(0, n));
+      if (bytes.byteLength <= outCap) pending = null;
+      // Negative on host error: magnitude is the message length.
+      return pendingError ? -bytes.byteLength : bytes.byteLength;
+    };
+    imports.env = {
+      smt_eval(ptr: number, len: number, outPtr: number, outCap: number): number {
+        if (len === 0 && pending) return deliver(outPtr, outCap);
+        pending = null;
+        pendingError = false;
+        if (len < 0 || len > SMT_BRIDGE_MAX_PAYLOAD) {
+          pending = encoder.encode(
+            `smt_eval request of ${len} bytes exceeds the ` +
+              `${SMT_BRIDGE_MAX_PAYLOAD}-byte bridge buffer`,
+          );
+          pendingError = true;
+          return deliver(outPtr, outCap);
+        }
+        payload.set(memBytes(ptr, len));
+        Atomics.store(control, 1, len);
+        Atomics.store(control, 0, SMT_STATE_REQUEST);
+        Atomics.notify(control, 0);
+        for (;;) {
+          const state = Atomics.load(control, 0);
+          if (state === SMT_STATE_RESPONSE || state === SMT_STATE_ERROR) {
+            const respLen = Atomics.load(control, 1);
+            pending = payload.slice(0, respLen);
+            pendingError = state === SMT_STATE_ERROR;
+            Atomics.store(control, 0, 0);
+            Atomics.notify(control, 0);
+            return deliver(outPtr, outCap);
+          }
+          if (state === SMT_STATE_CLOSED) {
+            pending = encoder.encode('smt_eval bridge closed by host');
+            pendingError = true;
+            return deliver(outPtr, outCap);
+          }
+          Atomics.wait(control, 0, state);
+        }
+      },
+    };
+  }
+  const instance = await WebAssembly.instantiate(module, imports);
   memory = instance.exports.memory as WebAssembly.Memory;
   let code = 0;
   let error: string | undefined;

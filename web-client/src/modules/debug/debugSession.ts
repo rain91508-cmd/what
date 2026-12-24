@@ -131,7 +131,8 @@ export interface DebugState {
   } | null;
   /** Phase 4: this session runs a Verilator sim-debug.wasm
    *  (ring v2, RV64 regs as hex, RAM poke cache caveat in the
-   *  memory pane). False for Icarus sessions. */
+   *  memory pane). False for Icarus sessions and for ratchet
+   *  ring-v2 sessions (RV32, RAM at 0, no cache caveat). */
   verilatorDebug: boolean;
 }
 
@@ -191,11 +192,13 @@ async function fetchDebugArtifact(name: string): Promise<ArrayBuffer> {
   return buf;
 }
 
-// ---- Phase 4 Verilator debug helpers ----
+// ---- Phase 4 ring-v2 debug helpers (Verilator + ratchet) ----
 
-/** Env imports a sim-debug.wasm must carry (harness_debug.cpp ring
- *  transport). Presence is the debug-capable-artifact detection;
- *  absence is a named missing-contract refusal at session start. */
+/** Env imports a sim-debug.wasm must carry (the ring-v2 debug
+ *  harness transport, harness_debug.cpp for Verilator and the
+ *  equivalent ratchet harness). Presence is the
+ *  debug-capable-artifact detection; absence is a named
+ *  missing-contract refusal at session start. */
 const REQUIRED_DEBUG_IMPORTS = [
   'ring_load', 'ring_store', 'ring_wait', 'ring_notify',
   'bp_load', 'options_load', 'fst_snapshot',
@@ -253,6 +256,17 @@ function deriveRamGeometry(
     ? hintSize
     : Math.max(1024 * 1024, Math.ceil(extent / 65536) * 65536);
   return { ramBase, ramSize };
+}
+
+/** Ratchet-shaped project: backend setting, or the seeded
+ *  what-ratchet/ tree (a Makefile project that seeded the
+ *  ratchet sources without recording the backend). */
+function isRatchetProject(projectName: string): boolean {
+  const proj = projectService.getCurrent();
+  return !!proj && proj.name === projectName &&
+    (proj.manifest.backend === 'ratchet' ||
+      (proj.tree ?? []).some((e) => e.path === 'what-ratchet' ||
+        e.path.startsWith('what-ratchet/')));
 }
 
 async function readMakefileText(
@@ -446,10 +460,12 @@ class DebugSessionManager {
       fstSnapshot: null,
       // Known from the picked artifact before async detection:
       // register width / placeholders are RV64 from the first
-      // 'starting' frame, not only after runStartVerilator.
+      // 'starting' frame, not only after runStartRingV2 — except
+      // ratchet projects, whose ring-v2 session is RV32.
       verilatorDebug: designSource.kind === 'project' &&
         (designSource.path === 'build/sim-debug.wasm' ||
-          designSource.path === 'build/sim.wasm'),
+          designSource.path === 'build/sim.wasm') &&
+        !isRatchetProject(options.projectName),
     });
     this.verilatorSession = false;
     this.consoleHandler?.({ type: 'start', projectName: options.projectName });
@@ -522,28 +538,34 @@ class DebugSessionManager {
         ? projectStore.readProjectBytes(options.projectName, src.path)
         : src.kind === 'upload' ? src.bytes : null;
 
-    // Phase 4 Verilator debug detection (default design picker
-    // only; an explicitly picked .vvp always takes the Icarus
-    // path): backend Tier A cva6, or a Makefile project whose
-    // Makefile/tree is Verilator-shaped. Scope is CVA6 Tier A +
-    // Makefile (G-D9): other Verilator shapes refuse by name,
-    // never fall through to Icarus.
+    // Ring-v2 debug detection (default design picker only; an
+    // explicitly picked .vvp always takes the Icarus path):
+    // ratchet Makefile projects, Verilator backend Tier A cva6,
+    // or a Makefile project whose Makefile/tree is
+    // Verilator-shaped. Scope is CVA6 Tier A + Makefile (G-D9)
+    // + ratchet Makefile: other shapes refuse by name, never
+    // fall through to Icarus.
     if (isDefaultDesign) {
       const proj = projectService.getCurrent();
       if (proj && proj.name === options.projectName) {
         const tree = proj.tree ?? [];
         const hasMakefile = tree.some(
           (e) => e.path === 'Makefile' || e.path === 'makefile');
-        if (proj.manifest.backend === 'ratchet' ||
-            tree.some((e) => e.path === 'what-ratchet' ||
-              e.path.startsWith('what-ratchet/'))) {
-          // Ratchet Makefile projects build build/sim.wasm too, but
-          // there is no Debug support (no debug target, no DM
-          // contract) — refuse by name, never route to Verilator
-          // debug or fall through to Icarus.
-          throw new Error(
-            'ratchet backend has no Debug support — use Compile/Simulate ' +
-            'and the waveform tab (docs/ratchet-backend.md)');
+        if (isRatchetProject(options.projectName)) {
+          // Ratchet is Makefile-based only: a ratchet project
+          // without a Makefile refuses by name (as Compile/
+          // Simulate do), never falls through to Icarus. With a
+          // Makefile it routes into the same ring-v2 session as
+          // Verilator, kind 'ratchet' (RV32, RAM 128 KiB at 0;
+          // docs/debug-contract.md "Ratchet backend").
+          if (!hasMakefile) {
+            throw new Error(
+              'ratchet debug needs a Makefile with a `debug` target ' +
+              'building build/sim-debug.wasm — ratchet projects are ' +
+              'Makefile-based (docs/ratchet-backend.md); add one or ' +
+              'use Compile/Simulate');
+          }
+          return this.runStartRingV2(gen, options, 'ratchet');
         }
         if (!hasMakefile && proj.manifest.backend === 'verilator') {
           if (proj.manifest.verilator.template !== 'cva6') {
@@ -553,7 +575,7 @@ class DebugSessionManager {
               `${JSON.stringify(proj.manifest.verilator.template || '(Tier B wrapper)')}) ` +
               '— use Compile/Simulate and the waveform tab');
           }
-          return this.runStartVerilator(gen, options, 'backend');
+          return this.runStartRingV2(gen, options, 'backend');
         }
         if (hasMakefile) {
           const makefile = await readMakefileText(proj);
@@ -564,7 +586,7 @@ class DebugSessionManager {
             (makefile !== null &&
               /what-verilator|sim-debug\.wasm|build\/sim\.wasm/.test(makefile));
           if (verilatorMakefile) {
-            return this.runStartVerilator(gen, options, 'makefile');
+            return this.runStartRingV2(gen, options, 'makefile');
           }
         }
       }
@@ -572,13 +594,14 @@ class DebugSessionManager {
     if (designSource.kind === 'project' &&
         (designSource.path === 'build/sim-debug.wasm' ||
           designSource.path === 'build/sim.wasm')) {
-      // A Verilator artifact was picked but detection above did
-      // not route it (not a supported Verilator shape): refuse
-      // by name, never feed wasm to the Icarus path.
+      // A sim-debug/sim wasm artifact was picked but detection
+      // above did not route it (not a supported ring-v2 shape):
+      // refuse by name, never feed wasm to the Icarus path.
       throw new Error(
-        `${designSource.path} is a Verilator artifact but this project ` +
-        'is not a supported Verilator debug shape (CVA6 Tier A backend ' +
-        'or a Makefile project with a debug target) — pick a .vvp design ' +
+        `${designSource.path} is a Verilator/ratchet artifact but this ` +
+        'project is not a supported debug shape (CVA6 Tier A backend, ' +
+        'a Verilator Makefile project, or a ratchet Makefile project, ' +
+        'each with a debug target) — pick a .vvp design ' +
         'or use Compile/Simulate');
     }
     let design = await readSource(designSource);
@@ -760,26 +783,33 @@ class DebugSessionManager {
     dmWorker.postMessage({ type: 'wait-entry' });
   }
 
-  /** Phase 4 Verilator debug start (CVA6 Tier A backend or
-   *  Makefile project): build sim-debug.wasm on first Debug start
-   *  (backend: toolchain compile with harness_debug.cpp + trace,
-   *  OPFS-cached; Makefile: `make debug` convention), verify the
-   *  env.ring_* contract by import inspection, derive firmware64.hex
-   *  from the ELF, and launch DM (verilator mode, ring v2) + sim
-   *  worker (run-verilator). Entry is reset-halt (debug_req held
-   *  through reset; dpc = e_entry exact). Absent debug target /
-   *  artifact / imports are named refusals — never an Icarus
-   *  fallthrough. */
-  private async runStartVerilator(
+  /** Ring-v2 debug start (Verilator CVA6 Tier A backend,
+   *  Verilator Makefile project, or ratchet Makefile project):
+   *  build sim-debug.wasm on first Debug start (backend:
+   *  toolchain compile with harness_debug.cpp + trace,
+   *  OPFS-cached; Makefile kinds: `make debug` convention),
+   *  verify the env.ring_* contract by import inspection, derive
+   *  the firmware hex from the ELF, and launch DM (ring-v2 mode)
+   *  + sim worker (run-verilator). Entry is reset-halt (pause at
+   *  e_entry before anything executes; no entry breakpoint
+   *  slot). Ratchet geometry is fixed by contract: XLEN 32, RAM
+   *  128 KiB at 0, firmware build/hello.elf seeded as
+   *  build/firmware.hex (docs/debug-contract.md "Ratchet
+   *  backend"). Absent debug target / artifact / imports are
+   *  named refusals — never an Icarus fallthrough. */
+  private async runStartRingV2(
     gen: number,
     options: DebugSessionOptions,
-    kind: 'backend' | 'makefile',
+    kind: 'backend' | 'makefile' | 'ratchet',
   ): Promise<void> {
+    const label = kind === 'ratchet' ? 'ratchet' : 'Verilator';
     const proj = projectService.getCurrent();
     if (!proj || proj.name !== options.projectName) {
-      throw new Error('Verilator debug: project is not open');
+      throw new Error(`${label} debug: project is not open`);
     }
-    this.verilatorSession = true;
+    // Address non-truncation is a Verilator/RV64 need; ratchet
+    // is RV32 with RAM at 0, so addresses normalize as Icarus.
+    this.verilatorSession = kind !== 'ratchet';
     this.buildAbort = new AbortController();
     const buildSignal = this.buildAbort.signal;
     // Build progress heartbeat: the Makefile clang++ step is one
@@ -828,7 +858,9 @@ class DebugSessionManager {
       `(last step: ${lastBuildLine.slice(0, 200) || 'none'}) — ` +
       'the build was aborted; Compile first, then Debug, or check the Console');
     this.set({
-      verilatorDebug: true,
+      // RV64 placeholders / cache caveat are Verilator-only;
+      // ratchet shows RV32 registers and RAM-at-0 placeholders.
+      verilatorDebug: kind !== 'ratchet',
       designPath: 'build/sim-debug.wasm',
       detail: buildDetail(),
     });
@@ -841,31 +873,42 @@ class DebugSessionManager {
       }
       if (elfSource.kind === 'none') {
         throw new Error(
-          'Verilator debug needs a firmware ELF (entry, symbols, RAM image) — pick one');
+          `${label} debug needs a firmware ELF (entry, symbols, RAM image) — pick one`);
       }
       const candidates: string[] = [];
       if (elfSource.kind === 'project') candidates.push(elfSource.path);
-      if (manifest.verilator.firmware) candidates.push(manifest.verilator.firmware);
-      candidates.push('build/hello.elf', 'include/firmware/hello.elf');
+      if (kind === 'ratchet') {
+        // Contract firmware path; no manifest/include fallbacks.
+        candidates.push('build/hello.elf');
+      } else {
+        if (manifest.verilator.firmware) candidates.push(manifest.verilator.firmware);
+        candidates.push('build/hello.elf', 'include/firmware/hello.elf');
+      }
       for (const path of [...new Set(candidates)]) {
         const bytes = await projectStore.readProjectBytes(options.projectName, path);
         if (bytes && bytes.length > 0) return { bytes, path };
       }
       throw new Error(
         `no firmware ELF found (looked for ${[...new Set(candidates)].join(', ')}) ` +
-        '— build the firmware first or set the firmware path in project settings');
+        (kind === 'ratchet'
+          ? '— `make debug` must also build build/hello.elf'
+          : '— build the firmware first or set the firmware path in project settings'));
     };
 
     let design: Uint8Array;
     let elf: { bytes: Uint8Array; path: string };
     try {
-    if (kind === 'makefile') {
+    if (kind !== 'backend') {
       const shell = await import('../shell/shellService');
       if (!await shell.hasMakeDebugTarget()) {
-        throw new Error(
-          'Makefile has no debug target — Verilator debug runs `make debug` ' +
-          'expecting build/sim-debug.wasm (harness_debug.cpp, env.ring_* imports); ' +
-          'add that target or use Compile/Simulate');
+        throw new Error(kind === 'ratchet'
+          ? 'Makefile has no debug target — ratchet debug runs `make debug` ' +
+            'expecting build/sim-debug.wasm with env.ring_* imports ' +
+            '(docs/debug-contract.md "Ratchet backend"); ' +
+            'add that target or use Compile/Simulate'
+          : 'Makefile has no debug target — Verilator debug runs `make debug` ' +
+            'expecting build/sim-debug.wasm (harness_debug.cpp, env.ring_* imports); ' +
+            'add that target or use Compile/Simulate');
       }
       await projectService.saveAllFiles();
       const r = await shell.runMakeDebugTarget((l) => {
@@ -948,30 +991,49 @@ class DebugSessionManager {
     }
     const missing = REQUIRED_DEBUG_IMPORTS.filter((n) => !envImports.includes(n));
     if (missing.length) {
-      throw new Error(
-        'build/sim-debug.wasm does not implement the Verilator debug contract: ' +
-        `missing env imports ${missing.map((n) => `env.${n}`).join(', ')} ` +
-        '(link harness_debug.cpp with --allow-undefined; a plain sim.wasm cannot debug)');
+      throw new Error(kind === 'ratchet'
+        ? 'build/sim-debug.wasm does not implement the ratchet debug contract: ' +
+          `missing env imports ${missing.map((n) => `env.${n}`).join(', ')} ` +
+          '(the debug harness must declare the env.ring_*/bp_load/' +
+          'options_load/fst_snapshot imports — docs/debug-contract.md ' +
+          '"Ratchet backend"; a plain sim.wasm cannot debug)'
+        : 'build/sim-debug.wasm does not implement the Verilator debug contract: ' +
+          `missing env imports ${missing.map((n) => `env.${n}`).join(', ')} ` +
+          '(link harness_debug.cpp with --allow-undefined; a plain sim.wasm cannot debug)');
     }
 
-    // ELF -> RAM geometry + firmware image. Explicit manifest RAM
-    // hints also apply to Makefile demos; otherwise derive from PT_LOAD.
+    // ELF -> RAM geometry + firmware image. Ratchet geometry is
+    // fixed by contract (XLEN 32, RAM 128 KiB at 0). Verilator:
+    // explicit manifest RAM hints also apply to Makefile demos;
+    // otherwise derive from PT_LOAD.
     const info = parseElfInfo(elf.bytes);
+    if (kind === 'ratchet' && info.xlen !== 32) {
+      throw new Error(
+        `ratchet debug is RV32 only (this ELF is ${info.xlen}-bit) — ` +
+        'ELF may not match this design');
+    }
     const rawVerilator = manifest.raw.verilator;
     const rawRamSize = rawVerilator && typeof rawVerilator === 'object'
       ? (rawVerilator as Record<string, unknown>).ramSize
       : undefined;
     const useManifestRamHint = kind === 'backend' ||
-      (typeof rawRamSize === 'number' && Number.isFinite(rawRamSize) && rawRamSize > 0);
-    const { ramBase, ramSize } = deriveRamGeometry(
-      info,
-      useManifestRamHint ? manifest.verilator.ramBase : 0,
-      useManifestRamHint ? manifest.verilator.ramSize : 0);
+      (kind === 'makefile' &&
+        typeof rawRamSize === 'number' && Number.isFinite(rawRamSize) && rawRamSize > 0);
+    const { ramBase, ramSize } = kind === 'ratchet'
+      ? { ramBase: 0, ramSize: RAM_SIZE }
+      : deriveRamGeometry(
+          info,
+          useManifestRamHint ? manifest.verilator.ramBase : 0,
+          useManifestRamHint ? manifest.verilator.ramSize : 0);
     if (info.entry < ramBase || info.entry >= ramBase + ramSize || (info.entry & 1) !== 0) {
       throw new Error(
         `ELF entry 0x${info.entry.toString(16)} is outside design RAM ` +
         `0x${ramBase.toString(16)}+0x${ramSize.toString(16)} — ELF may not match this design`);
     }
+    // Firmware image derived from the ELF (never the project's
+    // build/firmware.hex file, so RAM and symbols cannot drift);
+    // the sim worker seeds it as firmware.hex/firmware64.hex and
+    // build/firmware.hex (the ratchet contract path).
     const { firmwareSeedFiles } = await import('../sim/verilatorProject');
     let firmwareHex: Uint8Array;
     try {

@@ -65,6 +65,13 @@ export interface VerilatorWorkerRequest {
    * E2E and mirrors; the pinned versions are then the mirror's problem.
    */
   toolchainBase?: string;
+  /**
+   * runSim only: SMT bridge SAB (docs/z3.md). Present only when
+   * the guest imports env.smt_eval; the worker provides that one
+   * env import backed by this buffer, all other env imports stay
+   * unprovidable.
+   */
+  smtSab?: SharedArrayBuffer;
   /** kdb task: wrapper top module name. */
   top?: string;
 }
@@ -1264,6 +1271,8 @@ export interface VerilatorToolTaskOptions {
   /** runSim model bytes. */
   wasm?: Uint8Array;
   toolchainBase?: string;
+  /** runSim SMT bridge SAB, see VerilatorWorkerRequest.smtSab. */
+  smtSab?: SharedArrayBuffer;
   onLog?: (stream: 'stdout' | 'stderr', text: string) => void;
   /** Toolchain package download progress (clang fetch). */
   onProgress?: (done: number, total: number) => void;
@@ -1562,6 +1571,7 @@ export async function runVerilatorToolTask(
         files: seed.files,
         wasm: wasmBuffer,
         toolchainBase: opts.toolchainBase,
+        smtSab: opts.smtSab,
       },
       transfer,
       (event) => {
