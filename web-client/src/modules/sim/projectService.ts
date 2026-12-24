@@ -805,7 +805,7 @@ function useVerilatorBackend(proj: OpenProject): boolean {
  *  falling through to the Icarus pipeline. With a Makefile the
  *  make delegation above has already handled (or refused) it. */
 const RATCHET_NO_MAKEFILE =
-  'ratchet backend needs a Makefile — see ratchet-pipeline demo';
+  'ratchet backend needs a Makefile — see ratchet-picorv32 demo';
 function ratchetWithoutMakefile(proj: OpenProject): boolean {
   return proj.manifest.backend === 'ratchet' && !hasMakefileFile(proj);
 }

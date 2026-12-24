@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "name": "ratchet-picorv32",
+  "top": "soc",
+  "generation": "2005",
+  "backend": "ratchet",
+  "defines": [],
+  "includeDirs": [],
+  "files": [
+    "main.rs"
+  ],
+  "includeFiles": [
+    {
+      "dir": "firmware",
+      "name": "hello.c"
+    },
+    {
+      "dir": "firmware",
+      "name": "link.ld"
+    }
+  ],
+  "createdWith": "WHAT ratchet-picorv32 demo (Makefile, ratchet backend)"
+}

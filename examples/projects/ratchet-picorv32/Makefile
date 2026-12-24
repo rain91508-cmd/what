@@ -1,6 +1,7 @@
-# ratchet-pipeline — ratchet (cycle-level Rust model) built with the
-# WHAT shell toolchain: ratchet-expand + rustc + wasirun. See
-# docs/ratchet-backend.md in the WHAT repo.
+# ratchet-picorv32 — PicoRV32 as ratchet CL components (cycle-level
+# Rust model), built with the WHAT shell toolchain: ratchet-expand +
+# rustc + wasirun, running the same hello.c firmware as the
+# picorv32-hello RTL demo. See docs/ratchet-backend.md.
 #
 # Flow: what-ratchet/ is seeded by the shell on first use (the
 # ratchet / ratchet_stdlib / ratchet_kdb sources plus their small
@@ -28,7 +29,7 @@
 # Simulate and the waveform tab only.
 #
 # First build downloads the rustc toolchain (lazy, cached after)
-# and compiles nine crates; expect minutes the first time.
+# and compiles eight crates; expect minutes the first time.
 
 # --cap-lints allow: expanded stdlib code warns thousands of times;
 # the warnings are not actionable in the browser and flood the log.
@@ -37,8 +38,15 @@ RFLAGS = --target wasm32-wasip1 -O -C overflow-checks=on --cap-lints allow -L de
 .PHONY: all compile sim clean
 all: compile
 compile: build/sim.wasm
-sim: compile
+sim: compile build/firmware.hex
 	wasirun build/sim.wasm
+# Same hello.c as picorv32-hello, built with riscv-clang (dense
+# layout at 0; tcc32's sparse layout would need a sparse code
+# array in the testbench and bloats the KDB).
+build/firmware.hex: include/firmware/hello.c include/firmware/link.ld
+	mkdir -p build
+	riscv-clang --target=riscv32-unknown-elf -march=rv32im -mabi=ilp32 -nostdlib -Os -ffreestanding -fuse-ld=lld -B/usr/bin -Wl,--no-relax -Wl,-T,include/firmware/link.ld include/firmware/hello.c -o build/hello.elf
+	elf2hex --size 131072 build/hello.elf $@
 clean:
 	rm -rf build
 
@@ -63,10 +71,6 @@ build/expanded/ratchet/lib.rs: Makefile
 	ratchet-expand --out-dir build/expanded/ratchet what-ratchet/src/ratchet/*.rs
 build/libratchet.rlib: build/expanded/ratchet/lib.rs build/libfst_writer.rlib Makefile
 	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet --extern fst_writer=build/libfst_writer.rlib build/expanded/ratchet/lib.rs -o $@
-build/expanded/ratchet_stdlib/lib.rs: Makefile
-	mkdir -p build/expanded/ratchet_stdlib
-	ratchet-expand --out-dir build/expanded/ratchet_stdlib what-ratchet/src/ratchet_stdlib/*.rs
-build/libratchet_stdlib.rlib: build/expanded/ratchet_stdlib/lib.rs build/libratchet.rlib Makefile
 	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet_stdlib --extern ratchet=build/libratchet.rlib build/expanded/ratchet_stdlib/lib.rs -o $@
 build/expanded/ratchet_kdb/lib.rs: Makefile
 	mkdir -p build/expanded/ratchet_kdb
@@ -78,5 +82,5 @@ build/libratchet_kdb.rlib: build/expanded/ratchet_kdb/lib.rs build/libratchet.rl
 build/expanded/model/main.rs: src/main.rs Makefile
 	mkdir -p build/expanded/model
 	ratchet-expand --out-dir build/expanded/model src/main.rs
-build/sim.wasm: build/expanded/model/main.rs build/libratchet.rlib build/libratchet_stdlib.rlib build/libratchet_kdb.rlib Makefile
-	rustc $(RFLAGS) --edition 2021 --crate-type bin --crate-name model --extern ratchet=build/libratchet.rlib --extern ratchet_stdlib=build/libratchet_stdlib.rlib --extern ratchet_kdb=build/libratchet_kdb.rlib build/expanded/model/main.rs -o $@
+build/sim.wasm: build/expanded/model/main.rs build/libratchet.rlib build/libratchet_kdb.rlib Makefile
+	rustc $(RFLAGS) --edition 2021 --crate-type bin --crate-name model --extern ratchet=build/libratchet.rlib --extern ratchet_kdb=build/libratchet_kdb.rlib build/expanded/model/main.rs -o $@

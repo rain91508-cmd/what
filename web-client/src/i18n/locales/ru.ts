@@ -368,7 +368,7 @@ const translations: Translations = {
     backend: 'Бэкенд симуляции',
     backendHint: 'Verilator — поцикловый (без #delay, 2 состояния); при первом использовании загружается ~29 МБ тулчейна, сборки кэшируются.',
     backendMakefileHint: 'В проекте есть Makefile; его настройки всегда имеют приоритет.',
-    ratchetHint: 'Ratchet — поцикловая модель на Rust, компилируемая в браузере (rustc в WASM); ей нужен Makefile — см. демо ratchet-pipeline. При первом использовании загружается тулчейн rustc; проверка драйверов ratchet в браузере не выполняется.',
+    ratchetHint: 'Ratchet — поцикловая модель на Rust, компилируемая в браузере (rustc в WASM); ей нужен Makefile — см. демо ratchet-picorv32. При первом использовании загружается тулчейн rustc; проверка драйверов ratchet в браузере не выполняется.',
     verilatorTemplate: 'Шаблон Tier A',
     verilatorTemplateNone: 'Нет (top-обёртка Tier B)',
     verilatorFirmware: 'Прошивка (путь ELF/hex)',

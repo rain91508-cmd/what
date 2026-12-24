@@ -3,7 +3,7 @@
 Status: phase 2. Grill G1–G6 (2026-12-23): shell `rustc` command +
 ratchet backend, lazy-tools prerelease split assets, ratchet-derive
 expansion, driver check stated not run, OPFS rlib cache, stdlib
-pipeline demo. Phase 1 (the `rustc` shell command) is
+pipeline demo (superseded same day by the ratchet-picorv32 demo). Phase 1 (the `rustc` shell command) is
 docs/rustc-wasm.md; this doc is the backend built on it.
 
 Ratchet is a cycle-level hardware modeling library in plain Rust
@@ -22,7 +22,7 @@ value round-trips), but Compile/Simulate delegate to the project's
 `compile`/`sim` make targets exactly as for any Makefile project
 (G6: Makefile settings always win). A `ratchet` project **without**
 a Makefile refuses by name — `ratchet backend needs a Makefile —
-see ratchet-pipeline demo` — instead of falling through to Icarus.
+see ratchet-picorv32 demo` — instead of falling through to Icarus.
 Copy the demo's Makefile as the starting point for a new design.
 
 ## Architecture
@@ -83,19 +83,26 @@ multiple-driver / interface discipline check) stays native/CI. A
 model that compiles and simulates here can still fail the driver
 check there; treat the browser as the fast loop, CI as the gate.
 
-## Demo: ratchet-pipeline
+## Demo: ratchet-picorv32
 
-`examples/projects/ratchet-pipeline/` — the ratchet-stdlib pipeline
-(fetch → decode → execute → retire, redirect/flush) running
-`demo_program()` for 64 ticks. `src/main.rs` constructs
-`TopPipelineCL`, elaborates, writes `build/design.kdb`, traces
-`build/dump.fst` over `tick_reset()` + 64 ticks, and prints the
-final `pc`/`halted`/`retired` plus artifact sizes. Compile builds
-`build/sim.wasm`; Simulate runs it and WHAT adopts the KDB/FST for
-hierarchy browsing, waveform and driver tracing (execute →
-redirect → fetch first). The harness is expanded too, so defining
-your own components in `main.rs` works; the Makefile comments walk
-the whole flow.
+`examples/projects/ratchet-picorv32/` — PicoRV32 converted to
+ratchet CL components, running the same `hello.c` firmware as the
+picorv32-hello RTL demo (`Hello from PicoRV32! fib(12) = 144`).
+`Picorv32CL` transliterates `picorv32.v` at that demo's
+configuration (slow PCPI mul/div, no compressed ISA, dualport
+regs, two-stage shift); `SocTbCL` mirrors `soc_tb.v` (128 KB RAM,
+UART at `0x10000000`, done at `0x20000000`, 10-cycle reset,
+watchdog, trap watcher; debug ROM omitted). The Makefile builds
+the firmware with `riscv-clang` + `elf2hex` (dense layout at 0) and the model as
+`build/sim.wasm`; Simulate runs it and WHAT adopts the KDB/FST
+for hierarchy browsing, waveform and driver tracing (try
+`TOP.cpu.reg_pc[31:0]`). Trace-compared against the RTL under
+Verilator: 29905/29905 cycles identical (state, pc, memory
+interface, trap, count_instr), plus one final cycle acknowledging
+the DONE write that soc_tb `$finish`es on. The model does not use
+ratchet-stdlib, so its Makefile skips that rlib. Testbench RAM is
+a 128-word code array plus a sparse 128-word write overlay —
+larger firmware/write footprints refuse by name.
 
 ## Honest limits
 
@@ -108,7 +115,7 @@ the whole flow.
   Simulate and the waveform tab only.
 - **Compile time.** First build downloads the rustc toolchain
   (split lazy-tools assets, cached in OPFS after) and compiles
-  nine crates — minutes. The OPFS rlib cache makes repeat builds
+  eight crates — minutes. The OPFS rlib cache makes repeat builds
   fast; editing `main.rs` recompiles only the model.
 - **Cross-origin isolation required** (SharedArrayBuffer for the
   rustc host, as in docs/rustc-wasm.md): without COOP/COEP —
