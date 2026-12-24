@@ -19,13 +19,34 @@ Invariants checked per raw KDB:
 Usage: check_widths.py <raw.kdb> [more.kdb ...]
 Exit code 0 iff all checks pass.
 """
-import sys, os
+import sys, os, ctypes
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kdb_oracle import fields, parse_signaldef
 
 
+def decompress_cwdk(data):
+    if data[:4] != b"CWDK":
+        return data
+    if len(data) < 8:
+        raise ValueError("truncated CWDK header")
+    original_size = int.from_bytes(data[4:8], "little")
+    compressed = data[8:]
+    lib = ctypes.CDLL("libzstd.so.1")
+    lib.ZSTD_decompress.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+    lib.ZSTD_decompress.restype = ctypes.c_size_t
+    lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+    lib.ZSTD_isError.restype = ctypes.c_uint
+    out = ctypes.create_string_buffer(original_size)
+    src = ctypes.create_string_buffer(compressed)
+    n = lib.ZSTD_decompress(out, original_size, src, len(compressed))
+    if lib.ZSTD_isError(n):
+        raise ValueError(f"zstd decompression failed for CWDK payload (size {len(compressed)})")
+    return out.raw[:n]
+
+
 def load(path):
-    data = open(path, "rb").read()
+    data = decompress_cwdk(open(path, "rb").read())
     modules, insts = [], []
     for fno, wt, v in fields(data):
         if fno == 4:

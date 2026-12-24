@@ -38,7 +38,7 @@ def opfs_list(pg):
     }""")
 
 MAKEFILE = """TOP = tb_digital_clock
-SRC = src/digital_clock.v src/tb_digital_clock.v
+SRC = src/digital_clock.v include/testbench/tb_digital_clock.v
 
 all: build/design.kdb build/sim.vvp
 
@@ -73,18 +73,13 @@ def write_makefile(pg):
 
 
 def show_compile_log(pg):
-    btn = pg.locator('.message-tab-btn.sim-tab-compile').first
-    if btn.count():
-        btn.click()
-    else:
-        pg.locator('.message-tab-menu-btn').first.click()
-        pg.wait_for_timeout(400)
-        item = pg.locator('.message-tab-menu-item.sim-tab-compile').first
-        if item.count():
-            item.click()
+    pg.evaluate("""() => {
+      const b = document.querySelector('.message-tab-btn[data-tab="console"]');
+      if (b) b.click();
+    }""")
     pg.wait_for_timeout(600)
-    el = pg.locator('.sim-log-compile').first
-    return el.inner_text() if el.count() else ''
+    return pg.evaluate(
+        "() => document.querySelector('.console-log-pane')?.innerText || ''")
 
 
 def main():

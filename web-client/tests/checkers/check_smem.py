@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # top part (everything before the main `with sync_playwright()` block).
 src = open(os.path.dirname(os.path.abspath(__file__)) + "/check_client.py").read()
 head = src.split("with sync_playwright()")[0]
-g = {"__name__": "harness"}
+g = {"__name__": "harness", "__file__": os.path.dirname(os.path.abspath(__file__)) + "/check_client.py"}
 exec(compile(head, "check_client_head", "exec"), g)
 from playwright.sync_api import sync_playwright
 

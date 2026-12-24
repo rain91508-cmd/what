@@ -12,6 +12,7 @@ Then edit the DUT so sec counts +2 per tick, save, simulate
 again, and read sec at the same cursor position in the wave
 tab: it must show run B's value, not the cached run A value.
 """
+import os
 import sys
 import time
 
@@ -92,6 +93,8 @@ def edit_dut(pg, ck, new_text):
 
 
 def simulate_and_pass(pg):
+    pg.click(".toolbar-compile-btn")
+    wait_for(lambda: show_hierarchy(pg), timeout=120)
     pg.click(".toolbar-simulate-btn")
     return wait_for(lambda: ("CLOCK TEST PASSED" in simlog_text(pg))
                     or None, timeout=90)

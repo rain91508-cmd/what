@@ -6,7 +6,7 @@ import time, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 src = open(os.path.dirname(os.path.abspath(__file__)) + "/check_dtype_client.py").read()
 head = src.split("phase = sys.argv")[0] if "phase = sys.argv" in src else src.split("with sync_playwright()")[0]
-ns = {"__name__": "tbl"}
+ns = {"__name__": "tbl", "__file__": os.path.dirname(os.path.abspath(__file__)) + "/check_dtype_client.py"}
 exec(compile(head, "dtype_head", "exec"), ns)
 from playwright.sync_api import sync_playwright
 load_dtype, add_signal2, select_module = ns["load_dtype"], ns["add_signal2"], ns["select_module"]

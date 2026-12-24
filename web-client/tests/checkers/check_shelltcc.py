@@ -14,10 +14,13 @@ import os
 import base64
 import sys
 import time
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness2
 from check_shell import show_shell_tab, term_text, type_line, wait_shell_idle
+from checker_env import CLIENT_DIST
 
 FEAT = r'''
 #include <stddef.h>
@@ -128,6 +131,27 @@ def run_rc(pg, line, timeout=60):
     return term_has(pg, 'rc=0', timeout)
 
 
+def start_slow_tcc_server(delay=8):
+    wasm = (CLIENT_DIST / 'tcc' / 'tcc64.wasm').read_bytes()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(delay)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/wasm')
+            self.send_header('Content-Length', str(len(wasm)))
+            self.send_header('Access-Control-Allow-Origin', '*')
+            self.end_headers()
+            self.wfile.write(wasm)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f'http://127.0.0.1:{srv.server_address[1]}/tcc64.wasm'
+
+
 def main():
     harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
     ck = harness2.Checker('shelltcc')
@@ -174,41 +198,41 @@ def main():
         # wasm route is delayed: the shell must stay usable, the
         # status strip must show the download, and the tcc command
         # must block until the download lands.
+        slow_srv, slow_url = start_slow_tcc_server(delay=8)
         ctx2 = browser.new_context(service_workers='block',
                                    viewport={'width': 1600, 'height': 950})
-
-        def delay_route(route):
-            time.sleep(6)
-            route.continue_()
-
-        ctx2.route('**/tcc/tcc64.wasm', delay_route)
-        pg2 = ctx2.new_page()
-        pg2.goto(harness2.URL)
-        pg2.wait_for_timeout(2500)
-        show_shell_tab(pg2)
-        type_line(pg2, 'echo ui-alive')
-        alive = term_has(pg2, 'ui-alive', 10)
-        ck.report('ui-alive-during-download', alive,
-                  'shell answers while tcc64 is still downloading')
-        strip_txt = ''
-        end = time.time() + 30
-        while time.time() < end:
-            strip = pg2.locator('.shell-tools-status')
-            strip_txt = strip.inner_text() if strip.count() else ''
-            if 'TCC (RISC-V 64)' in strip_txt:
-                break
-            time.sleep(0.5)
-        ck.report('download-status-strip', 'TCC (RISC-V 64)' in strip_txt,
-                  strip_txt.strip()[:60])
-        write_scratch(pg2, 'feat.c', FEAT)
-        type_line(pg2, 'tcc64 -c feat.c -o lazy.o; echo rc=$?')
-        waited = term_has(pg2, 'waiting for tool download', 15)
-        done = term_has(pg2, 'rc=0', 60)
-        ck.report('command-blocks-until-download', waited and done,
-                  f'waited={waited} done={done}')
-        ck.report('lazy-object-is-elf64',
-                  is_elf(read_scratch_wait(pg2, "lazy.o"), cls=2, typ=1), '')
-        ctx2.close()
+        ctx2.route('**/tcc/tcc64.wasm', lambda route: route.continue_(url=slow_url))
+        try:
+            pg2 = ctx2.new_page()
+            pg2.goto(harness2.URL)
+            pg2.wait_for_timeout(2500)
+            show_shell_tab(pg2)
+            type_line(pg2, 'echo ui-alive')
+            alive = term_has(pg2, 'ui-alive', 10)
+            ck.report('ui-alive-during-download', alive,
+                      'shell answers while tcc64 is still downloading')
+            strip_txt = ''
+            end = time.time() + 30
+            while time.time() < end:
+                strip = pg2.locator('.shell-tools-status')
+                strip_txt = strip.inner_text() if strip.count() else ''
+                if 'TCC (RISC-V 64)' in strip_txt:
+                    break
+                time.sleep(0.5)
+            ck.report('download-status-strip', 'TCC (RISC-V 64)' in strip_txt,
+                      strip_txt.strip()[:60])
+            write_scratch(pg2, 'feat.c', FEAT)
+            type_line(pg2, 'tcc64 -c feat.c -o lazy.o; echo rc=$?')
+            waited = term_has(pg2, 'waiting for tool download', 15)
+            done = term_has(pg2, 'rc=0', 60)
+            ck.report('command-blocks-until-download', waited and done,
+                      f'waited={waited} done={done}')
+            ck.report('lazy-object-is-elf64',
+                      is_elf(read_scratch_wait(pg2, "lazy.o"), cls=2, typ=1), '')
+        finally:
+            ctx2.close()
+            slow_srv.shutdown()
+            slow_srv.server_close()
     finally:
         ck.summary()
         browser.close()

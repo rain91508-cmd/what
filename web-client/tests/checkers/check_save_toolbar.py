@@ -99,7 +99,7 @@ def click_tab(pg, label):
 
 
 def main():
-    harness2.URL = 'http://127.0.0.1:18081/'
+    harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
     ck = harness2.Checker('save-toolbar')
     pw, browser, pg = harness2.start_browser(ck)
     try:
@@ -110,7 +110,7 @@ def main():
         pg.wait_for_timeout(3000)
         pg.context.grant_permissions(
             ['clipboard-read', 'clipboard-write'],
-            origin='http://127.0.0.1:18081')
+            origin=harness2.URL.rstrip('/'))
 
         menu(pg, 'Import Project...', bar='Project')
         pg.wait_for_timeout(600)

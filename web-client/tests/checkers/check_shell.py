@@ -94,8 +94,8 @@ def main():
         type_line(pg, 'ls')
         expect_in_term(pg, ck, 'ls-shows-project', 'what-project.json')
 
-        type_line(pg, 'ls src')
-        expect_in_term(pg, ck, 'ls-src', 'tb_digital_clock.v')
+        type_line(pg, 'ls include/testbench')
+        expect_in_term(pg, ck, 'ls-include-testbench', 'tb_digital_clock.v')
 
         type_line(pg, "grep -c '^module' src/digital_clock.v")
         expect_in_term(pg, ck, 'grep-count', '\n1\n')

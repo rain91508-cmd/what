@@ -56,34 +56,28 @@ def main():
         chip = base.wait_for(lambda: pg.query_selector(".menu-bar-project-chip"), timeout=15)
         ck.report("import-opens-project", bool(chip), "project chip after import")
 
+        pg.click(".toolbar-compile-btn")
+        node = base.wait_for(lambda: base.show_hierarchy(pg), timeout=120)
+        ck.report("hierarchy-dut", bool(node), "dut node in hierarchy")
+        if node:
+            node.click()
+            time.sleep(1.0)
+
         pg.click(".toolbar-simulate-btn")
 
-        def show_simulate_tab():
-            clicked = pg.evaluate("""() => {
-              const b = document.querySelector('.message-tab-btn.sim-tab-simulate');
-              if (b) { b.click(); return true; } return false;
-            }""")
-            if not clicked:
-                pg.evaluate("() => document.querySelector('.message-tab-menu-btn')?.click()")
-                time.sleep(0.3)
-                pg.evaluate("() => document.querySelector('.message-tab-menu-item.sim-tab-simulate')?.click()")
-            time.sleep(0.3)
-
         def simlog():
-            show_simulate_tab()
+            pg.evaluate("""() => {
+              const b = document.querySelector('.message-tab-btn[data-tab="console"]');
+              if (b) b.click();
+            }""")
+            time.sleep(0.3)
             return pg.evaluate(
-                "() => document.querySelector('.sim-log-simulate')?.innerText || ''")
+                "() => document.querySelector('.console-log-pane')?.innerText || ''")
         log = base.wait_for(
             lambda: (lambda t: t if "CLOCK TEST" in t else None)(simlog()),
             timeout=90) or ""
         ck.report("sim-passed", "CLOCK TEST PASSED" in log,
                   log.strip().split("\n")[-1] if log else "no sim log")
-
-        node = base.show_hierarchy(pg)
-        ck.report("hierarchy-dut", bool(node), "dut node in hierarchy")
-        if node:
-            node.click()
-            time.sleep(1.0)
 
         # The post-simulate wave registration closes all waveform
         # tabs, so an early Add-Waveform click can be undone by it:

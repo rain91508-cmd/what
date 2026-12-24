@@ -29,6 +29,13 @@ ZIP = project_zip("digital-clock")
 
 
 def open_live_file(pg, name):
+    pg.evaluate("""() => {
+      const b = [...document.querySelectorAll('.design-browser-panel button')]
+        .find(x => (x.innerText || '').trim() === 'Files');
+      if (b) b.click();
+    }""")
+    wait_for(lambda: pg.query_selector('.project-file-row'), timeout=10)
+    time.sleep(0.5)
     box = pg.evaluate("""(name) => {
       const rows = [...document.querySelectorAll(
         '.project-file-row, .project-files-panel *')];
@@ -100,6 +107,10 @@ def main():
     chip = wait_for(lambda: pg.query_selector(".menu-bar-project-chip"),
                     timeout=15)
     ck.report("import-opens-project", bool(chip), "project chip after import")
+
+    pg.click(".toolbar-compile-btn")
+    compiled = wait_for(lambda: base.show_hierarchy(pg), timeout=120)
+    ck.report("compiled", bool(compiled), "design.kdb compiled and hierarchy shown")
 
     pg.click(".toolbar-simulate-btn")
     passed = wait_for(lambda: ("CLOCK TEST PASSED" in simlog_text(pg))

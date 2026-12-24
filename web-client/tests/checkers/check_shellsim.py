@@ -70,14 +70,14 @@ def main():
         # KDB build in the shell.
         type_line(pg, 'mkdir -p build')
         wait_idle(pg)
-        type_line(pg, 'iverilog -t kdb -o build/design.kdb -s tb_digital_clock src/*.v')
+        type_line(pg, 'iverilog -t kdb -o build/design.kdb -s tb_digital_clock src/*.v include/testbench/*.v')
         wait_idle(pg)
         pg.wait_for_timeout(3000)
         ok = show_hierarchy(pg)
         ck.report('shell-kdb-registers', bool(ok))
 
         # vvp-target build (plain line).
-        type_line(pg, 'iverilog -o build/sim.vvp -s tb_digital_clock src/*.v')
+        type_line(pg, 'iverilog -o build/sim.vvp -s tb_digital_clock src/*.v include/testbench/*.v')
         wait_idle(pg)
         pg.wait_for_timeout(1000)
         on_opfs = pg.evaluate(

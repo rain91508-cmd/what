@@ -2833,7 +2833,7 @@ function App() {
         if (!proj || projectPaths.has(path) || proj.files.some(f => f.name === name)) {
           map.set(info.id, name)
         }
-      } else if (path && (!proj || projectPaths.has(path))) {
+      } else if (path.startsWith('include/') && (!proj || projectPaths.has(path))) {
         map.set(info.id, path)
       }
     }

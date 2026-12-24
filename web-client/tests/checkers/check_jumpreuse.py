@@ -62,11 +62,9 @@ def menu(pg, item, bar="File"):
 
 def show_message_tab(pg, kind):
     if kind in ("compile", "simulate"):
-        btn_sel = f".message-tab-btn.sim-tab-{kind}"
-        item_sel = f".message-tab-menu-item.sim-tab-{kind}"
-    else:
-        btn_sel = f".message-tab-btn[data-tab=\"{kind}\"]"
-        item_sel = f".message-tab-menu-item[data-tab=\"{kind}\"]"
+        kind = "console"
+    btn_sel = f".message-tab-btn[data-tab=\"{kind}\"]"
+    item_sel = f".message-tab-menu-item[data-tab=\"{kind}\"]"
     clicked = pg.evaluate(
         f"() => {{ const b = document.querySelector('{btn_sel}'); "
         "if (b) { b.click(); return true; } return false; }")
@@ -167,7 +165,7 @@ def main():
         passed = wait_for(lambda: (
             show_message_tab(pg, "simulate"),
             pg.evaluate("""() => {
-              const el = document.querySelector('.sim-log-simulate');
+              const el = document.querySelector('.console-log-pane');
               return el && (el.innerText || '').includes('CLOCK TEST PASSED') ? true : null;
             }"""))[1], timeout=90)
         ck.report("simulated", bool(passed), "clock TB passed")

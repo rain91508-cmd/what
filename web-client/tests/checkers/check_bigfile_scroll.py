@@ -103,15 +103,17 @@ def roundtrip_ms(pg):
 
 
 def main():
-    harness2.URL = 'http://127.0.0.1:18081/'
+    harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
     ck = harness2.Checker('bigfile-scroll')
     pw, browser, pg = harness2.start_browser(ck)
     try:
         pg.goto(harness2.URL)
         pg.wait_for_timeout(5000)
-        pg.evaluate("() => localStorage.setItem('what:toolchainBase', 'http://127.0.0.1:18097/')")
-        pg.reload()
-        pg.wait_for_timeout(3000)
+        toolchain_base = os.environ.get('WHAT_TOOLCHAIN_BASE')
+        if toolchain_base:
+            pg.evaluate("(base) => localStorage.setItem('what:toolchainBase', base)", toolchain_base)
+            pg.reload()
+            pg.wait_for_timeout(3000)
         imported = False
         for attempt in range(2):
             try:

@@ -66,7 +66,7 @@ def main():
 
         s0 = strip_state(pg)
         ck.report("overflow-at-default",
-                  len(s0["visible"]) == 8,
+                  len(s0["visible"]) == 7,
                   f"visible at 708px: {s0['visible']}")
 
         # The menu lists exactly the hidden tabs, no more.
@@ -76,7 +76,7 @@ def main():
           '.message-tab-menu-item')].map(e => e.dataset.tab)""")
         hidden = [t for t in ("messages", "bookmarks", "wavemarks",
                               "search", "drivers", "loads", "trace",
-                              "compile", "simulate", "shell")
+                              "console", "shell")
                   if t not in s0["visible"]]
         ck.report("menu-lists-only-hidden",
                   items == hidden, f"menu {items} vs hidden {hidden}")
@@ -98,7 +98,7 @@ def main():
                   f"{s0['width']} -> {s1['width']}")
         ck.report("signal-at-minimum", s1["signal"] <= 105,
                   f"signal width: {s1['signal']}")
-        ck.report("tabs-refilled", len(s1["visible"]) == 10,
+        ck.report("tabs-refilled", len(s1["visible"]) == 9,
                   f"visible after widen: {s1['visible']}")
 
         # With nothing hidden, the menu shows no tabs at all.

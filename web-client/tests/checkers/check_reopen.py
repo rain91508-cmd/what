@@ -26,26 +26,15 @@ ZIP = project_zip("digital-clock")
 
 
 def simlog_text(pg):
-    # Activate the Simulate message tab once (strip button, else
-    # the overflow menu), then read its pane.
+    # Run logs (compile/simulate) land in the bottom panel's Console tab.
     pg.evaluate("""() => {
-      if (document.querySelector('.sim-log-simulate')) return;
       const btn = document.querySelector(
-        '.message-tab-btn[data-tab="simulate"]');
-      if (btn) { btn.click(); return; }
-      const menuBtn = document.querySelector('.message-tab-menu-btn');
-      if (menuBtn) menuBtn.click();
-    }""")
-    time.sleep(0.4)
-    pg.evaluate("""() => {
-      if (document.querySelector('.sim-log-simulate')) return;
-      const it = [...document.querySelectorAll('.message-tab-menu-item')]
-        .find(i => (i.dataset.tab || '') === 'simulate');
-      if (it) it.click();
+        '.message-tab-btn[data-tab="console"]');
+      if (btn) btn.click();
     }""")
     time.sleep(0.4)
     return pg.evaluate(
-        "() => document.querySelector('.sim-log-simulate')?.innerText || ''")
+        "() => document.querySelector('.console-log-pane')?.innerText || ''")
 
 
 def ensure_wave_tab(pg):
@@ -165,6 +154,10 @@ def main():
     chip = wait_for(lambda: pg.query_selector(".menu-bar-project-chip"),
                     timeout=15)
     ck.report("import-opens-project", bool(chip), "project chip after import")
+
+    pg.click(".toolbar-compile-btn")
+    compiled = wait_for(lambda: show_hierarchy(pg), timeout=120)
+    ck.report("compiled", bool(compiled), "design.kdb compiled and hierarchy shown")
 
     pg.click(".toolbar-simulate-btn")
     passed = wait_for(lambda: ("CLOCK TEST PASSED" in simlog_text(pg))

@@ -114,15 +114,17 @@ def main():
                       timeout=20)
         ck.report("import", bool(ok))
 
+        pg.locator(".toolbar-compile-btn").click()
+        node = wait_for(lambda: show_hierarchy(pg), timeout=120)
+        ck.report("compiled", bool(node), "design.kdb compiled and hierarchy shown")
+        if node:
+            node.click()
+            pg.wait_for_timeout(800)
+
         pg.locator(".toolbar-simulate-btn").click()
         passed = wait_for(lambda: ("CLOCK TEST PASSED" in simlog_text(pg))
                           or None, timeout=90)
         ck.report("sim-a-passed", bool(passed))
-
-        node = show_hierarchy(pg)
-        if node:
-            node.click()
-            pg.wait_for_timeout(800)
         ensure_wave_tab(pg)
         ok_hr = add_signal(pg, ck, "hr")
         ck.report("add-hr", ok_hr, f"names: {wave_names(pg)}")

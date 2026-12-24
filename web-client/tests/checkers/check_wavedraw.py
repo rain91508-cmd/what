@@ -138,7 +138,7 @@ def main():
         # an unparked cursor would confound the comparison.
         pg.mouse.click(box['x'] + box['width'] * 0.5, ym)
         pg.wait_for_timeout(1500)
-        a = shot(pg, fos.path.dirname(os.path.abspath(__file__)) + '/'
+        a = shot(pg, os.path.dirname(os.path.abspath(__file__)) + '/'
                      f'wavedraw-{mode}-A.png')
         ck.say(f'drawing at V (first arrival): {a}')
 
@@ -165,7 +165,7 @@ def main():
                    f'(V thumb={tv}, A={a})')
 
         tb = thumb(pg)
-        b = shot(pg, fos.path.dirname(os.path.abspath(__file__)) + '/'
+        b = shot(pg, os.path.dirname(os.path.abspath(__file__)) + '/'
                      f'wavedraw-{mode}-B.png')
         ck.report('viewport-round-trips', tb == tv,
                   f'V={tv} final={tb}')
@@ -182,7 +182,7 @@ def main():
         pg.mouse.click(box['x'] + box['width'] * 0.5, ym)
         pg.wait_for_timeout(1200)
         td = thumb(pg)
-        d1 = shot(pg, fos.path.dirname(os.path.abspath(__file__)) + '/'
+        d1 = shot(pg, os.path.dirname(os.path.abspath(__file__)) + '/'
                       f'wavedraw-{mode}-D1.png')
         ck.say(f'deep viewport: thumb={td} drawing={d1}')
         for _ in range(2):
@@ -194,7 +194,7 @@ def main():
         pg.mouse.click(box['x'] + box['width'] * 0.5, ym)
         pg.wait_for_timeout(1200)
         td2 = thumb(pg)
-        d2 = shot(pg, fos.path.dirname(os.path.abspath(__file__)) + '/'
+        d2 = shot(pg, os.path.dirname(os.path.abspath(__file__)) + '/'
                       f'wavedraw-{mode}-D2.png')
         ck.say(f'deep viewport after leave/return: thumb={td2} '
                f'drawing={d2}')
@@ -239,7 +239,7 @@ def main():
         pg.mouse.click(box['x'] + box['width'] * 0.5, ym)
         pg.wait_for_timeout(1200)
         td3 = thumb(pg)
-        d3 = shot(pg, fos.path.dirname(os.path.abspath(__file__)) + '/'
+        d3 = shot(pg, os.path.dirname(os.path.abspath(__file__)) + '/'
                       f'wavedraw-{mode}-D3.png')
         ck.report('snap-interleave-viewport-same', td3 == td,
                   f'deep={td} after={td3}')
