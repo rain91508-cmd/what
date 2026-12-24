@@ -30,7 +30,7 @@ def main():
                   os.environ.get('BROWSER_EXECUTABLE_PATH') or
                   os.environ.get('PLAYWRIGHT_BROWSER_EXECUTABLE_PATH'))
     with sync_playwright() as playwright:
-        options = {'headless': True}
+        options = {'headless': True, 'args': ['--headless=new']}
         if executable:
             options['executable_path'] = executable
         browser = playwright.chromium.launch(**options)

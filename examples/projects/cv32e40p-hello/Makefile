@@ -1,5 +1,6 @@
 # CV32E40P WHAT demo: browser Verilator is the default flow.
 # Paths below are post-import paths: WHAT materializes manifest files under src/.
+.DEFAULT_GOAL := all
 TOP := soc
 CORE := src/core
 WRAPPER := src/rtl/what_soc.sv

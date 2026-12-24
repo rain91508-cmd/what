@@ -33,7 +33,7 @@ class Checker:
 
 def start_browser(ck):
     pw = sync_playwright().start()
-    b = pw.chromium.launch()
+    b = pw.chromium.launch(headless=True, args=["--headless=new", "--disable-gpu"])
     def cleanup():
         try:
             b.close()

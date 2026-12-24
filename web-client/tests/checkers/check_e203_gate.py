@@ -73,12 +73,6 @@ def main():
     try:
         pg.goto(harness2.URL)
         pg.wait_for_timeout(5000)
-        # This VM's browser cannot reach the jsdelivr CDN; point the
-        # toolchain at the local mirror (documented what:toolchainBase
-        # hook) so the yosys worker loads @yowasp/yosys from there.
-        pg.evaluate("() => localStorage.setItem('what:toolchainBase', 'http://127.0.0.1:18097/')")
-        pg.reload()
-        pg.wait_for_timeout(3000)
         imported = False
         for attempt in range(2):
             try:

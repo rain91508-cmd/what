@@ -53,8 +53,8 @@ module soc (
   assign dbg_debug_mode = cpu.u_ibex_core.debug_mode;
   assign dbg_dpc = cpu.u_ibex_core.cs_registers_i.depc_q;
   assign dbg_dcsr = cpu.u_ibex_core.cs_registers_i.dcsr_q;
-  assign dbg_pc = cpu.u_ibex_core.pc_id;
-  assign dbg_pc_valid = cpu.u_ibex_core.instr_valid_id;
+  assign dbg_pc = cpu.u_ibex_core.pc_if;
+  assign dbg_pc_valid = cpu.u_ibex_core.if_stage_i.if_instr_valid;
   assign dbg_pc_commit = cpu.u_ibex_core.pc_wb;
   assign dbg_commit_ack = {1'b0, cpu.u_ibex_core.perf_instr_ret_wb};
   assign dbg_mem_addr = data_addr;

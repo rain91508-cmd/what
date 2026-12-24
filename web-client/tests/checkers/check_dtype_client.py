@@ -155,7 +155,7 @@ def read_dtype_values(pg):
 
 phase = sys.argv[1] if len(sys.argv) > 1 else "all"
 with sync_playwright() as p:
-    b = p.chromium.launch(args=["--use-gl=swiftshader", "--enable-unsafe-swiftshader"])
+    b = p.chromium.launch(headless=True, args=["--headless=new", "--use-gl=swiftshader", "--enable-unsafe-swiftshader"])
     pg = b.new_page(viewport={"width": 1700, "height": 1050})
     pg.on("console", lambda m: LOG.write(f"{m.type}: {m.text}\n"))
     pg.on("pageerror", lambda e: LOG.write(f"pageerror: {str(e)[:300]}\n"))

@@ -52,7 +52,7 @@ def wait_for(page: Page, expression: str, timeout: int, what: str) -> None:
 
 @contextmanager
 def isolated_browser(playwright, executable: str | None):
-    options = {"headless": True, "args": ["--no-sandbox", "--disable-dev-shm-usage"]}
+    options = {"headless": True, "args": ["--headless=new", "--no-sandbox", "--disable-dev-shm-usage"]}
     if executable:
         options["executable_path"] = executable
     with tempfile.TemporaryDirectory(prefix="what-debug-breakpoint-") as profile:

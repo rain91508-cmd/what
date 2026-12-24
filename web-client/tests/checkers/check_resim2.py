@@ -88,7 +88,8 @@ def edit_dut_hr(pg):
 def main():
     ck = harness2.Checker("resim2")
     with sync_playwright() as pw:
-        browser = pw.chromium.launch(args=[
+        browser = pw.chromium.launch(headless=True, args=[
+            "--headless=new",
             "--enable-features=FileSystemAccessAPI",
             "--enable-experimental-web-platform-features"])
         ctx = browser.new_context(viewport={"width": 1600, "height": 950},
