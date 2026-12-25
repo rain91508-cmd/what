@@ -265,6 +265,14 @@ struct Harness {
   // Breakpoint table cache.
   uint64_t bps[32] = {};
   int bp_gen = -1;
+#ifdef WHAT_VEER_DMI
+  // VeeR EH2 has four hardware PC-match triggers; breakpoints are
+  // programmed into them while halted. veer_bp_hit_idx is the trigger
+  // that fired (so the next resume/step can step over it once).
+  int veer_bp_hit_idx = -1;
+  int veer_programmed_gen = -1;
+  bool veer_trigger_suppressed = false;
+#endif
   // Resume-PC suppression (see header): no BP match at this PC
   // until decode is observed elsewhere.
   uint64_t suppress_pc = 0;
@@ -350,6 +358,34 @@ struct Harness {
     return false;
   }
   void request_halt() { dmi_write(0x10, 0x80000001u); }
+  void dmi_write_csr(uint16_t csr, uint32_t value) {
+    dmi_write(0x04, value);
+    dmi_write(0x17, 0x00230000u | (uint32_t)(csr & 0xfffu));
+    for (int i = 0; i < 64; ++i) tick();
+  }
+  void program_veer_triggers() {
+    if (bp_gen == veer_programmed_gen) return;
+    veer_programmed_gen = bp_gen;
+    for (int i = 0; i < 4; ++i) {
+      uint64_t addr = bps[i];
+      dmi_write_csr(0x7a0, (uint32_t)i);          // tselect
+      dmi_write_csr(0x7a2, (uint32_t)addr);       // tdata2 = PC
+      // tdata1: dmode=1, action=debug mode, M=1, execute=1 (PC match).
+      dmi_write_csr(0x7a1, addr != 0 ? 0x08001044u : 0u);
+    }
+  }
+  bool veer_step_once() {
+    if (!dmi_set_step(true)) return false;
+    uint64_t count_before = instr_count;
+    dmi_write(0x10, 0x40000001u);  // resumereq=1, haltreq=0, dmactive=1.
+    for (int i = 0; i < 1000000; ++i) {
+      if (instr_count > count_before && top->dbg_debug_mode) break;
+      tick();
+    }
+    if (instr_count <= count_before) return false;
+    settle_rom();
+    return dmi_set_step(false);
+  }
 #else
   void request_halt() {
     top->dbg_debug_req = 1;
@@ -810,6 +846,7 @@ struct Harness {
     suppress_pc = top->dbg_dpc;
     wp_suppress = top->dbg_mem_valid != 0;
 #ifdef WHAT_VEER_DMI
+    if (!veer_trigger_suppressed) program_veer_triggers();
     if (resume_mode == 1 && !dmi_set_step(true)) return false;
     dmi_write(0x10, 0x40000001u);  // resumereq=1, haltreq=0, dmactive=1.
 #else
@@ -906,6 +943,26 @@ int main(int argc, char** argv) {
   int result = 0;
   const char* final_line = "WHAT_DONE";
   while (action >= 0) {
+#ifdef WHAT_VEER_DMI
+    if (h.veer_bp_hit_idx >= 0) {
+      int hit_idx = h.veer_bp_hit_idx;
+      h.veer_bp_hit_idx = -1;
+      h.veer_trigger_suppressed = true;
+      h.dmi_write_csr(0x7a0, (uint32_t)hit_idx);
+      h.dmi_write_csr(0x7a1, 0u);
+      h.veer_programmed_gen = -1;
+      if (action == 0) {
+        if (!h.veer_step_once()) {
+          h.publish_terminal(CAUSE_TIMEOUT, ctx->time(), true);
+          final_line = "WHAT_TIMEOUT";
+          result = 2;
+          break;
+        }
+        h.veer_trigger_suppressed = false;
+        h.program_veer_triggers();
+      }
+    }
+#endif
     if (!h.exit_debug(action)) {
       // ROM never exited: terminal timeout rather than a hang.
       h.publish_terminal(CAUSE_TIMEOUT, ctx->time(), true);
@@ -938,6 +995,11 @@ int main(int argc, char** argv) {
         final_line = "WHAT_TIMEOUT";
         result = 2;
         break;
+      }
+      if (h.veer_trigger_suppressed) {
+        h.veer_trigger_suppressed = false;
+        h.veer_programmed_gen = -1;
+        h.program_veer_triggers();
       }
 #endif
       action = h.pause_wait(CAUSE_STEP, -1, 0, pause_time);
@@ -987,6 +1049,20 @@ int main(int argc, char** argv) {
           unsigned shim = (top->dbg_dcsr >> 6) & 7;
           cause = shim == 1 ? CAUSE_BP : CAUSE_HALT;
         }
+#ifdef WHAT_VEER_DMI
+        if (((top->dbg_dcsr >> 6) & 7) == 2) {
+          uint64_t dpc = top->dbg_dpc;
+          for (int i = 0; i < 4; ++i) {
+            if (h.bps[i] != 0 && h.bps[i] == dpc) {
+              cause = CAUSE_BP;
+              pending_hit = i;
+              pending_addr = dpc;
+              h.veer_bp_hit_idx = i;
+              break;
+            }
+          }
+        }
+#endif
         if (cause == CAUSE_WP) {
           store64(R_WP_HIT_ADDR_LO, R_WP_HIT_ADDR_HI, pending_addr);
           // Hit data was stored at trigger time (below).
@@ -1004,6 +1080,7 @@ int main(int argc, char** argv) {
       if (!top->dbg_mem_valid) h.wp_suppress = false;
       if (pending_cause >= 0) continue;
       h.reload_bps_if_changed();
+#ifndef WHAT_VEER_DMI
       // Breakpoint: decode-PC match.
       if (top->dbg_pc_valid) {
         for (int i = 0; i < 32; ++i) {
@@ -1017,6 +1094,7 @@ int main(int argc, char** argv) {
           }
         }
       }
+#endif
       // Watchpoint: exact addr, byte-lane-0 write strobe.
       if (pending_cause < 0 && !h.wp_suppress && top->dbg_mem_valid &&
           (top->dbg_mem_wstrb & 1)) {

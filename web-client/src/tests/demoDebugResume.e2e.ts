@@ -10,9 +10,10 @@ const output = document.querySelector<HTMLElement>('#results')!;
 const params = new URLSearchParams(location.search);
 const project = params.get('project') ?? 'picorv32-hello';
 const fixtureBase = (params.get('fixtures') ?? '/demo-fixtures/').replace(/\/?$/, '/');
-const allowed = ['picorv32-hello', 'veer-eh2-hello', 'ibex-hello', 'cv32e40p-hello', 'cva6-hello'];
+const allowed = ['picorv32-hello', 'e203-hello', 'veer-eh2-hello', 'ibex-hello', 'cv32e40p-hello', 'cva6-hello'];
 const expected: Record<string, string> = {
   'picorv32-hello': 'Hello from PicoRV32!',
+  'e203-hello': 'Hello from E203 Hummingbird v2! fib(12) = 144',
   'veer-eh2-hello': 'Hello from VeeR EH2!',
   'ibex-hello': 'Hello from Ibex!',
   'cv32e40p-hello': 'Hello from CV32E40P',

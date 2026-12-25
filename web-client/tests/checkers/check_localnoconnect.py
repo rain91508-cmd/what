@@ -35,7 +35,7 @@ ZIP = project_zip("digital-clock")
 def main():
     ck = Checker("localnoconnect")
     pw = sync_playwright().start()
-    browser = pw.chromium.launch()
+    browser = pw.chromium.launch(headless=True, args=["--headless=new"])
     ctx = browser.new_context(
         viewport={"width": 1600, "height": 950}, service_workers="block")
     pg = ctx.new_page()

@@ -45,7 +45,7 @@ module soc (
   logic data_req, data_gnt, data_rvalid, data_we;
   logic [3:0] data_be;
   logic [31:0] data_addr, data_wdata, data_rdata;
-  logic debug_instr_valid;
+  logic instr_valid_id;
   logic instr_rvalid_q, data_rvalid_q;
   logic [31:0] instr_rdata_q, data_rdata_q;
   logic [31:0] memory [0:32767];
@@ -62,9 +62,10 @@ module soc (
   assign dbg_dpc = cpu.core_i.depc;
   assign dbg_dcsr = cpu.core_i.cs_registers_i.dcsr_q;
   assign dbg_pc = cpu.core_i.pc_id;
-  assign dbg_pc_valid = debug_instr_valid;
+  assign instr_valid_id = cpu.core_i.id_valid && cpu.core_i.is_decoding;
+  assign dbg_pc_valid = instr_valid_id;
   assign dbg_pc_commit = cpu.core_i.pc_id;
-  assign dbg_commit_ack = {1'b0, debug_instr_valid};
+  assign dbg_commit_ack = {1'b0, instr_valid_id};
   assign dbg_mem_addr = data_addr;
   assign dbg_mem_valid = data_req && data_we;
   assign dbg_mem_wstrb = data_be;
@@ -93,7 +94,7 @@ module soc (
     .data_wdata_o(data_wdata), .data_rdata_i(data_rdata),
     .irq_i(32'b0), .irq_ack_o(), .irq_id_o(), .debug_req_i(dbg_debug_req),
     .debug_havereset_o(), .debug_running_o(), .debug_halted_o(),
-    .fetch_enable_i(1'b1), .core_sleep_o(), .debug_instr_valid_o(debug_instr_valid)
+    .fetch_enable_i(1'b1), .core_sleep_o(), .debug_instr_valid_o()
   );
 
   initial begin

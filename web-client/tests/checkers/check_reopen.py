@@ -133,7 +133,7 @@ def main():
     harness2.URL = harness2.configured_url('http://127.0.0.1:18081/')
     ck = Checker("reopen")
     pw = sync_playwright().start()
-    browser = pw.chromium.launch()
+    browser = pw.chromium.launch(headless=True, args=["--headless=new"])
     ctx = browser.new_context(viewport={"width": 1600, "height": 950},
                               service_workers="block")
     pg = ctx.new_page()

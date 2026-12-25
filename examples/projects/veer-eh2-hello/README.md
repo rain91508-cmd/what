@@ -37,7 +37,7 @@ make browser-sim
 VeeR browser tracing is restricted to the top-level interface to keep WebAssembly trace initialization manageable. The FST includes clock, reset, UART, and completion signals, but not the internal core hierarchy.
 WHAT's shell seeds `what-verilator/` (runtime, harness, FST support, and compression shim) on first reference. `browser-compile` produces `build/design.kdb`, `build/sim.wasm`, and the browser RAM image; `browser-sim` emits UART text and registers `build/dump.fst`. The checked-in `include/firmware/hello.elf` is a valid RV32IMC ELF with DWARF information, because the browser shell cannot use the host RISC-V compiler to rebuild firmware. Rebuild it with `riscv64-unknown-elf-gcc` and replace that file when changing the image.
 
-The browser top deliberately keeps VeeR's native Debug RTL in the design for hierarchy/KDB visibility, but WHAT's upstream Verilator backend does not support the browser Debug protocol. `make native-debug` remains the supported Debug regression and is not represented as browser Debug support. The browser path is therefore for cycle simulation, UART output, KDB, and FST only; validate it in WHAT's browser handoff before relying on it.
+The browser top keeps VeeR's native Debug RTL in the design. Browser Debug uses VeeR's four hardware PC-match triggers through DMI CSR writes (`tselect`/`tdata1`/`tdata2`), maps the trigger cause to the breakpoint cause, and steps over a hit once before re-arming; `web-client/tests/checkers/check_veer_debug.py` covers breakpoint set/hit, single-step, resume and restart. `make native-debug` remains the native Verilator Debug regression.
 
 ## Temporary VeeR EH2 CMOS-mapping candidate
 
