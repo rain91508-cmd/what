@@ -65,8 +65,9 @@ def connect(pg, port="18081"):
             el.click(); break
     time.sleep(1.5)
     for el in pg.query_selector_all("input"):
-        if el.is_visible() and el.get_attribute("value") == "8080":
+        if el.is_visible() and el.get_attribute("type") == "number":
             el.fill(port)
+            break
     for el in pg.query_selector_all("button"):
         if (el.inner_text() or "").strip() == "Connect":
             el.click(); break
