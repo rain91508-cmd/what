@@ -100,12 +100,14 @@ def main():
     try:
         pg.goto(harness2.URL)
         pg.wait_for_timeout(2000)
-        for _ in range(10):
-            try:
-                pg.evaluate("() => localStorage.setItem('what:toolchainBase', 'http://127.0.0.1:18097/')")
-                break
-            except Exception:
-                pg.wait_for_timeout(1500)
+        toolchain_base = os.environ.get('WHAT_TOOLCHAIN_BASE')
+        if toolchain_base:
+            for _ in range(10):
+                try:
+                    pg.evaluate("(base) => localStorage.setItem('what:toolchainBase', base)", toolchain_base)
+                    break
+                except Exception:
+                    pg.wait_for_timeout(1500)
         pg.reload()
         pg.wait_for_timeout(3000)
         menu(pg, 'Import Project...', bar='Project')

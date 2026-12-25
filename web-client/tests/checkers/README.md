@@ -71,6 +71,17 @@ The e203 family (`check_e203.py`, `check_e203_debug.py`, `check_e203_gate.py`) i
 
 The Verilator demo families (`check_cv32e40p.py`, `check_ibex.py`, `check_veer.py` and their `_debug` / `_gate` siblings) import the in-repo `examples/projects/<name>/` trees and share `verilator_demo.py`. The demo gates run the browser Verilator flow (`verilator` + `what-kdb` + `clang++`, then `make sim`), check the UART greeting, KDB hierarchy, waveform and export round-trip. The debug gates set a source breakpoint before Debug, verify resolution, entry pause, register read, single-step, breakpoint hit, step-off (no immediate re-hit), resume to UART completion and restart; they need a cross-origin-isolated host (`WHAT_URL` pointing at a COOP/COEP server). The gate checkers run `make synth-gates`, `make compile-gates` and `make sim-gates` against the project's Yosys script. In-browser Yosys is memory-hungry: the CV32E40P and Ibex gate checkers need roughly 4 GB of free RAM, and the VeeR gate synthesis can exceed an 8 GB machine (the VeeR README already notes that full CMOS mapping is not claimed successful).
 
+## CI regression suites
+
+`.github/workflows/regression.yml` builds the web client and WHAT server, then runs the browser regression suites through `run_regression.py`. The runner starts the WHAT server on `127.0.0.1:18080` with `examples/cva6_test.kdb` exposed as `cva6`, and a COOP/COEP reverse proxy on `127.0.0.1:18081` so debug checkers get a cross-origin-isolated page while API calls still reach the server.
+
+```sh
+python3 run_regression.py --suite basic
+python3 run_regression.py --suite project-verilator-sim
+```
+
+Suites cover the basic checkers that run with the in-repo `cva6_test.kdb` fixture and the in-repo demo projects (`digital-clock`, `picorv32-hello`, `e203-hello`, `ditdah-a1-hello`, `cv32e40p-hello`, `ibex-hello`, `veer-eh2-hello`). Checkers that require external fixtures not tracked in git (`cva6` FST/kind KDB, `struct_test`/`dtype_test` KDB+FST and golden logs, `picorv32` KDB/FST, `ditdah` KDB, `c910` KDB) are intentionally not in the CI suites; run them locally with the `WHAT_*` variables above.
+
 ## Running checks
 
 Run an individual checker from this directory:

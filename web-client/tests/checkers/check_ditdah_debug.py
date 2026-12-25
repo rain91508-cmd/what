@@ -71,15 +71,18 @@ def main():
         pg.goto(harness2.URL)
         pg.wait_for_timeout(2000)
         # First load in a fresh profile can self-navigate (SW
-        # install); retry the mirror pin until it sticks.
-        for _ in range(10):
-            try:
-                pg.evaluate("() => localStorage.setItem('what:toolchainBase', 'http://127.0.0.1:18097/')")
-                break
-            except Exception:
-                pg.wait_for_timeout(1500)
-        pg.reload()
-        pg.wait_for_timeout(3000)
+        # install); retry the mirror pin until it sticks when a
+        # local mirror is configured.
+        toolchain_base = os.environ.get('WHAT_TOOLCHAIN_BASE')
+        if toolchain_base:
+            for _ in range(10):
+                try:
+                    pg.evaluate("(base) => localStorage.setItem('what:toolchainBase', base)", toolchain_base)
+                    break
+                except Exception:
+                    pg.wait_for_timeout(1500)
+            pg.reload()
+            pg.wait_for_timeout(3000)
         menu(pg, 'Import Project...', bar='Project')
         pg.wait_for_timeout(600)
         pg.locator("input[type=file][accept='.zip']").first.set_input_files(ZIP)

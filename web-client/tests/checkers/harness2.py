@@ -54,9 +54,9 @@ def connect(pg, port="18081"):
     url_port = parsed_url.port or {"http": 80, "https": 443}.get(parsed_url.scheme)
     port = str(port)
     configured_port = os.environ.get("WHAT_API_PORT")
-    if configured_port and port in {"18080", "18081", "18090"}:
+    if configured_port and port in {"18080", "18081", "18090", "18099"}:
         port = configured_port
-    elif "WHAT_URL" in os.environ and port in {"18080", "18081", "18090"} and url_port:
+    elif "WHAT_URL" in os.environ and port in {"18080", "18081", "18090", "18099"} and url_port:
         port = str(url_port)
     pg.goto(URL, wait_until="networkidle", timeout=60000)
     time.sleep(2)

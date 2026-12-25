@@ -1,0 +1,173 @@
+name: Browser regression
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: regression-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-web:
+    name: Build web client
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain (wasm32)
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: wasm32-unknown-unknown
+          rustflags: ""
+
+      - name: Install wasm-bindgen CLI
+        uses: jetli/wasm-bindgen-action@v0.2.0
+        with:
+          version: '0.2.130'
+
+      - name: Build Rust to Wasm
+        working-directory: web-client
+        run: |
+          cargo build --target wasm32-unknown-unknown --release
+          wasm-bindgen target/wasm32-unknown-unknown/release/hwda_wasm.wasm \
+            --out-dir wasm-pkg --target web
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: npm
+          cache-dependency-path: web-client/package-lock.json
+
+      - name: Install NPM dependencies
+        working-directory: web-client
+        run: npm ci
+
+      - name: Build Vite app
+        working-directory: web-client
+        run: npm run build
+
+      - name: Upload web dist
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web-client/dist
+          if-no-files-found: error
+
+  build-server:
+    name: Build WHAT server
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (with submodules)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libzstd-dev llvm libclang-dev
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          rustflags: ""
+
+      - name: Build server
+        run: cargo build --release --manifest-path server/Cargo.toml
+
+      - name: Stage server binary
+        run: |
+          mkdir -p ci-bin
+          BIN=$(find . -type f -path '*/release/what-server' | head -1)
+          echo "Found server binary: $BIN"
+          cp "$BIN" ci-bin/what-server
+
+      - name: Upload server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: what-server
+          path: ci-bin/what-server
+          if-no-files-found: error
+
+  regression:
+    name: ${{ matrix.suite }}
+    needs: [build-web, build-server]
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: basic
+            timeout: 60
+          - suite: project-digital-clock
+            timeout: 120
+          - suite: project-picorv32
+            timeout: 180
+          - suite: project-e203
+            timeout: 240
+          - suite: project-ditdah
+            timeout: 240
+          - suite: project-verilator-sim
+            timeout: 240
+          - suite: project-verilator-debug
+            timeout: 300
+          - suite: project-verilator-gate
+            timeout: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download web dist
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web-client/dist
+
+      - name: Download server binary
+        uses: actions/download-artifact@v4
+        with:
+          name: what-server
+          path: ci-bin
+
+      - name: Make server executable
+        run: chmod +x ci-bin/what-server
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install playwright pillow
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run ${{ matrix.suite }} regression
+        env:
+          WHAT_SERVER_BIN: ${{ github.workspace }}/ci-bin/what-server
+          WHAT_DIST_DIR: ${{ github.workspace }}/web-client/dist
+        run: python3 web-client/tests/checkers/run_regression.py --suite ${{ matrix.suite }}
+
+      - name: Upload regression logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-logs-${{ matrix.suite }}
+          path: |
+            web-client/tests/checkers/*-console.log
+            web-client/tests/checkers/*.txt
+            web-client/tests/checkers/*.png
+          if-no-files-found: ignore

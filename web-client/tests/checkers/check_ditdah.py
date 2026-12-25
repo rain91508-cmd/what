@@ -68,12 +68,13 @@ def main():
     try:
         pg.goto(harness2.URL)
         pg.wait_for_timeout(2000)
-        # This VM's browser cannot reach the jsdelivr CDN (egress is
-        # proxy-only for non-browser processes); point the toolchain
-        # at the local mirror (documented what:toolchainBase hook).
-        pg.evaluate("() => localStorage.setItem('what:toolchainBase', 'http://127.0.0.1:18097/')")
-        pg.reload()
-        pg.wait_for_timeout(3000)
+        # A local mirror can be selected with WHAT_TOOLCHAIN_BASE;
+        # otherwise the client uses the default CDN toolchain.
+        toolchain_base = os.environ.get('WHAT_TOOLCHAIN_BASE')
+        if toolchain_base:
+            pg.evaluate("(base) => localStorage.setItem('what:toolchainBase', base)", toolchain_base)
+            pg.reload()
+            pg.wait_for_timeout(3000)
         menu(pg, 'Import Project...', bar='Project')
         pg.wait_for_timeout(600)
         pg.locator("input[type=file][accept='.zip']").first.set_input_files(ZIP)
