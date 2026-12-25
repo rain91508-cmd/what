@@ -42,9 +42,15 @@ export function splitFstSignalName(fullName: string): { scope: string; leaf: str
   return { scope: base.slice(0, dot), leaf: base.slice(dot + 1) };
 }
 
-function parseRange(fullName: string, width: number): { msb: number; lsb: number } {
+function parseRange(fullName: string, width: number): { msb: number; lsb: number; arrayIndex?: string } {
   const m = fullName.match(/\[(\d+)(?::(\d+))?\]$/);
   if (m) {
+    // A single-index suffix on a multi-bit var is an unpacked-array
+    // element index, not a bit range: keep the index in the display
+    // name and take the element width from the FST var.
+    if (m[2] === undefined && width > 1) {
+      return { msb: width - 1, lsb: 0, arrayIndex: m[1] };
+    }
     const msb = parseInt(m[1], 10);
     const lsb = m[2] !== undefined ? parseInt(m[2], 10) : msb;
     return { msb, lsb };
@@ -52,16 +58,17 @@ function parseRange(fullName: string, width: number): { msb: number; lsb: number
   return { msb: Math.max(0, width - 1), lsb: 0 };
 }
 
-export function fstSignalToSignal(ws: WaveformSignal, localIndex: number): Signal {
+export function fstSignalToSignal(ws: WaveformSignal, localIndex: number, globalId: number): Signal {
   const { leaf } = splitFstSignalName(ws.name);
-  const { msb, lsb } = parseRange(ws.name, ws.width);
+  const { msb, lsb, arrayIndex } = parseRange(ws.name, ws.width);
   return {
-    // FST handle as id: unique within the wave, and no KDB is
-    // loaded in this mode to collide with. parentModuleId 0 +
-    // fstDerived mark it as having no KDB declaration.
-    globalId: ws.handle + 1,
+    // A unique per-row id, not the FST handle: alias vars share a
+    // handle, so handle-based ids make aliases collide in selection
+    // and waveform-cache maps. parentModuleId 0 + fstDerived mark it
+    // as having no KDB declaration.
+    globalId,
     localIndex,
-    name: leaf,
+    name: arrayIndex !== undefined ? `${leaf}[${arrayIndex}]` : leaf,
     fullName: ws.name,
     signalType: SignalType.LOGIC,
     direction: PortDirection.UNKNOWN,
@@ -98,10 +105,11 @@ export function buildFstSignalIndex(waveSignals: WaveformSignal[]): FstSignalInd
     return node;
   };
 
+  let nextGlobalId = 1;
   for (const ws of waveSignals) {
     const { scope } = splitFstSignalName(ws.name);
     const list = signalsByScope.get(scope) ?? [];
-    list.push(fstSignalToSignal(ws, list.length));
+    list.push(fstSignalToSignal(ws, list.length, nextGlobalId++));
     signalsByScope.set(scope, list);
     if (scope) ensureScope(scope).signalCount += 1;
   }
