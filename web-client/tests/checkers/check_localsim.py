@@ -114,13 +114,12 @@ def menu(pg, item, bar="File"):
 def show_message_tab(pg, kind):
     """Batch 2 #5 UI: the message views are real tabs again — click
     the strip tab when it is visible, else pick it from the overflow
-    menu (which also brings it to the front)."""
+    menu (which also brings it to the front). Compile and simulate
+    output now live in the Console tab."""
     if kind in ("compile", "simulate"):
-        btn_sel = f".message-tab-btn.sim-tab-{kind}"
-        item_sel = f".message-tab-menu-item.sim-tab-{kind}"
-    else:
-        btn_sel = f".message-tab-btn[data-tab=\"{kind}\"]"
-        item_sel = f".message-tab-menu-item[data-tab=\"{kind}\"]"
+        kind = "console"
+    btn_sel = f".message-tab-btn[data-tab=\"{kind}\"]"
+    item_sel = f".message-tab-menu-item[data-tab=\"{kind}\"]"
     clicked = pg.evaluate(
         f"() => {{ const b = document.querySelector('{btn_sel}'); "
         "if (b) { b.click(); return true; } return false; }")
@@ -132,8 +131,12 @@ def show_message_tab(pg, kind):
 
 
 def sim_log_text(pg, kind):
-    show_message_tab(pg, kind)
-    return pg.evaluate(f"() => document.querySelector('.sim-log-{kind}')?.innerText || ''")
+    if not pg.query_selector('[data-testid="console-log"]'):
+        show_message_tab(pg, "console")
+    return pg.evaluate("""(kind) => [...document.querySelectorAll('.console-log-line')]
+      .filter(l => l.getAttribute('data-kind') === kind)
+      .map(l => l.innerText || '')
+      .join('\\n')""", kind)
 
 
 def drivers_bin_records(pg):
@@ -362,14 +365,14 @@ try:
     time.sleep(0.6)
     pg.locator(".toolbar-compile-btn").click()
     errline = wait_for(lambda: pg.evaluate("""() => {
-      const lines = [...document.querySelectorAll('.sim-log-compile .sim-log-line')];
+      const lines = [...document.querySelectorAll('.console-log-line[data-kind="compile"]')];
       const el = lines.find(l => (l.innerText || '').includes('/src/counter.v:8'));
       return el ? true : null;
     }""") or None, timeout=300)
     ck.report("compile-error-listed", bool(errline), "error line for the garbage line appears")
     if errline:
         pg.evaluate("""() => {
-          const lines = [...document.querySelectorAll('.sim-log-compile .sim-log-line')];
+          const lines = [...document.querySelectorAll('.console-log-line[data-kind="compile"]')];
           const el = lines.find(l => (l.innerText || '').includes('/src/counter.v:8'));
           if (el) el.click();
         }""")
@@ -387,7 +390,7 @@ try:
     tabs_before = pg.evaluate("() => document.querySelectorAll('.tab-button').length")
     show_message_tab(pg, "compile")
     pg.evaluate("""() => {
-      const lines = [...document.querySelectorAll('.sim-log-compile .sim-log-line')];
+      const lines = [...document.querySelectorAll('.console-log-line[data-kind="compile"]')];
       const el = lines.find(l => (l.innerText || '').includes('/src/counter.v:8'));
       if (el) el.click();
     }""")
