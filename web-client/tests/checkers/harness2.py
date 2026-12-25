@@ -64,13 +64,19 @@ def connect(pg, port="18081"):
         if (el.get_attribute("title") or "") == "Connect to Server":
             el.click(); break
     time.sleep(1.5)
-    for el in pg.query_selector_all("input"):
-        if el.is_visible() and el.get_attribute("type") == "number":
-            el.fill(port)
-            break
-    for el in pg.query_selector_all("button"):
-        if (el.inner_text() or "").strip() == "Connect":
-            el.click(); break
+    try:
+        pg.wait_for_selector(".dialog", timeout=10000)
+    except Exception:
+        pass
+    dialog = pg.query_selector(".dialog")
+    if dialog:
+        for el in dialog.query_selector_all("input"):
+            if el.is_visible() and el.get_attribute("type") == "number":
+                el.fill(port)
+                break
+        for el in dialog.query_selector_all("button"):
+            if (el.inner_text() or "").strip() == "Connect":
+                el.click(); break
     time.sleep(4)
 
 def load_kdb(pg, name, timeout_s=150):

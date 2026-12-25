@@ -34,6 +34,12 @@ CVA6_KDB = REPO_ROOT / "examples" / "cva6_test.kdb"
 SERVER_PORT = 18080
 PROXY_PORT = 18081
 
+# Checkers that need more RAM than a GitHub-hosted runner provides.
+# They stay in their local suites; CI skips them with --ci.
+CI_EXCLUDED_CHECKERS = {
+    "check_veer_gate.py",
+}
+
 SUITES: dict[str, list[str]] = {
     "basic": [
         "check_toolbar.py",
@@ -268,9 +274,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=sorted(SUITES), required=True)
     parser.add_argument("--list", action="store_true", help="list checkers in the suite and exit")
+    parser.add_argument("--ci", action="store_true", help="skip checkers that exceed GitHub-hosted runner resources")
     args = parser.parse_args()
 
     checkers = SUITES[args.suite]
+    if args.ci:
+        checkers = [c for c in checkers if c not in CI_EXCLUDED_CHECKERS]
     if args.list:
         print("\n".join(checkers))
         return 0

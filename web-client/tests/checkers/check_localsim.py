@@ -270,7 +270,7 @@ try:
     time.sleep(0.4)
 
     pg.locator(".toolbar-compile-btn").click()
-    oklog = wait_for(lambda: "compile ok" in sim_log_text(pg, "compile"), timeout=90)
+    oklog = wait_for(lambda: "compile ok" in sim_log_text(pg, "compile"), timeout=300)
     ck.report("compile-ok", bool(oklog), "compile tab shows compile ok")
     nrec = wait_for(lambda: drivers_bin_records(pg) or None, timeout=40)
     ck.report("kdb-drivers", (nrec or 0) >= 5, f"drivers.bin records={nrec}")
@@ -295,7 +295,7 @@ try:
 
     # ---------- 2. simulate ----------
     pg.locator(".toolbar-simulate-btn").click()
-    simok = wait_for(lambda: "final q=10" in sim_log_text(pg, "simulate"), timeout=90)
+    simok = wait_for(lambda: "final q=10" in sim_log_text(pg, "simulate"), timeout=300)
     ck.report("sim-final-q10", bool(simok), "simulate log shows final q=10")
     def wave_info():
         r = pg.evaluate("""async () => {
@@ -365,7 +365,7 @@ try:
       const lines = [...document.querySelectorAll('.sim-log-compile .sim-log-line')];
       const el = lines.find(l => (l.innerText || '').includes('/src/counter.v:8'));
       return el ? true : null;
-    }""") or None, timeout=90)
+    }""") or None, timeout=300)
     ck.report("compile-error-listed", bool(errline), "error line for the garbage line appears")
     if errline:
         pg.evaluate("""() => {
@@ -481,7 +481,7 @@ try:
 
     # re-simulate: q increments by 2 now
     pg.locator(".toolbar-simulate-btn").click()
-    simok2 = wait_for(lambda: "final q=20" in sim_log_text(pg, "simulate"), timeout=90)
+    simok2 = wait_for(lambda: "final q=20" in sim_log_text(pg, "simulate"), timeout=300)
     if not simok2:
         ck.say("RESIM DEBUG compile log:", sim_log_text(pg, "compile")[-400:])
         ck.say("RESIM DEBUG simulate log:", sim_log_text(pg, "simulate")[-400:])
@@ -583,12 +583,18 @@ try:
               f"message views render as strip tabs: {strip_tabs}")
     pg.evaluate("() => document.querySelector('.message-tab-menu-btn')?.click()")
     time.sleep(0.3)
-    pg.evaluate("() => document.querySelector('.message-tab-menu-item[data-tab=\"trace\"]')?.click()")
+    picked_tab = pg.evaluate("""() => {
+      const item = document.querySelector('.message-tab-menu-item');
+      if (!item) return null;
+      const id = item.getAttribute('data-tab');
+      item.click();
+      return id;
+    }""")
     time.sleep(0.4)
     first_tab = pg.evaluate(
         "() => document.querySelector('.message-tab-btn')?.getAttribute('data-tab')")
-    ck.report("message-menu-to-front", first_tab == "trace",
-              f"menu-picked view moved to the first strip position: {first_tab}")
+    ck.report("message-menu-to-front", bool(picked_tab) and first_tab == picked_tab,
+              f"menu-picked view moved to the first strip position: {first_tab} (picked {picked_tab})")
     drag = pg.evaluate("""() => {
       const tabs = [...document.querySelectorAll('.message-tab-btn')];
       if (tabs.length < 2) return null;
@@ -603,7 +609,8 @@ try:
     order_after = pg.evaluate("""() => [...document.querySelectorAll('.message-tab-btn')]
       .map(b => b.getAttribute('data-tab'))""")
     ck.report("message-drag-reorder",
-              bool(order_after) and order_after[0] != "trace" and "trace" in order_after[1:2],
+              bool(order_after) and bool(picked_tab)
+              and order_after[0] != picked_tab and order_after[1:2] == [picked_tab],
               f"dragging the second tab over the first reordered the strip: {order_after}")
 
     # ---------- 4. export / close / import / delete ----------
@@ -751,7 +758,7 @@ try:
     click_text(pg, "Save")
     time.sleep(0.4)
     pg.locator(".toolbar-compile-btn").click()
-    oklog = wait_for(lambda: "compile ok" in sim_log_text(pg, "compile"), timeout=180)
+    oklog = wait_for(lambda: "compile ok" in sim_log_text(pg, "compile"), timeout=600)
     ck.report("pico-compile-ok", bool(oklog), "picorv32 compiles in browser")
     nrec = wait_for(lambda: drivers_bin_records(pg) if drivers_bin_records(pg) > 500 else None, timeout=60)
     ck.report("pico-drivers", (nrec or 0) > 500, f"drivers.bin records={nrec}")

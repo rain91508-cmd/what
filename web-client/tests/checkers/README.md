@@ -82,6 +82,8 @@ python3 run_regression.py --suite project-verilator-sim
 
 Suites cover the basic checkers that run with the in-repo `cva6_test.kdb` fixture and the in-repo demo projects (`digital-clock`, `picorv32-hello`, `e203-hello`, `ditdah-a1-hello`, `cv32e40p-hello`, `ibex-hello`, `veer-eh2-hello`). Checkers that require external fixtures not tracked in git (`cva6` FST/kind KDB, `struct_test`/`dtype_test` KDB+FST and golden logs, `picorv32` KDB/FST, `ditdah` KDB, `c910` KDB) are intentionally not in the CI suites; run them locally with the `WHAT_*` variables above.
 
+The GitHub-hosted runner has less RAM than the heaviest in-repo demos need, so CI omits the `project-ditdah` suite (the ditdah-a1 browser C++ link stalls on low-memory machines) and passes `--ci` to skip `check_veer_gate.py` (VeeR EH2 gate synthesis can exceed 8 GB). Run those locally with `python3 run_regression.py --suite project-ditdah` and `python3 run_regression.py --suite project-verilator-gate` on a machine with enough memory.
+
 ## Running checks
 
 Run an individual checker from this directory:

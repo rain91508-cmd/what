@@ -117,8 +117,6 @@ jobs:
             timeout: 180
           - suite: project-e203
             timeout: 240
-          - suite: project-ditdah
-            timeout: 240
           - suite: project-verilator-sim
             timeout: 240
           - suite: project-verilator-debug
@@ -159,7 +157,7 @@ jobs:
         env:
           WHAT_SERVER_BIN: ${{ github.workspace }}/ci-bin/what-server
           WHAT_DIST_DIR: ${{ github.workspace }}/web-client/dist
-        run: python3 web-client/tests/checkers/run_regression.py --suite ${{ matrix.suite }}
+        run: python3 web-client/tests/checkers/run_regression.py --suite ${{ matrix.suite }} --ci
 
       - name: Upload regression logs
         if: failure()
