@@ -6,7 +6,8 @@
 //! # Attribution and licensing (file level; not blanket MIT)
 //!
 //! Translated from LiteX `litex/soc/interconnect/packet.py`
-//! (`Status`, `Arbiter`, `Dispatcher`, `PacketFIFO`) and
+//! (`Status`, `Arbiter`, `Dispatcher`, `PacketFIFO`, `Packetizer`,
+//! `Depacketizer`) and
 //! `litex/soc/interconnect/stream.py` (`SyncFIFO` wrapper),
 //! revision `0795032fce382837c6c8b27ab08e0ea2bf26ecea`, and
 //! Migen `migen/genlib/roundrobin.py` (`RoundRobin`,
@@ -269,6 +270,39 @@
 //! formal equivalence is a follow-up once the emitter
 //! covers that shape. The P-class arbiter/dispatcher
 //! keep masked-ready replay by construction.
+//!
+//! # `PacketizerCL` / `DepacketizerCL` — header insertion and removal
+//!
+//! These components translate LiteX `packet.Packetizer` and
+//! `packet.Depacketizer` from the same pinned `packet.py` revision. Each
+//! component takes one `PacketHeaderCycle` per cycle and returns the
+//! combinational `PacketHeaderResult` before the next edge commits accepted
+//! transfers. The cycle carries the endpoint beat, valid/ready, and an ordered
+//! array of `PacketHeaderField` descriptors. Keep that descriptor array
+//! constant for a design; each field names its header-bit range and parameter
+//! bit range, with optional byte swapping. The ordered layout is the explicit
+//! substitute for LiteX's elaboration-time named field dictionary.
+//!
+//! `PacketizerCL` prepends header bits from the sink parameter, supports
+//! aligned and unaligned headers, and preserves the original saved-tail
+//! behavior. `WITH_KEEP` and `WITH_ERROR` enable low-byte-first masks that
+//! shift with payload bytes; `WITH_FIRST` drops beats outside packets. With
+//! keep enabled, a last beat with zero keep represents a header-only packet.
+//! Aligned payload beats retain their upstream framing and parameter fields,
+//! including the source's possible `first` assertion after the header word(s).
+//! `DepacketizerCL` captures header bits back into the output parameter and
+//! removes those bytes from the stream; it supports the same keep/error
+//! shifting for unaligned headers and drops header-only packets. When keep is
+//! absent, both blocks operate on whole words.
+//!
+//! Directed and seeded-random independent goldens are in
+//! `tests/packet_header.rs` (header lengths 3/4/5, keep and no-keep,
+//! truncation, header-only packets, stalls, and byte/error masks). The
+//! synth-marked components are also compared cycle-by-cycle with emitted SV
+//! in `ratchet-sv/tests/corpus_tranche.rs`: 64 cycles each for an unaligned
+//! 3-byte header, using both Verilator and Icarus. This validates CL against
+//! emitted SV for those configurations; no LiteX RTL replay or formal proof
+//! is claimed for these two components.
 
 use ratchet::{cl_component, cl_impl, ClTrace, Pending, Poison, TraceValue};
 
@@ -1017,6 +1051,1023 @@ impl<
                     self.param_tail + 1
                 };
                 self.param_level += 1;
+            }
+        }
+    }
+}
+
+// ============================ Header insertion/removal ============================
+//
+// This section translates LiteX Packetizer/Depacketizer from
+// litex/soc/interconnect/packet.py at 0795032fce382837c6c8b27ab08e0ea2bf26ecea.
+// Copyright (c) 2015-2024 Florent Kermarrec; 2019 Vamsi K Vytla.
+// SPDX-License-Identifier: BSD-2-Clause. Modified by Ratchet contributors:
+// the endpoint's named parameter fields are represented here by an ordered
+// packed-bit layout, and each block is exposed as a cycle-level step callee.
+// The original BSD-2-Clause conditions and disclaimer apply; no MIT grant is
+// claimed for these translated components.
+
+use ratchet::Bits;
+
+/// One field in LiteX `Header.fields`, expressed as packed-bit offsets.
+/// `header_bit_offset` is `byte * 8 + offset`; `param_bit_offset` selects
+/// the field in the packed endpoint parameter. Keep descriptors in the same
+/// lexical order as LiteX's `sorted(fields.items())`. When
+/// `swap_field_bytes` is true, `width_bits` must be a multiple of eight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PacketHeaderField {
+    pub header_bit_offset: u32,
+    pub param_bit_offset: u32,
+    pub width_bits: u32,
+    pub swap_field_bytes: bool,
+}
+
+impl PacketHeaderField {
+    pub const fn new(
+        header_bit_offset: u32,
+        param_bit_offset: u32,
+        width_bits: u32,
+        swap_field_bytes: bool,
+    ) -> Self {
+        Self {
+            header_bit_offset,
+            param_bit_offset,
+            width_bits,
+            swap_field_bytes,
+        }
+    }
+}
+
+/// Packed data/parameter representation of a LiteX stream endpoint beat.
+/// `keep` and `error` are low-lane-first byte masks; set the corresponding
+/// component const flag false when that endpoint signal is absent. `param`
+/// is the packed source/destination parameter bus used by `PacketHeaderField`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PacketHeaderBeat<const DATA_BITS: usize, const PARAM_BITS: usize> {
+    pub first: bool,
+    pub last: bool,
+    pub data: Bits<DATA_BITS>,
+    pub keep: u64,
+    pub param: Bits<PARAM_BITS>,
+    pub error: u64,
+}
+
+impl<const DATA_BITS: usize, const PARAM_BITS: usize> PacketHeaderBeat<DATA_BITS, PARAM_BITS> {
+    pub fn new(
+        first: bool,
+        last: bool,
+        data: Bits<DATA_BITS>,
+        keep: u64,
+        param: Bits<PARAM_BITS>,
+        error: u64,
+    ) -> Self {
+        Self {
+            first,
+            last,
+            data,
+            keep,
+            param,
+            error,
+        }
+    }
+}
+
+/// Inputs for one stream cycle. `fields` is an elaboration-static layout in
+/// LiteX; it is explicit on this step port so the single-component SV emitter
+/// can specialize either block without hidden constructor configuration. Keep
+/// it unchanged for all cycles of a packet (and normally for the whole design).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PacketHeaderCycle<const DATA_BITS: usize, const PARAM_BITS: usize, const FIELDS: usize> {
+    pub sink_valid: bool,
+    pub sink: PacketHeaderBeat<DATA_BITS, PARAM_BITS>,
+    pub source_ready: bool,
+    pub fields: [PacketHeaderField; FIELDS],
+}
+
+/// Stream signals observed for one cycle. `source` is meaningful when
+/// `source_valid` is true; `sink_ready` and `source_valid` are the cycle's
+/// ready/valid signals, not transfer events.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PacketHeaderResult<const DATA_BITS: usize, const PARAM_BITS: usize> {
+    pub sink_ready: bool,
+    pub source_valid: bool,
+    pub source: PacketHeaderBeat<DATA_BITS, PARAM_BITS>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct PacketHeaderTxn<const DATA_BITS: usize, const PARAM_BITS: usize> {
+    sink_valid: bool,
+    sink: PacketHeaderBeat<DATA_BITS, PARAM_BITS>,
+    source_ready: bool,
+    result: PacketHeaderResult<DATA_BITS, PARAM_BITS>,
+}
+
+#[ratchet::cl_pure]
+pub mod pure {
+    use super::{Bits, PacketHeaderBeat, PacketHeaderField, PacketHeaderResult};
+
+    pub fn low_mask(width: u32) -> u64 {
+        if width == 0 {
+            0
+        } else if width >= 64 {
+            !0u64
+        } else {
+            (!0u64).wrapping_shr(64u32.wrapping_sub(width))
+        }
+    }
+
+    pub fn field_param_bit(field: PacketHeaderField, bit: u32) -> u32 {
+        if field.swap_field_bytes {
+            let byte = bit / 8;
+            let bit_in_byte = bit % 8;
+            field.param_bit_offset + (field.width_bits / 8 - 1 - byte) * 8 + bit_in_byte
+        } else {
+            field.param_bit_offset + bit
+        }
+    }
+
+    pub fn validate_fields<
+        const HEADER_BYTES: usize,
+        const PARAM_BITS: usize,
+        const FIELDS: usize,
+    >(
+        fields: [PacketHeaderField; FIELDS],
+    ) {
+        for i in 0..FIELDS {
+            let f = fields[i];
+            let header_end = f.header_bit_offset.checked_add(f.width_bits);
+            let param_end = f.param_bit_offset.checked_add(f.width_bits);
+            assert!(f.width_bits > 0, "PacketHeaderField width must be nonzero");
+            assert!(
+                header_end.is_some() && header_end.unwrap() <= (HEADER_BYTES as u32) * 8,
+                "PacketHeaderField exceeds header width"
+            );
+            assert!(
+                param_end.is_some() && param_end.unwrap() <= PARAM_BITS as u32,
+                "PacketHeaderField exceeds parameter width"
+            );
+            assert!(
+                !f.swap_field_bytes || f.width_bits % 8 == 0,
+                "byte-swapped PacketHeaderField width must be byte-aligned"
+            );
+        }
+    }
+
+    pub fn insert_header_range<
+        const DATA_BITS: usize,
+        const PARAM_BITS: usize,
+        const FIELDS: usize,
+    >(
+        param: Bits<PARAM_BITS>,
+        fields: [PacketHeaderField; FIELDS],
+        range_start: u32,
+        range_bits: u32,
+        data: &mut Bits<DATA_BITS>,
+    ) {
+        let range_end = range_start + range_bits;
+        for fidx in 0..FIELDS {
+            let field = fields[fidx];
+            for bit in 0..PARAM_BITS {
+                let bit_u32 = bit as u32;
+                if bit_u32 < field.width_bits {
+                    let header_bit = field.header_bit_offset + bit_u32;
+                    if header_bit >= range_start && header_bit < range_end {
+                        let dest_bit = header_bit - range_start;
+                        let src_bit = field_param_bit(field, bit_u32);
+                        data.set(dest_bit as usize, param.get(src_bit as usize));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn capture_header_bytes<const DATA_BITS: usize, const HEADER_BYTES: usize>(
+        header: &mut [u8; HEADER_BYTES],
+        data: Bits<DATA_BITS>,
+        header_offset: u32,
+        bytes: u32,
+    ) {
+        for byte in 0..HEADER_BYTES {
+            if (byte as u32) < bytes && header_offset + (byte as u32) < HEADER_BYTES as u32 {
+                let mut value = 0u8;
+                for bit in 0..8 {
+                    if data.get(byte * 8 + bit) {
+                        value |= 1u8.wrapping_shl(bit as u32);
+                    }
+                }
+                header[(header_offset + byte as u32) as usize] = value;
+            }
+        }
+    }
+
+    pub fn decode_header<
+        const PARAM_BITS: usize,
+        const HEADER_BYTES: usize,
+        const FIELDS: usize,
+    >(
+        header: [u8; HEADER_BYTES],
+        fields: [PacketHeaderField; FIELDS],
+    ) -> Bits<PARAM_BITS> {
+        let mut param = Bits::<PARAM_BITS>::ZERO;
+        for fidx in 0..FIELDS {
+            let field = fields[fidx];
+            for bit in 0..PARAM_BITS {
+                let bit_u32 = bit as u32;
+                if bit_u32 < field.width_bits {
+                    let header_bit = field.header_bit_offset + bit_u32;
+                    let byte = (header_bit / 8) as usize;
+                    let bit_in_byte = header_bit % 8;
+                    let value = header[byte].wrapping_shr(bit_in_byte) & 1 != 0;
+                    let param_bit = field_param_bit(field, bit_u32);
+                    param.set(param_bit as usize, value);
+                }
+            }
+        }
+        param
+    }
+
+    pub fn data_byte<const DATA_BITS: usize>(data: Bits<DATA_BITS>, byte: u32) -> u8 {
+        let mut value = 0u8;
+        for bit in 0..8 {
+            if data.get((byte * 8 + bit) as usize) {
+                value |= 1u8.wrapping_shl(bit as u32);
+            }
+        }
+        value
+    }
+
+    pub fn put_byte<const DATA_BITS: usize>(data: &mut Bits<DATA_BITS>, byte: u32, value: u8) {
+        for bit in 0..8 {
+            data.set(
+                (byte * 8 + bit) as usize,
+                value.wrapping_shr(bit as u32) & 1 != 0,
+            );
+        }
+    }
+
+    pub fn packetizer_eval<
+        const DATA_BITS: usize,
+        const PARAM_BITS: usize,
+        const HEADER_BYTES: usize,
+        const FIELDS: usize,
+        const WITH_KEEP: bool,
+        const WITH_FIRST: bool,
+        const WITH_ERROR: bool,
+    >(
+        state: u32,
+        count: u32,
+        tail_data: Bits<DATA_BITS>,
+        tail_keep: u64,
+        tail_error: u64,
+        flush: bool,
+        cycle: super::PacketHeaderCycle<DATA_BITS, PARAM_BITS, FIELDS>,
+    ) -> PacketHeaderResult<DATA_BITS, PARAM_BITS> {
+        assert!(
+            DATA_BITS >= 8 && DATA_BITS <= 512 && DATA_BITS % 8 == 0,
+            "PacketizerCL DATA_BITS must be byte-aligned in 8..=512"
+        );
+        assert!(
+            HEADER_BYTES > 0 && HEADER_BYTES <= 512,
+            "PacketizerCL HEADER_BYTES must be in 1..=512"
+        );
+        assert!(
+            PARAM_BITS > 0 && PARAM_BITS <= 512,
+            "PacketizerCL PARAM_BITS must be in 1..=512"
+        );
+        validate_fields::<HEADER_BYTES, PARAM_BITS, FIELDS>(cycle.fields);
+        let data_bytes = (DATA_BITS / 8) as u32;
+        let full_keep = low_mask(data_bytes);
+        let header_words = (HEADER_BYTES as u32) / data_bytes;
+        let header_leftover = (HEADER_BYTES as u32) % data_bytes;
+        let aligned = header_leftover == 0;
+        let header_beats = header_words + if aligned { 0 } else { 1 };
+        let last_header = count == header_beats - 1;
+        let mut result = PacketHeaderResult {
+            sink_ready: false,
+            source_valid: false,
+            source: PacketHeaderBeat {
+                first: false,
+                last: false,
+                data: Bits::<DATA_BITS>::ZERO,
+                keep: full_keep,
+                param: Bits::<PARAM_BITS>::ZERO,
+                error: 0,
+            },
+        };
+
+        if state == 0 {
+            result.sink_ready = count == 0;
+            let outside_packet = WITH_FIRST && cycle.sink_valid && count == 0 && !cycle.sink.first;
+            if cycle.sink_valid && !outside_packet {
+                result.source_valid = true;
+                result.source.first = count == 0;
+                let empty = WITH_KEEP && cycle.sink.last && cycle.sink.keep == 0;
+                let wrap = if aligned {
+                    false
+                } else if WITH_KEEP {
+                    cycle
+                        .sink
+                        .keep
+                        .wrapping_shr(data_bytes.wrapping_sub(header_leftover))
+                        != 0
+                } else {
+                    true
+                };
+                let header_last = if aligned {
+                    empty
+                } else if WITH_KEEP {
+                    cycle.sink.last && !wrap
+                } else {
+                    false
+                };
+                result.source.last = last_header && header_last;
+                if aligned {
+                    let mut output_data = Bits::<DATA_BITS>::ZERO;
+                    insert_header_range::<DATA_BITS, PARAM_BITS, FIELDS>(
+                        cycle.sink.param,
+                        cycle.fields,
+                        count * DATA_BITS as u32,
+                        DATA_BITS as u32,
+                        &mut output_data,
+                    );
+                    result.source.data = output_data;
+                    result.source.keep = full_keep;
+                } else if last_header {
+                    let header_bits = header_leftover * 8;
+                    let tail_bytes = data_bytes - header_leftover;
+                    let mut output_data = Bits::<DATA_BITS>::ZERO;
+                    insert_header_range::<DATA_BITS, PARAM_BITS, FIELDS>(
+                        cycle.sink.param,
+                        cycle.fields,
+                        count * DATA_BITS as u32,
+                        header_bits,
+                        &mut output_data,
+                    );
+                    for bit in 0..DATA_BITS {
+                        let bit_u32 = bit as u32;
+                        if bit_u32 < tail_bytes * 8 {
+                            output_data
+                                .set((header_bits + bit_u32) as usize, cycle.sink.data.get(bit));
+                        }
+                    }
+                    result.source.data = output_data;
+                    if WITH_KEEP {
+                        result.source.keep = low_mask(header_leftover)
+                            | ((cycle.sink.keep & low_mask(tail_bytes))
+                                .wrapping_shl(header_leftover));
+                    }
+                    if WITH_ERROR {
+                        result.source.error = (cycle.sink.error & low_mask(tail_bytes))
+                            .wrapping_shl(header_leftover);
+                    }
+                } else {
+                    let mut output_data = Bits::<DATA_BITS>::ZERO;
+                    insert_header_range::<DATA_BITS, PARAM_BITS, FIELDS>(
+                        cycle.sink.param,
+                        cycle.fields,
+                        count * DATA_BITS as u32,
+                        DATA_BITS as u32,
+                        &mut output_data,
+                    );
+                    result.source.data = output_data;
+                    result.source.keep = full_keep;
+                }
+                let header_ready = if aligned { empty } else { true };
+                result.sink_ready = last_header && header_ready && cycle.source_ready;
+            }
+        } else if aligned {
+            result.sink_ready = cycle.source_ready;
+            result.source_valid = cycle.sink_valid;
+            result.source = PacketHeaderBeat {
+                first: cycle.sink.first,
+                last: cycle.sink.last,
+                data: cycle.sink.data,
+                keep: if WITH_KEEP {
+                    cycle.sink.keep
+                } else {
+                    full_keep
+                },
+                param: cycle.sink.param,
+                error: if WITH_ERROR { cycle.sink.error } else { 0 },
+            };
+        } else {
+            let tail_bytes = data_bytes - header_leftover;
+            let tail_bits = tail_bytes * 8;
+            let leftover_bits = header_leftover * 8;
+            let wrap = if WITH_KEEP {
+                cycle.sink.keep.wrapping_shr(tail_bytes) != 0
+            } else {
+                true
+            };
+            result.source_valid = cycle.sink_valid || flush;
+            result.source.last = if WITH_KEEP {
+                flush || (cycle.sink.last && !wrap)
+            } else {
+                flush
+            };
+            for bit in 0..DATA_BITS {
+                let bit_u32 = bit as u32;
+                if bit_u32 < leftover_bits {
+                    result
+                        .source
+                        .data
+                        .set(bit, tail_data.get((tail_bits + bit_u32) as usize));
+                }
+            }
+            for bit in 0..DATA_BITS {
+                let bit_u32 = bit as u32;
+                if bit_u32 < tail_bits && !flush {
+                    result
+                        .source
+                        .data
+                        .set((leftover_bits + bit_u32) as usize, cycle.sink.data.get(bit));
+                }
+            }
+            if WITH_KEEP {
+                result.source.keep = (tail_keep.wrapping_shr(tail_bytes)
+                    & low_mask(header_leftover))
+                    | (if flush {
+                        0
+                    } else {
+                        (cycle.sink.keep & low_mask(tail_bytes)).wrapping_shl(header_leftover)
+                    });
+            }
+            if WITH_ERROR {
+                result.source.error = (tail_error.wrapping_shr(tail_bytes)
+                    & low_mask(header_leftover))
+                    | (if flush {
+                        0
+                    } else {
+                        (cycle.sink.error & low_mask(tail_bytes)).wrapping_shl(header_leftover)
+                    });
+            }
+            result.sink_ready = result.source_valid && cycle.source_ready && !flush;
+        }
+        result
+    }
+
+    pub fn depacketizer_eval<
+        const DATA_BITS: usize,
+        const PARAM_BITS: usize,
+        const HEADER_BYTES: usize,
+        const FIELDS: usize,
+        const WITH_KEEP: bool,
+        const WITH_ERROR: bool,
+    >(
+        state: u32,
+        fsm_from_idle: bool,
+        data_copy_first: bool,
+        header: [u8; HEADER_BYTES],
+        saved_data: Bits<DATA_BITS>,
+        saved_keep: u64,
+        saved_error: u64,
+        flush: bool,
+        cycle: super::PacketHeaderCycle<DATA_BITS, PARAM_BITS, FIELDS>,
+    ) -> PacketHeaderResult<DATA_BITS, PARAM_BITS> {
+        assert!(
+            DATA_BITS >= 8 && DATA_BITS <= 512 && DATA_BITS % 8 == 0,
+            "DepacketizerCL DATA_BITS must be byte-aligned in 8..=512"
+        );
+        assert!(
+            HEADER_BYTES > 0 && HEADER_BYTES <= 512,
+            "DepacketizerCL HEADER_BYTES must be in 1..=512"
+        );
+        assert!(
+            PARAM_BITS > 0 && PARAM_BITS <= 512,
+            "DepacketizerCL PARAM_BITS must be in 1..=512"
+        );
+        validate_fields::<HEADER_BYTES, PARAM_BITS, FIELDS>(cycle.fields);
+        let data_bytes = (DATA_BITS / 8) as u32;
+        let full_keep = low_mask(data_bytes);
+        let header_leftover = (HEADER_BYTES as u32) % data_bytes;
+        let header_param = decode_header::<PARAM_BITS, HEADER_BYTES, FIELDS>(header, cycle.fields);
+        let mut result = PacketHeaderResult {
+            sink_ready: false,
+            source_valid: false,
+            source: PacketHeaderBeat {
+                first: false,
+                last: false,
+                data: Bits::<DATA_BITS>::ZERO,
+                keep: full_keep,
+                param: header_param,
+                error: 0,
+            },
+        };
+        if state == 0 || state == 1 {
+            result.sink_ready = true;
+        } else if state == 2 {
+            result.sink_ready = cycle.source_ready;
+            result.source_valid = cycle.sink_valid;
+            result.source.first = data_copy_first;
+            result.source.last = cycle.sink.last;
+            result.source.data = cycle.sink.data;
+            result.source.keep = if WITH_KEEP {
+                cycle.sink.keep
+            } else {
+                full_keep
+            };
+            result.source.error = if WITH_ERROR { cycle.sink.error } else { 0 };
+        } else {
+            let tail_bytes = data_bytes - header_leftover;
+            let tail_bits = tail_bytes * 8;
+            let leftover_bits = header_leftover * 8;
+            let flush_needed = if WITH_KEEP {
+                cycle.sink.keep.wrapping_shr(header_leftover) != 0
+            } else {
+                fsm_from_idle
+            };
+            if fsm_from_idle {
+                result.sink_ready = true;
+                result.source_valid = false;
+            } else {
+                result.source_valid = cycle.sink_valid || flush;
+                result.sink_ready = result.source_valid && cycle.source_ready && !flush;
+            }
+            result.source.first = data_copy_first && result.source_valid;
+            result.source.last = flush || (cycle.sink.last && !flush_needed);
+            for bit in 0..DATA_BITS {
+                let bit_u32 = bit as u32;
+                if bit_u32 < tail_bits {
+                    result
+                        .source
+                        .data
+                        .set(bit, saved_data.get((leftover_bits + bit_u32) as usize));
+                }
+            }
+            for bit in 0..DATA_BITS {
+                let bit_u32 = bit as u32;
+                if bit_u32 < leftover_bits && !flush {
+                    result
+                        .source
+                        .data
+                        .set((tail_bits + bit_u32) as usize, cycle.sink.data.get(bit));
+                }
+            }
+            if WITH_KEEP {
+                result.source.keep = (saved_keep.wrapping_shr(header_leftover)
+                    & low_mask(tail_bytes))
+                    | (if flush {
+                        0
+                    } else {
+                        (cycle.sink.keep & low_mask(header_leftover)).wrapping_shl(tail_bytes)
+                    });
+            }
+            if WITH_ERROR {
+                result.source.error = (saved_error.wrapping_shr(header_leftover)
+                    & low_mask(tail_bytes))
+                    | (if flush {
+                        0
+                    } else {
+                        (cycle.sink.error & low_mask(header_leftover)).wrapping_shl(tail_bytes)
+                    });
+            }
+        }
+        result
+    }
+}
+
+/// LiteX `packet.Packetizer`: prepend a packed header, with the original
+/// IDLE/COPY control and a saved tail for unaligned headers. A final zero
+/// `keep` on `last` represents a header-only packet when `WITH_KEEP` is true.
+/// `WITH_FIRST` drops beats outside packets. The cycle-step contract follows
+/// LiteX's combinational ready/valid outputs; `step` may be called once/cycle.
+/// Its input is a complete proposed sink beat, and it returns that cycle's
+/// sink/source wires before the next edge commits accepted transfers.
+#[cl_component(synth)]
+pub struct PacketizerCL<
+    const DATA_BITS: usize,
+    const PARAM_BITS: usize,
+    const HEADER_BYTES: usize,
+    const FIELDS: usize,
+    const WITH_KEEP: bool,
+    const WITH_FIRST: bool,
+    const WITH_ERROR: bool,
+> {
+    #[state(default = 0)]
+    pub state: u32,
+    #[state(default = 0)]
+    pub count: u32,
+    #[state(default = Bits::<DATA_BITS>::ZERO)]
+    pub tail_data: Bits<DATA_BITS>,
+    #[state(default = 0)]
+    pub tail_keep: u64,
+    #[state(default = 0)]
+    pub tail_error: u64,
+    #[state(default = false)]
+    pub flush: bool,
+    #[pending(vis = bypass)]
+    pub cycle_req: Pending<PacketHeaderTxn<DATA_BITS, PARAM_BITS>>,
+}
+
+impl<
+        const DATA_BITS: usize,
+        const PARAM_BITS: usize,
+        const HEADER_BYTES: usize,
+        const FIELDS: usize,
+        const WITH_KEEP: bool,
+        const WITH_FIRST: bool,
+        const WITH_ERROR: bool,
+    > PacketizerCL<DATA_BITS, PARAM_BITS, HEADER_BYTES, FIELDS, WITH_KEEP, WITH_FIRST, WITH_ERROR>
+{
+    pub fn construct() -> Self {
+        assert!(
+            DATA_BITS >= 8 && DATA_BITS <= 512 && DATA_BITS % 8 == 0,
+            "PacketizerCL DATA_BITS must be byte-aligned in 8..=512"
+        );
+        assert!(
+            HEADER_BYTES > 0 && HEADER_BYTES <= 512,
+            "PacketizerCL HEADER_BYTES must be in 1..=512"
+        );
+        assert!(
+            PARAM_BITS > 0 && PARAM_BITS <= 512,
+            "PacketizerCL PARAM_BITS must be in 1..=512"
+        );
+        assert!(
+            (DATA_BITS / 8) <= 64,
+            "PacketizerCL byte masks support at most 64 lanes"
+        );
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<
+        const DATA_BITS: usize,
+        const PARAM_BITS: usize,
+        const HEADER_BYTES: usize,
+        const FIELDS: usize,
+        const WITH_KEEP: bool,
+        const WITH_FIRST: bool,
+        const WITH_ERROR: bool,
+    > PacketizerCL<DATA_BITS, PARAM_BITS, HEADER_BYTES, FIELDS, WITH_KEEP, WITH_FIRST, WITH_ERROR>
+{
+    #[callee(vis = bypass)]
+    pub fn step(
+        &mut self,
+        cycle: PacketHeaderCycle<DATA_BITS, PARAM_BITS, FIELDS>,
+    ) -> PacketHeaderResult<DATA_BITS, PARAM_BITS> {
+        let result = pure::packetizer_eval::<
+            DATA_BITS,
+            PARAM_BITS,
+            HEADER_BYTES,
+            FIELDS,
+            WITH_KEEP,
+            WITH_FIRST,
+            WITH_ERROR,
+        >(
+            self.state,
+            self.count,
+            self.tail_data,
+            self.tail_keep,
+            self.tail_error,
+            self.flush,
+            cycle,
+        );
+        self.cycle_req.set(PacketHeaderTxn {
+            sink_valid: cycle.sink_valid,
+            sink: cycle.sink,
+            source_ready: cycle.source_ready,
+            result,
+        });
+        result
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        if self.cycle_req.valid() {
+            let txn = self.cycle_req.consume();
+            let sink_fire = txn.sink_valid && txn.result.sink_ready;
+            let source_fire = txn.result.source_valid && txn.source_ready;
+            let data_bytes = (DATA_BITS / 8) as u32;
+            let header_leftover = (HEADER_BYTES as u32) % data_bytes;
+            let aligned = header_leftover == 0;
+            if self.state == 0 {
+                let outside_packet =
+                    WITH_FIRST && txn.sink_valid && self.count == 0 && !txn.sink.first;
+                if !outside_packet && source_fire {
+                    let header_words = (HEADER_BYTES as u32) / data_bytes;
+                    let header_beats = header_words + if aligned { 0 } else { 1 };
+                    if self.count == header_beats - 1 {
+                        self.count = 0;
+                        if txn.result.source.last {
+                            self.state = 0;
+                        } else {
+                            self.state = 1;
+                        }
+                    } else {
+                        self.count += 1;
+                    }
+                }
+                if sink_fire && !outside_packet && !aligned {
+                    self.tail_data = txn.sink.data;
+                    self.tail_keep = if WITH_KEEP {
+                        txn.sink.keep
+                    } else {
+                        pure::low_mask(data_bytes)
+                    };
+                    self.tail_error = if WITH_ERROR { txn.sink.error } else { 0 };
+                    let tail_bytes = data_bytes - header_leftover;
+                    let wrap = if WITH_KEEP {
+                        txn.sink.keep.wrapping_shr(tail_bytes) != 0
+                    } else {
+                        true
+                    };
+                    self.flush = txn.sink.last && wrap;
+                }
+            } else if aligned {
+                if sink_fire && source_fire && txn.sink.last {
+                    self.state = 0;
+                    self.count = 0;
+                }
+            } else if self.flush {
+                if source_fire && txn.result.source.last {
+                    self.flush = false;
+                    self.state = 0;
+                    self.count = 0;
+                }
+            } else if sink_fire {
+                self.tail_data = txn.sink.data;
+                self.tail_keep = if WITH_KEEP {
+                    txn.sink.keep
+                } else {
+                    pure::low_mask(data_bytes)
+                };
+                self.tail_error = if WITH_ERROR { txn.sink.error } else { 0 };
+                let tail_bytes = data_bytes - header_leftover;
+                let wrap = if WITH_KEEP {
+                    txn.sink.keep.wrapping_shr(tail_bytes) != 0
+                } else {
+                    true
+                };
+                self.flush = txn.sink.last && wrap;
+                if source_fire && txn.result.source.last {
+                    self.state = 0;
+                    self.count = 0;
+                }
+            }
+        }
+    }
+}
+
+/// LiteX `packet.Depacketizer`: strip a header, decode the packed parameter
+/// fields, shift unaligned payload words, and drop packets that end inside the
+/// header. With `WITH_KEEP`, a final extra word is emitted only when valid
+/// bytes remain in the saved tail; without it, the tail is dropped except when
+/// a packet's entire payload is in the first payload-bearing word.
+#[cl_component(synth)]
+pub struct DepacketizerCL<
+    const DATA_BITS: usize,
+    const PARAM_BITS: usize,
+    const HEADER_BYTES: usize,
+    const FIELDS: usize,
+    const WITH_KEEP: bool,
+    const WITH_ERROR: bool,
+> {
+    #[state(default = 0)]
+    pub state: u32,
+    #[state(default = 0)]
+    pub count: u32,
+    #[state(default = false)]
+    pub fsm_from_idle: bool,
+    #[state(default = false)]
+    pub data_copy_first: bool,
+    #[state(default = [0; HEADER_BYTES])]
+    pub header: [u8; HEADER_BYTES],
+    #[state(default = Bits::<DATA_BITS>::ZERO)]
+    pub saved_data: Bits<DATA_BITS>,
+    #[state(default = 0)]
+    pub saved_keep: u64,
+    #[state(default = 0)]
+    pub saved_error: u64,
+    #[state(default = false)]
+    pub flush: bool,
+    #[pending(vis = bypass)]
+    pub cycle_req: Pending<PacketHeaderTxn<DATA_BITS, PARAM_BITS>>,
+}
+
+impl<
+        const DATA_BITS: usize,
+        const PARAM_BITS: usize,
+        const HEADER_BYTES: usize,
+        const FIELDS: usize,
+        const WITH_KEEP: bool,
+        const WITH_ERROR: bool,
+    > DepacketizerCL<DATA_BITS, PARAM_BITS, HEADER_BYTES, FIELDS, WITH_KEEP, WITH_ERROR>
+{
+    pub fn construct() -> Self {
+        assert!(
+            DATA_BITS >= 8 && DATA_BITS <= 512 && DATA_BITS % 8 == 0,
+            "DepacketizerCL DATA_BITS must be byte-aligned in 8..=512"
+        );
+        assert!(
+            HEADER_BYTES > 0 && HEADER_BYTES <= 512,
+            "DepacketizerCL HEADER_BYTES must be in 1..=512"
+        );
+        assert!(
+            PARAM_BITS > 0 && PARAM_BITS <= 512,
+            "DepacketizerCL PARAM_BITS must be in 1..=512"
+        );
+        assert!(
+            (DATA_BITS / 8) <= 64,
+            "DepacketizerCL byte masks support at most 64 lanes"
+        );
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<
+        const DATA_BITS: usize,
+        const PARAM_BITS: usize,
+        const HEADER_BYTES: usize,
+        const FIELDS: usize,
+        const WITH_KEEP: bool,
+        const WITH_ERROR: bool,
+    > DepacketizerCL<DATA_BITS, PARAM_BITS, HEADER_BYTES, FIELDS, WITH_KEEP, WITH_ERROR>
+{
+    #[callee(vis = bypass)]
+    pub fn step(
+        &mut self,
+        cycle: PacketHeaderCycle<DATA_BITS, PARAM_BITS, FIELDS>,
+    ) -> PacketHeaderResult<DATA_BITS, PARAM_BITS> {
+        let result = pure::depacketizer_eval::<
+            DATA_BITS,
+            PARAM_BITS,
+            HEADER_BYTES,
+            FIELDS,
+            WITH_KEEP,
+            WITH_ERROR,
+        >(
+            self.state,
+            self.fsm_from_idle,
+            self.data_copy_first,
+            self.header,
+            self.saved_data,
+            self.saved_keep,
+            self.saved_error,
+            self.flush,
+            cycle,
+        );
+        self.cycle_req.set(PacketHeaderTxn {
+            sink_valid: cycle.sink_valid,
+            sink: cycle.sink,
+            source_ready: cycle.source_ready,
+            result,
+        });
+        result
+    }
+
+    #[commit]
+    pub fn apply(&mut self) {
+        if self.cycle_req.valid() {
+            let txn = self.cycle_req.consume();
+            let sink_fire = txn.sink_valid && txn.result.sink_ready;
+            let source_fire = txn.result.source_valid && txn.source_ready;
+            let data_bytes = (DATA_BITS / 8) as u32;
+            let header_words = (HEADER_BYTES as u32) / data_bytes;
+            let header_leftover = (HEADER_BYTES as u32) % data_bytes;
+            let aligned = header_leftover == 0;
+            if self.state == 0 {
+                if sink_fire {
+                    pure::capture_header_bytes::<DATA_BITS, HEADER_BYTES>(
+                        &mut self.header,
+                        txn.sink.data,
+                        0,
+                        if (HEADER_BYTES as u32) < data_bytes {
+                            HEADER_BYTES as u32
+                        } else {
+                            data_bytes
+                        },
+                    );
+                    let first_has_payload = if header_words != 0 {
+                        false
+                    } else if WITH_KEEP {
+                        txn.sink.keep.wrapping_shr(header_leftover) != 0
+                    } else {
+                        true
+                    };
+                    self.data_copy_first = true;
+                    self.fsm_from_idle = header_words != 0;
+                    self.count = 1;
+                    if txn.sink.last && !first_has_payload {
+                        self.state = 0;
+                    } else if header_words > 1 {
+                        self.state = 1;
+                    } else if aligned {
+                        self.state = 2;
+                    } else {
+                        self.state = 3;
+                        if WITH_KEEP || header_words == 0 {
+                            self.saved_data = txn.sink.data;
+                            self.saved_keep = if WITH_KEEP {
+                                txn.sink.keep
+                            } else {
+                                pure::low_mask(data_bytes)
+                            };
+                            self.saved_error = if WITH_ERROR { txn.sink.error } else { 0 };
+                            let flush_needed = if WITH_KEEP {
+                                txn.sink.keep.wrapping_shr(header_leftover) != 0
+                            } else {
+                                true
+                            };
+                            self.flush = txn.sink.last && flush_needed;
+                        }
+                    }
+                }
+            } else if self.state == 1 {
+                if sink_fire {
+                    let offset = self.count * data_bytes;
+                    let remaining = HEADER_BYTES as u32 - offset;
+                    let copy_bytes = if remaining < data_bytes {
+                        remaining
+                    } else {
+                        data_bytes
+                    };
+                    pure::capture_header_bytes::<DATA_BITS, HEADER_BYTES>(
+                        &mut self.header,
+                        txn.sink.data,
+                        offset,
+                        copy_bytes,
+                    );
+                    if txn.sink.last {
+                        self.state = 0;
+                    } else if self.count == header_words - 1 {
+                        self.count += 1;
+                        self.state = if aligned { 2 } else { 3 };
+                        self.data_copy_first = true;
+                        self.fsm_from_idle = !aligned;
+                    } else {
+                        self.count += 1;
+                    }
+                }
+            } else if self.state == 2 {
+                if sink_fire && source_fire {
+                    self.data_copy_first = false;
+                    self.fsm_from_idle = false;
+                    if txn.sink.last {
+                        self.state = 0;
+                        self.count = 0;
+                    }
+                }
+            } else if aligned {
+                self.state = 0;
+            } else if self.fsm_from_idle {
+                if sink_fire {
+                    let payload_start = header_words * data_bytes;
+                    pure::capture_header_bytes::<DATA_BITS, HEADER_BYTES>(
+                        &mut self.header,
+                        txn.sink.data,
+                        payload_start,
+                        header_leftover,
+                    );
+                    self.saved_data = txn.sink.data;
+                    self.saved_keep = if WITH_KEEP {
+                        txn.sink.keep
+                    } else {
+                        pure::low_mask(data_bytes)
+                    };
+                    self.saved_error = if WITH_ERROR { txn.sink.error } else { 0 };
+                    let flush_needed = if WITH_KEEP {
+                        txn.sink.keep.wrapping_shr(header_leftover) != 0
+                    } else {
+                        true
+                    };
+                    self.flush = txn.sink.last && flush_needed;
+                    self.fsm_from_idle = false;
+                    if txn.sink.last && !flush_needed {
+                        self.state = 0;
+                    }
+                }
+            } else {
+                if self.flush {
+                    if source_fire && txn.result.source.last {
+                        self.flush = false;
+                        self.state = 0;
+                        self.count = 0;
+                        self.data_copy_first = false;
+                    }
+                } else if sink_fire {
+                    self.saved_data = txn.sink.data;
+                    self.saved_keep = if WITH_KEEP {
+                        txn.sink.keep
+                    } else {
+                        pure::low_mask(data_bytes)
+                    };
+                    self.saved_error = if WITH_ERROR { txn.sink.error } else { 0 };
+                    let flush_needed = if WITH_KEEP {
+                        txn.sink.keep.wrapping_shr(header_leftover) != 0
+                    } else {
+                        false
+                    };
+                    self.flush = txn.sink.last && flush_needed;
+                    if source_fire {
+                        self.data_copy_first = false;
+                        if txn.result.source.last {
+                            self.state = 0;
+                            self.count = 0;
+                        }
+                    }
+                }
             }
         }
     }

@@ -323,7 +323,10 @@ pub const fn fp_divsqrt_latency(man: usize) -> u32 {
     man as u32 + 5
 }
 
-pub use pure::{fp_classify, fp_divsqrt_setup, fp_divsqrt_step, fp_round};
+pub use pure::{
+    f32_div, f32_sqrt, f64_div, f64_sqrt, fp_classify, fp_divsqrt_setup, fp_divsqrt_step,
+    fp_round,
+};
 
 // Plain-integer arithmetic in the helpers is spelled wrapping_*:
 // the driver rejects unchecked arithmetic in checked code, and the
@@ -684,6 +687,178 @@ pub mod pure {
 
     pub fn fp_divsqrt_idle() -> FpDivSqrtState {
         FpDivSqrtState::IDLE
+    }
+
+    // ---------- combinational div/sqrt (float phase part A) ----------
+    //
+    // Single-cycle pure helpers with the same semantics as the
+    // iterative unit above: same classification, normalization,
+    // canonical NaN, reserved-`rm` behaviour (canonical NaN + NV),
+    // and the same `fp_round` funnel fed with a truncated
+    // significand (hidden bit at `MAN+3`) plus exact sticky. The
+    // only difference is how the truncated significand is
+    // produced: one exact `u128` division (div) or integer
+    // square root (sqrt) instead of the digit recurrence, so
+    // results and flags are bit-identical to `FpDivSqrtCL` for
+    // every input and rounding mode. `rm` is the RISC-V encoding
+    // as `u32` (0 RNE, 1 RTZ, 2 RDN, 3 RUP, 4 RMM), matching the
+    // `fp_addmul` combinational helpers; flags are the RISC-V
+    // `fflags` bit order in `u32` (NV=16, DZ=8, OF=4, UF=2, NX=1).
+
+    /// Exact integer square root `floor(sqrt(v))`, given that
+    /// the root is `< 2^(top_bit+1)`. Bit-by-bit trial: each
+    /// candidate bit is kept iff the squared trial still fits
+    /// under `v`. Callers bound `v < 2^112`, so the trial square
+    /// never wraps.
+    fn isqrt_u128(v: u128, top_bit: u32) -> u128 {
+        let mut root = 0u128;
+        let mut bit = 1u128.wrapping_shl(top_bit);
+        while bit != 0 {
+            let trial = root | bit;
+            if trial.wrapping_mul(trial) <= v {
+                root = trial;
+            }
+            bit = bit.wrapping_shr(1);
+        }
+        root
+    }
+
+    /// Combinational FDIV core, generic over the format.
+    fn div_comb<const W: usize, const EXP: usize, const MAN: usize>(
+        a: Bits<W>,
+        b: Bits<W>,
+        rm: u32,
+    ) -> (Bits<W>, u32) {
+        let cnan = canonical_nan::<W, EXP, MAN>();
+        if rm > 4 {
+            return (Bits::<W>::from_u64(cnan), FLAG_NV);
+        }
+        let ca = fp_classify::<W, EXP, MAN>(a);
+        let cb = fp_classify::<W, EXP, MAN>(b);
+        if ca.is_nan || cb.is_nan {
+            let nv = if ca.is_snan || cb.is_snan {
+                FLAG_NV
+            } else {
+                0
+            };
+            return (Bits::<W>::from_u64(cnan), nv);
+        }
+        let sign = ca.sign != cb.sign;
+        let exp_max = 1u64.wrapping_shl(EXP as u32).wrapping_sub(1);
+        if (ca.is_inf && cb.is_inf) || (ca.is_zero && cb.is_zero) {
+            return (Bits::<W>::from_u64(cnan), FLAG_NV);
+        }
+        if ca.is_inf {
+            return (
+                Bits::<W>::from_u64(encode::<W, EXP, MAN>(sign, exp_max, 0)),
+                0,
+            );
+        }
+        if cb.is_inf || ca.is_zero {
+            return (Bits::<W>::from_u64(encode::<W, EXP, MAN>(sign, 0, 0)), 0);
+        }
+        if cb.is_zero {
+            return (
+                Bits::<W>::from_u64(encode::<W, EXP, MAN>(sign, exp_max, 0)),
+                FLAG_DZ,
+            );
+        }
+        let (mut sig_a, ea) = normalize::<EXP, MAN>(ca);
+        let (sig_b, eb) = normalize::<EXP, MAN>(cb);
+        let mut exp = ea.wrapping_sub(eb);
+        if sig_a < sig_b {
+            sig_a = sig_a.wrapping_shl(1);
+            exp = exp.wrapping_sub(1);
+        }
+        // Quotient significand in [1, 2). Scale the dividend by
+        // 2^(126-MAN): sig_a < 2^(MAN+2) after the adjustment
+        // above, so the scaled dividend fits u128, and
+        // q = floor(sig_a * 2^(126-MAN) / sig_b) has exactly
+        // 127-MAN bits (>= MAN+4 for MAN <= 61). The funnel
+        // wants the top MAN+4 bits; everything below them, plus
+        // the division remainder, is exact sticky.
+        let sh = 126u32.wrapping_sub(MAN as u32);
+        let num = (sig_a as u128).wrapping_shl(sh);
+        let q = num.wrapping_div(sig_b as u128);
+        let r = num.wrapping_rem(sig_b as u128);
+        let drop = 123u32.wrapping_sub((MAN as u32).wrapping_mul(2));
+        let quo = q.wrapping_shr(drop) as u64;
+        let sticky = r != 0
+            || q & 1u128.wrapping_shl(drop).wrapping_sub(1) != 0;
+        let resp = fp_round::<W, EXP, MAN>(
+            sign,
+            exp,
+            quo,
+            sticky,
+            Bits::<3>::from_u64(rm as u64),
+        );
+        (resp.result, resp.fflags.to_u64() as u32)
+    }
+
+    /// Combinational FSQRT core, generic over the format.
+    fn sqrt_comb<const W: usize, const EXP: usize, const MAN: usize>(
+        a: Bits<W>,
+        rm: u32,
+    ) -> (Bits<W>, u32) {
+        let cnan = canonical_nan::<W, EXP, MAN>();
+        if rm > 4 {
+            return (Bits::<W>::from_u64(cnan), FLAG_NV);
+        }
+        let ca = fp_classify::<W, EXP, MAN>(a);
+        if ca.is_nan {
+            return (
+                Bits::<W>::from_u64(cnan),
+                if ca.is_snan { FLAG_NV } else { 0 },
+            );
+        }
+        if ca.sign && !ca.is_zero {
+            // Negative finite or -inf.
+            return (Bits::<W>::from_u64(cnan), FLAG_NV);
+        }
+        if ca.is_inf || ca.is_zero {
+            // +inf, +0, -0: exact, sign preserved.
+            return (a, 0);
+        }
+        let (mut sig, mut exp) = normalize::<EXP, MAN>(ca);
+        if exp & 1 != 0 {
+            sig = sig.wrapping_shl(1);
+            exp = exp.wrapping_sub(1);
+        }
+        // Radicand V = sig << (MAN+6) (< 2^112); its integer
+        // root is the truncated significand with hidden bit at
+        // MAN+3, and V - root^2 != 0 is exact sticky. Same
+        // radicand the recurrence consumes bit-pair by bit-pair.
+        let v = (sig as u128).wrapping_shl((MAN as u32).wrapping_add(6));
+        let root = isqrt_u128(v, (MAN as u32).wrapping_add(3));
+        let sticky = root.wrapping_mul(root) != v;
+        let resp = fp_round::<W, EXP, MAN>(
+            ca.sign,
+            exp.wrapping_div(2),
+            root as u64,
+            sticky,
+            Bits::<3>::from_u64(rm as u64),
+        );
+        (resp.result, resp.fflags.to_u64() as u32)
+    }
+
+    /// FDIV.S combinational: `(result, fflags)`.
+    pub fn f32_div(a: Bits<32>, b: Bits<32>, rm: u32) -> (Bits<32>, u32) {
+        div_comb::<32, 8, 23>(a, b, rm)
+    }
+
+    /// FDIV.D combinational: `(result, fflags)`.
+    pub fn f64_div(a: Bits<64>, b: Bits<64>, rm: u32) -> (Bits<64>, u32) {
+        div_comb::<64, 11, 52>(a, b, rm)
+    }
+
+    /// FSQRT.S combinational: `(result, fflags)`.
+    pub fn f32_sqrt(a: Bits<32>, rm: u32) -> (Bits<32>, u32) {
+        sqrt_comb::<32, 8, 23>(a, rm)
+    }
+
+    /// FSQRT.D combinational: `(result, fflags)`.
+    pub fn f64_sqrt(a: Bits<64>, rm: u32) -> (Bits<64>, u32) {
+        sqrt_comb::<64, 11, 52>(a, rm)
     }
 }
 

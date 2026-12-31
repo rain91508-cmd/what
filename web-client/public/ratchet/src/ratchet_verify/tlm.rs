@@ -1,6 +1,11 @@
 //! TLM and sequences (MVP spec §5): analysis ports, TLM FIFOs,
-//! sequencer/sequence/driver rendezvous. FIFO arbitration only;
-//! priority/grab/lock and sequence libraries are P1.
+//! sequencer/sequence/driver rendezvous. Arbitration: priority
+//! (default) or weighted-random among requesting sequences;
+//! grab/lock exclusivity on top of either. Sequences started via
+//! `Ctx::start_sequence_killable` / `start_sequence_with` return
+//! a [`SeqHandle`] supporting cooperative kill. `Ctx::send_one`
+//! sends a single item on any sequencer from any task and awaits
+//! its response, without a one-item sub-sequence.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -9,7 +14,7 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use crate::executor::{note_progress, Ctx};
+use crate::executor::{note_progress, Ctx, ObjectionGuard};
 use crate::stimulus::Rng;
 
 // ---------- analysis port ----------
@@ -226,21 +231,52 @@ struct QueuedItem<Req> {
     req: Req,
 }
 
+/// Sequencer arbitration mode for choosing among queued items
+/// (grab/lock exclusivity applies on top of either mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqArbMode {
+    /// Highest priority first, FIFO within a priority (default;
+    /// the original behaviour).
+    Priority,
+    /// Weighted-random among the *requesting sequences* (owners
+    /// with queued items), weights per sequence (see
+    /// [`SeqCtx::set_weight`], default 1); FIFO within the chosen
+    /// sequence. Item priority is ignored in this mode. Draws come
+    /// from the sequencer's own seeded [`Rng`], so a seed plus a
+    /// queueing order reproduces the grant order exactly. A
+    /// zero-weight sequence never wins contention against a
+    /// positive-weight one, but is still granted when it is the
+    /// only requester (otherwise it could only deadlock); if every
+    /// requester has weight 0, grants fall back to FIFO.
+    Weighted,
+}
+
 struct SequencerInner<Req, Rsp> {
     items: VecDeque<QueuedItem<Req>>,
     responses: VecDeque<(u64, Rsp)>,
     next_id: u64,
     next_owner: u64,
     outstanding: Option<u64>,
+    /// Owner of the outstanding item, for kill cleanup.
+    outstanding_owner: Option<u64>,
+    /// Owners killed while their item was outstanding: the
+    /// driver's `item_done` response for them is dropped instead
+    /// of queued for a sequence that no longer exists.
+    dead_owners: Vec<u64>,
     /// Sequence owner currently holding grab/lock, if any. While
     /// held, only that owner's items are pulled.
     holder: Option<u64>,
     arb_queue: VecDeque<(u64, ArbKind)>,
+    arb_mode: SeqArbMode,
+    arb_rng: Rng,
+    /// Per-sequence arbitration weights by owner (default 1).
+    weights: Vec<(u64, u64)>,
 }
 
 /// Sequencer: sequences push items, the driver pulls them through
-/// a [`SeqItemPort`]. Arbitration: highest priority first, FIFO
-/// within a priority; a grab/lock holder's items are pulled
+/// a [`SeqItemPort`]. Arbitration: [`SeqArbMode::Priority`] by
+/// default (highest priority first, FIFO within a priority) or
+/// [`SeqArbMode::Weighted`]; a grab/lock holder's items are pulled
 /// exclusively until it releases (UVM grab jumps queued lock
 /// requests, lock grants in request order).
 pub struct Sequencer<Req, Rsp = Req> {
@@ -266,8 +302,13 @@ impl<Req, Rsp> Sequencer<Req, Rsp> {
                 next_id: 0,
                 next_owner: 1,
                 outstanding: None,
+                outstanding_owner: None,
+                dead_owners: Vec::new(),
                 holder: None,
                 arb_queue: VecDeque::new(),
+                arb_mode: SeqArbMode::Priority,
+                arb_rng: Rng::new(0),
+                weights: Vec::new(),
             })),
             name: name.to_string(),
         }
@@ -285,6 +326,87 @@ impl<Req, Rsp> Sequencer<Req, Rsp> {
         self.inner.borrow().items.len()
     }
 
+    pub fn arb_mode(&self) -> SeqArbMode {
+        self.inner.borrow().arb_mode
+    }
+
+    /// Priority arbitration (the default): highest priority
+    /// first, FIFO within a priority.
+    pub fn set_arb_mode_priority(&self) {
+        self.inner.borrow_mut().arb_mode = SeqArbMode::Priority;
+    }
+
+    /// Weighted arbitration with a fresh RNG stream seeded by
+    /// `seed`: same seed + same queueing order ⇒ same grants.
+    /// Re-seeding resets the stream.
+    pub fn set_arb_mode_weighted(&self, seed: u64) {
+        self.set_arb_mode_weighted_rng(Rng::new(seed));
+    }
+
+    /// Weighted arbitration drawing from `rng` (e.g. a fork of
+    /// the test's master stream, `ctx.rng("seqr-arb")`).
+    pub fn set_arb_mode_weighted_rng(&self, rng: Rng) {
+        let mut inner = self.inner.borrow_mut();
+        inner.arb_mode = SeqArbMode::Weighted;
+        inner.arb_rng = rng;
+    }
+
+    /// Arbitration weight registered for sequence `owner`
+    /// (1 if never set). See [`SeqCtx::set_weight`].
+    pub fn weight_of(&self, owner: u64) -> u64 {
+        self.inner
+            .borrow()
+            .weights
+            .iter()
+            .find(|(o, _)| *o == owner)
+            .map(|(_, w)| *w)
+            .unwrap_or(1)
+    }
+
+    fn set_owner_weight(&self, owner: u64, weight: u64) {
+        let mut inner = self.inner.borrow_mut();
+        match inner.weights.iter_mut().find(|(o, _)| *o == owner) {
+            Some(entry) => entry.1 = weight,
+            None => inner.weights.push((owner, weight)),
+        }
+    }
+
+    /// Kill cleanup for `owner`: withdraw its queued (not yet
+    /// granted) items, drop its queued grab/lock requests,
+    /// release the grab/lock if it holds it, and forget its
+    /// weight. An item already granted to the driver cannot be
+    /// withdrawn; its eventual response is dropped in
+    /// `item_done`. Returns how many queued items were withdrawn.
+    fn kill_owner(&self, owner: u64) -> usize {
+        let mut inner = self.inner.borrow_mut();
+        let before = inner.items.len();
+        inner.items.retain(|item| item.owner != owner);
+        let withdrawn = before - inner.items.len();
+        inner.arb_queue.retain(|(o, _)| *o != owner);
+        if inner.holder == Some(owner) {
+            inner.holder = None;
+        }
+        inner.weights.retain(|(o, _)| *o != owner);
+        if inner.outstanding_owner == Some(owner) && !inner.dead_owners.contains(&owner) {
+            inner.dead_owners.push(owner);
+        }
+        note_progress();
+        withdrawn
+    }
+
+    /// Forget a finished sequence's weight registration — unless
+    /// it still has queued items, whose grants must keep using
+    /// its weight; `try_next_item` forgets it once the last
+    /// queued item is granted. (A live sequence re-registers its
+    /// weight on every `finish_item`, so forgetting is always
+    /// safe for it.)
+    fn forget_owner(&self, owner: u64) {
+        let mut inner = self.inner.borrow_mut();
+        if !inner.items.iter().any(|item| item.owner == owner) {
+            inner.weights.retain(|(o, _)| *o != owner);
+        }
+    }
+
     fn next_owner(&self) -> u64 {
         let mut inner = self.inner.borrow_mut();
         let owner = inner.next_owner;
@@ -292,8 +414,15 @@ impl<Req, Rsp> Sequencer<Req, Rsp> {
         owner
     }
 
-    fn push_item(&self, owner: u64, priority: i32, req: Req) -> u64 {
+    fn push_item(&self, owner: u64, priority: i32, weight: u64, req: Req) -> u64 {
         let mut inner = self.inner.borrow_mut();
+        // (Re-)register the submitting sequence's weight, so a
+        // registration forgotten while its queue was empty (or
+        // after a previous burst drained) comes back.
+        match inner.weights.iter_mut().find(|(o, _)| *o == owner) {
+            Some(entry) => entry.1 = weight,
+            None => inner.weights.push((owner, weight)),
+        }
         let id = inner.next_id;
         inner.next_id += 1;
         inner.items.push_back(QueuedItem {
@@ -340,25 +469,75 @@ impl<Req, Rsp> SeqItemPort<Req, Rsp> {
                 self.seq.name
             ));
         }
-        // Highest priority first, FIFO within priority; a
-        // grab/lock holder's items exclusively.
+        // A grab/lock holder's items exclusively; otherwise the
+        // arbitration mode picks among the queued items.
         let holder = inner.holder;
-        let mut best: Option<usize> = None;
-        for (idx, item) in inner.items.iter().enumerate() {
-            if let Some(h) = holder {
-                if item.owner != h {
-                    continue;
+        let eligible = |owner: u64| holder.map(|h| owner == h).unwrap_or(true);
+        let best: Option<usize> = match inner.arb_mode {
+            SeqArbMode::Priority => {
+                // Highest priority first, FIFO within priority.
+                let mut best: Option<usize> = None;
+                for (idx, item) in inner.items.iter().enumerate() {
+                    if !eligible(item.owner) {
+                        continue;
+                    }
+                    match best {
+                        None => best = Some(idx),
+                        Some(b) if item.priority > inner.items[b].priority => best = Some(idx),
+                        _ => {}
+                    }
+                }
+                best
+            }
+            SeqArbMode::Weighted => {
+                // Distinct requesting sequences, in first-queued
+                // order (deterministic; no hash iteration).
+                let mut owners: Vec<u64> = Vec::new();
+                for item in inner.items.iter() {
+                    if eligible(item.owner) && !owners.contains(&item.owner) {
+                        owners.push(item.owner);
+                    }
+                }
+                match owners.len() {
+                    0 => None,
+                    // No contention: grant without drawing, so
+                    // uncontended grants do not advance the stream.
+                    1 => inner.items.iter().position(|item| item.owner == owners[0]),
+                    _ => {
+                        let weights: Vec<(u64, u64)> = owners
+                            .iter()
+                            .map(|o| {
+                                let w = inner
+                                    .weights
+                                    .iter()
+                                    .find(|(wo, _)| wo == o)
+                                    .map(|(_, w)| *w)
+                                    .unwrap_or(1);
+                                (w, *o)
+                            })
+                            .collect();
+                        if weights.iter().map(|(w, _)| *w).sum::<u64>() == 0 {
+                            // All zero: FIFO fallback (see SeqArbMode).
+                            inner.items.iter().position(|item| eligible(item.owner))
+                        } else {
+                            let chosen = inner.arb_rng.dist(&weights);
+                            inner.items.iter().position(|item| item.owner == chosen)
+                        }
+                    }
                 }
             }
-            match best {
-                None => best = Some(idx),
-                Some(b) if item.priority > inner.items[b].priority => best = Some(idx),
-                _ => {}
-            }
-        }
+        };
         match best.and_then(|idx| inner.items.remove(idx)) {
             Some(item) => {
                 inner.outstanding = Some(item.id);
+                inner.outstanding_owner = Some(item.owner);
+                if !inner.items.iter().any(|queued| queued.owner == item.owner) {
+                    // Last queued item granted: forget the weight
+                    // (a live sequence re-registers on its next
+                    // finish_item; a finished one must not leak
+                    // its registration).
+                    inner.weights.retain(|(o, _)| *o != item.owner);
+                }
                 Ok(Some(Item {
                     id: item.id,
                     req: item.req,
@@ -383,6 +562,16 @@ impl<Req, Rsp> SeqItemPort<Req, Rsp> {
             inner.outstanding
         );
         inner.outstanding = None;
+        let owner = inner.outstanding_owner.take();
+        if let Some(owner) = owner {
+            if let Some(pos) = inner.dead_owners.iter().position(|o| *o == owner) {
+                // Sequence was killed with this item outstanding:
+                // nobody will read the response; drop it.
+                inner.dead_owners.remove(pos);
+                note_progress();
+                return;
+            }
+        }
         inner.responses.push_back((id, rsp));
         note_progress();
     }
@@ -423,15 +612,237 @@ pub struct SeqCtx<Req, Rsp = Req> {
     pub rng: Rng,
     owner: u64,
     priority: i32,
+    weight: u64,
+    state: Rc<RefCell<SeqState>>,
+}
+
+/// Lifecycle status of a sequence started with a [`SeqHandle`]
+/// (sequences started without one run the same machinery, but
+/// nobody can observe or kill them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeqStatus {
+    Running,
+    /// `kill()` was called; the body is dropped at its next poll
+    /// (the next await point / item boundary the executor reaches,
+    /// at most a cycle later while the test is running).
+    KillRequested,
+    /// Body dropped after a kill; objection and grab/lock
+    /// released, queued items withdrawn.
+    Killed,
+    /// Body ran to completion.
+    Completed,
+}
+
+impl SeqStatus {
+    pub fn name(&self) -> &'static str {
+        match self {
+            SeqStatus::Running => "running",
+            SeqStatus::KillRequested => "kill-requested",
+            SeqStatus::Killed => "killed",
+            SeqStatus::Completed => "completed",
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self, SeqStatus::Killed | SeqStatus::Completed)
+    }
+}
+
+struct SeqState {
+    status: SeqStatus,
+}
+
+impl SeqState {
+    fn new() -> Rc<RefCell<SeqState>> {
+        Rc::new(RefCell::new(SeqState {
+            status: SeqStatus::Running,
+        }))
+    }
+    fn kill_requested(state: &Rc<RefCell<SeqState>>) -> bool {
+        matches!(
+            state.borrow().status,
+            SeqStatus::KillRequested | SeqStatus::Killed
+        )
+    }
+}
+
+/// Handle/token for a running sequence: observe its status, wait
+/// for it to finish, or kill it. Cloneable; killing through any
+/// clone kills the sequence (including inline sub-sequences,
+/// which share the owner). Dropping the handle does *not* kill
+/// the sequence.
+pub struct SeqHandle<Req, Rsp = Req> {
+    name: String,
+    owner: u64,
+    sequencer: Sequencer<Req, Rsp>,
+    state: Rc<RefCell<SeqState>>,
+}
+
+impl<Req, Rsp> Clone for SeqHandle<Req, Rsp> {
+    fn clone(&self) -> Self {
+        SeqHandle {
+            name: self.name.clone(),
+            owner: self.owner,
+            sequencer: self.sequencer.clone(),
+            state: self.state.clone(),
+        }
+    }
+}
+
+impl<Req, Rsp> SeqHandle<Req, Rsp> {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Sequencer owner id of this sequence.
+    pub fn owner(&self) -> u64 {
+        self.owner
+    }
+
+    pub fn status(&self) -> SeqStatus {
+        self.state.borrow().status
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.status() == SeqStatus::Running
+    }
+
+    /// Kill the sequence cooperatively. Synchronous part, done
+    /// immediately: its queued (not yet granted) items are
+    /// withdrawn, its queued grab/lock requests are dropped, a
+    /// held grab/lock is released, and its arbitration weight is
+    /// forgotten. The body itself is dropped at its next poll —
+    /// the next await point / item boundary — which releases its
+    /// objection; until then the status is
+    /// [`SeqStatus::KillRequested`], then [`SeqStatus::Killed`].
+    /// An item already granted to the driver cannot be withdrawn;
+    /// the driver finishes it and its response is dropped.
+    /// Returns `true` if this call requested the kill, `false`
+    /// if the sequence was already done or already being killed.
+    pub fn kill(&self) -> bool {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.status != SeqStatus::Running {
+                return false;
+            }
+            state.status = SeqStatus::KillRequested;
+        }
+        self.sequencer.kill_owner(self.owner);
+        note_progress();
+        true
+    }
+
+    /// Suspend until the sequence completes or is killed;
+    /// resolves to the final status.
+    pub fn wait_done(&self) -> SeqDone {
+        SeqDone {
+            state: self.state.clone(),
+        }
+    }
+}
+
+/// Future returned by [`SeqHandle::wait_done`].
+pub struct SeqDone {
+    state: Rc<RefCell<SeqState>>,
+}
+
+impl Future for SeqDone {
+    type Output = SeqStatus;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<SeqStatus> {
+        let status = self.state.borrow().status;
+        if status.is_done() {
+            Poll::Ready(status)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+/// Options for [`Ctx::start_sequence_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct SeqOptions {
+    /// Arbitration weight in [`SeqArbMode::Weighted`] mode.
+    pub weight: u64,
+    /// Hold an objection for the sequence's lifetime (the
+    /// `start_sequence` behaviour). `false` is the reactive
+    /// behaviour: the sequence does not own test lifetime.
+    pub objection: bool,
+}
+
+impl Default for SeqOptions {
+    fn default() -> Self {
+        SeqOptions {
+            weight: 1,
+            objection: true,
+        }
+    }
+}
+
+impl SeqOptions {
+    pub fn weighted(weight: u64) -> Self {
+        SeqOptions {
+            weight,
+            ..Default::default()
+        }
+    }
+
+    pub fn reactive() -> Self {
+        SeqOptions {
+            objection: false,
+            ..Default::default()
+        }
+    }
 }
 
 impl<Req, Rsp> SeqCtx<Req, Rsp> {
     /// Submit an item; returns its id. Non-blocking: the item is
     /// queued for the driver (late generation is the sequence's
-    /// choice — generate just before calling this).
+    /// choice — generate just before calling this). If the
+    /// sequence has been killed (kill requested, body not yet
+    /// dropped — e.g. it killed itself through a captured
+    /// handle), the item is *not* queued and `u64::MAX` is
+    /// returned as a sentinel id; the body is dropped at the
+    /// next await point regardless.
     pub fn finish_item(&mut self, req: Req) -> u64 {
+        if SeqState::kill_requested(&self.state) {
+            return u64::MAX;
+        }
         self.ctx.mark_progress();
-        self.sequencer.push_item(self.owner, self.priority, req)
+        self.sequencer
+            .push_item(self.owner, self.priority, self.weight, req)
+    }
+
+    /// Sequencer owner id of this sequence (shared with inline
+    /// sub-sequences).
+    pub fn owner(&self) -> u64 {
+        self.owner
+    }
+
+    /// True once a kill has been requested for this sequence.
+    /// Long synchronous stretches between await points can poll
+    /// this at item boundaries to stop early; await points
+    /// (`get_response`, `grab`/`lock`, cycle waits) are cut off
+    /// by the kill machinery without cooperation.
+    pub fn kill_requested(&self) -> bool {
+        SeqState::kill_requested(&self.state)
+    }
+
+    pub fn status(&self) -> SeqStatus {
+        self.state.borrow().status
+    }
+
+    /// Arbitration weight for this sequence in
+    /// [`SeqArbMode::Weighted`] mode (default 1, registered with
+    /// the sequencer immediately; owner-scoped, so an inline
+    /// sub-sequence setting it affects the parent too).
+    pub fn set_weight(&mut self, weight: u64) {
+        self.weight = weight;
+        self.sequencer.set_owner_weight(self.owner, weight);
+    }
+
+    pub fn weight(&self) -> u64 {
+        self.weight
     }
 
     /// Priority for subsequently submitted items (higher pulled
@@ -453,6 +864,7 @@ impl<Req, Rsp> SeqCtx<Req, Rsp> {
             owner: self.owner,
             kind: ArbKind::Grab,
             registered: false,
+            state: self.state.clone(),
         }
     }
 
@@ -464,6 +876,7 @@ impl<Req, Rsp> SeqCtx<Req, Rsp> {
             owner: self.owner,
             kind: ArbKind::Lock,
             registered: false,
+            state: self.state.clone(),
         }
     }
 
@@ -472,6 +885,7 @@ impl<Req, Rsp> SeqCtx<Req, Rsp> {
         GetResponse {
             seq: self.sequencer.clone(),
             id,
+            state: self.state.clone(),
         }
     }
 
@@ -484,23 +898,45 @@ impl<Req, Rsp> SeqCtx<Req, Rsp> {
             rng: self.rng.fork(name),
             owner: self.owner,
             priority: self.priority,
+            weight: self.weight,
+            state: self.state.clone(),
         }
     }
 
     pub fn sequencer(&self) -> &Sequencer<Req, Rsp> {
         &self.sequencer
     }
+
+    /// Send one item on *another* sequencer and await its
+    /// response (virtual-sequence cross-sequencer poke): no
+    /// one-item sub-sequence, no poll loop. See [`Ctx::send_one`].
+    /// The item arbitrates as its own owner on that sequencer, so
+    /// grab/lock held there by another sequence delays it exactly
+    /// as a sub-sequence's item would be delayed.
+    pub fn send_one<Req2: 'static, Rsp2: 'static>(
+        &self,
+        sequencer: &Sequencer<Req2, Rsp2>,
+        item: Req2,
+    ) -> SendOne<Req2, Rsp2> {
+        self.ctx.send_one(sequencer, item)
+    }
 }
 
 pub struct GetResponse<Req, Rsp> {
     seq: Sequencer<Req, Rsp>,
     id: u64,
+    state: Rc<RefCell<SeqState>>,
 }
 
 impl<Req, Rsp> Future for GetResponse<Req, Rsp> {
     type Output = Rsp;
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Rsp> {
+        // Killed: never resolve (no response can be fabricated);
+        // the kill machinery drops the body at this await point.
+        if SeqState::kill_requested(&self.state) {
+            return Poll::Pending;
+        }
         let mut inner = self.seq.inner.borrow_mut();
         if let Some(pos) = inner.responses.iter().position(|(id, _)| *id == self.id) {
             let (_, rsp) = inner.responses.remove(pos).expect("position checked");
@@ -517,6 +953,7 @@ pub struct ArbFuture<Req, Rsp> {
     owner: u64,
     kind: ArbKind,
     registered: bool,
+    state: Rc<RefCell<SeqState>>,
 }
 
 impl<Req, Rsp> Future for ArbFuture<Req, Rsp> {
@@ -524,6 +961,12 @@ impl<Req, Rsp> Future for ArbFuture<Req, Rsp> {
 
     fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
+        // Killed: never register or grant; the body is dropped
+        // at this await point. (kill() also purges any request
+        // registered before the kill.)
+        if SeqState::kill_requested(&this.state) {
+            return Poll::Pending;
+        }
         let mut inner = this.seq.inner.borrow_mut();
         if !this.registered {
             inner.arb_queue.push_back((this.owner, this.kind));
@@ -615,10 +1058,60 @@ where
     }
 }
 
+/// Wrapper future for a handle-started sequence: owns the body,
+/// its objection (if any), and the kill check. On kill the body
+/// is dropped at the next poll — releasing any grab/lock guard it
+/// holds and abandoning whatever await point it was parked on —
+/// then sequencer cleanup runs again (idempotent) and the
+/// objection drops. No executor support needed: the executor
+/// polls free tasks every cycle, and `kill()` notes progress so
+/// the body is re-polled in the same quiescence round.
+struct KillableBody<Req, Rsp> {
+    body: Option<Pin<Box<dyn Future<Output = ()>>>>,
+    state: Rc<RefCell<SeqState>>,
+    sequencer: Sequencer<Req, Rsp>,
+    owner: u64,
+    objection: Option<ObjectionGuard>,
+}
+
+impl<Req, Rsp> Future for KillableBody<Req, Rsp> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if SeqState::kill_requested(&this.state) {
+            // Drop the body first (releases ArbGuard etc.), then
+            // clean the sequencer, then the objection.
+            this.body = None;
+            this.sequencer.kill_owner(this.owner);
+            this.state.borrow_mut().status = SeqStatus::Killed;
+            this.objection = None;
+            note_progress();
+            return Poll::Ready(());
+        }
+        let body = this
+            .body
+            .as_mut()
+            .expect("KillableBody polled after completion");
+        match body.as_mut().poll(cx) {
+            Poll::Ready(()) => {
+                this.body = None;
+                this.sequencer.forget_owner(this.owner);
+                this.state.borrow_mut().status = SeqStatus::Completed;
+                this.objection = None;
+                note_progress();
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
 impl Ctx {
     /// Start a sequence on a sequencer as a free task holding an
     /// objection until it completes. The sequence's RNG stream is
-    /// forked from the master seed by task name.
+    /// path-scoped (`<ctx.path>/<name>`), so same-named sequences
+    /// in different sub-envs draw independent stimulus.
     pub fn start_sequence<Req: 'static, Rsp: 'static>(
         &self,
         name: &str,
@@ -626,7 +1119,7 @@ impl Ctx {
         sequencer: Sequencer<Req, Rsp>,
     ) {
         let ctx = self.clone();
-        let rng = self.rng(name);
+        let rng = self.rng_scoped(name);
         let owner = sequencer.next_owner();
         let seq_ctx = SeqCtx {
             ctx: ctx.clone(),
@@ -634,6 +1127,8 @@ impl Ctx {
             rng,
             owner,
             priority: 0,
+            weight: 1,
+            state: SeqState::new(),
         };
         let body = Box::new(seq).body(seq_ctx);
         self.spawn(name, async move {
@@ -651,7 +1146,7 @@ impl Ctx {
         seq: impl Sequence<Req, Rsp> + 'static,
         sequencer: Sequencer<Req, Rsp>,
     ) {
-        let rng = self.rng(name);
+        let rng = self.rng_scoped(name);
         let owner = sequencer.next_owner();
         let seq_ctx = SeqCtx {
             ctx: self.clone(),
@@ -659,11 +1154,204 @@ impl Ctx {
             rng,
             owner,
             priority: 0,
+            weight: 1,
+            state: SeqState::new(),
         };
         let body = Box::new(seq).body(seq_ctx);
         self.spawn(name, async move {
             body.await;
         });
+    }
+
+    /// Start a sequence with options, returning its
+    /// [`SeqHandle`] for status / `wait_done` / `kill`. With
+    /// `options.objection` (the default) the objection is raised
+    /// at start and released when the sequence completes *or is
+    /// killed*, whichever comes first. `options.weight` is
+    /// registered before the body first runs.
+    pub fn start_sequence_with<Req: 'static, Rsp: 'static>(
+        &self,
+        name: &str,
+        seq: impl Sequence<Req, Rsp> + 'static,
+        sequencer: Sequencer<Req, Rsp>,
+        options: SeqOptions,
+    ) -> SeqHandle<Req, Rsp> {
+        let rng = self.rng_scoped(name);
+        let owner = sequencer.next_owner();
+        sequencer.set_owner_weight(owner, options.weight);
+        let state = SeqState::new();
+        let seq_ctx = SeqCtx {
+            ctx: self.clone(),
+            sequencer: sequencer.clone(),
+            rng,
+            owner,
+            priority: 0,
+            weight: options.weight,
+            state: state.clone(),
+        };
+        let body = Box::new(seq).body(seq_ctx);
+        let objection = if options.objection {
+            Some(self.raise_objection("sequence running"))
+        } else {
+            None
+        };
+        let handle = SeqHandle {
+            name: name.to_string(),
+            owner,
+            sequencer: sequencer.clone(),
+            state: state.clone(),
+        };
+        self.spawn(
+            name,
+            KillableBody {
+                body: Some(body),
+                state,
+                sequencer,
+                owner,
+                objection,
+            },
+        );
+        handle
+    }
+
+    /// [`Ctx::start_sequence`] plus a [`SeqHandle`]: the sequence
+    /// can be killed mid-run (see [`SeqHandle::kill`]).
+    pub fn start_sequence_killable<Req: 'static, Rsp: 'static>(
+        &self,
+        name: &str,
+        seq: impl Sequence<Req, Rsp> + 'static,
+        sequencer: Sequencer<Req, Rsp>,
+    ) -> SeqHandle<Req, Rsp> {
+        self.start_sequence_with(name, seq, sequencer, SeqOptions::default())
+    }
+
+    /// [`Ctx::start_reactive_sequence`] plus a [`SeqHandle`].
+    /// Without an objection the test may end before a kill is
+    /// delivered; the status then stays `KillRequested`.
+    pub fn start_reactive_sequence_killable<Req: 'static, Rsp: 'static>(
+        &self,
+        name: &str,
+        seq: impl Sequence<Req, Rsp> + 'static,
+        sequencer: Sequencer<Req, Rsp>,
+    ) -> SeqHandle<Req, Rsp> {
+        self.start_sequence_with(name, seq, sequencer, SeqOptions::reactive())
+    }
+}
+
+// ---------- send_one ----------
+
+/// Options for [`Ctx::send_one_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct SendOneOptions {
+    /// Item priority (higher pulled first, FIFO within priority).
+    pub priority: i32,
+    /// Arbitration weight in [`SeqArbMode::Weighted`] mode.
+    pub weight: u64,
+    /// Hold an objection until the response arrives (default), so
+    /// a bare task awaiting `send_one` owns test lifetime.
+    /// `false` for reactive pokes that must not extend the test.
+    pub objection: bool,
+}
+
+impl Default for SendOneOptions {
+    fn default() -> Self {
+        SendOneOptions {
+            priority: 0,
+            weight: 1,
+            objection: true,
+        }
+    }
+}
+
+/// Future returned by [`Ctx::send_one`]: queues the item on first
+/// poll (as its own sequencer owner, arbitrating against running
+/// sequences), then suspends until the driver's `item_done`
+/// response for it arrives. Dropping it before the response
+/// withdraws the item if still queued; if already granted, the
+/// driver finishes it and the response is dropped.
+pub struct SendOne<Req, Rsp> {
+    sequencer: Sequencer<Req, Rsp>,
+    item: Option<Req>,
+    owner: u64,
+    id: Option<u64>,
+    priority: i32,
+    weight: u64,
+    objection: Option<ObjectionGuard>,
+    done: bool,
+}
+
+impl<Req, Rsp> Future for SendOne<Req, Rsp> {
+    type Output = Rsp;
+
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Rsp> {
+        // SAFETY: fields are taken/replaced in place, never moved
+        // out while pinned in a way that invalidates the future.
+        let this = unsafe { self.get_unchecked_mut() };
+        if let Some(item) = this.item.take() {
+            this.id = Some(
+                this.sequencer
+                    .push_item(this.owner, this.priority, this.weight, item),
+            );
+        }
+        let id = this.id.expect("item queued on first poll");
+        let mut inner = this.sequencer.inner.borrow_mut();
+        if let Some(pos) = inner.responses.iter().position(|(rid, _)| *rid == id) {
+            let (_, rsp) = inner.responses.remove(pos).expect("position checked");
+            this.done = true;
+            this.objection = None;
+            note_progress();
+            Poll::Ready(rsp)
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+impl<Req, Rsp> Drop for SendOne<Req, Rsp> {
+    fn drop(&mut self) {
+        if !self.done && self.id.is_some() {
+            // Withdraw if queued; if granted, kill_owner marks the
+            // owner dead so the eventual response is dropped.
+            self.sequencer.kill_owner(self.owner);
+        }
+    }
+}
+
+impl Ctx {
+    /// Send one item on `sequencer` from any task (including
+    /// inside a sequence body, via [`SeqCtx::send_one`]) while
+    /// other sequences keep running, and await the driver's
+    /// response: `let rsp = ctx.send_one(&seqr, item).await;`
+    /// Holds an objection until the response arrives.
+    pub fn send_one<Req: 'static, Rsp: 'static>(
+        &self,
+        sequencer: &Sequencer<Req, Rsp>,
+        item: Req,
+    ) -> SendOne<Req, Rsp> {
+        self.send_one_with(sequencer, item, SendOneOptions::default())
+    }
+
+    /// [`Ctx::send_one`] with priority / weight / objection options.
+    pub fn send_one_with<Req: 'static, Rsp: 'static>(
+        &self,
+        sequencer: &Sequencer<Req, Rsp>,
+        item: Req,
+        options: SendOneOptions,
+    ) -> SendOne<Req, Rsp> {
+        SendOne {
+            sequencer: sequencer.clone(),
+            item: Some(item),
+            owner: sequencer.next_owner(),
+            id: None,
+            priority: options.priority,
+            weight: options.weight,
+            objection: if options.objection {
+                Some(self.raise_objection("send_one awaiting response"))
+            } else {
+                None
+            },
+            done: false,
+        }
     }
 }
 

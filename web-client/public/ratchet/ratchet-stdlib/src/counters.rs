@@ -18,6 +18,12 @@
 //!   the incremented/wrapped value is visible the next cycle, reset
 //!   beats enable (Range `apply` form), and a length-1 counter is a
 //!   constant whose inc always reports wrap.
+//! - `TripCounterCL` and its pure helpers: translated from PULP
+//!   common_cells `cc_trip_counter` (ETH Zurich and University of
+//!   Bologna, Copyright 2025, Solderpad Hardware License v0.51 with
+//!   Apache-2.0 election; author Luca Colagrande). Modified for Ratchet:
+//!   translated to Rust CL with a cycle-level interface and assertion;
+//!   exact-bound trip and clear behavior are preserved.
 //!
 //! Equivalence judge: `cc_counter`/`cc_delta_counter` original
 //! SystemVerilog simulated under Icarus Verilog with a directed +
@@ -88,11 +94,27 @@ pub struct WrapCounterInputs {
     pub reset: bool,
 }
 
+/// Inputs for one `TripCounterCL` cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TripCounterInputs<const W: usize> {
+    pub clr: bool,
+    pub en: bool,
+    pub delta: Bits<W>,
+    pub bound: Bits<W>,
+}
+
+/// Combinational status returned by `TripCounterCL::step` for this cycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct TripCounterOutputs {
+    pub last: bool,
+    pub trip: bool,
+}
+
 #[ratchet::cl_pure]
 pub mod pure {
     use ratchet::Bits;
 
-    pub use super::{CounterInputs, DeltaCounterInputs};
+    pub use super::{CounterInputs, DeltaCounterInputs, TripCounterInputs};
 
     /// Full counter state: the Width-bit count, the extra accumulator
     /// bit (transient overflow), and the sticky overflow flag.
@@ -199,6 +221,49 @@ pub mod pure {
             (value - step, false)
         } else {
             (value + step, false)
+        }
+    }
+
+    /// `cc_trip_counter` status outputs for the current registered count.
+    /// `last` compares the current count to the current bound; `trip` is
+    /// `last && en` and is not suppressed by `clr`.
+    pub fn trip_counter_outputs<const W: usize>(
+        q: Bits<W>,
+        inp: TripCounterInputs<W>,
+    ) -> super::TripCounterOutputs {
+        let last = q == inp.bound;
+        super::TripCounterOutputs {
+            last,
+            trip: last && inp.en,
+        }
+    }
+
+    /// Next `cc_trip_counter` count. Synchronous clear and a trip both
+    /// reset the count; otherwise an enabled step adds `delta` modulo
+    /// 2^W. The caller separately checks the upstream exact-bound
+    /// assertion with [`trip_counter_exceeds_bound`].
+    pub fn trip_counter_next<const W: usize>(q: Bits<W>, inp: TripCounterInputs<W>) -> Bits<W> {
+        if inp.clr || (q == inp.bound && inp.en) {
+            Bits::<W>::ZERO
+        } else if inp.en {
+            q + inp.delta
+        } else {
+            q
+        }
+    }
+
+    /// Whether the widened upstream sum `{0,q} + {0,delta}` exceeds
+    /// `{0,bound}`. This avoids a W+1-bit intermediate, so it also works
+    /// at Ratchet's maximum supported `Bits<512>` width.
+    pub fn trip_counter_exceeds_bound<const W: usize>(
+        q: Bits<W>,
+        delta: Bits<W>,
+        bound: Bits<W>,
+    ) -> bool {
+        if q > bound {
+            true
+        } else {
+            delta > bound - q
         }
     }
 }
@@ -373,6 +438,61 @@ impl<const N: usize> WrapCounterCL<N> {
             let (next, _) =
                 pure::range_counter_next(self.value, 0, last, 1, false, inp.enable, inp.reset);
             self.value = next;
+        }
+    }
+}
+
+/// PULP `cc_trip_counter`: adds a programmable delta while counting and
+/// clears automatically on the enabled cycle where the current count is
+/// exactly equal to the programmable bound. `W` is the count width.
+///
+/// The source requires exact landing: an enabled non-trip step must not
+/// exceed the bound. This component asserts that contract unless `clr`
+/// is asserted. `step` returns the combinational `last`/`trip` flags from
+/// the pre-edge count; the new count is visible from the next cycle.
+#[cl_component(synth)]
+pub struct TripCounterCL<const W: usize> {
+    #[state(default = Bits::<W>::ZERO)]
+    pub q: Bits<W>,
+    #[pending]
+    pub req: Pending<TripCounterInputs<W>>,
+}
+
+impl<const W: usize> TripCounterCL<W> {
+    pub fn construct() -> Self {
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const W: usize> TripCounterCL<W> {
+    /// Present this cycle's inputs and return its combinational status.
+    /// The returned flags use the current registered count; state updates
+    /// at the cycle edge. Only one call is accepted per cycle.
+    #[callee]
+    pub fn step(&mut self, inp: TripCounterInputs<W>) -> TripCounterOutputs {
+        let status = pure::trip_counter_outputs(self.q, inp);
+        if inp.en && !status.last && !inp.clr {
+            assert!(
+                !pure::trip_counter_exceeds_bound(self.q, inp.delta, inp.bound),
+                "TripCounterCL enabled increment exceeds bound without landing exactly"
+            );
+        }
+        self.req.set(inp);
+        status
+    }
+
+    /// Current registered count (`q_o`).
+    #[callee]
+    pub fn q(&self) -> Bits<W> {
+        self.q
+    }
+
+    #[commit]
+    pub fn up_state(&mut self) {
+        if self.req.valid() {
+            let inp = self.req.consume();
+            self.q = pure::trip_counter_next(self.q, inp);
         }
     }
 }

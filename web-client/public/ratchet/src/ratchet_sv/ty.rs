@@ -18,6 +18,15 @@ pub enum Ty {
     Bits {
         w: u32,
     },
+    /// IEEE float pattern (`f32` w=32 / `f64` w=64), packed
+    /// as its bit pattern in storage/ports. Only resolvable
+    /// under `EmitConfig::latency_sim_model` (the
+    /// NON-SYNTHESIZABLE float-latency simulation model);
+    /// arithmetic lowers to Verilog real operations, never
+    /// to integer ops on the pattern.
+    Float {
+        w: u32,
+    },
     Usize,
     Isize,
     Struct {
@@ -53,6 +62,15 @@ pub enum Ty {
     /// `state_payload_ty` in lower.rs converts at that boundary.
     Poison(Box<Ty>),
     Caller(Box<Ty>, Box<Ty>),
+    /// Probe payload `ProbeVal<T>` (spec §1): zero width,
+    /// excluded from every packed layout / port / register.
+    /// The inner type is recorded for describe cross-checks
+    /// and transform typing only; it contributes no bits, so
+    /// a struct carrying a tag packs as if the tag were
+    /// absent. Reading it back (`.probe_value()`) is a named
+    /// error in lowering; wrapping transforms lower to the
+    /// zero-width value.
+    ProbeVal(Box<Ty>),
 }
 
 pub fn tag_width(variants: usize) -> u32 {
@@ -66,6 +84,7 @@ impl Ty {
             Ty::Bool => 1,
             Ty::Int { w, .. } => *w,
             Ty::Bits { w } => *w,
+            Ty::Float { w } => *w,
             Ty::Usize | Ty::Isize => 32,
             Ty::Struct { fields, .. } => fields.iter().map(|(_, t)| t.width()).sum(),
             Ty::Enum { variants, .. } => {
@@ -86,6 +105,7 @@ impl Ty {
             Ty::Next(e) => 1 + e.width(),
             Ty::Poison(e) => 1 + e.width(),
             Ty::Caller(..) => 0,
+            Ty::ProbeVal(..) => 0,
         }
     }
 
@@ -96,6 +116,33 @@ impl Ty {
 
     pub fn is_signed(&self) -> bool {
         matches!(self, Ty::Int { signed: true, .. } | Ty::Isize)
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Ty::Float { .. })
+    }
+
+    /// Contains a float anywhere (packed containers included).
+    pub fn contains_float(&self) -> bool {
+        match self {
+            Ty::Float { .. } => true,
+            Ty::Struct { fields, .. } => fields.iter().any(|(_, t)| t.contains_float()),
+            Ty::Enum { variants, .. } => variants
+                .iter()
+                .any(|(_, ps)| ps.iter().any(|t| t.contains_float())),
+            Ty::Option(e)
+            | Ty::Array(e, _)
+            | Ty::Pending(e)
+            | Ty::Batch(e, _)
+            | Ty::Drain(e, _)
+            | Ty::Slice(e, _)
+            | Ty::Iter(e, _)
+            | Ty::Next(e)
+            | Ty::Poison(e) => e.contains_float(),
+            Ty::Tuple(es) => es.iter().any(|t| t.contains_float()),
+            Ty::Caller(a, r) => a.contains_float() || r.contains_float(),
+            _ => false,
+        }
     }
 
     pub fn is_int_like(&self) -> bool {
@@ -176,6 +223,34 @@ impl Ty {
         }
     }
 
+    /// Contains a `ProbeVal<T>` anywhere (probe payload,
+    /// spec §1): arithmetic/comparison/branch over such a
+    /// value would read the tag back into logic (or silently
+    /// drop it), so lowering refuses by name.
+    pub fn contains_probe_val(&self) -> bool {
+        match self {
+            Ty::ProbeVal(_) => true,
+            Ty::Struct { fields, .. } => {
+                fields.iter().any(|(_, t)| t.contains_probe_val())
+            }
+            Ty::Enum { variants, .. } => variants
+                .iter()
+                .any(|(_, ps)| ps.iter().any(|t| t.contains_probe_val())),
+            Ty::Option(e)
+            | Ty::Array(e, _)
+            | Ty::Pending(e)
+            | Ty::Batch(e, _)
+            | Ty::Drain(e, _)
+            | Ty::Slice(e, _)
+            | Ty::Iter(e, _)
+            | Ty::Next(e)
+            | Ty::Poison(e) => e.contains_probe_val(),
+            Ty::Tuple(es) => es.iter().any(|t| t.contains_probe_val()),
+            Ty::Caller(a, r) => a.contains_probe_val() || r.contains_probe_val(),
+            _ => false,
+        }
+    }
+
     /// Convert to the P0 layout API type, for cross-checking
     /// against `Sim::sv_layouts` / driver layout facts.
     pub fn layout(&self) -> TypeLayout {
@@ -184,6 +259,9 @@ impl Ty {
             Ty::Bool => TypeLayout::bool(),
             Ty::Int { w, signed } => TypeLayout::int(*w, *signed),
             Ty::Bits { w } => TypeLayout::bits(*w),
+            // Packed IEEE pattern: layout width is the float
+            // width; describe() names it f32/f64.
+            Ty::Float { w } => TypeLayout::bits(*w),
             Ty::Usize => TypeLayout::opaque("usize"),
             Ty::Isize => TypeLayout::opaque("isize"),
             Ty::Struct { name, fields } => TypeLayout::struct_of(
@@ -220,11 +298,68 @@ impl Ty {
             Ty::Next(e) => TypeLayout::next_of(e.layout()),
             Ty::Poison(e) => TypeLayout::poison_of(e.layout()),
             Ty::Caller(..) => TypeLayout::opaque("caller"),
+            Ty::ProbeVal(e) => TypeLayout::probe_val_of(e.layout()),
         }
     }
 
     pub fn describe(&self) -> String {
+        if self.contains_float() {
+            return self.describe_float();
+        }
         self.layout().describe()
+    }
+
+    /// describe() for float-carrying types: same shape as the
+    /// layout text, with `f32`/`f64` leaf names instead of
+    /// the packed `bits<W>` layout spelling.
+    fn describe_float(&self) -> String {
+        match self {
+            Ty::Float { w } => format!("f{w}"),
+            Ty::Tuple(es) => {
+                let inner: Vec<String> = es.iter().map(|e| e.describe()).collect();
+                format!("({})", inner.join(","))
+            }
+            Ty::Array(e, n) => format!("[{};{n}]", e.describe()),
+            Ty::Option(e) => format!("option<{}>({})", self.width(), e.describe()),
+            Ty::Pending(e) => format!("pending<{}>({})", self.width(), e.describe()),
+            Ty::Batch(e, n) => format!("batch<{}>({},{n})", self.width(), e.describe()),
+            Ty::Next(e) => format!("next<{}>({})", self.width(), e.describe()),
+            Ty::Poison(e) => format!("poison<{}>({})", self.width(), e.describe()),
+            Ty::Struct { name, fields } => {
+                let mut off = 0u32;
+                let inner: Vec<String> = fields
+                    .iter()
+                    .map(|(n, t)| {
+                        let s = format!("{n}:{}@{off}", t.describe());
+                        off += t.width();
+                        s
+                    })
+                    .collect();
+                format!("struct {name}<{}>{{{}}}", self.width(), inner.join(","))
+            }
+            Ty::Enum { name, variants } => {
+                let (tag, payload) = self.enum_parts().unwrap_or((0, 0));
+                let inner: Vec<String> = variants
+                    .iter()
+                    .map(|(n, ps)| match ps.len() {
+                        0 => n.clone(),
+                        1 => format!("{n}({})", ps[0].describe()),
+                        _ => {
+                            let ps: Vec<String> =
+                                ps.iter().map(|t| t.describe()).collect();
+                            format!("{n}({})", ps.join(","))
+                        }
+                    })
+                    .collect();
+                format!("enum {name}<{tag}+{payload}>{{{}}}", inner.join(","))
+            }
+            Ty::Caller(a, r) => format!("caller<{},{}>", a.describe(), r.describe()),
+            Ty::ProbeVal(e) => format!("probe-val<0>({})", e.describe()),
+            Ty::Drain(e, n) | Ty::Slice(e, n) | Ty::Iter(e, n) => {
+                format!("snapshot<{}>({},{n})", self.width(), e.describe())
+            }
+            other => other.layout().describe(),
+        }
     }
 }
 

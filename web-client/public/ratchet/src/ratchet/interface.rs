@@ -19,7 +19,7 @@
 //! is rejected — it would break topology-is-config.
 
 use crate::summary::{Summary, Vis};
-use crate::{Caller, CompHandle, MethodRef};
+use crate::{Caller, ClOpt, CompHandle, MethodRef};
 use std::marker::PhantomData;
 
 /// Per-method summary bound: maximum count of each derived-summary
@@ -154,6 +154,9 @@ pub fn check_contract(
 /// `Caller<A, R>`; the marker fixes Arg/Ret and the summary bound,
 /// so binding an impl whose method exceeds the bound is an error
 /// naming the contract, not a silent schedule change.
+/// Layout is the frontend canonical ABI layout: exactly the
+/// inner `Caller` (16 bytes); the marker is zero-sized.
+#[repr(C)]
 pub struct ContractCaller<M: MethodContract> {
     #[doc(hidden)]
     pub inner: Caller<M::Arg, M::Ret>,
@@ -181,6 +184,9 @@ impl<M: MethodContract> ContractCaller<M> {
     }
     pub fn try_call(&self, args: M::Arg) -> Option<M::Ret> {
         self.inner.try_call(args)
+    }
+    pub fn try_call_canon(&self, args: M::Arg) -> ClOpt<M::Ret> {
+        self.try_call(args).into()
     }
     pub fn contract() -> ContractInfo {
         M::info()

@@ -32,7 +32,7 @@ const COMMANDS = [
   'vi', 'less', 'more', 'clear', 'history', 'type', 'command', 'which',
   'iverilog', 'vvp', 'make', 'yosys', 'tcc', 'tcc32', 'tcc64', 'elf2hex', 'js',
   'verilator', 'clang', 'clang++', 'riscv-clang', 'wasirun', 'what-kdb', 'rustc',
-  'ratchet-expand', 'z3',
+  'ratchet-expand', 'ratchet-frontend', 'ratchet-run', 'z3',
 ].filter((v, i, a) => a.indexOf(v) === i);
 
 type Listener = () => void;
@@ -448,7 +448,8 @@ const TOOLS: ToolDef[] = [
     assets: [], lazy: true,
   },
   {
-    id: 'ratchet', label: 'Ratchet', commands: ['ratchet-expand'],
+    id: 'ratchet', label: 'Ratchet',
+    commands: ['ratchet-expand', 'ratchet-frontend', 'ratchet-run'],
     assets: [], lazy: true,
   },
   {
@@ -974,6 +975,32 @@ const RATCHET_EXPAND_SHELL_HELP = `[ratchet-expand] usage: ratchet-expand --out-
   (syntactic checks only).
 `;
 
+const RATCHET_FRONTEND_SHELL_HELP = `[ratchet-frontend] usage: ratchet-frontend <args...>
+  Variant B frontend (ratchet-frontend.wasm, lazy-loaded on first
+  use, HTTP-cached); arguments pass through to the frontend and
+  files it writes are written back to the project. The browser
+  flow is: ratchet-frontend emit-tb-wasm <model.rs> <out.wasm>
+  (writes <out.wasm> plus its <out.wasm>.json sidecar), then
+  ratchet-run <out.wasm> <firmware.hex> [dump.fst]. Referencing
+  what-ratchet/ in the arguments seeds the vendored Ratchet
+  sources there (inputs only, not written back). Driver check is
+  not run in the browser (syntactic checks only).
+`;
+
+const RATCHET_RUN_SHELL_HELP = `[ratchet-run] usage: ratchet-run <model.wasm> <firmware.hex> [dump.fst]
+  Runs a frontend-emitted model wasm (ratchet-frontend
+  emit-tb-wasm; the <model.wasm>.json sidecar must sit beside it)
+  under the vendored JS host (ratchet/host/*.mjs, lazy-loaded on
+  first use) — no rustc in the loop. Drives the SocCL construct
+  contract: SocCL::construct(&mut Sim, Vec<u32>) registering cpu
+  (Picorv32CL) + tb (SocTbCL); construct deposits the firmware
+  Vec into tb.code,
+  UART streams to stdout, the run ends on tb.done / trap /
+  200000-cycle watchdog and prints the picorv32 summary line.
+  With [dump.fst], writes the FST waveform there. Models missing
+  the plain method, components, or fields refuse by name.
+`;
+
 /** Resolve a path argument against the shell cwd when it exists there. */
 function resolveToolArg(
   arg: string,
@@ -1142,7 +1169,7 @@ function remapRustcArgs(argv: string[]): string[] {
   return out;
 }
 
-type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'riscv-clang' | 'wasirun' | 'what-kdb' | 'rustc' | 'ratchet-expand' | 'z3';
+type ToolchainCommand = 'verilator' | 'clang' | 'clang++' | 'riscv-clang' | 'wasirun' | 'what-kdb' | 'rustc' | 'ratchet-expand' | 'ratchet-frontend' | 'ratchet-run' | 'z3';
 
 async function runToolchainCommand(
   command: ToolchainCommand,
@@ -1177,6 +1204,14 @@ async function runToolchainCommand(
     report(RATCHET_EXPAND_SHELL_HELP, capture);
     return argv.length ? 0 : 1;
   }
+  if (command === 'ratchet-frontend' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
+    report(RATCHET_FRONTEND_SHELL_HELP, capture);
+    return argv.length ? 0 : 1;
+  }
+  if (command === 'ratchet-run' && (!argv.length || ['-h', '--help'].includes(argv[0]))) {
+    report(RATCHET_RUN_SHELL_HELP, capture);
+    return argv.length ? 0 : 1;
+  }
   if (command === 'z3' && argv.length === 1 && ['-h', '--help'].includes(argv[0])) {
     report(Z3_SHELL_HELP, capture);
     return 0;
@@ -1202,7 +1237,8 @@ async function runToolchainCommand(
     command === 'verilator' ? 'verilator'
     : command === 'riscv-clang' ? 'riscv-clang'
     : command === 'rustc' ? 'rustc'
-    : command === 'ratchet-expand' ? 'ratchet'
+    : command === 'ratchet-expand' || command === 'ratchet-frontend' ||
+        command === 'ratchet-run' ? 'ratchet'
     : command === 'z3' ? 'z3'
     : command === 'wasirun' || command === 'what-kdb' ? null
     : 'clang';
@@ -1214,8 +1250,10 @@ async function runToolchainCommand(
     const files = await readShellToolFiles(root, TOOLCHAIN_IGNORED_FILE_RE);
     const { runVerilatorToolTask, fetchVerilatorSeed, convertKdbViaWorker, VERILATOR_SEED_PREFIX } =
       await import('../sim/verilatorToolchain');
-    const { fetchRatchetSeed, runRatchetExpand, RATCHET_SEED_PREFIX } =
-      await import('./ratchetCommand');
+    const {
+      fetchRatchetSeed, runRatchetExpand, runRatchetFrontend,
+      runRatchetRun, RATCHET_SEED_PREFIX,
+    } = await import('./ratchetCommand');
     // Seed the vendored runtime/harness/templates when referenced, so
     // a Makefile can compile generated C++ with standard commands.
     if (
@@ -1228,7 +1266,8 @@ async function runToolchainCommand(
     // Makefile can expand/compile against what-ratchet/ with
     // standard ratchet-expand/rustc commands.
     if (
-      (command === 'rustc' || command === 'ratchet-expand') &&
+      (command === 'rustc' || command === 'ratchet-expand' ||
+        command === 'ratchet-frontend') &&
       argv.some((a) => a.includes(RATCHET_SEED_PREFIX))
     ) {
       Object.assign(files, await fetchRatchetSeed(import.meta.env.BASE_URL, signal));
@@ -1381,6 +1420,72 @@ async function runToolchainCommand(
         signal,
       });
       if (result.error) report(`[ratchet-expand] trap: ${result.error}\n`, capture);
+    } else if (command === 'ratchet-frontend') {
+      const args = resolveToolPathArgs(rewriteToolArgs(command, argv, files), files);
+      // Positional .wasm outputs (emit-tb-wasm <model.rs> <out.wasm>)
+      // land under the shell cwd like -o outputs, and their parent
+      // dir is seeded so the guest can create them (plus the
+      // <out.wasm>.json sidecar beside them).
+      const rel = cwd.replace(/^\//, '');
+      for (let i = 0; i < args.length; i++) {
+        if (/\.wasm$/.test(args[i]) && !files[args[i]] &&
+            rel && !args[i].startsWith('/') &&
+            !args[i].startsWith(`${rel}/`)) {
+          args[i] = `${rel}/${args[i].replace(/^\.\//, '')}`;
+        }
+      }
+      seedOutputDirs(args);
+      for (const a of args) {
+        if (/\.wasm$/.test(a) && a.includes('/')) {
+          const dir = a.slice(0, a.lastIndexOf('/'));
+          if (!Object.keys(files).some((p) => p.startsWith(`${dir}/`))) {
+            files[`${dir}/.what-keep`] = new Uint8Array();
+          }
+        }
+      }
+      report('[ratchet] driver check not run in browser (syntactic checks only)\n', capture);
+      result = await runRatchetFrontend(args, files, {
+        base: import.meta.env.BASE_URL,
+        onLog,
+        signal,
+      });
+      if (result.error) report(`[ratchet-frontend] trap: ${result.error}\n`, capture);
+    } else if (command === 'ratchet-run') {
+      if (argv.length < 2 || argv.length > 3) {
+        report(RATCHET_RUN_SHELL_HELP, capture);
+        return 1;
+      }
+      const modelPath = resolveToolArg(argv[0].replace(/^\//, ''), files);
+      const firmwarePath = resolveToolArg(argv[1].replace(/^\//, ''), files);
+      const modelWasm = files[modelPath];
+      if (!modelWasm) return fail(`no such file: ${argv[0]}`);
+      const sidecar = files[`${modelPath}.json`];
+      if (!sidecar) {
+        return fail(
+          `no such file: ${argv[0]}.json (the frontend sidecar; ` +
+          'emit both with ratchet-frontend emit-tb-wasm)');
+      }
+      const firmware = files[firmwarePath];
+      if (!firmware) return fail(`no such file: ${argv[1]}`);
+      const rel = cwd.replace(/^\//, '');
+      const fstPath = argv[2]
+        ? (rel && !argv[2].startsWith('/')
+            ? `${rel}/${argv[2].replace(/^\.\//, '')}`
+            : argv[2].replace(/^\//, ''))
+        : undefined;
+      result = await runRatchetRun(
+        modelWasm,
+        new TextDecoder().decode(sidecar),
+        new TextDecoder().decode(firmware),
+        {
+          base: import.meta.env.BASE_URL,
+          modelPath,
+          firmwarePath,
+          fstPath,
+          onLog: (text) => report(text, capture),
+          signal,
+        },
+      );
     } else if (command === 'rustc') {
       const args = resolveToolPathArgs(rewriteToolArgs(command, argv, files), files);
       seedOutputDirs(args);
@@ -1576,6 +1681,10 @@ async function runToolchainCommand(
       ([path, data]) => !path.endsWith('/.what-keep') &&
         !path.startsWith(VERILATOR_SEED_PREFIX) &&
         !path.startsWith(RATCHET_SEED_PREFIX) &&
+        // ratchet-frontend's WASI parse cache lives in the preopen
+        // (std::env::temp_dir panics on wasip1; patch-frontend.py);
+        // it is scratch, never project content.
+        !path.startsWith('.ratchet-frontend-cache/') &&
         (!files[path] || files[path].byteLength !== data.byteLength ||
           files[path].some((byte, i) => byte !== data[i])),
     );
@@ -1610,7 +1719,7 @@ async function runToolchainCommand(
   }
 }
 
-const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|riscv-clang|wasirun|what-kdb|rustc|ratchet-expand|z3)(?:\s+(.*))?$/;
+const TOOLCHAIN_COMMAND_RE = /^(verilator|clang\+\+|clang|riscv-clang|wasirun|what-kdb|rustc|ratchet-expand|ratchet-frontend|ratchet-run|z3)(?:\s+(.*))?$/;
 
 async function runMakeCommand(
   line: string,

@@ -105,6 +105,11 @@ pub enum LayoutKind {
     /// `Poison<T>`: payload register only; the init bit is
     /// simulation-only and the register has no reset (D5).
     Poison { elem: Box<TypeLayout> },
+    /// `ProbeVal<T>`: probe payload, zero width — excluded
+    /// from the packed layout whatever `T` is (spec §1 probe
+    /// payload). The elem layout is recorded for describe
+    /// cross-checks only; it contributes no bits.
+    ProbeVal { elem: Box<TypeLayout> },
     /// Layout not computable here (generic parameter, foreign type
     /// without a derive); width may still be known (0 = unknown).
     Opaque { type_name: String },
@@ -221,6 +226,11 @@ impl TypeLayout {
     pub fn poison_of(elem: TypeLayout) -> Self {
         TypeLayout { width: elem.width, kind: LayoutKind::Poison { elem: Box::new(elem) } }
     }
+    /// `ProbeVal<T>` layout: width 0 always (probe payload is
+    /// excluded from SV/formal/FST/KDB; spec §1).
+    pub fn probe_val_of(elem: TypeLayout) -> Self {
+        TypeLayout { width: 0, kind: LayoutKind::ProbeVal { elem: Box::new(elem) } }
+    }
 
     /// Stable one-line text form, also emitted by the driver layout
     /// pass: `u64`, `bits<37>`, `struct Pkt<72>{x:i64@0,addr:bits<37>@64}`,
@@ -272,6 +282,9 @@ impl TypeLayout {
             LayoutKind::Poison { elem } => {
                 format!("poison<{}>({})", self.width, elem.describe())
             }
+            LayoutKind::ProbeVal { elem } => {
+                format!("probe-val<{}>({})", self.width, elem.describe())
+            }
             LayoutKind::Opaque { type_name } => format!("opaque<{type_name}>"),
         }
     }
@@ -321,6 +334,13 @@ impl<T: SvLayout> SvLayout for Option<T> {
         T::sv_layout().map(TypeLayout::option_of)
     }
 }
+/// Canonical `Option<T>` (frontend stub representation) has
+/// the same SV layout as `Option<T>`.
+impl<T: SvLayout> SvLayout for crate::ClOpt<T> {
+    fn sv_layout() -> Option<TypeLayout> {
+        T::sv_layout().map(TypeLayout::option_of)
+    }
+}
 impl<T: SvLayout, const N: usize> SvLayout for [T; N] {
     fn sv_layout() -> Option<TypeLayout> {
         T::sv_layout().map(|e| TypeLayout::array_of(e, N))
@@ -346,6 +366,15 @@ impl<T: SvLayout + Copy> SvLayout for Poison<T> {
         T::sv_layout().map(TypeLayout::poison_of)
     }
 }
+/// `ProbeVal<T>` is zero-width in the packed layout (probe
+/// payload exclusion, spec §1); the inner layout is recorded
+/// for describe cross-checks and contributes no bits, so a
+/// struct carrying a tag packs as if the tag were absent.
+impl<T: SvLayout + Copy> SvLayout for crate::ProbeVal<T> {
+    fn sv_layout() -> Option<TypeLayout> {
+        T::sv_layout().map(TypeLayout::probe_val_of)
+    }
+}
 macro_rules! sv_tuple {
     ($($t:ident),+) => {
         impl<$($t: SvLayout),+> SvLayout for ($($t,)+) {
@@ -359,6 +388,25 @@ sv_tuple!(A);
 sv_tuple!(A, B);
 sv_tuple!(A, B, C);
 sv_tuple!(A, B, C, D);
+
+/// Canonical tuples have the same SV layout as std tuples.
+macro_rules! sv_cl_tuple {
+    ($name:ident, $($t:ident),+) => {
+        impl<$($t: SvLayout),+> SvLayout for crate::$name<$($t),+> {
+            fn sv_layout() -> Option<TypeLayout> {
+                Some(TypeLayout::tuple_of(vec![$($t::sv_layout()?),+]))
+            }
+        }
+    };
+}
+sv_cl_tuple!(ClTuple1, A);
+sv_cl_tuple!(ClTuple2, A, B);
+sv_cl_tuple!(ClTuple3, A, B, C);
+sv_cl_tuple!(ClTuple4, A, B, C, D);
+sv_cl_tuple!(ClTuple5, A, B, C, D, E);
+sv_cl_tuple!(ClTuple6, A, B, C, D, E, F);
+sv_cl_tuple!(ClTuple7, A, B, C, D, E, F, G);
+sv_cl_tuple!(ClTuple8, A, B, C, D, E, F, G, H);
 
 /// Autoref dispatch for layout probing, mirroring the trace /
 /// embedded dispatch: generated code writes
@@ -390,6 +438,57 @@ impl<T: SvLayout> LayoutDispatch for LayoutProbe<T> {
     fn __cl_layout(self) -> Option<TypeLayout> {
         T::sv_layout()
     }
+}
+
+/// Compact probe for derive-generated `SvLayout` bodies: one
+/// macro call per field instead of a block with a `use` and a
+/// fully-qualified `LayoutProbe` path. The expansion is the
+/// autoref dispatch above, resolved at the call site where
+/// the field type is known (see [`LayoutProbe`]).
+#[macro_export]
+macro_rules! __cl_layout_probe {
+    ($ty:ty) => {{
+        use $crate::sv::LayoutDispatch as _;
+        $crate::sv::LayoutProbe::<$ty>::new().__cl_layout()
+    }};
+}
+
+/// Derive-generated `SvLayout` constructors: array-of-`&str`
+/// forms so generated bodies carry no `vec!` / `.to_string()`
+/// per field (211 impls / 1,285 fields in the Nova stub;
+/// the vec form cost ~2 s of the cl_types crate build).
+/// Values are identical to [`TypeLayout::struct_of`] etc.
+#[doc(hidden)]
+pub fn struct_layout<const N: usize>(
+    name: &str,
+    fields: [(&str, TypeLayout); N],
+) -> Option<TypeLayout> {
+    Some(TypeLayout::struct_of(
+        name,
+        fields
+            .into_iter()
+            .map(|(n, l)| (n.to_string(), l))
+            .collect(),
+    ))
+}
+
+#[doc(hidden)]
+pub fn enum_layout<const N: usize>(
+    name: &str,
+    variants: [(&str, Option<TypeLayout>); N],
+) -> Option<TypeLayout> {
+    Some(TypeLayout::enum_of(
+        name,
+        variants
+            .into_iter()
+            .map(|(n, l)| (n.to_string(), l))
+            .collect(),
+    ))
+}
+
+#[doc(hidden)]
+pub fn tuple_layout<const N: usize>(elems: [TypeLayout; N]) -> TypeLayout {
+    TypeLayout::tuple_of(elems.into_iter().collect())
 }
 
 /// Layout of one component field, as recorded at registration.

@@ -67,7 +67,16 @@ Hello from PicoRV32! fib(12) = 144
   `mem_wstrb` one-hot for every address, BV32 `(a + b) - b == a`,
   legal shift immediate ⇒ shamt < 32) plus one SAT sanity query
   with a printed model. `unknown` is a failure, never a proof.
-- `Makefile` — ratchet backend flow: `ratchet-expand` rewrites the
+- `Makefile` — `make frontend` is the Variant B frontend path:
+  `ratchet-frontend emit-tb-wasm src/model.rs build/model.wasm`
+  (0 fallbacks, plus the `model.wasm.json` sidecar) and
+  `ratchet-run build/model.wasm build/firmware.hex
+  build/dump.fst` under the vendored JS host — no ratchet-expand,
+  no rustc, same UART and 29906-cycle summary as `make sim`, FST
+  written for the waveform tab. It writes no `build/design.kdb`
+  (KDB still comes from the rustc `make sim` path). The rest of
+  the Makefile is the ratchet backend flow: `ratchet-expand`
+  rewrites the
   CL derives, `rustc` builds the seeded ratchet crates and the
   model + harness. The debug link adds `--allow-undefined` so
   the `env.ring_*` / `env.bp_load` / `env.options_load` /
@@ -135,8 +144,10 @@ run is unchanged (29906 cycles, same output/KDB/FST sizes).
   time. Repeat builds hit the OPFS rlib cache. The first Debug
   start builds only the debug model crate on top of those rlibs.
   The first `make crg` / `make formal` additionally compiles the
-  syn/formal/sv/verify chain (large rlibs; minutes), cached after;
-  `sim`/`debug` never depend on it. The first solver use also
+  formal/sv/verify chain (large rlibs; minutes), cached after.
+  The syn chain + ratchet-derive are part of every build now
+  (the ratchet crate calls ratchet-derive's elaboration core at
+  runtime). The first solver use also
   downloads the z3 assets (lazy, cached after; docs/z3.md).
 - CRG sampling is not uniform over the legal space: proposals
   that violate hard constraints have their pins dropped and z3

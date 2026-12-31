@@ -8,42 +8,46 @@
 //!
 //! # Attribution / license
 //!
-//! Dataflow shape follows the Gemmini systolic array
-//! (UC Berkeley / Lawrence Berkeley National Laboratory):
-//! `PE.scala` / `Tile.scala` / `Mesh.scala` in the
-//! weight-stationary configuration — weight held in the PE,
-//! activations flowing across rows, partial sums flowing
-//! down columns, skew delays at the mesh edge, valid-only
-//! flow with no ready back into the array. Gemmini is
-//! licensed under the BSD 3-Clause License:
+//! Dataflow shapes follow Gemmini's systolic array
+//! (UC Berkeley / Lawrence Berkeley National Laboratory),
+//! specifically `PE.scala`, `Tile.scala`, and `Mesh.scala` at
+//! commit `27e74cd9b676e24a904fd876fd841a81a9c9f429`.
+//! `SystolicWsCL` follows the weight-stationary path;
+//! `SystolicOsCL` follows the output-stationary operand
+//! movement and stationary-accumulator path. Gemmini is
+//! licensed under BSD-3-Clause:
 //!
-//! Copyright (c) 2019, The Regents of the University of
-//! California (Regents). All Rights Reserved. Redistribution
-//! and use in source and binary forms, with or without
-//! modification, are permitted provided that the following
-//! conditions are met: (1) Redistributions of source code
-//! must retain the above copyright notice, this list of
-//! conditions and the following disclaimer. (2)
-//! Redistributions in binary form must reproduce the above
-//! copyright notice, this list of conditions and the
-//! following disclaimer in the documentation and/or other
-//! materials provided with the distribution. (3) Neither
-//! the name of the Regents nor the names of its
-//! contributors may be used to endorse or promote products
-//! derived from this software without specific prior
-//! written permission. THIS SOFTWARE IS PROVIDED BY THE
-//! COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
-//! EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-//! LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY
-//! AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+//! SPDX-License-Identifier: BSD-3-Clause
+//! Copyright (c) 2018-2019, The Regents of the University of California
+//! (Regents). All Rights Reserved.
+//! Redistribution and use in source and binary forms, with or without
+//! modification, are permitted provided that the following conditions are met:
+//! 1. Redistributions of source code must retain the above copyright notice,
+//!    this list of conditions and the following disclaimer.
+//! 2. Redistributions in binary form must reproduce the above copyright notice,
+//!    this list of conditions and the following disclaimer in the documentation
+//!    and/or other materials provided with the distribution.
+//! 3. Neither the name of the Regents nor the names of its contributors may be
+//!    used to endorse or promote products derived from this software without
+//!    specific prior written permission.
+//! IN NO EVENT SHALL REGENTS BE LIABLE TO ANY PARTY FOR DIRECT, INDIRECT,
+//! SPECIAL, INCIDENTAL, OR CONSEQUENTIAL DAMAGES, INCLUDING LOST PROFITS,
+//! ARISING OUT OF THE USE OF THIS SOFTWARE AND ITS DOCUMENTATION, EVEN IF
+//! REGENTS HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+//! REGENTS SPECIFICALLY DISCLAIMS ANY WARRANTIES, INCLUDING, BUT NOT LIMITED
+//! TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+//! PURPOSE. THE SOFTWARE AND ACCOMPANYING DOCUMENTATION, IF ANY, PROVIDED
+//! HEREUNDER IS PROVIDED "AS IS". REGENTS HAS NO OBLIGATION TO PROVIDE
+//! MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR MODIFICATIONS.
 //!
-//! This is a re-derivation, not a transliteration: Chisel's
-//! implicit port-width truncation is replaced by the stated
-//! widths below, the OS/WS double-buffer propagate flip is
-//! reduced to the WS-only load contract below, and the
-//! MX/FP/LUT modes of current upstream are out of scope.
-//! The classic int8 tile is the priced shape (arithmetic
-//! census 3, item 10).
+//! Ratchet modifications: these are cycle-level re-derivations
+//! with explicit signed-int8 / i32 wrapping arithmetic and
+//! Ratchet-specific valid-only interfaces. The OS tile narrows
+//! Gemmini's dual-accumulator/propagate mechanism to one local
+//! accumulator and one operation in flight. MX/FP/LUT modes,
+//! transposer, DMA, accumulator memory, and accelerator
+//! integration are not included. No full Gemmini equivalence
+//! is claimed.
 //!
 //! # Dataflow and the valid-only lock-step invariant
 //!
@@ -122,7 +126,7 @@
 //! (-128) extremes; scheduler seeds varied. Result at
 //! landing: tests pass in debug and release.
 
-use ratchet::{cl_component, cl_impl, Pending};
+use ratchet::{cl_component, cl_impl, ClTrace, Pending};
 
 /// Weight-stationary int8 systolic tile (see module docs
 /// for the valid-only lock-step contract and the exact
@@ -276,6 +280,280 @@ impl<const ROWS: usize, const COLS: usize> SystolicWsCL<ROWS, COLS> {
         self.out_valid_q = out_valid_next;
         if self.load_req.valid() {
             self.weights = self.load_req.consume();
+        }
+    }
+}
+
+/// One OS reduction-step pair: `a[r]` is the activation for output row `r`
+/// and `b[c]` is the weight for output column `c`. The first and final
+/// reduction steps carry `first` and `last` respectively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct SystolicOsBeat<const ROWS: usize, const COLS: usize> {
+    pub a: [i8; ROWS],
+    pub b: [i8; COLS],
+    pub first: bool,
+    pub last: bool,
+}
+
+/// Output-stationary signed-int8 systolic matrix-multiply tile.
+///
+/// Each issue is one reduction step: for step `k`, `a[r]` supplies A[r,k]
+/// and `b[c]` supplies B[k,c]. Activations flow right across each row and
+/// weights flow down each column. Input-edge skew delays A row `r` by `r`
+/// cycles and B column `c` by `c` cycles, so the same reduction step reaches
+/// PE(r,c) on both paths together. Each PE retains its i32 partial sum until
+/// the next `first` marker.
+///
+/// `first` clears the previous partial sum before including that step's
+/// product; `last` marks the final reduction step. The completed matrix is
+/// sampled with the one-cycle `out_valid` pulse. If the final issue call is
+/// in cycle `t`, `out_valid` pulses in cycle `t + ROWS + COLS`. `out()` holds
+/// the last completed matrix until a later operation completes. Calls to
+/// `issue` are always accepted at most once per cycle; omitting a call is a
+/// bubble that advances every path. There is no PE backpressure. Only one
+/// operation may be in flight: a new `first` before the previous `out_valid`
+/// pulse, a non-first step outside an operation, or a missing reduction
+/// boundary is a protocol error (asserted when the beat is consumed).
+///
+/// Products are signed i8 × signed i8, accumulated with wrapping i32
+/// addition and no saturation or requantization. Construct/reset clears the
+/// mesh, partial sums, and framing state.
+#[cl_component(synth)]
+pub struct SystolicOsCL<const ROWS: usize, const COLS: usize> {
+    /// Stationary output partial sums, one per PE.
+    #[state(default = [[0; COLS]; ROWS])]
+    pub acc_q: [[i32; COLS]; ROWS],
+    /// Activation operand and its valid/first/last tags moving right.
+    #[state(default = [[0; COLS]; ROWS])]
+    pub a_q: [[i8; COLS]; ROWS],
+    #[state(default = [[false; COLS]; ROWS])]
+    pub a_valid_q: [[bool; COLS]; ROWS],
+    #[state(default = [[false; COLS]; ROWS])]
+    pub a_first_q: [[bool; COLS]; ROWS],
+    #[state(default = [[false; COLS]; ROWS])]
+    pub a_last_q: [[bool; COLS]; ROWS],
+    /// Weight operand moving down.
+    #[state(default = [[0; COLS]; ROWS])]
+    pub b_q: [[i8; COLS]; ROWS],
+    /// Left-edge A skew and top-edge B skew.
+    #[state(default = [[0; ROWS]; ROWS])]
+    pub a_skew_q: [[i8; ROWS]; ROWS],
+    #[state(default = [[false; ROWS]; ROWS])]
+    pub a_skew_valid_q: [[bool; ROWS]; ROWS],
+    #[state(default = [[false; ROWS]; ROWS])]
+    pub a_skew_first_q: [[bool; ROWS]; ROWS],
+    #[state(default = [[false; ROWS]; ROWS])]
+    pub a_skew_last_q: [[bool; ROWS]; ROWS],
+    #[state(default = [[0; COLS]; COLS])]
+    pub b_skew_q: [[i8; COLS]; COLS],
+    /// Last completed output matrix and its one-cycle completion pulse.
+    #[state(default = [[0; COLS]; ROWS])]
+    pub out_q: [[i32; COLS]; ROWS],
+    #[state(default = false)]
+    pub out_valid_q: bool,
+    /// Input framing remains active through bubbles; the operation remains
+    /// in flight until its final token reaches the bottom-right PE.
+    #[state(default = false)]
+    pub input_active: bool,
+    #[state(default = false)]
+    pub op_in_flight: bool,
+    #[pending(vis = bypass)]
+    pub req: Pending<SystolicOsBeat<ROWS, COLS>>,
+}
+
+impl<const ROWS: usize, const COLS: usize> SystolicOsCL<ROWS, COLS> {
+    pub fn construct() -> Self {
+        assert!(ROWS >= 1, "SystolicOsCL: ROWS must be >= 1");
+        assert!(COLS >= 1, "SystolicOsCL: COLS must be >= 1");
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const ROWS: usize, const COLS: usize> SystolicOsCL<ROWS, COLS> {
+    /// Issue one A/B reduction-step pair. This is valid-only input; no call
+    /// in a cycle inserts a bubble while the entire mesh still advances.
+    #[callee(vis = bypass)]
+    pub fn issue(&mut self, beat: SystolicOsBeat<ROWS, COLS>) {
+        self.req.set(beat);
+    }
+
+    /// Last completed output matrix. Meaningful when `out_valid()` is high.
+    #[callee]
+    pub fn out(&self) -> [[i32; COLS]; ROWS] {
+        self.out_q
+    }
+
+    /// One-cycle pulse when the final reduction token has reached the
+    /// bottom-right PE and the full output matrix is ready.
+    #[callee]
+    pub fn out_valid(&self) -> bool {
+        self.out_valid_q
+    }
+
+    /// Advance the complete OS mesh every cycle. The A-side tags establish
+    /// paired-token validity at each PE; B follows the same edge/mesh delay.
+    #[commit]
+    pub fn up_grid(&mut self) {
+        let (beat, beat_valid) = if self.req.valid() {
+            (self.req.consume(), true)
+        } else {
+            (
+                SystolicOsBeat {
+                    a: [0i8; ROWS],
+                    b: [0i8; COLS],
+                    first: false,
+                    last: false,
+                },
+                false,
+            )
+        };
+        let a_values: [i8; ROWS] = beat.a;
+        let b_values: [i8; COLS] = beat.b;
+
+        if beat_valid {
+            if beat.first {
+                assert!(!self.input_active, "SystolicOsCL: nested first marker");
+                assert!(!self.op_in_flight, "SystolicOsCL: overlapping operations");
+                self.op_in_flight = true;
+                self.input_active = !beat.last;
+            } else {
+                assert!(self.input_active, "SystolicOsCL: beat without first marker");
+                if beat.last {
+                    self.input_active = false;
+                }
+            }
+        }
+
+        let mut a_edge = [0i8; ROWS];
+        let mut a_edge_valid = [false; ROWS];
+        let mut a_edge_first = [false; ROWS];
+        let mut a_edge_last = [false; ROWS];
+        for r in 0..ROWS {
+            if r == 0 {
+                a_edge[r] = a_values[r];
+                a_edge_valid[r] = beat_valid;
+                a_edge_first[r] = beat_valid && beat.first;
+                a_edge_last[r] = beat_valid && beat.last;
+            } else {
+                let skew_row: [i8; ROWS] = self.a_skew_q[r];
+                let valid_row: [bool; ROWS] = self.a_skew_valid_q[r];
+                let first_row: [bool; ROWS] = self.a_skew_first_q[r];
+                let last_row: [bool; ROWS] = self.a_skew_last_q[r];
+                a_edge[r] = skew_row[r - 1];
+                a_edge_valid[r] = valid_row[r - 1];
+                a_edge_first[r] = first_row[r - 1];
+                a_edge_last[r] = last_row[r - 1];
+            }
+        }
+
+        let mut b_edge = [0i8; COLS];
+        for c in 0..COLS {
+            if c == 0 {
+                b_edge[c] = b_values[c];
+            } else {
+                let skew_row: [i8; COLS] = self.b_skew_q[c];
+                b_edge[c] = skew_row[c - 1];
+            }
+        }
+
+        let mut a_next = [[0i8; COLS]; ROWS];
+        let mut a_valid_next = [[false; COLS]; ROWS];
+        let mut a_first_next = [[false; COLS]; ROWS];
+        let mut a_last_next = [[false; COLS]; ROWS];
+        let mut b_next = [[0i8; COLS]; ROWS];
+        let mut acc_next = self.acc_q;
+        for r in 0..ROWS {
+            let a_row: [i8; COLS] = self.a_q[r];
+            let a_valid_row: [bool; COLS] = self.a_valid_q[r];
+            let a_first_row: [bool; COLS] = self.a_first_q[r];
+            let a_last_row: [bool; COLS] = self.a_last_q[r];
+            let b_row: [i8; COLS] = self.b_q[r];
+            let acc_row: [i32; COLS] = self.acc_q[r];
+            let b_above_row: [i8; COLS] = if r > 0 { self.b_q[r - 1] } else { [0i8; COLS] };
+            for c in 0..COLS {
+                if c == 0 {
+                    a_next[r][c] = a_edge[r];
+                    a_valid_next[r][c] = a_edge_valid[r];
+                    a_first_next[r][c] = a_edge_first[r];
+                    a_last_next[r][c] = a_edge_last[r];
+                } else {
+                    a_next[r][c] = a_row[c - 1];
+                    a_valid_next[r][c] = a_valid_row[c - 1];
+                    a_first_next[r][c] = a_first_row[c - 1];
+                    a_last_next[r][c] = a_last_row[c - 1];
+                }
+                if r == 0 {
+                    b_next[r][c] = b_edge[c];
+                } else {
+                    b_next[r][c] = b_above_row[c];
+                }
+                if a_valid_row[c] {
+                    let partial = if a_first_row[c] { 0 } else { acc_row[c] };
+                    acc_next[r][c] =
+                        partial.wrapping_add((a_row[c] as i32).wrapping_mul(b_row[c] as i32));
+                }
+            }
+        }
+
+        let mut a_skew_next = [[0i8; ROWS]; ROWS];
+        let mut a_skew_valid_next = [[false; ROWS]; ROWS];
+        let mut a_skew_first_next = [[false; ROWS]; ROWS];
+        let mut a_skew_last_next = [[false; ROWS]; ROWS];
+        for r in 0..ROWS {
+            let skew_row: [i8; ROWS] = self.a_skew_q[r];
+            let valid_row: [bool; ROWS] = self.a_skew_valid_q[r];
+            let first_row: [bool; ROWS] = self.a_skew_first_q[r];
+            let last_row: [bool; ROWS] = self.a_skew_last_q[r];
+            a_skew_next[r][0] = a_values[r];
+            a_skew_valid_next[r][0] = beat_valid;
+            a_skew_first_next[r][0] = beat_valid && beat.first;
+            a_skew_last_next[r][0] = beat_valid && beat.last;
+            for j in 1..ROWS {
+                a_skew_next[r][j] = skew_row[j - 1];
+                a_skew_valid_next[r][j] = valid_row[j - 1];
+                a_skew_first_next[r][j] = first_row[j - 1];
+                a_skew_last_next[r][j] = last_row[j - 1];
+            }
+        }
+
+        let mut b_skew_next = [[0i8; COLS]; COLS];
+        for c in 0..COLS {
+            let skew_row: [i8; COLS] = self.b_skew_q[c];
+            b_skew_next[c][0] = b_values[c];
+            for j in 1..COLS {
+                b_skew_next[c][j] = skew_row[j - 1];
+            }
+        }
+
+        let a_valid_last_row: [bool; COLS] = self.a_valid_q[ROWS - 1];
+        let a_last_last_row: [bool; COLS] = self.a_last_q[ROWS - 1];
+        let done = a_valid_last_row[COLS - 1] && a_last_last_row[COLS - 1];
+        self.a_q = a_next;
+        self.a_valid_q = a_valid_next;
+        self.a_first_q = a_first_next;
+        self.a_last_q = a_last_next;
+        self.b_q = b_next;
+        self.a_skew_q = a_skew_next;
+        self.a_skew_valid_q = a_skew_valid_next;
+        self.a_skew_first_q = a_skew_first_next;
+        self.a_skew_last_q = a_skew_last_next;
+        self.b_skew_q = b_skew_next;
+        self.acc_q = acc_next;
+        self.out_valid_q = false;
+
+        if done {
+            assert!(
+                self.op_in_flight,
+                "SystolicOsCL: last marker without active operation"
+            );
+            assert!(
+                !self.input_active,
+                "SystolicOsCL: last reached mesh before input frame ended"
+            );
+            self.out_q = acc_next;
+            self.out_valid_q = true;
+            self.op_in_flight = false;
         }
     }
 }

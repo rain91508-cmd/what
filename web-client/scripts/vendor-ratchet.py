@@ -5,8 +5,12 @@ WHAT compiles Ratchet models with the in-browser rustc, which cannot
 load proc macros and has no cargo. So the browser needs, as plain
 files it can fetch:
 
-  - the ratchet / ratchet-stdlib / ratchet-kdb / ratchet-sv /
-    ratchet-formal / ratchet-verify sources (unexpanded;
+  - the ratchet / ratchet-derive / ratchet-stdlib / ratchet-kdb /
+    ratchet-sv / ratchet-formal / ratchet-verify sources
+    (unexpanded; ratchet-derive is a runtime dependency of the
+    ratchet crate since the elaboration core moved into it —
+    sim.rs calls ratchet_derive::elab — so it is seeded and
+    compiled as an rlib like ratchet-sv, not only expanded from;
     ratchet-expand.wasm expands the macro-using files before rustc
     sees them; ratchet-sv and ratchet-formal use no ratchet macros
     and compile straight from the seed), and
@@ -32,8 +36,9 @@ This script copies both from a ratchet checkout plus the local cargo
 registry cache, and writes the manifests that pin what was copied:
 
   public/ratchet/
-    src/{ratchet,ratchet_stdlib,ratchet_kdb,ratchet_sv,
-         ratchet_formal,ratchet_verify}/*.rs       ratchet crates
+    src/{ratchet,ratchet_derive,ratchet_stdlib,ratchet_kdb,
+         ratchet_sv,ratchet_formal,ratchet_verify}/*.rs
+                                                   ratchet crates
     ratchet-stdlib/src/*.rs   corpus.rs include_str! duplicates
     deps/<crate>/src/**/*.rs                       registry deps
     seed-files.json   sorted relative paths of every seed file
@@ -44,6 +49,13 @@ registry cache, and writes the manifests that pin what was copied:
     THIRD-PARTY-NOTICES.txt
     ratchet-expand.wasm   (built by tools/ratchet-expand/build.sh;
                            preserved by this script, hashed into PIN)
+    ratchet-frontend.wasm (Variant B frontend, built by
+                           tools/ratchet-frontend/build.sh; preserved
+                           and hashed likewise)
+    host/{ratchet-host,elab,fst}.mjs
+                          (JS host for frontend-emitted model wasm,
+                           browser-patched by that build.sh;
+                           preserved and hashed likewise)
 
 Usage:
   python3 web-client/scripts/vendor-ratchet.py [ratchet-checkout]
@@ -55,7 +67,8 @@ feature cfgs, extern order -- recorded in PIN.json) was verified
 against. If the checkout's Cargo.lock does not contain a pinned
 version, this script fails rather than vendoring something untested.
 Re-running is idempotent and deterministic (no timestamps); only the
-generated paths above are replaced, ratchet-expand.wasm is kept.
+generated paths above are replaced; ratchet-expand.wasm,
+ratchet-frontend.wasm and host/ are kept (and hashed into PIN).
 """
 import argparse
 import hashlib
@@ -82,6 +95,9 @@ EXPAND_LOCK = REPO / "tools" / "ratchet-expand" / "Cargo.lock"
 # but cfg'd out), its `crg` feature IS (the CRG adapter over
 # ratchet-formal).
 RATCHET_CRATES = [
+    # ratchet-derive first: the ratchet crate depends on it at
+    # runtime (elab core + summary types), not only via macros.
+    ("ratchet-derive", "ratchet_derive"),
     ("ratchet", "ratchet"),
     ("ratchet-stdlib", "ratchet_stdlib"),
     ("ratchet-kdb", "ratchet_kdb"),
@@ -98,7 +114,14 @@ RATCHET_CRATES = [
 # CARGO_PKG_VERSION in the environment (env! in src/sim.rs, the FST
 # header version string); the script fills in the vendored version.
 RATCHET_BUILD = {
-    "ratchet": {"edition": "2021", "externs": ["fst_writer"],
+    # No ratchet macros of its own; compiles straight from the
+    # seed against the syn/quote/proc-macro2 chain (which the
+    # sim/debug builds therefore also need now).
+    "ratchet-derive": {"edition": "2021",
+                       "externs": ["syn", "proc_macro2", "quote"],
+                       "cfg": [], "expand": False},
+    "ratchet": {"edition": "2021",
+                "externs": ["fst_writer", "ratchet_derive"],
                 "cfg": [], "expand": True},
     "ratchet-stdlib": {"edition": "2021", "externs": ["ratchet"],
                        "cfg": [], "expand": True},
@@ -420,6 +443,15 @@ SMT_SOLVER_CHECK_NEW = r'''    pub fn available(&self) -> bool {
         self.name == "z3" && cfg!(target_arch = "wasm32")
     }
     pub fn check(&self, q: &Query) -> Result<SolverResult, String> {
+        self.check_smtlib(&q.to_smtlib())
+    }
+
+    /// Discharge a pre-emitted SMT-LIB query text through the
+    /// host bridge (vendored-seed patch; upstream spawns the
+    /// engine subprocess). The text must carry its own
+    /// `(set-logic ...)`, declarations, `(check-sat)` and
+    /// `(get-model)`, exactly as upstream.
+    pub fn check_smtlib(&self, input: &str) -> Result<SolverResult, String> {
         if self.name != "z3" {
             return Err(format!(
                 "{}: not available in the WHAT browser seed \
@@ -428,7 +460,7 @@ SMT_SOLVER_CHECK_NEW = r'''    pub fn available(&self) -> bool {
                 self.name, self.name
             ));
         }
-        let input = q.to_smtlib();
+        let input = input.to_string();
         if let Ok(path) = std::env::var("RATCHET_FORMAL_DUMP_QUERY") {
             let _ = std::fs::write(&path, &input);
         }
@@ -444,13 +476,21 @@ SMT_SOLVER_CHECK_NEW = r'''    pub fn available(&self) -> bool {
                 .unwrap_or(120),
         };
         // (reset) first: the host z3 context is shared by every
-        // smt_eval user in this guest (see host_smt_eval).
+        // smt_eval user in this guest (see host_smt_eval). The
+        // timeout option goes after the text's own (set-logic)
+        // line when it leads with one (Query::to_smtlib does),
+        // else right after (reset), before the text.
         let script = match input.split_once('\n') {
-            Some((logic, rest)) => format!(
-                "(reset)\n{logic}\n(set-option :timeout {})\n{rest}",
+            Some((logic, rest)) if logic.trim_start().starts_with("(set-logic") => {
+                format!(
+                    "(reset)\n{logic}\n(set-option :timeout {})\n{rest}",
+                    timeout_secs * 1000
+                )
+            }
+            _ => format!(
+                "(reset)\n(set-option :timeout {})\n{input}",
                 timeout_secs * 1000
             ),
-            None => format!("(reset)\n{input}"),
         };
         let t0 = Instant::now();
         let stdout =
@@ -462,6 +502,7 @@ SMT_SOLVER_CHECK_NEW = r'''    pub fn available(&self) -> bool {
             solver: self.name.clone(),
             verdict,
             elapsed,
+            cached: false,
         })
     }
 }
@@ -484,6 +525,7 @@ fn check_both_strict(q: &Query) -> (SolverResult, SolverResult) {
                 .into(),
         ),
         elapsed: Duration::ZERO,
+        cached: false,
     };
     (z, none)
 }
@@ -629,7 +671,13 @@ SOLVER_RS_HEADER_NEW = r'''//! Solver-selection configuration (vendored-seed pat
 //! `RATCHET_FORMAL_SOLVER_TIMEOUT_SECS` (enforced by z3's
 //! `:timeout` option; the host call is synchronous). Program
 //! paths (`RATCHET_FORMAL_Z3` etc.) are accepted and ignored:
-//! there is no subprocess to point at.
+//! there is no subprocess to point at. Portfolio parallelism
+//! (`RATCHET_FORMAL_PORTFOLIO_WORKERS` > 1) is refused by
+//! name: concurrent discharge would interleave `(reset)` +
+//! replay scripts on the one shared host z3 context. The
+//! proof cache is memory-only here (`=memory`); a
+//! directory-backed cache is refused by name, since a verdict
+//! read from guest files would not be the host z3's.
 //!
 //! Capability discipline is unchanged: before discharge, the
 //! engine is probed on representative queries for the logics
@@ -657,6 +705,33 @@ SOLVER_CHECK_SHAPE_NEW = r'''    pub fn check_shape(&self) -> Result<(), String>
                 self.engine_names(),
                 self.policy.name()
             ));
+        }
+        // Portfolio > 1 would discharge concurrently; the host
+        // bridge is one shared z3 context and every script
+        // starts with (reset), so interleaved scripts would
+        // corrupt each other. Sequential only, by name.
+        if self.portfolio_workers != 1 {
+            return Err(format!(
+                "portfolio workers {} refused in the WHAT browser \
+                 seed: env.smt_eval is one shared z3 context, \
+                 discharge is sequential (named refusal)",
+                self.portfolio_workers
+            ));
+        }
+        // A directory-backed proof cache could answer from
+        // guest files instead of the host z3; memory-only
+        // memoization of this run's own host verdicts is the
+        // only cache shape that validates here.
+        if let Some(cache) = &self.proof_cache {
+            if let Some(dir) = cache.dir() {
+                return Err(format!(
+                    "directory proof cache {} refused in the WHAT \
+                     browser seed: verdicts must come from the \
+                     host z3 via env.smt_eval, not guest files \
+                     (memory cache only; named refusal)",
+                    dir.display()
+                ));
+            }
         }
         Ok(())
     }
@@ -802,8 +877,11 @@ EXACT_PATCHES = [
             "/// configuration/discharge (vendored-seed patch).",
         ),
         (
-            "    /// Standing ruling (default): at least two engines, and\n"
-            "    /// definite disagreement is a hard failure.\n"
+            "    /// Standing ruling (default; engine-pair re-ruling\n"
+            "    /// 2026-12-25): any two independent engines agreeing on\n"
+            "    /// a definite verdict -- distinct engine kinds, not a\n"
+            "    /// named pair -- and definite disagreement between any\n"
+            "    /// two is a hard failure.\n"
             "    PairRequired,",
             "    /// Upstream standing ruling: at least two engines.\n"
             "    /// Refused by name in the WHAT browser seed, which has\n"
@@ -821,6 +899,8 @@ EXACT_PATCHES = [
             "            ],\n"
             "            timeout: Duration::from_secs(120),\n"
             "            policy: AgreementPolicy::PairRequired,\n"
+            "            proof_cache: None,\n"
+            "            portfolio_workers: 1,\n"
             "        }\n"
             "    }",
             "    /// Vendored-seed patch: the name is retained for API\n"
@@ -907,6 +987,57 @@ EXACT_PATCHES = [
             "    /// as before). Vendored-seed patch: check_shape has\n"
             "    /// already refused every non-single-z3 shape, so there\n"
             "    /// is no pair-disagreement leg in the browser.",
+        ),
+        (
+            "    /// The counted pair-required verdict over discharge\n"
+            "    /// results, per the 2026-12-25 engine-pair ruling:\n"
+            "    /// `Some(true)` (SAT) / `Some(false)` (UNSAT) when at\n"
+            "    /// least two independent engines return that definite\n"
+            "    /// verdict and no engine returns the opposite definite\n"
+            "    /// verdict. Unknown legs neither count nor veto. One\n"
+            "    /// definite leg alone is `None` -- never proven.\n"
+            "    /// (Definite disagreement is already a hard `Err` in\n"
+            "    /// discharge; this also returns `None` for it so a\n"
+            "    /// caller inspecting raw results cannot count it.)\n"
+            "    pub fn agreed_verdict(results: &[SolverResult]) -> Option<bool> {\n"
+            "        let mut sat = 0usize;\n"
+            "        let mut unsat = 0usize;\n"
+            "        for r in results {\n"
+            "            if r.is_sat() {\n"
+            "                sat += 1;\n"
+            "            } else if r.is_unsat() {\n"
+            "                unsat += 1;\n"
+            "            }\n"
+            "        }\n"
+            "        match (sat, unsat) {\n"
+            "            (n, 0) if n >= 2 => Some(true),\n"
+            "            (0, n) if n >= 2 => Some(false),\n"
+            "            _ => None,\n"
+            "        }\n"
+            "    }",
+            "    /// The counted verdict over discharge results\n"
+            "    /// (vendored-seed patch): check_shape admits exactly\n"
+            "    /// one engine, the host z3, so its definite verdict\n"
+            "    /// counts alone -- `Some(true)` (SAT) / `Some(false)`\n"
+            "    /// (UNSAT) -- and is never pair agreement. Unknown\n"
+            "    /// neither counts nor vetoes; definite disagreement\n"
+            "    /// in a hand-built result set is still `None`.\n"
+            "    pub fn agreed_verdict(results: &[SolverResult]) -> Option<bool> {\n"
+            "        let mut sat = 0usize;\n"
+            "        let mut unsat = 0usize;\n"
+            "        for r in results {\n"
+            "            if r.is_sat() {\n"
+            "                sat += 1;\n"
+            "            } else if r.is_unsat() {\n"
+            "                unsat += 1;\n"
+            "            }\n"
+            "        }\n"
+            "        match (sat, unsat) {\n"
+            "            (n, 0) if n >= 1 => Some(true),\n"
+            "            (0, n) if n >= 1 => Some(false),\n"
+            "            _ => None,\n"
+            "        }\n"
+            "    }",
         ),
     ]),
     ("src/ratchet_formal/contract.rs", [
@@ -996,11 +1127,13 @@ EXACT_PATCHES = [
     ("src/ratchet_formal/refine.rs", [
         (
             "//! Discharge is SymbiYosys `prove` (k-induction, smtbmc\n"
-            "//! engines; z3 and cvc5 runs must agree) plus a BMC base\n"
-            "//! check from reset.",
+            "//! engines; pair-required -- any two independent engines\n"
+            "//! agreeing, engine-pair ruling 2026-12-25, default\n"
+            "//! z3+cvc5) plus a BMC base check from reset.",
             "//! Discharge is SymbiYosys `prove` (k-induction, smtbmc\n"
-            "//! engines; upstream z3 and cvc5 runs must agree) plus a\n"
-            "//! BMC base check from reset. Vendored-seed patch: that\n"
+            "//! engines; upstream pair-required, any two independent\n"
+            "//! engines agreeing) plus a BMC base check from reset.\n"
+            "//! Vendored-seed patch: that\n"
             "//! SV-tool leg has no browser equivalent (no yosys/sby\n"
             "//! subprocesses in WHAT) and skips/refuses by name here;\n"
             "//! no refinement verdict is claimed from a browser run.",
@@ -1066,6 +1199,8 @@ PATCHES = [
             "held-response drain, (reset) before each query for "
             "isolation on the shared host context, per-query timeout "
             "as z3's :timeout option, non-z3 engines refused by name, "
+            "check and check_smtlib (pre-emitted SMT-LIB text) both "
+            "discharge through the bridge, "
             "check_both/check_both_strict no longer claim two-solver "
             "agreement (second slot is the named no-second-engine "
             "Unknown). Native (non-wasm32) builds compile but every "
@@ -1094,9 +1229,17 @@ PATCHES = [
             "Solver configuration pinned to the browser's single "
             "engine: default is single-engine z3 (default_pair name "
             "retained, body replaced), and check_shape refuses pair "
-            "policy, multiple engines, and non-z3 engines by name, "
-            "so RATCHET_FORMAL_SOLVERS/AGREEMENT cannot smuggle a "
-            "two-solver claim into a browser run. Capability probing "
+            "policy, multiple engines, non-z3 engines, portfolio "
+            "workers != 1 (concurrent discharge would interleave "
+            "(reset) scripts on the one shared host context), and "
+            "directory-backed proof caches (verdicts from guest "
+            "files; memory-only memoization validates) by name, "
+            "so RATCHET_FORMAL_SOLVERS/AGREEMENT/PORTFOLIO_WORKERS/"
+            "PROOF_CACHE cannot smuggle a two-solver or non-host "
+            "claim into a browser run. agreed_verdict counts the "
+            "single host-z3 definite leg alone (never pair "
+            "agreement), so array/float/data-induction legs are "
+            "not permanently Unknown in the browser. Capability probing "
             "runs through the host bridge. lib.rs header updated to "
             "match (no two-solver agreement)."
         ),
@@ -1144,6 +1287,12 @@ UPDATE_PROCEDURE = [
     "and README.md there).",
     "Rebuild the expander: tools/ratchet-expand/build.sh (installs "
     "web-client/public/ratchet/ratchet-expand.wasm).",
+    "Rebuild the Variant B frontend + JS host: "
+    "tools/ratchet-frontend/build.sh <ratchet-checkout> (installs "
+    "ratchet-frontend.wasm and host/*.mjs, browser-patched; it "
+    "refuses a checkout that is not at the PIN commit, so run it "
+    "after the re-vendor below has updated the pin, then re-run "
+    "the vendor script once more to record the new hashes).",
     "Re-vendor the seed: python3 web-client/scripts/vendor-ratchet.py "
     "<ratchet-checkout> (refreshes src/, deps/, seed-files.json, "
     "PIN.json including the new wasm sha256, README.md, "
@@ -1151,9 +1300,11 @@ UPDATE_PROCEDURE = [
     "Verify: expand the vendored stdlib/verify trees with the new "
     "ratchet-expand.wasm and check no ratchet macro tokens remain; "
     "build a model end to end in the browser shell, including "
-    "`make crg` and `make formal` in ratchet-picorv32 (single-"
-    "solver z3 via env.smt_eval).",
-    "Commit the seed, PIN.json, ratchet-expand.wasm, and the vendored "
+    "`make crg`, `make formal` (single-solver z3 via env.smt_eval) "
+    "and `make frontend` (Variant B emit-tb-wasm + ratchet-run) "
+    "in ratchet-picorv32.",
+    "Commit the seed, PIN.json, ratchet-expand.wasm, "
+    "ratchet-frontend.wasm, host/*.mjs, and the vendored "
     "ratchet-derive together so the pin always matches the tree.",
 ]
 
@@ -1340,7 +1491,8 @@ def apply_seed_patches():
         "\n/// Solver-absent discipline",
         SMT_SOLVER_CHECK_NEW,
         "ratchet-formal smt.rs Solver::available/check",
-        ["Command::new", "parse_verdict", "pub fn check(&self"],
+        ["Command::new", "parse_verdict", "pub fn check(&self",
+         "pub fn check_smtlib(&self"],
     )
     apply_block(
         smt,
@@ -1375,7 +1527,7 @@ def apply_seed_patches():
         "\n    pub fn engine_names",
         SOLVER_CHECK_SHAPE_NEW,
         "ratchet-formal solver.rs check_shape",
-        ["PairRequired", "SingleEngine"],
+        ["PairRequired", "SingleEngine", "portfolio_workers"],
     )
 
 
@@ -1397,6 +1549,8 @@ def main():
         p for c, _ in RATCHET_CRATES
         for p in (f"crates/{c}/src", f"crates/{c}/Cargo.toml")] + [
         "crates/ratchet-derive/src", "Cargo.toml", "Cargo.lock",
+        "frontend/host", "frontend/ratchet-frontend/src",
+        "frontend/Cargo.toml", "frontend/Cargo.lock",
         "LICENSE-MIT", "LICENSE-APACHE"]
     dirty = bool(git(checkout, "status", "--porcelain", "--",
                      *vendored_paths))
@@ -1452,7 +1606,9 @@ def main():
             "_dir": crate_dir,
         })
 
-    # Replace the generated tree; ratchet-expand.wasm is preserved.
+    # Replace the generated tree; ratchet-expand.wasm,
+    # ratchet-frontend.wasm and host/ are preserved (not in
+    # GENERATED) and hashed into PIN below.
     DEST.mkdir(parents=True, exist_ok=True)
     for name in GENERATED:
         p = DEST / name
@@ -1465,12 +1621,22 @@ def main():
     for info in ratchet_info:
         # Flat src/*.rs only, as upstream lays it out; a subdirectory
         # appearing upstream must be noticed, not silently recursed.
-        subdirs = [p for p in info["_src"].iterdir() if p.is_dir()]
+        subdirs = [p for p in info["_src"].iterdir() if p.is_dir() and p.name != "bin"]  # bin/ = native CLIs, not seed
         if subdirs:
             fail(f"{info['name']}: unexpected subdirectory "
                  f"{subdirs[0]} in crate src; update vendor-ratchet.py")
         copied, extras = copy_rs_tree(
-            info["_src"], DEST / info["seedDir"], info["name"])
+            info["_src"], DEST / info["seedDir"], info["name"],
+            # bin/ native CLIs are not part of the browser seed.
+            # ucis-1.0.xsd is ignored here only so copy_rs_tree
+            # does not reject a non-.rs file: ucis.rs include_str!s
+            # it, and the include handling in copy_rs_tree vendors
+            # it as an extra file (recorded in PIN extraFiles).
+            ignore=tuple(
+                q.relative_to(info["_src"]).as_posix()
+                for q in info["_src"].rglob("*")
+                if q.is_file() and (q.relative_to(info["_src"]).parts[0] == "bin"
+                                    or q.name == "ucis-1.0.xsd")))
         info["extraFiles"] = extras
         seed_files += copied + extras
     for info in dep_info:
@@ -1497,6 +1663,52 @@ def main():
         print("WARNING: ratchet-expand.wasm not present; PIN.json "
               "records null. Run tools/ratchet-expand/build.sh, then "
               "re-run this script.", file=sys.stderr)
+
+    frontend_wasm = DEST / "ratchet-frontend.wasm"
+    frontend_info = None
+    if frontend_wasm.is_file():
+        frontend_info = {"file": "ratchet-frontend.wasm",
+                         "size": frontend_wasm.stat().st_size,
+                         "sha256": sha256_file(frontend_wasm)}
+    else:
+        print("WARNING: ratchet-frontend.wasm not present; PIN.json "
+              "records null. Run tools/ratchet-frontend/build.sh, "
+              "then re-run this script.", file=sys.stderr)
+    host_files = []
+    for name in ("ratchet-host.mjs", "elab.mjs", "fst.mjs"):
+        host_file = DEST / "host" / name
+        if host_file.is_file():
+            host_files.append({
+                "file": f"host/{name}",
+                "size": host_file.stat().st_size,
+                "sha256": sha256_file(host_file)})
+        else:
+            print(f"WARNING: host/{name} not present; PIN.json omits "
+                  "it. Run tools/ratchet-frontend/build.sh, then "
+                  "re-run this script.", file=sys.stderr)
+    frontend = {
+        "wasm": frontend_info,
+        "host": host_files,
+        "build": ("tools/ratchet-frontend/build.sh (cargo build "
+                  "--profile wasm --target wasm32-wasip1 "
+                  "-p ratchet-frontend from a patched copy of the "
+                  "checkout's frontend/; patch-frontend.py moves "
+                  "the parse-cache dir off std::env::temp_dir(), "
+                  "which panics on wasm32-wasip1, into the WASI "
+                  "preopen as .ratchet-frontend-cache/ — the shell "
+                  "filters that prefix out of project writeback; "
+                  "host/*.mjs copied from frontend/host/ with the "
+                  "browser patches in "
+                  "tools/ratchet-frontend/patch-host.py: in-memory "
+                  "FST bytes instead of node:fs/zlib/Buffer, raw "
+                  "FST time table)"),
+        "commands": ("ratchet-frontend <args...> (WASI) and "
+                     "ratchet-run <model.wasm> <firmware.hex> "
+                     "[dump.fst] (JS host; SocCL construct "
+                     "contract; canonical Vec header {len, ptr, "
+                     "cap}, construct deposits firmware into "
+                     "tb.code itself)"),
+    }
 
     pin = {
         "description": (
@@ -1536,6 +1748,7 @@ def main():
             ),
         },
         "ratchetExpandWasm": wasm_info,
+        "ratchetFrontend": frontend,
         "seedFiles": {"manifest": "seed-files.json",
                       "count": len(seed_files)},
         "updateProcedure": UPDATE_PROCEDURE,
@@ -1543,7 +1756,7 @@ def main():
     (DEST / "PIN.json").write_text(json.dumps(pin, indent=2) + "\n")
 
     write_readme(commit, dirty, ratchet_license, ratchet_info, dep_info,
-                 wasm_info, len(seed_files))
+                 wasm_info, len(seed_files), frontend)
     write_notices(checkout, commit, ratchet_license, dep_info)
 
     total = sum((DEST / f).stat().st_size for f in seed_files)
@@ -1561,6 +1774,12 @@ def main():
     if wasm_info:
         print(f"  ratchet-expand.wasm: {wasm_info['size']} bytes "
               f"sha256={wasm_info['sha256']}")
+    if frontend_info:
+        print(f"  ratchet-frontend.wasm: {frontend_info['size']} bytes "
+              f"sha256={frontend_info['sha256']}")
+    for host_file in host_files:
+        print(f"  {host_file['file']}: {host_file['size']} bytes "
+              f"sha256={host_file['sha256']}")
 
 
 def build_recipe_lines(ratchet_info, dep_info):
@@ -1591,7 +1810,7 @@ def build_recipe_lines(ratchet_info, dep_info):
 
 
 def write_readme(commit, dirty, ratchet_license, ratchet_info, dep_info,
-                 wasm_info, seed_count):
+                 wasm_info, seed_count, frontend):
     dep_rows = "\n".join(
         f"| {i['name']} | {i['version']} | {i['license']} | "
         f"`{i['seedDir']}/` |{' patched (see below)' if i['patched'] else ''} |"
@@ -1612,16 +1831,35 @@ def write_readme(commit, dirty, ratchet_license, ratchet_info, dep_info,
         if wasm_info else
         "`ratchet-expand.wasm` is built from `tools/ratchet-expand/` "
         "by its `build.sh` (not present when this seed was vendored).")
+    frontend_wasm = frontend["wasm"]
+    frontend_line = (
+        f"`ratchet-frontend.wasm` ({frontend_wasm['size']} bytes, "
+        f"sha256 `{frontend_wasm['sha256']}`) plus the JS host "
+        "`host/{ratchet-host,elab,fst}.mjs` (hashes in `PIN.json`) "
+        "are the Variant B frontend path: shell `ratchet-frontend "
+        "emit-tb-wasm <model.rs> <out.wasm>` compiles a model "
+        "straight to host-driven wasm + sidecar, and `ratchet-run "
+        "<model.wasm> <firmware.hex> [dump.fst]` executes it under "
+        "the JS host — no rustc. Built/copied by "
+        "`tools/ratchet-frontend/build.sh` (host browser patches: "
+        "in-memory FST bytes instead of node:fs/zlib/Buffer)."
+        if frontend_wasm else
+        "`ratchet-frontend.wasm` + `host/*.mjs` (Variant B "
+        "frontend path) are built by "
+        "`tools/ratchet-frontend/build.sh` (not present when this "
+        "seed was vendored).")
     (DEST / "README.md").write_text(f"""# Vendored Ratchet seed
 
 Plain-file sources the browser needs to compile Ratchet models with
 the in-browser rustc (no cargo, no proc macros): the ratchet crates
-unexpanded (ratchet, ratchet-stdlib, ratchet-kdb, ratchet-sv,
-ratchet-formal, ratchet-verify with its `crg` feature), plus the
+unexpanded (ratchet, ratchet-derive — a runtime dependency of
+ratchet since the elaboration core moved into it — ratchet-stdlib,
+ratchet-kdb, ratchet-sv, ratchet-formal, ratchet-verify with its
+`crg` feature), plus the
 exact registry dependency sources they need. Files using Ratchet
 macros must pass through `ratchet-expand.wasm` before rustc
-(ratchet-sv and ratchet-formal use none and compile straight from
-the seed); expansion is syntactic only, the Ratchet compiler
+(ratchet-derive, ratchet-sv and ratchet-formal use none and compile
+straight from the seed); expansion is syntactic only, the Ratchet compiler
 driver's semantic checks do not run in the browser.
 
 Generated by `web-client/scripts/vendor-ratchet.py` — do not edit by
@@ -1631,6 +1869,7 @@ lists every seed file ({seed_count} files: every `.rs`, plus any
 `include_str!` targets such as twox-hash's README and
 ratchet-formal corpus.rs's `ratchet-stdlib/src/*.rs` duplicates) as
 sorted paths relative to this directory. {wasm_line}
+{frontend_line}
 
 ## Provenance
 
@@ -1701,10 +1940,13 @@ def write_notices(checkout, commit, ratchet_license, dep_info):
         sections.append("\n".join(body))
 
     section(
-        "ratchet, ratchet-stdlib, ratchet-kdb, ratchet-sv, "
+        "ratchet, ratchet-derive, ratchet-stdlib, ratchet-kdb, "
+        "ratchet-sv, "
         "ratchet-formal, ratchet-verify (seed sources, some patched "
-        "see PIN.json) and ratchet-derive (vendored in "
-        "tools/ratchet-expand, compiled into ratchet-expand.wasm)",
+        "see PIN.json), ratchet-derive (vendored in "
+        "tools/ratchet-expand, compiled into ratchet-expand.wasm), "
+        "ratchet-frontend (compiled into ratchet-frontend.wasm) and "
+        "the JS host host/*.mjs (browser-patched, see PIN.json)",
         ratchet_license,
         f"ratchet repository, commit {commit}",
         license_texts(checkout))
@@ -1740,9 +1982,69 @@ def write_notices(checkout, commit, ratchet_license, dep_info):
                 f"crates.io, checksum {checksum}",
                 license_texts(crate_dir))
 
+    # Crates compiled into ratchet-frontend.wasm (cranelift, serde,
+    # ...), from the checkout's frontend/Cargo.lock. The frontend
+    # crate itself and ratchet-derive are ratchet-licensed (first
+    # section); registry deps already sectioned above (syn/quote/
+    # proc-macro2 at the same versions) are not duplicated.
+    frontend_lock = checkout / "frontend" / "Cargo.lock"
+    frontend_deps = (lock_checksums(frontend_lock)
+                     if frontend_lock.is_file() else {})
+    if not frontend_lock.is_file():
+        print(f"WARNING: {frontend_lock} not found; "
+              "THIRD-PARTY-NOTICES omits the ratchet-frontend.wasm "
+              "dependencies", file=sys.stderr)
+    sectioned = set(seed_deps) | set(expand_deps)
+    # In frontend/Cargo.lock but not in the wasm32-wasip1 build
+    # (cranelift-native is cfg(not(target_arch = "wasm32"))-only;
+    # libc/mach2 are its deps, stable_deref_trait an unenabled
+    # feature dep) — verified with `cargo tree --target
+    # wasm32-wasip1 -p ratchet-frontend` at the pin. A future
+    # native-only dep missing from the registry cache fails loudly
+    # in registry_crate_dir; re-verify and extend this set.
+    native_only = {"cranelift-native", "libc", "mach2",
+                   "stable_deref_trait"}
+    # Some wasmtime-project crates ship no LICENSE file in the
+    # .crate (the text lives at their repo root); fall back to a
+    # sibling frontend dep with the identical license expression
+    # that does ship it, and say so in the section.
+    license_fallback = {}
+    for (name, version) in sorted(frontend_deps):
+        if name in native_only:
+            continue
+        crate_dir = registry_crate_dir(name, version)
+        if any(q.is_file() and q.name.upper().startswith("LICENSE")
+               for q in crate_dir.iterdir()):
+            license_fallback.setdefault(
+                crate_license(crate_dir), (name, version, crate_dir))
+    for (name, version), checksum in sorted(frontend_deps.items()):
+        if (name, version) in sectioned or name in native_only:
+            continue
+        crate_dir = registry_crate_dir(name, version)
+        license_expr = crate_license(crate_dir)
+        source = f"crates.io, checksum {checksum}"
+        if any(q.is_file() and q.name.upper().startswith("LICENSE")
+               for q in crate_dir.iterdir()):
+            texts = license_texts(crate_dir)
+        else:
+            fb = license_fallback.get(license_expr)
+            if not fb:
+                fail(f"{name} {version} ships no LICENSE file and no "
+                     f"frontend dep with license {license_expr!r} "
+                     "does either; add its license text handling to "
+                     "vendor-ratchet.py")
+            texts = license_texts(fb[2])
+            source += (f" (crate ships no LICENSE file; text from "
+                       f"{fb[0]} {fb[1]}, same license "
+                       f"{license_expr})")
+        section(f"{name} {version} (compiled into "
+                "ratchet-frontend.wasm)",
+                license_expr, source, texts)
+
     header = (
-        "Third-party notices for the vendored Ratchet seed and "
-        "ratchet-expand.wasm\nin this directory. Generated by "
+        "Third-party notices for the vendored Ratchet seed, "
+        "ratchet-expand.wasm,\nratchet-frontend.wasm and host/*.mjs "
+        "in this directory. Generated by "
         "web-client/scripts/vendor-ratchet.py from\nthe license files "
         "of the exact vendored versions; see PIN.json for the pin.\n\n")
     (DEST / "THIRD-PARTY-NOTICES.txt").write_text(

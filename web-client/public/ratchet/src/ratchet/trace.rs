@@ -94,6 +94,252 @@ pub fn leaf_bits(v: u128, width: u32) -> TraceLeaf {
         .collect()
 }
 
+// ---------- Descriptor trace tables (batch 10c) ----------
+//
+// The frontend emits per-component trace leaf tables
+// (`RawTraceField` / method `RawTraceLeaf` slices in
+// the registration descriptor): the data form of the
+// derive describe/sample closures. The interpreter
+// below expands them to signal defs and sampled
+// leaves; Sim differentially checks the expansion
+// against the typed describe at elaboration and then
+// samples from the tables. A host driver (JS wasm /
+// C-ld native) interprets the same tables against
+// arena memory — this is the host FST I/O contract:
+// describe = table expansion (vec counts frozen at
+// trace start), sample = leaf interpretation over
+// instance bytes, values as ASCII bits MSB first.
+
+fn raw_kind(kind: u8) -> TraceKind {
+    match kind {
+        1 => TraceKind::Bit,
+        2 => TraceKind::Signed,
+        3 => TraceKind::Enum,
+        _ => TraceKind::Logic,
+    }
+}
+
+fn subst_path(template: &str, indices: &[u64]) -> Vec<String> {
+    if template.is_empty() {
+        return Vec::new();
+    }
+    let mut path = template.to_string();
+    for (i, idx) in indices.iter().enumerate() {
+        path = path.replace(&format!("{{{i}}}"), &idx.to_string());
+    }
+    path.split('.').map(|s| s.to_string()).collect()
+}
+
+/// Expand one leaf table (method arg/ret/resp, or a
+/// single section's leaves at fixed indices) to defs
+/// under `scope`.
+pub fn raw_leaves_describe(
+    leaves: &[crate::RawTraceLeaf],
+    scope: &[String],
+    indices: &[u64],
+    out: &mut Vec<TraceSignalDef>,
+) {
+    for leaf in leaves {
+        let mut path = scope.to_vec();
+        path.extend(subst_path(leaf.path, indices));
+        out.push(TraceSignalDef {
+            path,
+            width: leaf.width,
+            kind: raw_kind(leaf.kind),
+            enum_names: if leaf.enum_names.is_empty() {
+                None
+            } else {
+                Some(leaf.enum_names.iter().map(|n| n.to_string()).collect())
+            },
+        });
+    }
+}
+
+/// Read `len` bytes at `base + offset` (raw instance
+/// memory; the caller guarantees the range is inside
+/// the value). Zero-fills on a null base.
+fn raw_bytes(base: u64, offset: u64, len: u64) -> Vec<u8> {
+    if base == 0 || len == 0 {
+        return vec![0; len as usize];
+    }
+    // SAFETY: descriptor offsets are canonical-layout
+    // values differentially checked at elaboration;
+    // base is the live instance/value pointer.
+    unsafe {
+        std::slice::from_raw_parts((base + offset) as *const u8, len as usize).to_vec()
+    }
+}
+
+fn raw_u64(base: u64, offset: u64) -> u64 {
+    let b = raw_bytes(base, offset, 8);
+    u64::from_le_bytes(b.try_into().unwrap())
+}
+
+fn cond_holds(base: u64, conds: &[(u64, i64, u8)]) -> bool {
+    conds.iter().all(|&(off, val, kind)| match kind {
+        0 => raw_bytes(base, off, 1)[0] as i64 == val,
+        1 => raw_bytes(base, off, 1)[0] as i64 != val,
+        2 => {
+            let b = raw_bytes(base, off, 4);
+            u32::from_le_bytes(b.try_into().unwrap()) as i64 == val
+        }
+        // Batch entry presence: written word > index.
+        _ => raw_u64(base, off) > val as u64,
+    })
+}
+
+/// Sample one leaf at value base `base`.
+pub fn raw_leaf_sample(leaf: &crate::RawTraceLeaf, base: u64, out: &mut Vec<TraceLeaf>) {
+    if !leaf.conds.is_empty() && !cond_holds(base, leaf.conds) {
+        out.push(leaf_x(leaf.width));
+        return;
+    }
+    match leaf.mode {
+        5 => out.push(leaf_x(leaf.width)),
+        3 => out.push(leaf_bool(raw_bytes(base, leaf.offset, 1)[0] == 1)),
+        4 => out.push(leaf_bool(raw_bytes(base, leaf.offset, 1)[0] != 0)),
+        2 => {
+            let b = raw_bytes(base, leaf.offset, 4);
+            let tag = u32::from_le_bytes(b.try_into().unwrap()) as i64;
+            let idx = leaf.tag_map.iter().position(|&d| d == tag).unwrap_or(0);
+            out.push(leaf_bits(idx as u128, leaf.width));
+        }
+        1 | 7 => {
+            // Opaque image: MSB byte first, each byte
+            // MSB bit first; width == byte_len * 8.
+            let bytes = raw_bytes(base, leaf.offset, leaf.byte_len);
+            let mut leaf_out = Vec::with_capacity(leaf.width as usize);
+            for byte in bytes.iter().rev() {
+                for bit in (0..8).rev() {
+                    leaf_out.push(if (byte >> bit) & 1 == 1 { b'1' } else { b'0' });
+                }
+            }
+            leaf_out.truncate(leaf.width as usize);
+            while (leaf_out.len() as u32) < leaf.width {
+                leaf_out.push(b'0');
+            }
+            out.push(leaf_out);
+        }
+        _ => {
+            // Little-endian integer: low `width` bits.
+            let bytes = raw_bytes(base, leaf.offset, leaf.byte_len);
+            let mut leaf_out = vec![b'0'; leaf.width as usize];
+            for (i, slot) in leaf_out.iter_mut().enumerate() {
+                let bit = leaf.width as usize - 1 - i;
+                if bit / 8 < bytes.len() && (bytes[bit / 8] >> (bit % 8)) & 1 == 1 {
+                    *slot = b'1';
+                }
+            }
+            out.push(leaf_out);
+        }
+    }
+}
+
+/// Frozen repeat counts for one section, captured at
+/// trace start (vec length) or from the table (fixed
+/// / batch capacity).
+pub fn raw_section_counts(field: &crate::RawTraceField, instance: u64) -> Vec<u64> {
+    field
+        .repeats
+        .iter()
+        .map(|r| {
+            if r.count == u64::MAX {
+                // Vec header {cap, ptr, len}.
+                raw_u64(instance, field.base_offset + 16)
+            } else {
+                r.count
+            }
+        })
+        .collect()
+}
+
+/// Expand one section to defs under the component
+/// scope, with frozen `counts`.
+pub fn raw_section_describe(
+    field: &crate::RawTraceField,
+    scope: &[String],
+    counts: &[u64],
+    out: &mut Vec<TraceSignalDef>,
+) {
+    fn walk(
+        field: &crate::RawTraceField,
+        scope: &[String],
+        counts: &[u64],
+        dim: usize,
+        indices: &mut Vec<u64>,
+        out: &mut Vec<TraceSignalDef>,
+    ) {
+        if dim == counts.len() {
+            raw_leaves_describe(field.leaves, scope, indices, out);
+            return;
+        }
+        for i in 0..counts[dim] {
+            indices.push(i);
+            walk(field, scope, counts, dim + 1, indices, out);
+            indices.pop();
+        }
+    }
+    walk(field, scope, counts, 0, &mut Vec::new(), out);
+}
+
+/// Sample one section from instance memory with
+/// frozen `counts`. Vec shrink x-fills the tail;
+/// growth beyond the frozen count is ignored (the
+/// typed closures instead changed leaf count, which
+/// is how the pre-10c FST failure manifested).
+pub fn raw_section_sample(
+    field: &crate::RawTraceField,
+    instance: u64,
+    counts: &[u64],
+    out: &mut Vec<TraceLeaf>,
+) {
+    fn walk(
+        field: &crate::RawTraceField,
+        instance: u64,
+        counts: &[u64],
+        dim: usize,
+        indices: &mut Vec<u64>,
+        out: &mut Vec<TraceLeaf>,
+    ) {
+        if dim == counts.len() {
+            let mut base = match field.repeat_kind {
+                2 => raw_u64(instance, field.base_offset + 8),
+                _ => instance + field.base_offset,
+            };
+            let mut present = true;
+            for (d, &idx) in indices.iter().enumerate() {
+                base += idx * field.repeats[d].stride;
+            }
+            if field.repeat_kind == 2 {
+                let live = raw_u64(instance, field.base_offset + 16);
+                if indices.first().copied().unwrap_or(0) >= live {
+                    present = false;
+                }
+            }
+            if field.repeat_kind == 3 {
+                let written = raw_u64(instance, field.aux_offset);
+                if indices.first().copied().unwrap_or(0) >= written {
+                    present = false;
+                }
+            }
+            for leaf in field.leaves {
+                if present {
+                    raw_leaf_sample(leaf, base, out);
+                } else {
+                    out.push(leaf_x(leaf.width));
+                }
+            }
+            return;
+        }
+        for i in 0..counts[dim] {
+            indices.push(i);
+            walk(field, instance, counts, dim + 1, indices, out);
+            indices.pop();
+        }
+    }
+    walk(field, instance, counts, 0, &mut Vec::new(), out);
+}
+
 /// A type whose values can be flattened to leaf trace signals.
 ///
 /// Implemented for primitives, `Bits<N>`, arrays, tuples up to 4,
@@ -209,6 +455,19 @@ impl<T: TraceValue> TraceValue for crate::Const<T> {
     }
 }
 
+/// `ProbeVal<T>` contributes no trace leaves, whatever `T`
+/// is: probe payload is excluded from FST/KDB signals (spec
+/// §1 probe payload), so a payload struct's tag leaf never
+/// appears and describe/sample stay in lockstep at zero
+/// leaves. (A containing struct still needs
+/// `#[derive(ClTrace)]` to flatten at all; without it the
+/// whole struct is the opaque raw-image fallback, as for any
+/// payload type.)
+impl<T: Copy> TraceValue for crate::ProbeVal<T> {
+    fn trace_describe(_path: &mut Vec<String>, _out: &mut Vec<TraceSignalDef>) {}
+    fn trace_sample(&self, _out: &mut Vec<TraceLeaf>) {}
+}
+
 impl<T: TraceValue, const N: usize> TraceValue for [T; N] {
     fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
         // Element segment is `name[i]` (GTKWave/Surfer array form):
@@ -254,6 +513,35 @@ impl<T: TraceValue> TraceValue for Option<T> {
     }
 }
 
+/// Canonical `Option<T>` (frontend stub representation) traces
+/// exactly as `Option<T>`: valid bit + value leaves, x-filled
+/// when `None`, so FST naming/widths are unchanged by the
+/// layout flip.
+impl<T: TraceValue> TraceValue for crate::ClOpt<T> {
+    fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+        path.push("valid".to_string());
+        leaf_def(path, 1, TraceKind::Bit, out);
+        path.pop();
+        path.push("value".to_string());
+        T::trace_describe(path, out);
+        path.pop();
+    }
+    fn trace_sample(&self, out: &mut Vec<TraceLeaf>) {
+        out.push(leaf_bool(self.is_some()));
+        match self {
+            crate::ClOpt::Some(v) => v.trace_sample(out),
+            crate::ClOpt::None => {
+                let mut defs = Vec::new();
+                let mut p = vec!["value".to_string()];
+                T::trace_describe(&mut p, &mut defs);
+                for d in defs {
+                    out.push(leaf_x(d.width));
+                }
+            }
+        }
+    }
+}
+
 macro_rules! trace_tuple {
     ($($t:ident $i:tt),*) => {
         impl<$($t: TraceValue),*> TraceValue for ($($t,)*) {
@@ -269,6 +557,29 @@ macro_rules! trace_tuple {
 trace_tuple!(A 0, B 1);
 trace_tuple!(A 0, B 1, C 2);
 trace_tuple!(A 0, B 1, C 2, D 3);
+
+/// Canonical tuples trace exactly as std tuples (index
+/// segments), so FST naming is unchanged by the layout flip.
+macro_rules! trace_cl_tuple {
+    ($name:ident, $($t:ident $i:tt),*) => {
+        impl<$($t: TraceValue),*> TraceValue for crate::$name<$($t),*> {
+            fn trace_describe(path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+                $(path.push($i.to_string()); $t::trace_describe(path, out); path.pop();)*
+            }
+            fn trace_sample(&self, out: &mut Vec<TraceLeaf>) {
+                $(self.$i.trace_sample(out);)*
+            }
+        }
+    };
+}
+trace_cl_tuple!(ClTuple1, A 0);
+trace_cl_tuple!(ClTuple2, A 0, B 1);
+trace_cl_tuple!(ClTuple3, A 0, B 1, C 2);
+trace_cl_tuple!(ClTuple4, A 0, B 1, C 2, D 3);
+trace_cl_tuple!(ClTuple5, A 0, B 1, C 2, D 3, E 4);
+trace_cl_tuple!(ClTuple6, A 0, B 1, C 2, D 3, E 4, F 5);
+trace_cl_tuple!(ClTuple7, A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+trace_cl_tuple!(ClTuple8, A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
 
 // ---------- autoref dispatch with opaque fallback ----------
 //
@@ -363,6 +674,17 @@ impl<T: TraceValue> TraceSampleDispatch for &crate::Const<T> {
     }
 }
 
+impl<T: Copy> TraceDescribeDispatch for &crate::ProbeVal<T> {
+    fn trace_describe_dispatch(self, path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+        <crate::ProbeVal<T> as TraceValue>::trace_describe(path, out);
+    }
+}
+impl<T: Copy> TraceSampleDispatch for &crate::ProbeVal<T> {
+    fn trace_sample_dispatch(self, out: &mut Vec<TraceLeaf>) {
+        self.trace_sample(out);
+    }
+}
+
 impl<T: TraceValue, const N: usize> TraceDescribeDispatch for &[T; N] {
     fn trace_describe_dispatch(self, path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
         <[T; N] as TraceValue>::trace_describe(path, out);
@@ -384,6 +706,48 @@ impl<T: TraceValue> TraceSampleDispatch for &Option<T> {
         self.trace_sample(out);
     }
 }
+
+/// Canonical `Option<T>` dispatch (batch 10c): the
+/// stub's field/arg types are canonicalized to
+/// `ClOpt`, while derive describe tokens name the
+/// written `Option<T>` — without these impls describe
+/// flattened and sample fell back to one opaque leaf,
+/// so sampled leaf counts diverged from described
+/// (the Nova FST leaf-count failure). Same for the
+/// canonical tuples below.
+impl<T: TraceValue> TraceDescribeDispatch for &crate::ClOpt<T> {
+    fn trace_describe_dispatch(self, path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+        <crate::ClOpt<T> as TraceValue>::trace_describe(path, out);
+    }
+}
+impl<T: TraceValue> TraceSampleDispatch for &crate::ClOpt<T> {
+    fn trace_sample_dispatch(self, out: &mut Vec<TraceLeaf>) {
+        self.trace_sample(out);
+    }
+}
+
+macro_rules! dispatch_cl_tuple {
+    ($name:ident, $($t:ident),*) => {
+        impl<$($t: TraceValue),*> TraceDescribeDispatch for &crate::$name<$($t),*> {
+            fn trace_describe_dispatch(self, path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>) {
+                <crate::$name<$($t),*> as TraceValue>::trace_describe(path, out);
+            }
+        }
+        impl<$($t: TraceValue),*> TraceSampleDispatch for &crate::$name<$($t),*> {
+            fn trace_sample_dispatch(self, out: &mut Vec<TraceLeaf>) {
+                self.trace_sample(out);
+            }
+        }
+    };
+}
+dispatch_cl_tuple!(ClTuple1, A);
+dispatch_cl_tuple!(ClTuple2, A, B);
+dispatch_cl_tuple!(ClTuple3, A, B, C);
+dispatch_cl_tuple!(ClTuple4, A, B, C, D);
+dispatch_cl_tuple!(ClTuple5, A, B, C, D, E);
+dispatch_cl_tuple!(ClTuple6, A, B, C, D, E, F);
+dispatch_cl_tuple!(ClTuple7, A, B, C, D, E, F, G);
+dispatch_cl_tuple!(ClTuple8, A, B, C, D, E, F, G, H);
 
 macro_rules! dispatch_tuple {
     ($($t:ident),*) => {
@@ -427,6 +791,29 @@ pub struct MethodTraceMeta<A, R> {
     pub ret_describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
     pub arg_sample: Rc<dyn Fn(&A, &mut Vec<TraceLeaf>)>,
     pub ret_sample: Rc<dyn Fn(&R, &mut Vec<TraceLeaf>)>,
+}
+
+impl<A, R> MethodTraceMeta<A, R> {
+    /// No trace leaves (latency accept interface: the response
+    /// is not a same-cycle return, so no arg/ret capture).
+    pub fn empty() -> Self {
+        MethodTraceMeta {
+            arg_describe: Rc::new(|_, _| {}),
+            ret_describe: Rc::new(|_, _| {}),
+            arg_sample: Rc::new(|_, _| {}),
+            ret_sample: Rc::new(|_, _| {}),
+        }
+    }
+}
+
+/// Trace metadata for a latency unit's response interface
+/// (`resp_valid` / `resp`), attached to the bound caller cell.
+#[derive(Clone)]
+pub struct LatencyTraceMeta {
+    pub resp_valid_describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    pub resp_describe: Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
+    pub resp_valid_sample: Rc<dyn Fn() -> bool>,
+    pub resp_sample: Rc<dyn Fn(&mut Vec<TraceLeaf>)>,
 }
 
 /// Last call's captured argument/return leaves for one bound callee

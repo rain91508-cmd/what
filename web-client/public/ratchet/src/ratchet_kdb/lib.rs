@@ -61,7 +61,10 @@ use proto::Msg;
 use ratchet::design::{
     DesignSnapshot, InterfacePart, ScheduleStep,
 };
-use ratchet::{ActionKind, Elem, FieldClass, Sim, SlotRef, Summary, Target, TraceKind, TraceSignalDef};
+use ratchet::{
+    ActionKind, CallForm, Elem, FieldClass, Sim, SlotRef, Summary, Target, TraceKind,
+    TraceSignalDef, Vis,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -191,6 +194,11 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
                         f.info.name,
                         f.info.class.name()
                     ),
+                    None if f.info.probe_state => format!(
+                        "  field {} {} layer={layer} state",
+                        f.info.name,
+                        f.info.class.name()
+                    ),
                     None => format!(
                         "  field {} {} layer={layer}",
                         f.info.name,
@@ -226,10 +234,27 @@ fn build_listing(snap: &DesignSnapshot, project: &str) -> Listing {
                     "  probe {} layer={} rw target={t}",
                     pr.path, pr.layer
                 )),
+                None if pr.state => {
+                    lines.push(format!("  probe {} layer={} state", pr.path, pr.layer))
+                }
                 None => {
                     lines.push(format!("  probe {} layer={}", pr.path, pr.layer))
                 }
             }
+        }
+        lines.push(String::new());
+    }
+    if !snap.compose_edges.is_empty() {
+        // Settled composition edges (§14): listing records like
+        // probes, not signals -- the FST path-match invariant is
+        // untouched, negotiated parameters trace as the
+        // specializations/config they lowered to.
+        lines.push("compose edges:".into());
+        for e in &snap.compose_edges {
+            lines.push(format!(
+                "  compose {}: {} [{}] {}",
+                e.wrapper, e.bind, e.contract, e.edge
+            ));
         }
         lines.push(String::new());
     }
@@ -298,7 +323,7 @@ struct ModuleOut {
 struct Driver {
     gid: u64,
     line: u32,
-    kind: u32, // 0 unknown/constant, 1 blocking, 2 nonblocking, 4 port
+    kind: u32, // 0 unknown/constant, 1 blocking/combinational, 2 reg (cross-cycle storage), 4 port
     edge: bool,
 }
 
@@ -357,7 +382,10 @@ fn build_payload(snap: &DesignSnapshot, project: &str) -> Vec<u8> {
             let parent = tree.ensure(&sig.def.path[..sig.def.path.len() - 1]);
             let direction = match sig.part {
                 InterfacePart::Arg | InterfacePart::Call => 1,
-                InterfacePart::Ret | InterfacePart::Rdy => 2,
+                InterfacePart::Ret
+                | InterfacePart::Rdy
+                | InterfacePart::RespValid
+                | InterfacePart::Resp => 2,
             };
             tree.nodes[parent].signals.push(Leaf {
                 def: sig.def.clone(),
@@ -617,6 +645,7 @@ enum Op {
     Peek,
     ConsumedTest,
     ControlTest,
+    Take,
     All,
 }
 
@@ -645,6 +674,7 @@ fn op_leaves(
         (FieldClass::Next, _, Op::Set) => &["valid", "value"],
         (FieldClass::Next, _, Op::ValidTest) => &["valid"],
         (FieldClass::Next, _, Op::Peek) => &["value"],
+        (FieldClass::Next, _, Op::Take) => &["valid"],
         _ => &[],
     };
     let all: Vec<(usize, usize)> = leaves.iter().map(|(n, p, _)| (*n, *p)).collect();
@@ -661,6 +691,15 @@ fn op_leaves(
     } else {
         filtered
     }
+}
+
+fn slot_overlaps(a: &SlotRef, b: &SlotRef) -> bool {
+    a.field == b.field
+        && (a.elem == Elem::Whole
+            || b.elem == Elem::Whole
+            || a.elem == b.elem
+            || a.elem == Elem::Family
+            || b.elem == Elem::Family)
 }
 
 fn derive_drivers(
@@ -682,6 +721,49 @@ fn derive_drivers(
             .find(|f| f.info.name == field)
             .map(|f| (f.info.class, f.info.batch, f.info.paired_state.clone()))
     };
+    let field_vis = |comp: usize, field: &str| -> Option<Vis> {
+        snap.components[comp]
+            .fields
+            .iter()
+            .find(|f| f.info.name == field)
+            .and_then(|f| f.info.vis)
+    };
+    // KDB driver kind is the target signal's storage class: state is
+    // cross-cycle storage (reg, 2); a pending slot is reg only when
+    // its visibility class is pipe (bypass is a same-cycle through
+    // path, 1); next fields are next-state combinational values (1).
+    let field_driver_kind = |comp: usize, field: &str| -> u32 {
+        let (class, _, _) =
+            field_info(comp, field).unwrap_or((FieldClass::Plain, false, None));
+        match class {
+            FieldClass::State => 2,
+            FieldClass::Pending => {
+                let vis = field_vis(comp, field).or_else(|| {
+                    snap.methods.iter().find_map(|m| {
+                        if m.comp == comp
+                            && (m.summary.set_writes.iter().any(|r| r.field == field)
+                                || m
+                                    .summary
+                                    .batch_pushes
+                                    .iter()
+                                    .any(|r| r.field == field))
+                        {
+                            m.vis
+                        } else {
+                            None
+                        }
+                    })
+                });
+                if vis == Some(Vis::Pipe) {
+                    2
+                } else {
+                    1
+                }
+            }
+            FieldClass::Next => 1,
+            _ => 1,
+        }
+    };
     // Leaf indexes by origin, built once: (comp, field) and
     // (interface, part) -> (node, position) in trace order.
     let mut field_index: HashMap<(usize, String), Vec<(usize, usize)>> = HashMap::new();
@@ -700,7 +782,18 @@ fn derive_drivers(
         }
     }
     // Leaves of (comp, field, elem) taking part in `op`, as gids.
-    let leaves_of = |comp: usize, field: &str, elem: Elem, op: Op| -> Vec<u32> {
+    // `family` refines an indexed-family parameter to the bound
+    // interface's concrete index.
+    let leaves_of = |comp: usize,
+                     field: &str,
+                     elem: Elem,
+                     op: Op,
+                     family: Option<usize>|
+     -> Vec<u32> {
+        let elem = match (elem, family) {
+            (Elem::Family, Some(i)) => Elem::Index(i),
+            (e, _) => e,
+        };
         let scope = &snap.components[comp].scope_path;
         let mut leaves: Vec<(usize, usize, &Leaf)> = field_index
             .get(&(comp, field.to_string()))
@@ -761,7 +854,7 @@ fn derive_drivers(
     };
 
     // Read/write field sets of a summary, role-refined.
-    let read_gids = |comp: usize, s: &Summary| -> Vec<u32> {
+    let read_gids = |comp: usize, s: &Summary, family: Option<usize>| -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         let mut push = |v: Vec<u32>| {
             for g in v {
@@ -771,31 +864,31 @@ fn derive_drivers(
             }
         };
         for r in &s.valid_tests {
-            push(leaves_of(comp, &r.field, r.elem, Op::ValidTest));
+            push(leaves_of(comp, &r.field, r.elem, Op::ValidTest, family));
         }
         for r in &s.peeks {
-            push(leaves_of(comp, &r.field, r.elem, Op::Peek));
+            push(leaves_of(comp, &r.field, r.elem, Op::Peek, family));
         }
         for r in &s.consumed_tests {
-            push(leaves_of(comp, &r.field, r.elem, Op::ConsumedTest));
+            push(leaves_of(comp, &r.field, r.elem, Op::ConsumedTest, family));
         }
         for r in &s.control_tests {
-            push(leaves_of(comp, &r.field, r.elem, Op::ControlTest));
+            push(leaves_of(comp, &r.field, r.elem, Op::ControlTest, family));
         }
         // consume()/drain() return the payload/entries and
         // peek_mut() reads the payload: both are reads as well as
         // writes in summary terms.
         for r in s.consume_writes.iter().chain(&s.payload_writes) {
-            push(leaves_of(comp, &r.field, r.elem, Op::Peek));
+            push(leaves_of(comp, &r.field, r.elem, Op::Peek, family));
         }
         for r in &s.takes {
-            push(leaves_of(comp, &r.field, r.elem, Op::All));
+            push(leaves_of(comp, &r.field, r.elem, Op::All, family));
         }
         for r in &s.gets {
-            push(leaves_of(comp, &r.field, r.elem, Op::All));
+            push(leaves_of(comp, &r.field, r.elem, Op::All, family));
         }
         for f in s.field_reads.iter().chain(&s.helper_ref).chain(&s.helper_mut) {
-            push(leaves_of(comp, f, Elem::Whole, Op::All));
+            push(leaves_of(comp, f, Elem::Whole, Op::All, family));
         }
         out
     };
@@ -810,6 +903,9 @@ fn derive_drivers(
         for r in &s.payload_writes {
             out.push((r.clone(), Op::Payload));
         }
+        for r in &s.takes {
+            out.push((r.clone(), Op::Take));
+        }
         for r in &s.helper_writes {
             out.push((r.clone(), Op::All));
         }
@@ -819,18 +915,38 @@ fn derive_drivers(
         out
     };
 
-    // Resolve a call site to its interface index.
-    let resolve_call = |comp: usize, caller_field: &str, elem: Elem| -> Option<usize> {
-        let cf = snap.caller_fields.iter().find(|cf| {
-            cf.comp == comp
-                && cf.name == caller_field
-                && match (cf.elem, elem) {
-                    (None, _) => true,
-                    (Some(i), Elem::Index(j)) => i == j,
-                    (Some(_), _) => false,
+    // Resolve a call site to its interface indices. A dynamic index
+    // on a caller array widens to every element (§3 caller arrays).
+    let resolve_calls = |comp: usize, caller_field: &str, elem: Elem| -> Vec<usize> {
+        let mut out = Vec::new();
+        for cf in snap
+            .caller_fields
+            .iter()
+            .filter(|cf| cf.comp == comp && cf.name == caller_field)
+        {
+            let matches = match (cf.elem, elem) {
+                (None, _) => true,
+                (Some(_), Elem::Whole) => true,
+                (Some(i), Elem::Index(j)) => i == j,
+                (Some(_), Elem::Family) => true,
+            };
+            if !matches {
+                continue;
+            }
+            if let Some(ii) = cf.target.as_ref().and_then(iface_of_target) {
+                if !out.contains(&ii) {
+                    out.push(ii);
                 }
-        })?;
-        cf.target.as_ref().and_then(iface_of_target)
+            }
+        }
+        out
+    };
+
+    let is_latency_iface = |ii: usize| -> bool {
+        let t = &snap.interfaces[ii].target;
+        snap.methods.iter().any(|m| {
+            m.comp == t.comp && m.name == t.method && m.latency.is_some()
+        })
     };
 
     // Actions: field writes <- action reads (+ call ret/rdy values);
@@ -841,17 +957,26 @@ fn derive_drivers(
             .get(&(action.comp, action.name.clone()))
             .copied()
             .unwrap_or(1);
-        let (kind, edge) = match action.kind {
-            ActionKind::Once => (1, false),
-            ActionKind::Commit => (2, true),
-        };
-        let mut reads = read_gids(action.comp, &action.summary);
+        // KDB driver kind is the target's storage class (state and
+        // pipe-visible pending are reg, 2; bypass pending and next
+        // are combinational, 1). `edge` marks COMMIT-phase drivers.
+        let edge = matches!(action.kind, ActionKind::Commit);
+        let mut reads = read_gids(action.comp, &action.summary, None);
         for call in &action.summary.calls {
-            if let Some(ii) = resolve_call(action.comp, &call.caller_field, call.elem) {
-                for g in iface_leaves(ii, InterfacePart::Ret)
-                    .into_iter()
-                    .chain(iface_leaves(ii, InterfacePart::Rdy))
-                {
+            for ii in resolve_calls(action.comp, &call.caller_field, call.elem) {
+                let call_reads: Vec<u32> = match call.form {
+                    CallForm::Call | CallForm::TryCall => iface_leaves(ii, InterfacePart::Ret)
+                        .into_iter()
+                        .chain(iface_leaves(ii, InterfacePart::Rdy))
+                        .collect(),
+                    CallForm::Rdy => iface_leaves(ii, InterfacePart::Rdy),
+                    CallForm::RespValid => iface_leaves(ii, InterfacePart::RespValid),
+                    CallForm::Resp => iface_leaves(ii, InterfacePart::RespValid)
+                        .into_iter()
+                        .chain(iface_leaves(ii, InterfacePart::Resp))
+                        .collect(),
+                };
+                for g in call_reads {
                     if !reads.contains(&g) {
                         reads.push(g);
                     }
@@ -859,11 +984,15 @@ fn derive_drivers(
             }
         }
         for (r, op) in write_ops(&action.summary) {
-            let driven = leaves_of(action.comp, &r.field, r.elem, op);
+            let driven = leaves_of(action.comp, &r.field, r.elem, op, None);
+            let kind = field_driver_kind(action.comp, &r.field);
             add(&mut drivers, &mut seen, &driven, &reads, line, kind, edge);
         }
         for call in &action.summary.calls {
-            if let Some(ii) = resolve_call(action.comp, &call.caller_field, call.elem) {
+            if !matches!(call.form, CallForm::Call | CallForm::TryCall) {
+                continue;
+            }
+            for ii in resolve_calls(action.comp, &call.caller_field, call.elem) {
                 // The argument of this call cannot be driven by this
                 // call's own ret/rdy.
                 let own: HashSet<u32> = iface_leaves(ii, InterfacePart::Ret)
@@ -877,6 +1006,24 @@ fn derive_drivers(
                     .chain(iface_leaves(ii, InterfacePart::Call))
                     .collect();
                 add(&mut drivers, &mut seen, &driven, &sources, line, 4, false);
+                if is_latency_iface(ii) {
+                    let own_resp: HashSet<u32> =
+                        iface_leaves(ii, InterfacePart::RespValid)
+                            .into_iter()
+                            .chain(iface_leaves(ii, InterfacePart::Resp))
+                            .collect();
+                    let resp_sources: Vec<u32> = sources
+                        .iter()
+                        .copied()
+                        .filter(|g| !own_resp.contains(g))
+                        .collect();
+                    let resp_driven: Vec<u32> =
+                        iface_leaves(ii, InterfacePart::RespValid)
+                            .into_iter()
+                            .chain(iface_leaves(ii, InterfacePart::Resp))
+                            .collect();
+                    add(&mut drivers, &mut seen, &resp_driven, &resp_sources, line, 4, false);
+                }
             }
         }
     }
@@ -898,47 +1045,55 @@ fn derive_drivers(
             })
             .map(|(i, _)| i)
             .collect();
-        let field_reads = read_gids(method.comp, &method.summary);
         if ifaces.is_empty() {
+            let field_reads = read_gids(method.comp, &method.summary, None);
             for (r, op) in write_ops(&method.summary) {
-                let driven = leaves_of(method.comp, &r.field, r.elem, op);
-                add(&mut drivers, &mut seen, &driven, &field_reads, line, 1, false);
+                let driven = leaves_of(method.comp, &r.field, r.elem, op, None);
+                let kind = field_driver_kind(method.comp, &r.field);
+                add(&mut drivers, &mut seen, &driven, &field_reads, line, kind, false);
             }
             continue;
         }
         for ii in ifaces {
-            let mut reads = field_reads.clone();
+            let family = snap.interfaces[ii].target.index;
+            let mut reads = read_gids(method.comp, &method.summary, family);
             for g in iface_leaves(ii, InterfacePart::Arg) {
                 if !reads.contains(&g) {
                     reads.push(g);
                 }
             }
             for (r, op) in write_ops(&method.summary) {
-                let driven = leaves_of(method.comp, &r.field, r.elem, op);
-                add(&mut drivers, &mut seen, &driven, &reads, line, 1, false);
+                let driven = leaves_of(method.comp, &r.field, r.elem, op, family);
+                let kind = field_driver_kind(method.comp, &r.field);
+                add(&mut drivers, &mut seen, &driven, &reads, line, kind, false);
             }
             let ret = iface_leaves(ii, InterfacePart::Ret);
             add(&mut drivers, &mut seen, &ret, &reads, line, 4, false);
             // Derived rdy: guard reads, plus validity/consumed (or
             // batch occupancy) of every set-write slot not freed on
             // every path before its set.
-            let mut rdy_sources = read_gids(method.comp, &method.guard);
+            let mut rdy_sources = read_gids(method.comp, &method.guard, family);
             for r in &method.summary.set_writes {
                 if method
                     .summary
                     .consume_before_set
                     .iter()
-                    .any(|c| c.field == r.field)
+                    .any(|c| slot_overlaps(c, r))
                 {
                     continue;
                 }
-                for g in leaves_of(method.comp, &r.field, r.elem, Op::ValidTest)
-                    .into_iter()
-                    .chain(leaves_of(method.comp, &r.field, r.elem, Op::ConsumedTest))
-                    .chain(leaves_of(method.comp, &r.field, r.elem, Op::ControlTest))
-                {
-                    if !rdy_sources.contains(&g) {
-                        rdy_sources.push(g);
+                let (class, batch, _) = field_info(method.comp, &r.field)
+                    .unwrap_or((FieldClass::Plain, false, None));
+                let ops: &[Op] = match (class, batch) {
+                    (FieldClass::Pending, true) => &[Op::ControlTest],
+                    (FieldClass::Pending, false) => &[Op::ValidTest, Op::ConsumedTest],
+                    _ => &[],
+                };
+                for op in ops {
+                    for g in leaves_of(method.comp, &r.field, r.elem, *op, family) {
+                        if !rdy_sources.contains(&g) {
+                            rdy_sources.push(g);
+                        }
                     }
                 }
             }
@@ -958,16 +1113,17 @@ fn derive_drivers(
                 .unwrap_or(1);
             if f.info.class == FieldClass::Next {
                 if let Some(state) = &f.info.paired_state {
-                    let driven = leaves_of(comp.id, state, Elem::Whole, Op::All);
-                    let sources = leaves_of(comp.id, &f.info.name, Elem::Whole, Op::All);
+                    let driven = leaves_of(comp.id, state, Elem::Whole, Op::All, None);
+                    let sources = leaves_of(comp.id, &f.info.name, Elem::Whole, Op::All, None);
                     add(&mut drivers, &mut seen, &driven, &sources, line, 2, true);
                 }
             }
             if f.info.class == FieldClass::Pending && !f.info.batch {
-                let valid = leaves_of(comp.id, &f.info.name, Elem::Whole, Op::ValidTest);
+                let valid = leaves_of(comp.id, &f.info.name, Elem::Whole, Op::ValidTest, None);
                 let consumed =
-                    leaves_of(comp.id, &f.info.name, Elem::Whole, Op::ConsumedTest);
-                add(&mut drivers, &mut seen, &valid, &consumed, line, 2, true);
+                    leaves_of(comp.id, &f.info.name, Elem::Whole, Op::ConsumedTest, None);
+                let kind = field_driver_kind(comp.id, &f.info.name);
+                add(&mut drivers, &mut seen, &valid, &consumed, line, kind, true);
             }
         }
     }

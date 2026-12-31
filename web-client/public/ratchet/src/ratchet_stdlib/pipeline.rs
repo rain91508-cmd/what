@@ -409,12 +409,13 @@ impl ExecuteCL {
 
 // ============================ retire sink ============================
 
-// Testbench-shaped (log arrays): deliberately unmarked (not synth,
-// D1). TopPipelineCL below is likewise unmarked: it holds this sink
-// as a child, so synth closure (D1) would reject it; the synth
-// stages retire into it through a caller interface (external, not a
-// child).
-#[cl_component]
+// Synth-marked (D1 decision 2026-12-25): the retire log is a
+// fixed 64-entry register file and capacity is
+// readiness-enforced (`count < 64`), so a full log backpressures
+// execute (its always-accept assertion fires) instead of an
+// out-of-bounds log write. TopPipelineCL below is synth-marked
+// likewise, as TopCL is: pure wiring over synth children.
+#[cl_component(synth)]
 pub struct RetireSinkCL {
     #[pending]
     pub req: Pending<RetirePkt>,
@@ -441,7 +442,7 @@ impl RetireSinkCL {
 
 #[cl_impl]
 impl RetireSinkCL {
-    #[callee]
+    #[callee(rdy = self.count < 64)]
     #[requires(self.count < 64)]
     #[ensures(ok)]
     pub fn recv(&mut self, pkt: RetirePkt) {
@@ -473,7 +474,8 @@ impl RetireSinkCL {
 /// Top: fetch -> BypassQueue -> decode -> NormalQueue -> execute ->
 /// retire sink, with execute's redirect bound back to fetch.
 /// Subcomponents are registered and bound in `construct`.
-#[cl_component]
+/// Synth-marked pure wiring over synth children (as TopCL).
+#[cl_component(synth)]
 pub struct TopPipelineCL {
     /// Forwarded testbench interface: poll the retired count.
     #[caller]

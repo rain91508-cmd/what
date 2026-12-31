@@ -155,6 +155,11 @@ impl<A, R> Drop for TapReceiver<A, R> {
             // queue nobody reads) rather than panic in Drop.
             if let Ok(mut inner) = inner.try_borrow_mut() {
                 inner.taps.retain(|q| !Rc::ptr_eq(q, &self.recorder));
+                if inner.taps.is_empty() {
+                    inner.raw.tap_ctx = 0;
+                    inner.raw.tap_pre = 0;
+                    inner.raw.tap_post = 0;
+                }
             }
         }
     }

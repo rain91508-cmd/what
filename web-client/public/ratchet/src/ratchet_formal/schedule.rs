@@ -661,6 +661,13 @@ fn substitute_state(
             Box::new(substitute_state(x, next, rename)),
             Box::new(substitute_state(y, next, rename)),
         ),
+        Expr::App(name, args, sort) => Expr::App(
+            name.clone(),
+            args.iter()
+                .map(|a| substitute_state(a, next, rename))
+                .collect(),
+            *sort,
+        ),
         other => other.clone(),
     }
 }

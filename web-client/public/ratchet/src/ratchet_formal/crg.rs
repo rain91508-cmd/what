@@ -197,6 +197,9 @@ impl RandVar {
             Sort::Bool => Expr::Bool(v != 0),
             Sort::Bv(w) => Expr::bv(v, w),
             Sort::Int => Expr::int(v as i128),
+            Sort::Data(name) => {
+                panic!("rand variable of datatype sort `{name}` (named refusal; rand is scalar)")
+            }
         }
     }
     fn var_expr(&self) -> Expr {
@@ -444,14 +447,11 @@ impl Session {
             s.push_str(&format!("(set-option :timeout {})\n", secs * 1000));
         }
         for (name, sort) in vars {
-            match sort {
-                Sort::Bool => s.push_str(&format!("(declare-const {} Bool)\n", smt_name(name))),
-                Sort::Bv(w) => s.push_str(&format!(
-                    "(declare-const {} (_ BitVec {w}))\n",
-                    smt_name(name)
-                )),
-                Sort::Int => s.push_str(&format!("(declare-const {} Int)\n", smt_name(name))),
-            }
+            s.push_str(&format!(
+                "(declare-const {} {})\n",
+                smt_name(name),
+                sort.smt()
+            ));
         }
         self.send(&s)
     }
@@ -765,6 +765,12 @@ impl Randomizer {
                     }
                 }
                 Sort::Bool => {}
+                Sort::Data(name) => {
+                    return Err(CrgError::Refused(format!(
+                        "rand variable {} of datatype sort `{name}` (named refusal; rand is scalar)",
+                        v.name
+                    )));
+                }
             }
             if v.lo > v.hi {
                 return Err(CrgError::Refused(format!(
@@ -903,6 +909,11 @@ impl Randomizer {
             let needs = QueryNeeds {
                 lia: declared.values().any(|s| *s == Sort::Int),
                 bv: declared.values().any(|s| matches!(s, Sort::Bv(_))),
+                quantified: false,
+                mutual_rec: false,
+                datatypes: declared.values().any(|s| s.is_data()),
+                fp: false,
+                arrays: false,
             };
             let caps = config.probe();
             let chosen = config
@@ -1327,12 +1338,29 @@ fn input_rand_var(
             let hi = int_bound(ts, &v.name, overrides)?;
             RandVar::int_range(&name, 0, hi)
         }
+        Sort::Data(name) => {
+            return Err(CrgError::Refused(format!(
+                "rand variable {} of datatype sort `{name}` (named refusal; rand is scalar)",
+                v.name
+            )))
+        }
     })
 }
 
 /// Compile a window-0 assume property to a one-tick expression
 /// (strip the `@0` cycle suffix from the monitor compiler).
 fn prop_tick_expr(ts: &TransitionSystem, p: &Prop) -> Res<Expr> {
+    prop_tick_expr_kind(ts, p, false)
+}
+
+/// Cover-directed form: the decided-true (hit) condition,
+/// so a `disable iff` cover target is not satisfied by
+/// the abort condition itself.
+fn prop_tick_hit_expr(ts: &TransitionSystem, p: &Prop) -> Res<Expr> {
+    prop_tick_expr_kind(ts, p, true)
+}
+
+fn prop_tick_expr_kind(ts: &TransitionSystem, p: &Prop, hit: bool) -> Res<Expr> {
     match p.window() {
         Some(0) => {}
         Some(w) => {
@@ -1346,7 +1374,12 @@ fn prop_tick_expr(ts: &TransitionSystem, p: &Prop) -> Res<Expr> {
             ))
         }
     }
-    let e = p.compile_at(ts, 0, 1).map_err(CrgError::Refused)?;
+    let e = if hit {
+        p.compile_hit_at(ts, 0, 1)
+    } else {
+        p.compile_at(ts, 0, 1)
+    }
+    .map_err(CrgError::Refused)?;
     Ok(e.rename(&|n| n.strip_suffix("@0").unwrap_or(n).to_string()))
 }
 
@@ -1358,6 +1391,22 @@ pub struct StepRecord {
     pub leaves: BTreeMap<String, u128>,
     pub state_after: BTreeMap<String, u128>,
     pub obligation_violations: Vec<String>,
+}
+
+/// A planned multi-cycle stimulus toward one temporal
+/// cover target: concrete per-cycle inputs from the
+/// campaign's current state, replay-verified against
+/// legality, assume properties, and hard constraints,
+/// whose attempt starting at `attempt_cycle` (relative
+/// to the plan) matches the sequence (and, for a
+/// temporal cross, classifies into the value bin at
+/// that cycle). Executing the plan samples the hit at
+/// or before its last cycle.
+#[derive(Clone, Debug)]
+pub struct TemporalPlan {
+    pub label: String,
+    pub attempt_cycle: usize,
+    pub inputs: Vec<BTreeMap<String, u128>>,
 }
 
 /// Per-cycle state-aware campaign: each cycle, sample legal
@@ -1456,10 +1505,8 @@ impl Campaign {
         seed: u64,
         int_bounds: &BTreeMap<String, u128>,
     ) -> Res<Campaign> {
-        let assume_props: Vec<Prop> =
-            enc.assumes.iter().map(|(_, p)| p.clone()).collect();
-        let mut campaign =
-            Campaign::new(enc.ts.clone(), seed, assume_props, int_bounds)?;
+        let assume_props: Vec<Prop> = enc.assumes.iter().map(|(_, p)| p.clone()).collect();
+        let mut campaign = Campaign::new(enc.ts.clone(), seed, assume_props, int_bounds)?;
         for (_, p) in &enc.covers {
             campaign.add_cover_prop(p.clone())?;
         }
@@ -1497,19 +1544,14 @@ impl Campaign {
                     contract.requires.free_vars(&mut fv);
                     for name in fv.keys() {
                         if let Some(rest) = name.strip_prefix("arg:") {
-                            let is_arg =
-                                summary.arg_inputs.iter().any(|(n, _)| n == rest);
+                            let is_arg = summary.arg_inputs.iter().any(|(n, _)| n == rest);
                             if !is_arg && !rest.contains(".") && !rest.contains("[") {
-                                subst.insert(
-                                    name.clone(),
-                                    Expr::bv(idx as u128, 64),
-                                );
+                                subst.insert(name.clone(), Expr::bv(idx as u128, 64));
                             }
                         }
                         if let Some(leaf) = name.strip_prefix("pre:") {
                             if leaf.contains("[idx]") {
-                                let resolved =
-                                    leaf.replace("[idx]", &format!("[{idx}]"));
+                                let resolved = leaf.replace("[idx]", &format!("[{idx}]"));
                                 if let Some(e) = summary.pre.get(&resolved) {
                                     subst.insert(name.clone(), e.clone());
                                 }
@@ -1520,7 +1562,16 @@ impl Campaign {
                 for (leaf, expr) in &summary.pre {
                     subst.insert(format!("pre:{leaf}"), expr.clone());
                 }
-                let requires = contract.requires.subst(&subst);
+                // Tier 2: the sampler speaks the expansion
+                // form (its incremental solver protocol has
+                // no define-fun registration); spec
+                // applications expand back before sampling.
+                let defs: BTreeMap<String, crate::smt::FunDef> = contract
+                    .spec_defs
+                    .iter()
+                    .map(|d| (d.name.clone(), d.clone()))
+                    .collect();
+                let requires = contract.requires.expand_apps(&defs).subst(&subst);
                 // Census: every abstract leaf must resolve.
                 let mut fv = BTreeMap::new();
                 requires.free_vars(&mut fv);
@@ -1537,10 +1588,8 @@ impl Campaign {
                         sort: fv[name],
                     });
                 }
-                let constraint = Expr::implies(
-                    Expr::bool_var(summary.called_input.clone()),
-                    requires,
-                );
+                let constraint =
+                    Expr::implies(Expr::bool_var(summary.called_input.clone()), requires);
                 campaign
                     .randomizer
                     .add_base(&format!("requires:{}", contract.name()), constraint);
@@ -1566,6 +1615,11 @@ impl Campaign {
                 Sort::Bool => Expr::Bool(val != 0),
                 Sort::Bv(w) => Expr::bv(val, w),
                 Sort::Int => Expr::int(val as i128),
+                Sort::Data(name) => {
+                    panic!(
+                        "CRG state leaf of datatype sort `{name}` (named refusal; state is scalar)"
+                    )
+                }
             };
             context.push(Expr::eq(Expr::var(v.name.clone(), v.sort), lit));
         }
@@ -1616,8 +1670,252 @@ impl Campaign {
     /// One cycle directed at a window-0 cover property
     /// (cover-directed generation for ).
     pub fn step_cover_prop(&mut self, p: &Prop) -> Res<StepRecord> {
-        let expr = prop_tick_expr(&self.ts, p)?;
+        let expr = prop_tick_hit_expr(&self.ts, p)?;
         self.step_directed(Some(("cover-prop".into(), expr)))
+    }
+
+
+    /// Plan multi-cycle stimulus toward one temporal
+    /// cover target from the current state: bounded
+    /// unroll of `horizon` ticks (current state pinned,
+    /// legality + assume + hard constraints + rand
+    /// domains every tick), sequence hit attempted at
+    /// every fitting start cycle, temporal-cross value
+    /// classification at the attempt start. SAT returns
+    /// a replay-verified plan truncated at the deciding
+    /// cycle; UNSAT/Unknown within the horizon returns
+    /// None (unreachable from here within the horizon is
+    /// not a failure -- the campaign tries the next
+    /// target or a plain cycle). Soft constraints and
+    /// dist are proposal shaping and do not bind the
+    /// plan (named boundary, as with directed targets).
+    /// Planning does not advance the campaign.
+    pub fn plan_temporal_target(
+        &self,
+        group: &crate::coverage::Covergroup,
+        target: &crate::coverage::TemporalCoverTarget,
+        horizon: usize,
+    ) -> Res<Option<TemporalPlan>> {
+        if horizon == 0 || horizon > 128 {
+            return Err(CrgError::Refused(format!(
+                "temporal plan horizon {horizon} outside 1..=128 (refused by name)"
+            )));
+        }
+        let window = match target.prop.window() {
+            Some(w) => w as usize,
+            None => {
+                return Err(CrgError::Refused(format!(
+                    "temporal target `{}` is liveness/unbounded (refused by name; no finite plan horizon)",
+                    target.label
+                )))
+            }
+        };
+        let history = crate::vacuity::history_need(&target.prop);
+        if history + window >= horizon {
+            return Ok(None);
+        }
+        let value_expr = group.temporal_target_value_expr(&self.ts, target)?;
+        let mut q = Query::new();
+        for t in 0..horizon {
+            self.ts.unroll_tick(&mut q, t);
+            for a in &self.assume_tick {
+                q.assert(self.ts.at_cycle(a, t));
+            }
+            // Base asserts carry contract requires etc.;
+            // tick step/legality duplicates from the
+            // unroll are harmless.
+            for (_, e) in &self.randomizer.base_asserts {
+                q.assert(self.ts.at_cycle(e, t));
+            }
+            for (_, e) in &self.randomizer.hard {
+                q.assert(self.ts.at_cycle(e, t));
+            }
+            for v in &self.randomizer.vars {
+                let var = Expr::var(format!("{}@{t}", v.name), v.sort);
+                match v.sort {
+                    Sort::Bool => {
+                        if v.lo == 1 {
+                            q.assert(var);
+                        } else if v.hi == 0 {
+                            q.assert(var.not());
+                        }
+                    }
+                    Sort::Data(_) => {}
+                    _ => {
+                        q.assert(Expr::uge(var.clone(), v.value_expr(v.lo)));
+                        q.assert(Expr::ule(var, v.value_expr(v.hi)));
+                    }
+                }
+            }
+        }
+        // Pin the current concrete state at cycle 0
+        // (unroll_tick does not assert init).
+        for v in &self.ts.state {
+            let val = self.state.get(&v.name).copied().unwrap_or(0);
+            let lit = match v.sort {
+                Sort::Bool => Expr::Bool(val != 0),
+                Sort::Bv(w) => Expr::bv(val, w),
+                Sort::Int => Expr::int(val as i128),
+                Sort::Data(name) => {
+                    return Err(CrgError::Refused(format!(
+                        "temporal plan over datatype state `{name}` (refused by name)"
+                    )))
+                }
+            };
+            q.assert(Expr::eq(
+                Expr::var(format!("{}@0", v.name), v.sort),
+                lit,
+            ));
+        }
+        let mut hits = Vec::new();
+        for start in history..horizon - window {
+            let hit = target
+                .prop
+                .compile_hit_at(&self.ts, start, horizon)
+                .map_err(CrgError::Refused)?;
+            hits.push(match &value_expr {
+                Some(e) => Expr::and(vec![hit, self.ts.at_cycle(e, start)]),
+                None => hit,
+            });
+        }
+        q.assert(Expr::or(hits));
+        let cfg = match &self.randomizer.solver_config {
+            Some(c) => c.clone(),
+            None => SolverConfig::from_env().map_err(CrgError::Solver)?,
+        };
+        let results = cfg.check(&q).map_err(CrgError::Solver)?;
+        // Planning is generation, not proof: one SAT
+        // model replay-verified concretely suffices; a
+        // definite disagreement between engines is still
+        // a hard error.
+        let sat = results.iter().filter(|r| r.is_sat()).count();
+        let unsat = results.iter().filter(|r| r.is_unsat()).count();
+        if sat > 0 && unsat > 0 {
+            return Err(CrgError::Solver(format!(
+                "temporal plan for `{}`: engines disagree SAT/UNSAT (hard failure)",
+                target.label
+            )));
+        }
+        if sat == 0 {
+            return Ok(None);
+        }
+        for model in results.iter().filter_map(|r| r.model()) {
+            let inputs = self.ts.witness_inputs(model, horizon);
+            if let Some(plan) = self.replay_temporal_plan(target, value_expr.as_ref(), &inputs) {
+                return Ok(Some(plan));
+            }
+        }
+        Err(CrgError::Illegal(format!(
+            "temporal plan for `{}`: SAT model did not replay concretely (withheld)",
+            target.label
+        )))
+    }
+
+    /// Concrete replay of planned inputs from the current
+    /// state: every tick legal, assume-satisfying, and
+    /// hard-constraint-satisfying; first attempt matching
+    /// the target truncates the plan at its deciding
+    /// cycle.
+    fn replay_temporal_plan(
+        &self,
+        target: &crate::coverage::TemporalCoverTarget,
+        value_expr: Option<&Expr>,
+        inputs: &[BTreeMap<String, u128>],
+    ) -> Option<TemporalPlan> {
+        let mut state = self.state.clone();
+        let mut rows = Vec::new();
+        let mut envs = Vec::new();
+        for tick_inputs in inputs {
+            let (env, next, _outputs, legal, _violated) =
+                self.ts.eval_tick(&state, tick_inputs);
+            if !legal
+                || self.assume_tick.iter().any(|a| a.eval(&env) == 0)
+                || self
+                    .randomizer
+                    .hard
+                    .iter()
+                    .any(|(_, e)| e.eval(&env) == 0)
+            {
+                return None;
+            }
+            rows.push(
+                self.ts
+                    .leaves
+                    .iter()
+                    .map(|(n, e)| (n.clone(), e.eval(&env)))
+                    .collect::<BTreeMap<_, _>>(),
+            );
+            envs.push(env);
+            state = next;
+        }
+        let bound = target
+            .prop
+            .bind_leaf_widths(&Prop::ts_leaf_widths(&self.ts));
+        for start in 0..rows.len() {
+            if bound.eval(&rows, start) != Some(true) {
+                continue;
+            }
+            if let Some(e) = value_expr {
+                if e.eval(&envs[start]) == 0 {
+                    continue;
+                }
+            }
+            let cycle = bound
+                .decision_cycle(&rows, start)
+                .map(|(d, _)| d)
+                .unwrap_or(start);
+            return Some(TemporalPlan {
+                label: target.label.clone(),
+                attempt_cycle: start,
+                inputs: inputs[..=cycle].to_vec(),
+            });
+        }
+        None
+    }
+
+    /// Execute one planned cycle with exact inputs
+    /// (legality + assume + hard-constraint self-check,
+    /// same as a sampled cycle; soft/dist do not bind).
+    pub fn step_planned(
+        &mut self,
+        inputs: &BTreeMap<String, u128>,
+    ) -> Res<StepRecord> {
+        let (env, next, outputs, legal, violated) = self.ts.eval_tick(&self.state, inputs);
+        if !legal {
+            return Err(CrgError::Illegal(format!(
+                "{} cycle {}: planned inputs {inputs:?} violate tick legality (state {:?})",
+                self.ts.name,
+                self.history.len(),
+                self.state
+            )));
+        }
+        check_sample(&env, &self.assume_tick, "assume")?;
+        for (name, e) in &self.randomizer.hard {
+            if e.eval(&env) == 0 {
+                return Err(CrgError::Illegal(format!(
+                    "{} cycle {}: planned inputs violate hard constraint `{name}`",
+                    self.ts.name,
+                    self.history.len()
+                )));
+            }
+        }
+        let leaves: BTreeMap<String, u128> = self
+            .ts
+            .leaves
+            .iter()
+            .map(|(n, e)| (n.clone(), e.eval(&env)))
+            .collect();
+        let record = StepRecord {
+            cycle: self.history.len(),
+            inputs: inputs.clone(),
+            outputs,
+            leaves,
+            state_after: next.clone(),
+            obligation_violations: violated,
+        };
+        self.state = next;
+        self.history.push(record.clone());
+        Ok(record)
     }
 
     /// Cover-directed campaign: repeatedly target the first
@@ -1630,10 +1928,45 @@ impl Campaign {
         group: &mut crate::coverage::Covergroup,
         max_cycles: usize,
     ) -> Res<crate::coverage::CoverReport> {
+        self.run_cover_directed_with_horizon(group, max_cycles, 16)
+    }
+
+    /// Cover-directed campaign with an explicit temporal
+    /// planning horizon: value bins target one cycle at
+    /// a time as before; when no value target is
+    /// reachable this cycle and temporal bins remain
+    /// uncovered, plan multi-cycle stimulus toward the
+    /// first plannable temporal target (bounded unroll
+    /// from the current state) and execute the plan,
+    /// sampling every cycle. No plannable target within
+    /// the horizon = one plain cycle (the state moves;
+    /// planning retries from there). Plan cycles count
+    /// against `max_cycles`; a plan longer than the
+    /// remaining budget is not started.
+    pub fn run_cover_directed_with_horizon(
+        &mut self,
+        group: &mut crate::coverage::Covergroup,
+        max_cycles: usize,
+        horizon: usize,
+    ) -> Res<crate::coverage::CoverReport> {
+        if horizon == 0 || horizon > 128 {
+            return Err(CrgError::Refused(format!(
+                "temporal plan horizon {horizon} outside 1..=128 (refused by name)"
+            )));
+        }
+        if !group.enabled() {
+            // Collection off: no targeting or sampling
+            // overhead; plain campaign for the same cycles,
+            // counts untouched.
+            self.run(max_cycles)?;
+            return Ok(group.report());
+        }
         group.validate(&self.ts)?;
-        for _ in 0..max_cycles {
+        let mut spent = 0usize;
+        while spent < max_cycles {
             let targets = group.uncovered_targets(&self.ts)?;
-            if targets.is_empty() {
+            let temporal_targets = group.uncovered_temporal_targets();
+            if targets.is_empty() && temporal_targets.is_empty() {
                 break;
             }
             let mut stepped = false;
@@ -1641,6 +1974,7 @@ impl Campaign {
                 match self.step_directed(Some((target.label.clone(), target.expr))) {
                     Ok(rec) => {
                         group.sample(&rec.leaves)?;
+                        spent += 1;
                         stepped = true;
                         break;
                     }
@@ -1648,9 +1982,31 @@ impl Campaign {
                     Err(e) => return Err(e),
                 }
             }
-            if !stepped {
+            if stepped {
+                continue;
+            }
+            // Multi-cycle temporal stimulus planning.
+            let remaining = max_cycles - spent;
+            let mut planned = false;
+            for target in &temporal_targets {
+                let plan_horizon = horizon.min(remaining);
+                if let Some(plan) = self.plan_temporal_target(group, target, plan_horizon)? {
+                    if plan.inputs.len() > remaining {
+                        continue;
+                    }
+                    for inputs in &plan.inputs {
+                        let rec = self.step_planned(inputs)?;
+                        group.sample(&rec.leaves)?;
+                        spent += 1;
+                    }
+                    planned = true;
+                    break;
+                }
+            }
+            if !planned {
                 let rec = self.step()?;
                 group.sample(&rec.leaves)?;
+                spent += 1;
             }
         }
         Ok(group.report())
@@ -1666,6 +2022,7 @@ impl Campaign {
     /// undecided at trace end) per cover property.
     pub fn cover_prop_counts(&self) -> Vec<(usize, usize, usize)> {
         let rows = self.leaf_rows();
+        let widths = Prop::ts_leaf_widths(&self.ts);
         self.cover_props
             .iter()
             .map(|p| {
@@ -1673,7 +2030,7 @@ impl Campaign {
                 let mut f = 0;
                 let mut u = 0;
                 for cycle in 0..rows.len() {
-                    match p.eval(&rows, cycle) {
+                    match p.eval_with_widths(&rows, cycle, &widths) {
                         Some(true) => t += 1,
                         Some(false) => f += 1,
                         None => u += 1,
@@ -1771,10 +2128,11 @@ pub fn randomize_transaction(
         state = next;
         per_cycle.push(inputs);
     }
+    let widths = Prop::ts_leaf_widths(ts);
     for (pi, p) in assume_props.iter().enumerate() {
         let w = p.window().unwrap_or(0) as usize;
         for t in 0..rows.len().saturating_sub(w) {
-            if p.eval(&rows, t) == Some(false) {
+            if p.eval_with_widths(&rows, t, &widths) == Some(false) {
                 return Err(CrgError::Illegal(format!(
                     "transaction assume property {pi} violated on concrete replay at cycle {t}"
                 )));

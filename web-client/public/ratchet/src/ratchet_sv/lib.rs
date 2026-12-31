@@ -63,6 +63,16 @@
 //! group per instance. Only a blackbox external body keeps
 //! textual groups, with a mutual-exclusion obligation for
 //! repeated evaluations (its instance count is not static).
+//! Multi-call form: one `#[once]` action calling the same callee
+//! several times per cycle (bounded loop or sequential calls)
+//! expands to a flattened port array `<field>_s0.._sN` in
+//! execution order — no caller syntax selects the index — with
+//! the callee body cloned per site and chained in program order,
+//! so each site ready sees prior sites batch-room/slot effects
+//! (partial acceptance falls out). A `rdy()` check is its own
+//! ready-only site before its `call` site. Flattened scalar
+//! names (not SV unpacked arrays) keep VPP defsl/PPIO parity.
+//! Unbounded repetition is a named refusal.
 //! Div/mod sites are collected into the mandatory cost report
 //! (D4), including compound-assign and wrapping/checked forms.
 //!
@@ -174,6 +184,23 @@ pub struct Mutations {
     pub break_reset_commit: bool,
 }
 
+/// Output dialect for one emission. `Sv` is the default
+/// SystemVerilog form. `Vpp` emits VPP-preprocessor Verilog
+/// (`.vpp`): port groups / hierarchy wires / instances become
+/// `defsl` + `PPIO` / `PPWIRE` / `PPINST` (explicit `sig_map`),
+/// declarations and blocks are plain Verilog-2001, and widths /
+/// topology are baked per specialization (re-emit to
+/// reconfigure; the generated `.vpp` is not hand-edited).
+/// Semantics, schedule, and port names are identical; probe
+/// `Bind` policy degrades to `Ports` (no Verilog bind
+/// equivalent), named in the emission notes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Dialect {
+    #[default]
+    Sv,
+    Vpp,
+}
+
 /// SV emission policy for one probe layer (spec §1 probe
 /// layers, ruled Q8): chosen per layer at emission, never in
 /// the component. `Strip` is the default for every layer.
@@ -199,7 +226,8 @@ pub enum ProbePolicy {
 #[derive(Clone, Debug, Default)]
 pub struct EmitConfig {
     /// Component struct name to emit (must be `synth` or `blackbox`
-    /// marked, D1/D8).
+    /// marked, D1/D8; a plain component with float `#[latency]`
+    /// methods also emits under [`EmitConfig::latency_sim_model`]).
     pub component: String,
     /// Module name; defaults to the component name.
     pub module_name: Option<String>,
@@ -239,6 +267,54 @@ pub struct EmitConfig {
     /// Probe layer -> emission policy (Q8). Layers absent here
     /// strip (the default).
     pub probe_policy: BTreeMap<String, ProbePolicy>,
+    /// Output dialect (default [`Dialect::Sv`]).
+    pub dialect: Dialect,
+    /// Float-latency simulation model opt-in (default off).
+    ///
+    /// Ruling: a `#[latency]` float function whose contract
+    /// matches a stdlib unit exactly is substituted through
+    /// the autosynth registry (`FpDivSqrtCL`: f32 div/sqrt 28
+    /// cycles multicycle, f64 div/sqrt 57 cycles multicycle);
+    /// a contract no stdlib unit meets (e.g. `FpuLatencyCL`
+    /// div 10 pipelined / sqrt 20 multicycle) emits a
+    /// simulation model with the same cycle contract and
+    /// function instead of refusing. This flag is that
+    /// fallback, explicitly opted into because the result is
+    /// NON-SYNTHESIZABLE: the queue/countdown, accept/resp
+    /// handshake, and cycle count are emitted exactly as for
+    /// a synth latency unit, the value is computed at accept
+    /// with Verilog real arithmetic
+    /// (`$realtobits($bitstoreal(a) / $bitstoreal(b))`,
+    /// `$sqrt`, ...), and the module header/notes flag it.
+    /// An exact-contract div/sqrt under this flag is a named
+    /// error pointing at the registry path, never a silent
+    /// sim-model substitution for a unit that exists.
+    ///
+    /// Under the opt-in a plain (`#[cl_component]`, D1)
+    /// component with float latency methods may emit, and
+    /// `f64` storage/ports are packed 64-bit IEEE patterns.
+    /// Supported f64 compute: `+ - * /`, comparisons,
+    /// unary `-`, `sqrt`/`abs`/`min`/`max`/`floor`/`ceil`/
+    /// `trunc`/`recip`/`signum`/`copysign`, classify
+    /// (`is_nan`/`is_infinite`/`is_finite`/`is_normal`/
+    /// `is_sign_positive`/`is_sign_negative`), `to_bits`/
+    /// `from_bits`, literals and associated constants, and
+    /// integer -> f64 casts. Everything else float (`%`,
+    /// `mul_add`, transcendentals, float -> int and
+    /// f32 <-> f64 casts, ...) is a named refusal. `f32`
+    /// storage/ports/classify/`to_bits`/`abs`/negation carry
+    /// as packed 32-bit patterns; f32 arithmetic,
+    /// comparison, `sqrt`, and casts are named refusals
+    /// (Verilog-2001 `real` is double: an f32 sim model
+    /// would double-round or need SV `shortreal`, which the
+    /// VPP dialect cannot emit). NaN payload/sign produced
+    /// by real arithmetic is simulator-defined, and
+    /// min/max of opposite-signed zeros follows the first
+    /// operand (Rust leaves that sign unspecified).
+    ///
+    /// Default off preserves D1/synth honesty: float types
+    /// and plain components refuse by name as before.
+    pub latency_sim_model: bool,
 }
 
 impl EmitConfig {
@@ -284,6 +360,17 @@ impl EmitConfig {
     /// strip default, ports/bind per layer).
     pub fn probe_layer(mut self, layer: &str, policy: ProbePolicy) -> Self {
         self.probe_policy.insert(layer.to_string(), policy);
+        self
+    }
+    pub fn dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+    /// Opt into (or out of) the NON-SYNTHESIZABLE float
+    /// latency simulation model; see
+    /// [`EmitConfig::latency_sim_model`].
+    pub fn latency_sim_model(mut self, on: bool) -> Self {
+        self.latency_sim_model = on;
         self
     }
 }
@@ -458,7 +545,10 @@ pub struct ProbePort {
 /// The result of one emission.
 #[derive(Clone, Debug)]
 pub struct Emitted {
+    /// Emitted text: SystemVerilog for [`Dialect::Sv`], VPP
+    /// source (`.vpp`) for [`Dialect::Vpp`].
     pub sv: String,
+    pub dialect: Dialect,
     pub module_name: String,
     pub component: String,
     pub ports: Vec<PortGroup>,
@@ -597,6 +687,20 @@ impl DesignConfig {
         self.probe_policy.insert(layer.to_string(), policy);
         self
     }
+    /// Output dialect for the whole design (delegates to
+    /// `top.dialect`; per-instance overrides do not change it).
+    pub fn dialect(mut self, dialect: Dialect) -> Self {
+        self.top.dialect = dialect;
+        self
+    }
+    /// Float-latency simulation model for the whole design
+    /// (delegates to `top.latency_sim_model`, inherited by
+    /// child instances; a per-instance override may also set
+    /// it). See [`EmitConfig::latency_sim_model`].
+    pub fn latency_sim_model(mut self, on: bool) -> Self {
+        self.top.latency_sim_model = on;
+        self
+    }
 }
 
 /// One instantiated child (or core) inside an emitted design.
@@ -618,7 +722,9 @@ pub struct InstanceInfo {
 /// text (leaf/core modules first, flattened top wrapper last).
 #[derive(Clone, Debug)]
 pub struct EmittedDesign {
+    /// Emitted text (see [`Emitted::sv`]).
     pub sv: String,
+    pub dialect: Dialect,
     pub top_module: String,
     pub component: String,
     /// Top wrapper port groups. Unbound child callees and

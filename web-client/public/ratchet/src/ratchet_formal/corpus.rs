@@ -224,6 +224,48 @@ pub fn bypass_queue_invariant(n: u128) -> Expr {
     ])
 }
 
+/// BypassQueueCL invariant strengthened for #[total]
+/// discharge (Tier 2 totality): the queue invariant plus
+/// occupied-entry initialization (deq poison) and the
+/// ghost history equation (bounds `hist`, so the ghost
+/// +/-1 updates cannot overflow). The extra conjuncts are
+/// the proven ghost/occupancy invariants; the plain queue
+/// invariant alone leaves `hist` abstractly unbounded and
+/// enq/deq never_panics genuinely SAT under it.
+pub fn bypass_queue_totality_invariant(n: u128) -> Expr {
+    let head = Expr::bv_var("head", 32);
+    let count = Expr::bv_var("count", 32);
+    let mut parts = vec![bypass_queue_invariant(n)];
+    for i in 0..n {
+        let off = Expr::urem(
+            Expr::sub(Expr::bv(i, 32), head.clone()),
+            Expr::bv(n, 32),
+        );
+        parts.push(Expr::implies(
+            Expr::ult(off, count.clone()),
+            Expr::bool_var(format!("data.init[{i}]")),
+        ));
+    }
+    let push_adj = Expr::ite(
+        Expr::and(vec![
+            Expr::bool_var("push_req.valid"),
+            Expr::bool_var("bypassed.valid").not(),
+        ]),
+        Expr::bv(1, 64),
+        Expr::bv(0, 64),
+    );
+    let pop_adj = Expr::ite(
+        Expr::bool_var("pop_req.valid"),
+        Expr::bv(1, 64),
+        Expr::bv(0, 64),
+    );
+    parts.push(Expr::eq(
+        Expr::bv_var("hist", 64),
+        Expr::sub(Expr::add(count.zext(64), push_adj), pop_adj),
+    ));
+    Expr::and(parts)
+}
+
 // ---------- C1 stdlib corpus ----------
 
 use crate::encode::{encode, EncodeConfig, Encoded};
@@ -290,7 +332,7 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
     for (k, v) in [
         ("N", 4), ("DEPTH", 4), ("D", 2), ("W", 8), ("COUNT", 2),
         ("ENTROPY_W", 4), ("OUT_W", 4), ("I_DW", 8), ("O_DW", 16),
-        ("LCM", 16), ("FROM", 8), ("TO", 16), ("RATIO", 2),
+        ("LCM", 32), ("FROM", 8), ("TO", 16), ("RATIO", 2),
         ("PAYLOAD_DEPTH", 4), ("PARAM_DEPTH", 2), ("WAYS", 4),
         ("POLY", 0x07), ("INIT", 0), ("XOROUT", 0), ("XOR_OUT", 0),
         ("RESIDUE", 0), ("XLEN", xlen), ("WIDTH", width), ("IDW", 2),
@@ -308,22 +350,58 @@ pub fn corpus_config(name: &str) -> EncodeConfig {
     for (k, v) in [("req", 4), ("slots", 3), ("sel_mark", 4), ("taken", 4)] {
         c = c.field_len(k, v);
     }
-    c.config_value("policy", "ArbPolicy::FixedPriority")
+    let c = c.config_value("policy", "ArbPolicy::FixedPriority")
         .config_value("base", "0")
         .config_value("limit", "16")
         .config_value("param", "0")
         .config_value("mode", "CcArbMode::RoundRobin")
+        // GearboxCL LCM=32 = gearbox_lcm(8, 16) and
+        // PrimLfsrCL seed=1 / coeffs=table_coeffs::<8>()=0xb8 /
+        // identity perm: constructible corpus points
+        // (re-specialized 2026-12-24; prior LCM=16 and zero
+        // seed/coeffs were refused by construct asserts).
         // PrimLfsrCL SBox output config: corpus width W=8,
         // nonlinear_out requires W>=16 power-of-two, so
         // false is the only legal specialization here.
         .config_value("nonlinear_out", "false")
-        .config_value("default_seed", "Bits::<8>::ZERO")
-        .config_value("coeffs", "Bits::<8>::ZERO")
-        .config_value("perm", "[0u16; 4]")
+        .config_value("default_seed", "Bits::<8>::from_u64(1)")
+        .config_value("coeffs", "Bits::<8>::from_u64(0xb8)")
+        .config_value("perm", "[0u16, 1, 2, 3]")
         .config_value(
             "imem",
             "[Instr { op: Op::Halt, rd: 0, rs1: 0, rs2: 0, imm: 0, target: 0 }; 16]",
-        )
+        );
+    // Corpus admission 4 (2026-12-24): per-component
+    // specializations for the stdlib leftovers. DownConverterCL
+    // mirrors UpConverterCL (8 -> 16, RATIO=2) in the down
+    // direction (FROM = TO * RATIO); UnpackCL rides the corpus
+    // defaults (T = P = u64, N = 4, REVERSE = false, the PackCL
+    // family size); SeqPlruCL matches the stdlib directed test
+    // (SETS = 4, WAYS = 4); SetAssocLruCL matches the stdlib
+    // directed test shape (SETS = 2, WAYS = 4, LANES = 3) at
+    // PLRU = false, the corpus bool-parameter convention (the
+    // TrueLRU fold; PLRU policy is covered by SeqPlruCL /
+    // PseudoLruCL). Proofs are about exactly these
+    // specializations. Overrides are per-name so no existing
+    // corpus encoding gains parameters it does not declare.
+    match name {
+        // Family callees deq/peek present per output
+        // (N = 4): the SV emitter cannot derive a family
+        // callee length from the const parameter, so the
+        // elaboration lengths are part of the corpus
+        // specialization (encoder family length comes from
+        // the pending fields, already sized; encoding
+        // unchanged).
+        "PacketDispatcherCL" => c.field_len("deq", 4).field_len("peek", 4),
+        "DownConverterCL" => c.const_param("FROM", 16).const_param("TO", 8),
+        "SeqPlruCL" => c.const_param("SETS", 4),
+        "SetAssocLruCL" => c
+            .const_param("SETS", 2)
+            .const_param("LANES", 3)
+            .bool_param("PLRU", false)
+            .field_len("lane_req", 3),
+        _ => c,
+    }
 }
 
 pub const STDLIB_CORPUS: &[CorpusEntry] = &[
@@ -359,6 +437,8 @@ pub const STDLIB_CORPUS: &[CorpusEntry] = &[
     CorpusEntry { name: "GearboxCL", file: "gearbox" },
     CorpusEntry { name: "PackCL", file: "gearbox" },
     CorpusEntry { name: "UpConverterCL", file: "gearbox" },
+    CorpusEntry { name: "DownConverterCL", file: "gearbox" },
+    CorpusEntry { name: "UnpackCL", file: "gearbox" },
     CorpusEntry { name: "PrimLfsrCL", file: "lfsr" },
     CorpusEntry { name: "ChiselArbiterCL", file: "arbiters" },
     CorpusEntry { name: "ChiselRrArbiterCL", file: "arbiters" },
@@ -377,6 +457,8 @@ pub const STDLIB_CORPUS: &[CorpusEntry] = &[
     CorpusEntry { name: "TopPipelineCL", file: "pipeline" },
     CorpusEntry { name: "PseudoLruCL", file: "replacement" },
     CorpusEntry { name: "TrueLruCL", file: "replacement" },
+    CorpusEntry { name: "SeqPlruCL", file: "replacement" },
+    CorpusEntry { name: "SetAssocLruCL", file: "replacement" },
     CorpusEntry { name: "ReorderQueueCamCL", file: "replacement" },
     CorpusEntry { name: "SyncFifoCL", file: "sync_fifo" },
     CorpusEntry { name: "SyncFifoBufferedCL", file: "sync_fifo" },
@@ -385,6 +467,25 @@ pub const STDLIB_CORPUS: &[CorpusEntry] = &[
     CorpusEntry { name: "FpDivSqrtCL", file: "fp_divsqrt" },
 ];
 
+/// Source labels parallel to `stdlib_sources(file)`, for
+/// source-span attribution in `Encoded::source_map`.
+pub fn stdlib_source_names(file: &str) -> Vec<String> {
+    let names: &[&str] = if file == "packet" {
+        &["packet.rs", "helpers.rs"]
+    } else if file == "pipeline" {
+        &["pipeline.rs", "lib.rs", "packet.rs", "helpers.rs"]
+    } else {
+        // file label is the stdlib module stem.
+        return vec![
+            format!("{file}.rs"),
+            "packet.rs".to_string(),
+            "helpers.rs".to_string(),
+        ];
+    };
+    names.iter().map(|n| n.to_string()).collect()
+}
+
 pub fn encode_corpus_entry(entry: &CorpusEntry) -> Result<Encoded, String> {
-    encode(&stdlib_sources(entry.file), &corpus_config(entry.name))
+    let cfg = corpus_config(entry.name).source_names(stdlib_source_names(entry.file));
+    encode(&stdlib_sources(entry.file), &cfg)
 }

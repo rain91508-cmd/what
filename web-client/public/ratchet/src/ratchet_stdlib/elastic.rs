@@ -1,5 +1,5 @@
-//! Elastic ready/valid register contracts: PULP `common_cells`
-//! spill/stream/fall-through registers and LiteX `PipeValid` /
+//! Elastic ready/valid contracts: PULP `common_cells` registers,
+//! stream fork and static stream join, plus LiteX `PipeValid` /
 //! `PipeReady` / `Buffer` / `Delay`, translated to Ratchet CL.
 //!
 //! # Attribution and licensing (file level; not blanket MIT-OR-Apache)
@@ -15,6 +15,17 @@
 //!   (SHL-0.51); the license preamble elects Apache License 2.0
 //!   terms, and this translation is redistributed under Apache-2.0
 //!   with this notice retained. No MIT grant is claimed for it.
+//! - `StreamForkCL` is translated from PULP `src/cc_stream_fork.sv`
+//!   and `StreamJoinCL` from the static wrapper `src/cc_stream_join.sv`
+//!   (all inputs selected), revision
+//!   `7bc4cf929b4140a340bc485cd39cb821e8fac9ed`. Copyright 2018 ETH
+//!   Zurich and University of Bologna (fork); copyright 2020 ETH Zurich
+//!   and University of Bologna (join). The source files are SHL-0.51;
+//!   its preamble permits the Licensee to elect Apache-2.0, and this
+//!   translation explicitly elects that option. The SHL text is retained
+//!   at `docs/library/licenses/SHL-0.51.txt`; `LICENSE-APACHE` is also
+//!   included. Change notice: these source modules were translated into
+//!   Ratchet CL signal models; no dynamic-join implementation is included.
 //! - `PipeValidCL`, `PipeReadyCL`, `BufferCL`,
 //!   `BufferValidReadyCL`, `DelayCL` are translated from LiteX
 //!   `litex/soc/interconnect/stream.py` (`PipeValid`, `PipeReady`,
@@ -80,7 +91,9 @@
 //! | `PipeReadyCL` | 1 skid | 0 bypass / stored on stall | `!skid_occupied` (state only) | E |
 //! | `BufferCL` (= `PipeValidCL`) | 1 | 1 | as `PipeValidCL` | E, comb ready |
 //! | `BufferValidReadyCL` | 2 | 1 | occupancy < 2 (state only) | E |
-//! | `DelayCL<T, N>` (N >= 2) | N | N | any stage empty `\|\| ready_i` (refill chain) | E, comb ready |
+//! | `DelayCL<T, N>` (N >= 2) | N | N | any stage empty `|| ready_i` (refill chain) | E, comb ready |
+//! | `StreamForkCL<N>` (N >= 1) | 0 data beats | 0 | `valid_i && all(served_i || ready_i)` | E |
+//! | `StreamJoinCL<N>` (N >= 1) | 0 data beats | 0 | all input-ready bits = all-valid && output-ready | E |
 //!
 //! "Comb ready" means the original has a combinational
 //! `ready_i -> ready_o` path and the CL schedule carries the
@@ -151,8 +164,14 @@
 //! plus randomized tests against an independent golden queue
 //! model in the test file (10 configurations x 4 seeds x 408
 //! cycles) cover the same contracts beyond the fixture.
+//! The new fork/join controls also pass directed and randomized golden
+//! tests (606 three-output fork cycles plus a three-cycle `N = 1` case;
+//! 816 three-input join cycles) and CL-versus-emitted-SV tests for `N = 3`
+//! (262 fork cycles, 272 join cycles; Verilator and Icarus both pass).
+//! Those new checks establish the translated contracts and emitted-SV match;
+//! they do not replay the new blocks against pinned upstream RTL.
 
-use ratchet::{bind, Caller, CompHandle, Pending, Poison, Sim, TraceValue};
+use ratchet::{bind, Caller, ClTrace, CompHandle, Pending, Poison, Sim, TraceValue};
 use ratchet::{cl_component, cl_impl};
 
 // ============================ PULP common_cells ============================
@@ -335,6 +354,7 @@ impl<T: Copy + TraceValue + 'static> PipeValidCL<T> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static> PipeValidCL<T> {
     #[callee(vis = pipe)]
+    #[total]
     #[requires(!self.out.valid() || self.out.consumed())]
     #[ensures(ok && post(self.out.valid()))]
     pub fn enq(&mut self, msg: T) {
@@ -342,6 +362,7 @@ impl<T: Copy + TraceValue + 'static> PipeValidCL<T> {
     }
 
     #[callee(rdy = self.out.valid() && !self.out.consumed())]
+    #[total]
     #[requires(self.out.valid() && !self.out.consumed())]
     #[ensures(ok && ret == self.out.payload)]
     pub fn deq(&mut self) -> T {
@@ -374,6 +395,7 @@ impl<T: Copy + TraceValue + 'static> PipeReadyCL<T> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static> PipeReadyCL<T> {
     #[callee(vis = bypass)]
+    #[never_panics]
     #[requires(!self.out.valid() || self.out.consumed())]
     #[ensures(ok && post(self.out.valid()))]
     pub fn enq(&mut self, msg: T) {
@@ -381,6 +403,7 @@ impl<T: Copy + TraceValue + 'static> PipeReadyCL<T> {
     }
 
     #[callee(rdy = self.out.valid() && !self.out.consumed())]
+    #[never_panics]
     #[requires(self.out.valid() && !self.out.consumed())]
     #[ensures(ok && ret == self.out.payload)]
     pub fn deq(&mut self) -> T {
@@ -567,6 +590,155 @@ impl<T: Copy + TraceValue + 'static, const N: usize> DelayCL<T, N> {
         {
             let v = self.push_req.consume();
             self.slots[0].set(v);
+        }
+    }
+}
+
+// ============================ PULP stream fork/join ============================
+// PULP common_cells SHL-0.51, with the Licensee's Apache-2.0 election;
+// see the file header and docs/library/licenses/SHL-0.51.txt.
+
+/// One-cycle output bundle for [`StreamForkCL`]. The source has no
+/// data ports: the producer fans its data out externally while these
+/// signals govern each branch's handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct StreamForkSignals<const N: usize> {
+    /// Upstream `ready_o`: asserted only when `valid_i` is high and
+    /// every not-yet-served output can handshake in this cycle.
+    pub ready_o: bool,
+    /// Per-output `valid_o`; branches that already accepted the
+    /// current input beat are held low until its input handshake.
+    pub valid_o: [bool; N],
+}
+
+/// PULP `cc_stream_fork`: each valid input transaction is offered
+/// exactly once to every output; output handshakes may occur in
+/// different cycles. This component models the control signals only,
+/// as the RTL has no data ports. The source must hold its input valid
+/// and data until `ready_o`.
+///
+/// State is one completion bit per output. A completed branch stops
+/// asserting `valid_o` for the current transaction, while unfinished
+/// branches remain active. The input handshake occurs with the final
+/// outstanding output handshake; there is no data buffering or added
+/// pipeline latency. `N >= 1`.
+#[cl_component(synth)]
+pub struct StreamForkCL<const N: usize> {
+    #[state(default = [false; N])]
+    pub served_q: [bool; N],
+    #[pending(vis = bypass)]
+    pub valid_input: Pending<bool>,
+    #[pending(vis = bypass)]
+    pub ready_input: Pending<[bool; N]>,
+}
+
+impl<const N: usize> StreamForkCL<N> {
+    pub fn construct() -> Self {
+        assert!(N >= 1, "StreamForkCL requires N >= 1");
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const N: usize> StreamForkCL<N> {
+    /// Sample one cycle's upstream valid and downstream ready vector,
+    /// return the exact PULP fork signals, and schedule completion
+    /// state for the next cycle.
+    #[callee(vis = bypass)]
+    pub fn step(&mut self, valid_i: bool, ready_i: [bool; N]) -> StreamForkSignals<N> {
+        self.valid_input.set(valid_i);
+        self.ready_input.set(ready_i);
+        let mut valid_o = [false; N];
+        let mut ready_o = valid_i;
+        let mut i = 0usize;
+        while i < N {
+            valid_o[i] = valid_i && !self.served_q[i];
+            if !self.served_q[i] && !ready_i[i] {
+                ready_o = false;
+            }
+            i += 1;
+        }
+
+        StreamForkSignals { ready_o, valid_o }
+    }
+
+    #[commit]
+    pub fn up_state(&mut self) {
+        let mut served_next = self.served_q;
+        if self.valid_input.valid() && self.ready_input.valid() {
+            let valid_i = self.valid_input.consume();
+            let ready_i = self.ready_input.consume();
+            let ready_o = valid_i && (0..N).all(|i| served_next[i] || ready_i[i]);
+            if ready_o {
+                // The input transaction completed. Every output FSM
+                // returns to READY together for the next transaction.
+                served_next = [false; N];
+            } else if valid_i {
+                // Remember any output handshake that happened before
+                // all remaining branches completed.
+                let mut i = 0usize;
+                while i < N {
+                    if !served_next[i] && ready_i[i] {
+                        served_next[i] = true;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        self.served_q = served_next;
+    }
+}
+
+/// One-cycle output bundle for [`StreamJoinCL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ClTrace)]
+pub struct StreamJoinSignals<const N: usize> {
+    /// Per-input `inp_ready_o`; all bits are identical for the static
+    /// all-input join.
+    pub inp_ready_o: [bool; N],
+    /// Output `oup_valid_o`: high only when every input is valid.
+    pub oup_valid_o: bool,
+}
+
+/// PULP static `cc_stream_join`: a combinational rendezvous for all
+/// inputs. The RTL has only valid/ready control ports; data channels
+/// flow outside this block. `step` receives the input-valid vector and
+/// output-ready bit for one cycle and returns the exact ready/valid
+/// vector. It has no state, reset, buffering, or added latency.
+///
+/// The dynamic selector variant is intentionally not implemented here.
+/// `N >= 1`.
+#[cl_component(synth)]
+pub struct StreamJoinCL<const N: usize> {}
+
+impl<const N: usize> StreamJoinCL<N> {
+    pub fn construct() -> Self {
+        assert!(N >= 1, "StreamJoinCL requires N >= 1");
+        Self::cl_new()
+    }
+}
+
+#[cl_impl]
+impl<const N: usize> StreamJoinCL<N> {
+    /// Evaluate the static all-input rendezvous for one cycle:
+    /// `oup_valid_o = AND(inp_valid_i)` and
+    /// `inp_ready_o[i] = oup_valid_o && oup_ready_i`.
+    #[callee]
+    pub fn step(&self, inp_valid_i: [bool; N], oup_ready_i: bool) -> StreamJoinSignals<N> {
+        let mut oup_valid_o = true;
+        let mut i = 0usize;
+        while i < N {
+            if !inp_valid_i[i] {
+                oup_valid_o = false;
+            }
+            i += 1;
+        }
+        let mut inp_ready_o = [false; N];
+        if oup_valid_o && oup_ready_i {
+            inp_ready_o = [true; N];
+        }
+        StreamJoinSignals {
+            inp_ready_o,
+            oup_valid_o,
         }
     }
 }

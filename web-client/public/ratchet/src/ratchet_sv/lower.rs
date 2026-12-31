@@ -4,7 +4,7 @@
 use crate::parse::{generic_params, FieldClass, FnDef, MethodDef, MethodKind, StructDef, World};
 use crate::ty::{int_literal, logic_decl, resize, slice_msb, Ty};
 use crate::{
-    err, EmitConfig, EmitError, Emitted, LeafClass, PhaseSignal, PortGroup, PortKind,
+    err, Dialect, EmitConfig, EmitError, Emitted, LeafClass, PhaseSignal, PortGroup, PortKind,
     PortSlice, VersionSignal,
 };
 use quote::ToTokens;
@@ -78,6 +78,105 @@ pub fn parse_int_lit(lit: &syn::LitInt) -> Option<i128> {
 /// Signed minimum of a `w`-bit integer as an i128 pattern value.
 /// `-(1i128 << (w - 1))` panics at w = 128 (the shift already
 /// yields i128::MIN); this form is exact for every w <= 128.
+/// Associated float constant (`f64::INFINITY`,
+/// `std::f64::consts::PI`, `f32::EPSILON`, ...) as
+/// (width, packed bits). Width comes from the path's
+/// `f32`/`f64` segment, else the expected float width.
+/// Per-width constants: f32 EPSILON/MAX/etc. are not the
+/// f64 values cast down.
+pub fn float_assoc_const(segs: &[String], expected: Option<&Ty>) -> Option<(u32, u64)> {
+    let name = segs.last()?.as_str();
+    let width = if segs.iter().any(|s| s == "f32") {
+        32
+    } else if segs.iter().any(|s| s == "f64") {
+        64
+    } else {
+        match expected {
+            Some(Ty::Float { w }) => *w,
+            _ => return None,
+        }
+    };
+    macro_rules! c64 {
+        ($v:expr) => {
+            Some((64, ($v as f64).to_bits()))
+        };
+    }
+    macro_rules! c32 {
+        ($v:expr) => {
+            Some((32, ($v as f32).to_bits() as u64))
+        };
+    }
+    if width == 64 {
+        match name {
+            "INFINITY" => c64!(f64::INFINITY),
+            "NEG_INFINITY" => c64!(f64::NEG_INFINITY),
+            "NAN" => c64!(f64::NAN),
+            "EPSILON" => c64!(f64::EPSILON),
+            "MAX" => c64!(f64::MAX),
+            "MIN" => c64!(f64::MIN),
+            "MIN_POSITIVE" => c64!(f64::MIN_POSITIVE),
+            "PI" => c64!(std::f64::consts::PI),
+            "TAU" => c64!(std::f64::consts::TAU),
+            "E" => c64!(std::f64::consts::E),
+            "FRAC_PI_2" => c64!(std::f64::consts::FRAC_PI_2),
+            "FRAC_PI_3" => c64!(std::f64::consts::FRAC_PI_3),
+            "FRAC_PI_4" => c64!(std::f64::consts::FRAC_PI_4),
+            "FRAC_PI_6" => c64!(std::f64::consts::FRAC_PI_6),
+            "FRAC_PI_8" => c64!(std::f64::consts::FRAC_PI_8),
+            "FRAC_1_PI" => c64!(std::f64::consts::FRAC_1_PI),
+            "FRAC_2_PI" => c64!(std::f64::consts::FRAC_2_PI),
+            "FRAC_2_SQRT_PI" => c64!(std::f64::consts::FRAC_2_SQRT_PI),
+            "SQRT_2" => c64!(std::f64::consts::SQRT_2),
+            "FRAC_1_SQRT_2" => c64!(std::f64::consts::FRAC_1_SQRT_2),
+            "LN_2" => c64!(std::f64::consts::LN_2),
+            "LN_10" => c64!(std::f64::consts::LN_10),
+            "LOG2_E" => c64!(std::f64::consts::LOG2_E),
+            "LOG2_10" => c64!(std::f64::consts::LOG2_10),
+            "LOG10_E" => c64!(std::f64::consts::LOG10_E),
+            "LOG10_2" => c64!(std::f64::consts::LOG10_2),
+            _ => None,
+        }
+    } else {
+        match name {
+            "INFINITY" => c32!(f32::INFINITY),
+            "NEG_INFINITY" => c32!(f32::NEG_INFINITY),
+            "NAN" => c32!(f32::NAN),
+            "EPSILON" => c32!(f32::EPSILON),
+            "MAX" => c32!(f32::MAX),
+            "MIN" => c32!(f32::MIN),
+            "MIN_POSITIVE" => c32!(f32::MIN_POSITIVE),
+            "PI" => c32!(std::f32::consts::PI),
+            "TAU" => c32!(std::f32::consts::TAU),
+            "E" => c32!(std::f32::consts::E),
+            "FRAC_PI_2" => c32!(std::f32::consts::FRAC_PI_2),
+            "FRAC_PI_3" => c32!(std::f32::consts::FRAC_PI_3),
+            "FRAC_PI_4" => c32!(std::f32::consts::FRAC_PI_4),
+            "FRAC_PI_6" => c32!(std::f32::consts::FRAC_PI_6),
+            "FRAC_PI_8" => c32!(std::f32::consts::FRAC_PI_8),
+            "FRAC_1_PI" => c32!(std::f32::consts::FRAC_1_PI),
+            "FRAC_2_PI" => c32!(std::f32::consts::FRAC_2_PI),
+            "FRAC_2_SQRT_PI" => c32!(std::f32::consts::FRAC_2_SQRT_PI),
+            "SQRT_2" => c32!(std::f32::consts::SQRT_2),
+            "FRAC_1_SQRT_2" => c32!(std::f32::consts::FRAC_1_SQRT_2),
+            "LN_2" => c32!(std::f32::consts::LN_2),
+            "LN_10" => c32!(std::f32::consts::LN_10),
+            "LOG2_E" => c32!(std::f32::consts::LOG2_E),
+            "LOG2_10" => c32!(std::f32::consts::LOG2_10),
+            "LOG10_E" => c32!(std::f32::consts::LOG10_E),
+            "LOG10_2" => c32!(std::f32::consts::LOG10_2),
+            _ => None,
+        }
+    }
+}
+
+fn one_float_arg<'a>(args: &'a [Expr], method: &str) -> Result<&'a Expr, EmitError> {
+    if args.len() == 1 {
+        Ok(&args[0])
+    } else {
+        err(format!("float method {method} needs exactly one argument"))
+    }
+}
+
 pub fn signed_min(w: u32) -> i128 {
     if w >= 128 {
         i128::MIN
@@ -515,9 +614,14 @@ impl<'w> Resolver<'w> {
                     "usize" => return Ok(Ty::Usize),
                     "isize" => return Ok(Ty::Isize),
                     "f32" | "f64" => {
+                        if self.cfg.latency_sim_model {
+                            return Ok(Ty::Float {
+                                w: if name == "f32" { 32 } else { 64 },
+                            });
+                        }
                         return err(format!(
-                            "float type {name} is excluded from the synth subset (MVP); carry Bits<32>/Bits<64> plus a blackbox FP unit (D8)"
-                        ))
+                            "float type {name} is excluded from the synth subset (MVP); carry Bits<32>/Bits<64> plus a blackbox FP unit (D8), substitute an exact-contract stdlib unit through the autosynth registry (FpDivSqrtCL f32 28 / f64 57 cycles multicycle), or opt into the NON-SYNTHESIZABLE float-latency simulation model with EmitConfig::latency_sim_model(true)"
+                        ));
                     }
                     "char" | "str" | "String" => {
                         return err(format!(
@@ -558,6 +662,24 @@ impl<'w> Resolver<'w> {
                     let (arg, ret) = self.contract_arg_ret(&marker, subst)?;
                     return Ok(Ty::Caller(Box::new(arg), Box::new(ret)));
                 }
+                // ProbeVal<f32/f64>: the tag is excluded, so
+                // the float inner needs no latency sim model.
+                if name == "ProbeVal" {
+                    if let syn::PathArguments::AngleBracketed(ab) = &seg.arguments {
+                        if let Some(syn::GenericArgument::Type(syn::Type::Path(tp))) =
+                            ab.args.first()
+                        {
+                            if let Some(last) = tp.path.segments.last() {
+                                let inner = last.ident.to_string();
+                                if inner == "f32" || inner == "f64" {
+                                    return Ok(Ty::ProbeVal(Box::new(Ty::Float {
+                                        w: if inner == "f32" { 32 } else { 64 },
+                                    })));
+                                }
+                            }
+                        }
+                    }
+                }
                 let (args, consts) = self.generic_args(seg, subst)?;
                 match name.as_str() {
                     "Bits" => {
@@ -574,6 +696,14 @@ impl<'w> Resolver<'w> {
                     // wherever config values fold.
                     "Const" => Ok(one_arg(&name, args)?),
                     "Pending" => Ok(Ty::Pending(Box::new(one_arg(&name, args)?))),
+                    // ProbeVal<T> (spec §1 probe payload):
+                    // zero-width, excluded from the packed
+                    // layout. generic_args above already
+                    // resolved the inner type (a usize/float
+                    // inner resolves to Usize/Float only under
+                    // the sim model; the common u64/usize tag
+                    // resolves fine and contributes no bits).
+                    "ProbeVal" => Ok(Ty::ProbeVal(Box::new(one_arg(&name, args)?))),
                     "Next" => Ok(Ty::Next(Box::new(one_arg(&name, args)?))),
                     "Poison" => Ok(Ty::Poison(Box::new(one_arg(&name, args)?))),
                     "Option" => Ok(Ty::Option(Box::new(one_arg(&name, args)?))),
@@ -840,10 +970,13 @@ pub enum Shape {
         value: String,
     },
     /// Declared probe (probe layers): computed expr over
-    /// settled field versions (read probe), or `rw` storage
+    /// settled field versions (read probe), `rw` storage
     /// target whose settled payload version is observed
-    /// (force/release Q7; force emits no SV input). Policy per
-    /// layer at emission.
+    /// (force/release Q7; force emits no SV input), or
+    /// stateful accumulator (`state`, written through
+    /// `probe!(..)` in CL sim only). Policy per layer at
+    /// emission; a stateful probe always strips — there is
+    /// no SV storage to observe.
     Probe {
         ty: Ty,
         layer: String,
@@ -851,6 +984,13 @@ pub enum Shape {
         rw: bool,
         /// (target field, literal index) for `rw`.
         target: Option<(String, Option<usize>)>,
+        state: bool,
+    },
+    /// Tier 2 ghost state: no SV storage, no ports, no
+    /// emission of any kind; reads/writes in checked code
+    /// refuse by name, `ghost!(..)` statements strip.
+    Ghost {
+        ty: Ty,
     },
 }
 
@@ -1016,6 +1156,127 @@ fn container_form(
     Ok((ty.clone(), 1, true, false))
 }
 
+/// Exact-contract redirect for the simulation-model opt-in:
+/// a float div/sqrt latency method whose (op, width, cycles,
+/// throughput) matches the stdlib iterative unit exactly
+/// (FpDivSqrt32CL 28 / FpDivSqrt64CL 57, multicycle) must go
+/// through the autosynth substitution registry, which
+/// registers that unit for the contract; the sim model is
+/// only the fallback for contracts no stdlib unit meets.
+/// The emitter does not fake an instantiation here.
+fn check_exact_latency_contract(world: &World, component: &str) -> Result<(), EmitError> {
+    for unit in world.latency_units_of(component) {
+        if unit.pipelined {
+            continue;
+        }
+        let (args, ret) = unit.arg_ret_types();
+        let width = match (&args[..], &ret) {
+            ([a, b], Some(r)) if is_float_ty(a, 64) && is_float_ty(b, 64) && is_float_ty(r, 64) => {
+                Some(64)
+            }
+            ([a, b], Some(r)) if is_float_ty(a, 32) && is_float_ty(b, 32) && is_float_ty(r, 32) => {
+                Some(32)
+            }
+            ([a], Some(r)) if is_float_ty(a, 64) && is_float_ty(r, 64) => Some(64),
+            ([a], Some(r)) if is_float_ty(a, 32) && is_float_ty(r, 32) => Some(32),
+            _ => None,
+        };
+        let Some(width) = width else { continue };
+        let exact_cycles = if width == 64 { 57 } else { 28 };
+        if unit.cycles != exact_cycles {
+            continue;
+        }
+        // Body must be the plain div/sqrt of its parameters:
+        // `a / b`, `a.sqrt()`, or `f64::sqrt(a)` (a trailing
+        // return / parens allowed).
+        let params: Vec<String> = unit
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|i| match i {
+                syn::FnArg::Typed(t) => match &*t.pat {
+                    Pat::Ident(id) => Some(id.ident.to_string()),
+                    _ => None,
+                },
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
+        let is_param = |e: &Expr, idx: usize| -> bool {
+            matches!(e, Expr::Path(p) if p.path.is_ident(&params[idx]))
+        };
+        let body_expr = match unit.block.stmts.as_slice() {
+            [Stmt::Expr(e, _)] => Some(e),
+            _ => None,
+        };
+        let op = body_expr.and_then(|e| {
+            let e = match e {
+                Expr::Return(r) => r.expr.as_deref()?,
+                other => other,
+            };
+            let e = match e {
+                Expr::Paren(p) => &*p.expr,
+                Expr::Group(g) => &*g.expr,
+                other => other,
+            };
+            match e {
+                Expr::Binary(b)
+                    if matches!(b.op, BinOp::Div(_))
+                        && params.len() == 2
+                        && is_param(&b.left, 0)
+                        && is_param(&b.right, 1) =>
+                {
+                    Some("div")
+                }
+                Expr::MethodCall(mc)
+                    if mc.method == "sqrt"
+                        && mc.args.is_empty()
+                        && params.len() == 1
+                        && is_param(&mc.receiver, 0) =>
+                {
+                    Some("sqrt")
+                }
+                Expr::Call(c) if params.len() == 1 && c.args.len() == 1 => {
+                    match &*c.func {
+                        Expr::Path(p)
+                            if p.path.segments.len() >= 2
+                                && p.path.segments.last().is_some_and(|s| s.ident == "sqrt")
+                                && is_param(&c.args[0], 0) =>
+                        {
+                            Some("sqrt")
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        });
+        if let Some(op) = op {
+            let unit_name = if width == 64 {
+                "FpDivSqrt64CL"
+            } else {
+                "FpDivSqrt32CL"
+            };
+            return err(format!(
+                "latency method {}: contract (f{width} {op}, {} cycles, multicycle) matches stdlib {unit_name} exactly; substitute it through the autosynth registry (exact-contract path) instead of EmitConfig::latency_sim_model, which is the NON-SYNTHESIZABLE fallback for contracts no stdlib unit meets",
+                unit.name, unit.cycles
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_float_ty(ty: &Type, width: u32) -> bool {
+    match ty {
+        Type::Path(p) => p
+            .path
+            .is_ident(if width == 32 { "f32" } else { "f64" }),
+        Type::Paren(p) => is_float_ty(&p.elem, width),
+        Type::Group(g) => is_float_ty(&g.elem, width),
+        Type::Reference(r) => is_float_ty(&r.elem, width),
+        _ => false,
+    }
+}
+
 pub fn build_model<'w>(
     world: &'w World,
     cfg: &'w EmitConfig,
@@ -1035,12 +1296,29 @@ pub fn build_model<'w>(
             ))
         }
         Some(SynthClass::None) => {
-            return err(format!(
-                "{} is not marked #[cl_component(synth)] or #[cl_component(blackbox)] (D1 opt-in); refusing to emit",
-                cfg.component
-            ))
+            // Plain component with float #[latency] methods
+            // under the simulation-model opt-in: the queue /
+            // countdown / handshake emit exactly, the float
+            // compute is real arithmetic at accept, and the
+            // header flags the module NON-SYNTHESIZABLE. The
+            // opt-in does not waive D1 for a plain component
+            // without float latency.
+            if !(cfg.latency_sim_model && world.has_float_latency(&cfg.component)) {
+                let hint = if world.has_float_latency(&cfg.component) {
+                    "; it declares float #[latency] methods, which emit a NON-SYNTHESIZABLE simulation model (same cycle contract/function) only under EmitConfig::latency_sim_model(true), or an exact-contract stdlib unit through the autosynth registry"
+                } else {
+                    ""
+                };
+                return err(format!(
+                    "{} is not marked #[cl_component(synth)] or #[cl_component(blackbox)] (D1 opt-in); refusing to emit{hint}",
+                    cfg.component
+                ));
+            }
         }
         _ => {}
+    }
+    if cfg.latency_sim_model {
+        check_exact_latency_contract(world, &cfg.component)?;
     }
     let subst = resolver.component_subst(def)?;
     let mut fields: Vec<Field> = Vec::new();
@@ -1186,21 +1464,28 @@ pub fn build_model<'w>(
                 }
             }
             FieldClass::Probe => {
-                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
-                if head != "Probe" || args.len() != 1 {
+                let pd = fd.probe.clone().ok_or_else(|| {
+                    EmitError(format!(
+                        "probe field {}: #[probe] requires layer + expr (or rw + target, or state + default)",
+                        fd.name
+                    ))
+                })?;
+                if pd.state && pd.default.is_none() {
                     return err(format!(
-                        "probe field {}: type must be Probe<T>",
+                        "probe field {}: #[probe(state, ...)] requires default = expr (stateful probe)",
+                        fd.name
+                    ));
+                }
+                let (head, args, _) = type_head(&fd.ty).unwrap_or_default();
+                let want = if pd.state { "ProbeState" } else { "Probe" };
+                if head != want || args.len() != 1 {
+                    return err(format!(
+                        "probe field {}: type must be {want}<T>",
                         fd.name
                     ));
                 }
                 let ty = resolver.resolve_type(&args[0], &subst)?;
                 check_no_usize(&ty, &format!("probe field {}", fd.name))?;
-                let pd = fd.probe.clone().ok_or_else(|| {
-                    EmitError(format!(
-                        "probe field {}: #[probe] requires layer + expr (or rw + target)",
-                        fd.name
-                    ))
-                })?;
                 let target = match (&pd.target, pd.rw) {
                     (Some(t), true) => {
                         let (tname, tidx) = probe_target_place(t).ok_or_else(|| {
@@ -1240,7 +1525,12 @@ pub fn build_model<'w>(
                     expr: pd.expr,
                     rw: pd.rw,
                     target,
+                    state: pd.state,
                 }
+            }
+            FieldClass::Ghost => {
+                let ty = resolver.resolve_type(&fd.ty, &subst)?;
+                Shape::Ghost { ty }
             }
             FieldClass::Plain => {
                 // Hierarchy check first for a precise P2 message.
@@ -1326,6 +1616,12 @@ pub fn build_model<'w>(
                 if m.name != "construct" {
                     plains.push(m)
                 }
+            }
+            MethodKind::Latency { .. } => {
+                return err(format!(
+                    "latency method {} reached lowering unexpanded (internal: World::expand_latency)",
+                    m.name
+                ))
             }
         }
     }
@@ -1582,6 +1878,45 @@ fn field_ref(
     }
 }
 
+/// Alias map for a helper/plain-method expansion: only a
+/// reference parameter aliases the field its argument names.
+/// A by-value parameter is a copy, so a helper local/parameter
+/// that happens to share a field's name (`q: Bits<Q>` in the
+/// quire helpers, with a local `q` written inside) must not
+/// inherit the caller's alias map. Non-ident patterns keep
+/// their position so later parameters do not shift onto the
+/// wrong argument; the `&self` receiver is not an argument.
+fn sub_aliases(
+    sig: &syn::Signature,
+    args: &syn::punctuated::Punctuated<Expr, syn::token::Comma>,
+    aliases: &HashMap<String, (String, ElemKind)>,
+    family_param: Option<&str>,
+) -> HashMap<String, (String, ElemKind)> {
+    let mut out: HashMap<String, (String, ElemKind)> = HashMap::new();
+    let params: Vec<Option<(String, bool)>> = sig
+        .inputs
+        .iter()
+        .filter_map(|i| match i {
+            syn::FnArg::Typed(t) => Some(match &*t.pat {
+                Pat::Ident(id) => Some((
+                    id.ident.to_string(),
+                    matches!(&*t.ty, Type::Reference(_)),
+                )),
+                _ => None,
+            }),
+            syn::FnArg::Receiver(_) => None,
+        })
+        .collect();
+    for (param, arg) in params.iter().zip(args.iter()) {
+        if let Some((param, true)) = param {
+            if let Some((field, elem)) = field_ref(arg, aliases, family_param) {
+                out.insert(param.clone(), (field, elem));
+            }
+        }
+    }
+    out
+}
+
 pub struct Scanner<'w> {
     pub world: &'w World,
     pub comp_name: String,
@@ -1631,8 +1966,19 @@ impl<'w> Scanner<'w> {
                 }
             }
             Stmt::Macro(m) => {
-                if let Ok(e) = syn::parse2::<Expr>(m.mac.tokens.clone()) {
-                    self.scan_expr(&e, aliases, family_param, false, sum);
+                // ghost!/probe! updates are sinks: no schedule
+                // touches, RHS reads charge nothing.
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default();
+                if name != "ghost" && name != "probe" {
+                    if let Ok(e) = syn::parse2::<Expr>(m.mac.tokens.clone()) {
+                        self.scan_expr(&e, aliases, family_param, false, sum);
+                    }
                 }
             }
             Stmt::Item(_) => {}
@@ -1798,7 +2144,9 @@ impl<'w> Scanner<'w> {
                                 comp_name: self.comp_name.clone(),
                                 depth: self.depth + 1,
                             };
-                            let s = sub.scan_block(&m.block, aliases, family_param);
+                            let sub_aliases =
+                                sub_aliases(&m.sig, &mc.args, aliases, family_param);
+                            let s = sub.scan_block(&m.block, &sub_aliases, family_param);
                             sum.merge_expansion(&s);
                         }
                     }
@@ -1814,26 +2162,8 @@ impl<'w> Scanner<'w> {
                     let qual = path_string(&p.path);
                     if self.depth < 16 {
                         if let Some(f) = self.world.find_fn(&qual) {
-                            let mut sub_aliases = aliases.clone();
-                            let params: Vec<String> = f
-                                .sig
-                                .inputs
-                                .iter()
-                                .filter_map(|i| match i {
-                                    syn::FnArg::Typed(t) => match &*t.pat {
-                                        Pat::Ident(id) => Some(id.ident.to_string()),
-                                        _ => None,
-                                    },
-                                    _ => None,
-                                })
-                                .collect();
-                            for (param, arg) in params.iter().zip(c.args.iter()) {
-                                if let Some((field, elem)) =
-                                field_ref(arg, aliases, family_param)
-                            {
-                                sub_aliases.insert(param.clone(), (field, elem));
-                            }
-                            }
+                            let sub_aliases =
+                                sub_aliases(&f.sig, &c.args, aliases, family_param);
                             let sub = Scanner {
                                 world: self.world,
                                 comp_name: self.comp_name.clone(),
@@ -2042,9 +2372,10 @@ pub fn class_filter(sum: &mut BodySummary, model: &CompModel) {
                     ..Default::default()
                 };
             }
-            Some(FieldClass::Probe) => {
-                // Probe touches in a body are rejected at lowering
-                // by name; summaries carry nothing for them.
+            Some(FieldClass::Probe) | Some(FieldClass::Ghost) => {
+                // Probe/ghost touches in a body are rejected at
+                // lowering by name (ghost!(..) strips);
+                // summaries carry nothing for them.
                 *ops = Ops::default();
             }
             Some(FieldClass::State) => {
@@ -2155,11 +2486,35 @@ pub struct Env {
     pub locals: HashMap<String, Local>,
     pub aliases: HashMap<String, Alias>,
     pub const_locals: HashMap<String, i128>,
+    /// Names in `const_locals` whose value is sound for
+    /// substitution/folding at this program point: bound
+    /// unconditionally (cond_depth == 0) from a sound-constant
+    /// initializer, or a helper parameter bound to a sound
+    /// constant argument. `const_locals` alone also carries
+    /// branch-local bindings used only for unroll-bound
+    /// derivation, which must never fold a read.
+    pub const_sound: HashSet<String>,
+    /// Data-dependent guard nesting (if/match branch,
+    /// short-circuit RHS, guarded loop iteration, post-return
+    /// guard). Constant bindings made under a guard are not
+    /// sound after it.
+    pub cond_depth: usize,
+    /// Saved (const_locals, const_sound) at each conditional
+    /// scope entry; merged on exit so branch-local constants
+    /// fold inside the branch but never leak past it, and an
+    /// outer constant assigned in a branch is invalidated.
+    pub const_stack: Vec<(HashMap<String, i128>, HashSet<String>)>,
     /// Upper bounds on locals from early-return guards
     /// (`if i > 64 { return .. }` bounds i <= 64 afterwards),
     /// for while-unroll bound derivation only.
     pub upper_bounds: HashMap<String, i128>,
     pub return_var: Option<(String, Ty)>,
+    /// Constant return tracking: None = no return seen,
+    /// Some(None) = non-constant/differing return,
+    /// Some(Some(v)) = every return so far is sound const v.
+    pub return_const: Option<Option<i128>>,
+    /// Unique id of the enclosing action/helper invocation.
+    pub inline_id: u64,
     pub done_flag: Option<String>,
     /// (break flag, continue flag) per enclosing loop.
     pub loop_flags: Vec<(String, String)>,
@@ -2174,12 +2529,20 @@ pub struct Env {
 
 impl Env {
     pub fn new(body_id: &str, action: &str, subst: Subst) -> Env {
+        static NEXT_INLINE_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let inline_id = NEXT_INLINE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Env {
             locals: HashMap::new(),
             aliases: HashMap::new(),
             const_locals: HashMap::new(),
+            const_sound: HashSet::new(),
+            cond_depth: 0,
+            const_stack: Vec::new(),
             upper_bounds: HashMap::new(),
             return_var: None,
+            return_const: None,
+            inline_id,
             done_flag: None,
             loop_flags: Vec::new(),
             body_id: body_id.to_string(),
@@ -2188,6 +2551,23 @@ impl Env {
             assert_gate: None,
             subst,
             self_type: None,
+        }
+    }
+
+    pub fn push_const_scope(&mut self) {
+        self.cond_depth += 1;
+        self.const_stack
+            .push((self.const_locals.clone(), self.const_sound.clone()));
+    }
+
+    pub fn pop_const_scope(&mut self) {
+        self.cond_depth -= 1;
+        if let Some((saved_locals, saved_sound)) = self.const_stack.pop() {
+            self.const_locals
+                .retain(|k, v| saved_locals.get(k) == Some(v));
+            self.const_sound.retain(|k| {
+                saved_sound.contains(k) && self.const_locals.contains_key(k)
+            });
         }
     }
 }
@@ -2283,6 +2663,22 @@ pub struct Emitter<'w> {
     /// assembly; drives the `obs_*` ports when exposed.
     pub signals: Vec<VersionSignal>,
     pub probe_ports: Vec<crate::ProbePort>,
+    /// done/brk/cont flag temps actually assigned 1 so far in
+    /// emission order. A guard on a flag not in this set is
+    /// constant-true at its program point (the only assignments
+    /// are the default 0 and break/continue/return sites, none
+    /// lowered yet — e.g. a const-pruned early return), so the
+    /// guard is omitted and constants flow through.
+    pub flags_may_set: HashSet<String>,
+    /// Pure-helper CSE caches (see inline_fn).
+    pub cse_cache: HashMap<String, Value>,
+    pub const_cse_cache: HashMap<String, Value>,
+    pub local_epoch: HashMap<String, u64>,
+    /// A Verilog real-arithmetic float op was emitted (the
+    /// latency simulation model): the module header flags
+    /// NON-SYNTHESIZABLE. Packed float storage/ports and
+    /// bit-level classify/abs/neg do not set it.
+    pub latency_sim_used: bool,
 }
 
 pub fn is_simple_expr(e: &str) -> bool {
@@ -2296,7 +2692,38 @@ pub fn is_simple_expr(e: &str) -> bool {
         && e.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// All-zero literal at width `w`: SV `'0` fills the assignment
+/// context; VPP/Verilog-2001 needs the sized form.
+pub(crate) fn zero_lit(dialect: Dialect, w: u32) -> String {
+    match dialect {
+        Dialect::Sv => "'0".to_string(),
+        Dialect::Vpp => format!("{}'b0", w.max(1)),
+    }
+}
+
+/// All-ones literal at width `w` (SV `'1` fills; Verilog needs
+/// a replication -- `w'b1` would be the value 1).
+pub(crate) fn ones_lit(dialect: Dialect, w: u32) -> String {
+    match dialect {
+        Dialect::Sv => "'1".to_string(),
+        Dialect::Vpp if w <= 1 => "1'b1".to_string(),
+        Dialect::Vpp => format!("{{{w}{{1'b1}}}}"),
+    }
+}
+
 impl<'w> Emitter<'w> {
+    pub fn dialect(&self) -> Dialect {
+        self.cfg.dialect
+    }
+    pub fn is_vpp(&self) -> bool {
+        self.cfg.dialect == Dialect::Vpp
+    }
+    pub fn zero_lit(&self, w: u32) -> String {
+        zero_lit(self.cfg.dialect, w)
+    }
+    pub fn ones_lit(&self, w: u32) -> String {
+        ones_lit(self.cfg.dialect, w)
+    }
     pub fn shape(&mut self, s: &str) {
         self.shapes.insert(s.to_string());
     }
@@ -2321,7 +2748,20 @@ impl<'w> Emitter<'w> {
         if !assigns.is_empty() {
             self.comment("port outputs from version temps");
             for (port, temp) in assigns {
-                self.line(format!("{port} = {temp};"));
+                if self.is_vpp() {
+                    // PPIO outputs are wires: land the final
+                    // value in a shadow reg once at end of phase
+                    // (continuous assign to the port in assemble).
+                    // Assigning the port wire directly from the
+                    // temp would propagate the temp's
+                    // default-then-set glitch downstream and
+                    // oscillate in event simulation across
+                    // ready/valid cycles between modules -- the
+                    // same reason SV assigns ports only here.
+                    self.line(format!("{port}_w = {temp};"));
+                } else {
+                    self.line(format!("{port} = {temp};"));
+                }
             }
         }
     }
@@ -2427,11 +2867,350 @@ impl<'w> Emitter<'w> {
         }
     }
 
+
+    /// Record a Verilog real-arithmetic float op: shape tag,
+    /// header flag, and the NON-SYNTHESIZABLE note (once).
+    pub fn mark_latency_sim(&mut self) {
+        self.shape("latency-sim-model-float");
+        self.latency_sim_used = true;
+        let note = "NON-SYNTHESIZABLE simulation model (EmitConfig::latency_sim_model): float compute uses Verilog real arithmetic ($bitstoreal/$realtobits/$sqrt) at accept; queue/countdown/handshake and cycle contract are exact, f64 ports/storage are packed 64-bit IEEE patterns. Exact-contract stdlib units (FpDivSqrtCL f32 28 / f64 57 cycles multicycle) go through the autosynth substitution registry, not this fallback. NaN payload/sign from real arithmetic is simulator-defined.".to_string();
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
+    fn f32_sim_refusal(&self, what: &str) -> EmitError {
+        EmitError(format!(
+            "f32 {what} in the float-latency simulation model is a named refusal (Verilog-2001 real is double, so an f32 sim model would double-round or need SV shortreal, which the VPP dialect cannot emit; f32 storage/ports/classify/to_bits/abs/negation carry as packed 32-bit patterns, and f32 div/sqrt at 28 cycles multicycle is the exact FpDivSqrt32CL contract via the autosynth registry)"
+        ))
+    }
+
+    /// Float binary op under the simulation model. f64
+    /// arithmetic/comparison is Verilog real arithmetic on
+    /// the packed patterns; `%` and bit/shift ops are named
+    /// refusals (Rust float `%` is fmod, which real `%` does
+    /// not spell; the autosynth registry likewise names it).
+    pub fn float_binary_values(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        op: BinOp,
+    ) -> Result<Value, EmitError> {
+        let op_name = match op {
+            BinOp::Add(_) => "+",
+            BinOp::Sub(_) => "-",
+            BinOp::Mul(_) => "*",
+            BinOp::Div(_) => "/",
+            BinOp::Rem(_) => "%",
+            BinOp::Eq(_) => "==",
+            BinOp::Ne(_) => "!=",
+            BinOp::Lt(_) => "<",
+            BinOp::Le(_) => "<=",
+            BinOp::Gt(_) => ">",
+            BinOp::Ge(_) => ">=",
+            _ => "operator",
+        };
+        if matches!(lhs.ty, Ty::Float { w: 32 }) || matches!(rhs.ty, Ty::Float { w: 32 }) {
+            return Err(self.f32_sim_refusal(&format!("operator {op_name}")));
+        }
+        if lhs.ty != (Ty::Float { w: 64 }) || rhs.ty != (Ty::Float { w: 64 }) {
+            return err(format!(
+                "float operator {op_name} between {} and {} in the latency simulation model is a named refusal (operands must both be f64; no implicit int/f32 conversion)",
+                lhs.ty.describe(),
+                rhs.ty.describe()
+            ));
+        }
+        match op {
+            BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) | BinOp::Div(_) => {
+                self.mark_latency_sim();
+                let ty = Ty::Float { w: 64 };
+                let expr = format!(
+                    "$realtobits($bitstoreal({}) {op_name} $bitstoreal({}))",
+                    lhs.expr, rhs.expr
+                );
+                Ok(self.temp(&ty, Some(&expr)))
+            }
+            BinOp::Eq(_)
+            | BinOp::Ne(_)
+            | BinOp::Lt(_)
+            | BinOp::Le(_)
+            | BinOp::Gt(_)
+            | BinOp::Ge(_) => {
+                self.mark_latency_sim();
+                Ok(Value::new(
+                    format!(
+                        "($bitstoreal({}) {op_name} $bitstoreal({}))",
+                        lhs.expr, rhs.expr
+                    ),
+                    Ty::Bool,
+                ))
+            }
+            BinOp::Rem(_) => err(
+                "float operator % in the latency simulation model is a named refusal (Rust f64 % is fmod; spell the truncating remainder explicitly or use the autosynth registry path)",
+            ),
+            _ => err(format!(
+                "float operator {op_name} in the latency simulation model is a named refusal"
+            )),
+        }
+    }
+
+    /// Float value method under the simulation model.
+    /// Bit-level methods (classify/to_bits/abs/copysign) are
+    /// exact packed-pattern ops for both widths and do not
+    /// flag the module non-synthesizable; f64 real methods
+    /// do. Unsupported methods are named refusals, never a
+    /// silent approximation (mul_add would double-round,
+    /// transcendentals have no Verilog-2001 real spelling
+    /// with Rust semantics).
+    pub fn float_method(
+        &mut self,
+        base: Value,
+        method: &str,
+        args: &[Expr],
+        env: &mut Env,
+    ) -> Result<Value, EmitError> {
+        let w = match base.ty {
+            Ty::Float { w } => w,
+            _ => return err("float method on a non-float value"),
+        };
+        let ty = base.ty.clone();
+        match method {
+            "to_bits" if args.is_empty() => {
+                self.shape("float-packed");
+                return Ok(Value::new(base.expr, Ty::Bits { w }));
+            }
+            "abs" if args.is_empty() => {
+                let base = self.materialize(base);
+                self.shape("float-packed");
+                return Ok(Value::new(
+                    format!("{{1'b0, {}[{}:0]}}", base.expr, w - 2),
+                    ty,
+                ));
+            }
+            "is_nan" | "is_infinite" | "is_finite" | "is_normal" | "is_sign_positive"
+            | "is_sign_negative"
+                if args.is_empty() =>
+            {
+                let base = self.materialize(base);
+                let (exp_hi, exp_lo, mant_hi) = if w == 64 {
+                    (62, 52, 51)
+                } else {
+                    (30, 23, 22)
+                };
+                let exp = format!("{}[{exp_hi}:{exp_lo}]", base.expr);
+                let mant = format!("{}[{mant_hi}:0]", base.expr);
+                let exp_all = int_literal(-1, exp_hi - exp_lo + 1);
+                let exp_zero = int_literal(0, exp_hi - exp_lo + 1);
+                let mant_zero = int_literal(0, mant_hi + 1);
+                let expr = match method {
+                    "is_nan" => format!("(({exp} == {exp_all}) && ({mant} != {mant_zero}))"),
+                    "is_infinite" => {
+                        format!("(({exp} == {exp_all}) && ({mant} == {mant_zero}))")
+                    }
+                    "is_finite" => format!("({exp} != {exp_all})"),
+                    "is_normal" => {
+                        format!("(({exp} != {exp_zero}) && ({exp} != {exp_all}))")
+                    }
+                    "is_sign_positive" => format!("({}[{}] == 1'b0)", base.expr, w - 1),
+                    _ => format!("({}[{}] == 1'b1)", base.expr, w - 1),
+                };
+                self.shape("float-packed");
+                return Ok(Value::new(expr, Ty::Bool));
+            }
+            "copysign" => {
+                let sign = self.lower_expr(one_float_arg(args, method)?, env, Some(&ty))?;
+                let sign = self.coerce(sign, &ty)?;
+                let base = self.materialize(base);
+                let sign = self.materialize(sign);
+                self.shape("float-packed");
+                return Ok(Value::new(
+                    format!("{{{}[{}], {}[{}:0]}}", sign.expr, w - 1, base.expr, w - 2),
+                    ty,
+                ));
+            }
+            _ => {}
+        }
+        if w == 32 {
+            return Err(self.f32_sim_refusal(&format!("method {method}()")));
+        }
+        match method {
+            "sqrt" | "floor" | "ceil" | "trunc" | "recip" if args.is_empty() => {
+                self.mark_latency_sim();
+                let r = format!("$bitstoreal({})", base.expr);
+                let real = match method {
+                    "sqrt" => format!("$sqrt({r})"),
+                    "floor" => format!("$floor({r})"),
+                    "ceil" => format!("$ceil({r})"),
+                    "trunc" => format!("(({r} >= 0.0) ? $floor({r}) : $ceil({r}))"),
+                    _ => format!("(1.0 / {r})"),
+                };
+                Ok(self.temp(&ty, Some(&format!("$realtobits({real})"))))
+            }
+            "min" | "max" => {
+                let other = self.lower_expr(one_float_arg(args, method)?, env, Some(&ty))?;
+                let other = self.coerce(other, &ty)?;
+                let a = self.materialize(base);
+                let b = self.materialize(other);
+                self.mark_latency_sim();
+                // Rust min/max: a NaN operand yields the other
+                // operand; the zero sign follows the first
+                // operand (Rust leaves it unspecified).
+                let (ra, rb) = (
+                    format!("$bitstoreal({})", a.expr),
+                    format!("$bitstoreal({})", b.expr),
+                );
+                let lt = if method == "min" { "<" } else { ">" };
+                let expr = format!(
+                    "(({ra} {lt} {rb}) ? {} : (({rb} {lt} {ra}) ? {} : (({ra} == {rb}) ? {} : (( !({ra} == {ra})) ? {} : {}))))",
+                    a.expr, b.expr, a.expr, b.expr, a.expr
+                );
+                Ok(self.temp(&ty, Some(&expr)))
+            }
+            "signum" if args.is_empty() => {
+                let base = self.materialize(base);
+                self.shape("float-packed");
+                let nan = format!(
+                    "(({}[62:52] == {}) && ({}[51:0] != {}))",
+                    base.expr,
+                    int_literal(-1, 11),
+                    base.expr,
+                    int_literal(0, 52)
+                );
+                let expr = format!(
+                    "({nan} ? {} : ({}[63] ? {} : {}))",
+                    base.expr,
+                    base.expr,
+                    int_literal((-1.0f64).to_bits() as i128, 64),
+                    int_literal(1.0f64.to_bits() as i128, 64)
+                );
+                Ok(self.temp(&ty, Some(&expr)))
+            }
+            _ => err(format!(
+                "float method {method}() in the latency simulation model is a named refusal (supported: sqrt/abs/min/max/floor/ceil/trunc/recip/signum/copysign, classify, to_bits/from_bits; mul_add would double-round and transcendentals have no Rust-semantics Verilog-2001 real spelling — use the autosynth registry / a blackbox FP unit)"
+            )),
+        }
+    }
+
+    /// Integer -> f64 cast under the simulation model:
+    /// exact chunk conversion to real (16-bit chunks are
+    /// exact in double; hi*2^32 + lo rounds once, to nearest
+    /// even, which is the Rust `as` conversion), sign applied
+    /// to the magnitude for signed sources.
+    pub fn int_to_f64(&mut self, src: Value) -> Result<Value, EmitError> {
+        let (w, signed) = match &src.ty {
+            Ty::Int { w, signed } => (*w, *signed),
+            Ty::Usize => (32, false),
+            Ty::Isize => (32, true),
+            _ => {
+                return err(format!(
+                    "cast from {} to f64 in the latency simulation model is a named refusal",
+                    src.ty.describe()
+                ))
+            }
+        };
+        if w > 64 {
+            return err(
+                "128-bit integer cast to f64 in the latency simulation model is a named refusal (narrow first, or use the autosynth registry fcvt path)",
+            );
+        }
+        let src = self.materialize(src);
+        let x64 = self.resize_value(&src.expr, w, signed, 64);
+        let x = self.temp(
+            &Ty::Int {
+                w: 64,
+                signed: false,
+            },
+            Some(&x64),
+        );
+        let mag = if signed {
+            let m = self.temp(
+                &Ty::Int {
+                    w: 64,
+                    signed: false,
+                },
+                Some(&format!(
+                    "({}[63] ? (~{} + {}) : {})",
+                    x.expr,
+                    x.expr,
+                    int_literal(1, 64),
+                    x.expr
+                )),
+            );
+            m.expr
+        } else {
+            x.expr.clone()
+        };
+        let real = format!(
+            "((($itor({mag}[63:48]) * 65536.0 + $itor({mag}[47:32])) * 4294967296.0) + ($itor({mag}[31:16]) * 65536.0 + $itor({mag}[15:0])))"
+        );
+        self.mark_latency_sim();
+        let expr = if signed {
+            format!("$realtobits({}[63] ? -({real}) : ({real}))", x.expr)
+        } else {
+            format!("$realtobits({real})")
+        };
+        Ok(self.temp(&Ty::Float { w: 64 }, Some(&expr)))
+    }
+
+    /// Float literal value (packed pattern) under the
+    /// simulation model; named refusal without the opt-in.
+    pub fn float_lit_value(
+        &mut self,
+        lit: &syn::LitFloat,
+        expected: Option<&Ty>,
+    ) -> Result<Value, EmitError> {
+        if !self.cfg.latency_sim_model {
+            return err(
+                "float literal is excluded from the synth subset (MVP); opt into the NON-SYNTHESIZABLE float-latency simulation model with EmitConfig::latency_sim_model(true) or carry a Bits pattern",
+            );
+        }
+        let width = match lit.suffix() {
+            "f32" => 32,
+            "f64" => 64,
+            "" => match expected {
+                Some(Ty::Float { w }) => *w,
+                _ => 64,
+            },
+            other => {
+                return err(format!(
+                    "float literal suffix {other} is a named refusal in the latency simulation model"
+                ))
+            }
+        };
+        let bits: u64 = if width == 32 {
+            lit.base10_parse::<f32>()
+                .map_err(|e| EmitError(format!("float literal: {e}")))?
+                .to_bits() as u64
+        } else {
+            lit.base10_parse::<f64>()
+                .map_err(|e| EmitError(format!("float literal: {e}")))?
+                .to_bits()
+        };
+        self.shape("float-packed");
+        Ok(Value::new(
+            int_literal(bits as i128, width),
+            Ty::Float { w: width },
+        ))
+    }
+
     /// Resize/coerce a value to an expected type (int-like and
     /// bool coercions only; packed types must match exactly).
     pub fn coerce(&mut self, v: Value, expected: &Ty) -> Result<Value, EmitError> {
         if &v.ty == expected {
             return Ok(v);
+        }
+        // Probe payload (spec §1): a ProbeVal<T> value coerces
+        // only to the identical ProbeVal<T> (handled above).
+        // Coercing it to bool/int/unit (branch, arithmetic) or
+        // another ProbeVal<U> would read or launder the tag;
+        // name it instead of the generic mismatch / the
+        // zero-width-to-zero-width pass below.
+        if matches!(v.ty, Ty::ProbeVal(_)) || matches!(expected, Ty::ProbeVal(_)) {
+            return err(format!(
+                "probe payload (spec \u{a7}1): value of {} used where {} expected; ProbeVal<T> is write/transform-only in design code and zero-width in SV \u{2014} it cannot feed a branch, arithmetic, or another type, and .probe_value() is testbench-only",
+                v.ty.describe(),
+                expected.describe()
+            ));
         }
         if v.width() == 0 && expected.width() == 0 {
             return Ok(Value::new("1'b0", expected.clone()));
@@ -2665,12 +3444,176 @@ impl<'w> Emitter<'w> {
 
     /// Constant-expression lowering for state defaults and config
     /// values: pure packed concatenation/literals, no temps.
+
+    /// Constant float expression as packed bits at `width`
+    /// (state defaults / config values / const items under
+    /// the simulation model): literals, associated
+    /// constants, negation, `+ - * /` in the target width's
+    /// arithmetic, sqrt/abs/min/max, and casts. Host
+    /// evaluation is exact for these (same IEEE ops).
+    pub fn const_float_eval(&self, e: &Expr, width: u32, subst: &Subst) -> Option<u64> {
+        let bits_of = |v: f64| -> u64 {
+            if width == 32 {
+                (v as f32).to_bits() as u64
+            } else {
+                v.to_bits()
+            }
+        };
+        let val_of = |bits: u64| -> f64 {
+            if width == 32 {
+                f32::from_bits(bits as u32) as f64
+            } else {
+                f64::from_bits(bits)
+            }
+        };
+        match e {
+            Expr::Lit(l) => match &l.lit {
+                syn::Lit::Float(f) => {
+                    if width == 32 {
+                        f.base10_parse::<f32>().ok().map(|v| v.to_bits() as u64)
+                    } else {
+                        f.base10_parse::<f64>().ok().map(|v| v.to_bits())
+                    }
+                }
+                syn::Lit::Int(i) => parse_int_lit(i).map(|v| bits_of(v as f64)),
+                _ => None,
+            },
+            Expr::Paren(p) => self.const_float_eval(&p.expr, width, subst),
+            Expr::Group(g) => self.const_float_eval(&g.expr, width, subst),
+            Expr::Unary(u) if matches!(u.op, UnOp::Neg(_)) => {
+                let bits = self.const_float_eval(&u.expr, width, subst)?;
+                Some(bits ^ (1u64 << (width - 1)))
+            }
+            Expr::Binary(b) => {
+                let l = val_of(self.const_float_eval(&b.left, width, subst)?);
+                let r = val_of(self.const_float_eval(&b.right, width, subst)?);
+                let v = match b.op {
+                    BinOp::Add(_) => l + r,
+                    BinOp::Sub(_) => l - r,
+                    BinOp::Mul(_) => l * r,
+                    BinOp::Div(_) => l / r,
+                    _ => return None,
+                };
+                // f32 arithmetic rounds at f32, not via f64.
+                if width == 32 {
+                    let (l, r) = (l as f32, r as f32);
+                    let v = match b.op {
+                        BinOp::Add(_) => l + r,
+                        BinOp::Sub(_) => l - r,
+                        BinOp::Mul(_) => l * r,
+                        BinOp::Div(_) => l / r,
+                        _ => return None,
+                    };
+                    Some(v.to_bits() as u64)
+                } else {
+                    Some(v.to_bits())
+                }
+            }
+            Expr::Path(p) => {
+                let segs: Vec<String> = p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                if let Some((w, bits)) =
+                    float_assoc_const(&segs, Some(&Ty::Float { w: width }))
+                {
+                    return Some(if w == width {
+                        bits
+                    } else if w == 32 {
+                        (f32::from_bits(bits as u32) as f64).to_bits()
+                    } else {
+                        (f64::from_bits(bits) as f32).to_bits() as u64
+                    });
+                }
+                if segs.len() == 1 {
+                    if let Some((_, ce)) = self.world.consts.get(&segs[0]).cloned() {
+                        return self.const_float_eval(&ce, width, subst);
+                    }
+                    if let Some(v) = subst.consts.get(&segs[0]) {
+                        return Some(bits_of(*v as f64));
+                    }
+                }
+                if segs.len() >= 2 {
+                    let key = format!(
+                        "{}::{}",
+                        segs[segs.len() - 2],
+                        segs.last().cloned().unwrap_or_default()
+                    );
+                    if let Some((_, ce)) = self.world.consts.get(&key).cloned() {
+                        return self.const_float_eval(&ce, width, subst);
+                    }
+                }
+                None
+            }
+            Expr::Cast(c) => {
+                let target = self.resolver.resolve_type(&c.ty, subst).ok()?;
+                match target {
+                    Ty::Float { w } => {
+                        let bits = self.const_float_eval(&c.expr, w, subst)?;
+                        Some(if w == width {
+                            bits
+                        } else if w == 32 {
+                            (f32::from_bits(bits as u32) as f64).to_bits()
+                        } else {
+                            (f64::from_bits(bits) as f32).to_bits() as u64
+                        })
+                    }
+                    _ => None,
+                }
+            }
+            Expr::MethodCall(mc) => {
+                let recv = val_of(self.const_float_eval(&mc.receiver, width, subst)?);
+                let v = match mc.method.to_string().as_str() {
+                    "sqrt" if mc.args.is_empty() => recv.sqrt(),
+                    "abs" if mc.args.is_empty() => recv.abs(),
+                    "min" | "max" if mc.args.len() == 1 => {
+                        let other =
+                            val_of(self.const_float_eval(&mc.args[0], width, subst)?);
+                        if mc.method == "min" {
+                            recv.min(other)
+                        } else {
+                            recv.max(other)
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(bits_of(v))
+            }
+            _ => None,
+        }
+    }
+
     pub fn const_lower(
         &mut self,
         e: &Expr,
         expected: &Ty,
         subst: &Subst,
     ) -> Result<String, EmitError> {
+        if let Ty::Float { w } = expected {
+            if !self.cfg.latency_sim_model {
+                return err(
+                    "float constant is excluded from the synth subset (MVP); opt into EmitConfig::latency_sim_model(true) for the NON-SYNTHESIZABLE simulation model",
+                );
+            }
+            if let Some(bits) = self.const_float_eval(e, *w, subst) {
+                self.shape("float-packed");
+                return Ok(int_literal(bits as i128, *w));
+            }
+            return err(format!(
+                "float constant `{}` is not elaboration-constant in the latency simulation model (named refusal)",
+                e.to_token_stream()
+            ));
+        }
+        // ProbeVal<T> constant (spec §1 probe payload): state
+        // defaults `ProbeVal::new(0)` / `::default()` /
+        // `[ProbeVal::new(0); N]` (the repeat arm recurses
+        // here) are zero-width; the stamped value is excluded.
+        if matches!(expected, Ty::ProbeVal(_)) {
+            self.shape("probe-val");
+            return Ok("1'b0".to_string());
+        }
         match e {
             Expr::Lit(l) => match &l.lit {
                 syn::Lit::Int(i) => {
@@ -2813,11 +3756,11 @@ impl<'w> Emitter<'w> {
                     }
                     if let Ty::Struct { fields, .. } = expected {
                         // Tuple struct construction.
-                        let mut parts = Vec::new();
+                        let mut parts: Vec<(String, u32)> = Vec::new();
                         for (a, (_, ft)) in c.args.iter().zip(fields.iter()) {
-                            parts.push(self.const_lower(a, ft, subst)?);
+                            parts.push((self.const_lower(a, ft, subst)?, ft.width()));
                         }
-                        return Ok(concat_parts(&parts));
+                        return Ok(concat_typed(&parts));
                     }
                 }
                 err(format!(
@@ -2827,7 +3770,7 @@ impl<'w> Emitter<'w> {
             }
             Expr::Struct(s) => {
                 if let Ty::Struct { fields, .. } = expected {
-                    let mut parts = Vec::new();
+                    let mut parts: Vec<(String, u32)> = Vec::new();
                     for (fname, fty) in fields {
                         let fv = s
                             .fields
@@ -2839,9 +3782,9 @@ impl<'w> Emitter<'w> {
                             .ok_or_else(|| {
                                 EmitError(format!("struct constant missing field {fname}"))
                             })?;
-                        parts.push(self.const_lower(&fv.expr, fty, subst)?);
+                        parts.push((self.const_lower(&fv.expr, fty, subst)?, fty.width()));
                     }
-                    return Ok(concat_parts(&parts));
+                    return Ok(concat_typed(&parts));
                 }
                 if let Ty::Enum { variants, .. } = expected {
                     let vname = path_last(&s.path);
@@ -2866,26 +3809,26 @@ impl<'w> Emitter<'w> {
             }
             Expr::Tuple(t) => {
                 if let Ty::Tuple(es) = expected {
-                    let mut parts = Vec::new();
+                    let mut parts: Vec<(String, u32)> = Vec::new();
                     for (a, et) in t.elems.iter().zip(es.iter()) {
-                        parts.push(self.const_lower(a, et, subst)?);
+                        parts.push((self.const_lower(a, et, subst)?, et.width()));
                     }
-                    return Ok(concat_parts(&parts));
+                    return Ok(concat_typed(&parts));
                 }
                 err("tuple constant with non-tuple expected type")
             }
             Expr::Array(a) => {
                 if let Ty::Array(elem, len) = expected {
                     // Element 0 at LSB: concat in reverse order.
-                    let mut parts = Vec::new();
+                    let mut parts: Vec<(String, u32)> = Vec::new();
                     for e in &a.elems {
-                        parts.push(self.const_lower(e, elem, subst)?);
+                        parts.push((self.const_lower(e, elem, subst)?, elem.width()));
                     }
                     if parts.len() != *len {
                         return err("array constant length mismatch");
                     }
                     parts.reverse();
-                    return Ok(concat_parts(&parts));
+                    return Ok(concat_typed(&parts));
                 }
                 err("array constant with non-array expected type")
             }
@@ -2911,7 +3854,19 @@ impl<'w> Emitter<'w> {
 
     pub fn enum_const(&self, ty: &Ty, variant: usize, payload_parts: &[String]) -> String {
         let (tag_w, payload_w) = ty.enum_parts().unwrap_or((0, 0));
-        let payload_concat = concat_parts(payload_parts);
+        // Zero-width payload parts (unit, ProbeVal) pack no
+        // bits: drop them before concatenating.
+        let payload_parts: Vec<String> = match ty {
+            Ty::Enum { variants, .. } => variants[variant]
+                .1
+                .iter()
+                .zip(payload_parts.iter())
+                .filter(|(t, _)| t.width() > 0)
+                .map(|(_, p)| p.clone())
+                .collect(),
+            _ => payload_parts.to_vec(),
+        };
+        let payload_concat = concat_parts(&payload_parts);
         let payload_used: u32 = match ty {
             Ty::Enum { variants, .. } => variants[variant].1.iter().map(|t| t.width()).sum(),
             _ => 0,
@@ -3270,35 +4225,36 @@ impl<'w> Emitter<'w> {
                     Some(Ty::Tuple(es)) => es.clone(),
                     _ => Vec::new(),
                 };
-                let mut parts = Vec::new();
+                let mut parts: Vec<(String, u32)> = Vec::new();
                 let mut tys = Vec::new();
                 for (i, e) in t.elems.iter().enumerate() {
                     let v = self.lower_expr(e, env, exp_elems.get(i))?;
-                    parts.push(v.expr.clone());
+                    parts.push((v.expr.clone(), v.width()));
                     tys.push(v.ty.clone());
                 }
                 self.shape("tuple-value");
-                Ok(Value::new(concat_parts(&parts), Ty::Tuple(tys)))
+                // Zero-width elements (unit, ProbeVal) pack no bits.
+                Ok(Value::new(concat_typed(&parts), Ty::Tuple(tys)))
             }
             Expr::Array(a) => {
                 let (elem_ty, len) = match expected {
                     Some(Ty::Array(e, n)) => (Some((**e).clone()), Some(*n)),
                     _ => (None, None),
                 };
-                let mut parts = Vec::new();
+                let mut parts: Vec<(String, u32)> = Vec::new();
                 let mut et = elem_ty.clone();
                 for e in &a.elems {
                     let v = self.lower_expr(e, env, et.as_ref())?;
                     if et.is_none() {
                         et = Some(v.ty.clone());
                     }
-                    parts.push(v.expr.clone());
+                    parts.push((v.expr.clone(), v.width()));
                 }
                 let et = et.unwrap_or(Ty::Unit);
                 let n = len.unwrap_or(parts.len());
                 parts.reverse();
                 self.shape("array-literal");
-                Ok(Value::new(concat_parts(&parts), Ty::Array(Box::new(et), n)))
+                Ok(Value::new(concat_typed(&parts), Ty::Array(Box::new(et), n)))
             }
             Expr::Repeat(r) => {
                 let len = self
@@ -3353,6 +4309,7 @@ impl<'w> Emitter<'w> {
             }
             Expr::Break(_) => {
                 if let Some((brk, _)) = env.loop_flags.last().cloned() {
+                    self.flags_may_set.insert(brk.clone());
                     self.line(format!("{brk} = 1'b1;"));
                 } else {
                     return err("break outside a loop in synth action");
@@ -3361,6 +4318,7 @@ impl<'w> Emitter<'w> {
             }
             Expr::Continue(_) => {
                 if let Some((_, cont)) = env.loop_flags.last().cloned() {
+                    self.flags_may_set.insert(cont.clone());
                     self.line(format!("{cont} = 1'b1;"));
                 } else {
                     return err("continue outside a loop in synth action");
@@ -3434,7 +4392,7 @@ impl<'w> Emitter<'w> {
                     });
                 Ok(Value::new(int_literal(v, ty.width()), ty))
             }
-            syn::Lit::Float(_) => err("float literal is excluded from the synth subset (MVP)"),
+            syn::Lit::Float(f) => self.float_lit_value(f, expected),
             syn::Lit::Char(_) => err("char literal is excluded from the synth subset"),
             syn::Lit::Str(_) => err("string literal in synth action (only assert messages)"),
             _ => err("unsupported literal in synth action"),
@@ -3456,6 +4414,23 @@ impl<'w> Emitter<'w> {
         if segs.len() == 1 {
             let name = &segs[0];
             if let Some(local) = env.locals.get(name).cloned() {
+                // Sound-constant local: substitute the literal.
+                // This is what lets bounds assertions, branch
+                // conditions, and index selects fold in helper
+                // loop unrolls (mask/plru/lru walks).
+                if env.const_sound.contains(name) {
+                    if let Some(v) = env.const_locals.get(name).copied() {
+                        if local.ty == Ty::Bool {
+                            return Ok(Value::bool_lit(v != 0));
+                        }
+                        if local.ty.is_int_like() {
+                            return Ok(Value::new(
+                                int_literal(v, local.ty.width()),
+                                local.ty,
+                            ));
+                        }
+                    }
+                }
                 return Ok(Value::new(local.sv, local.ty));
             }
             if let Some(alias) = env.aliases.get(name).cloned() {
@@ -3517,6 +4492,24 @@ impl<'w> Emitter<'w> {
                     0
                 };
                 return Ok(Value::new(int_literal(v, w), Ty::Bits { w }));
+            }
+        }
+        // Associated float constant (f64::INFINITY,
+        // std::f64::consts::PI, ...): packed pattern under
+        // the simulation model, named refusal without it.
+        if segs.len() >= 2 {
+            if let Some((w, bits)) = float_assoc_const(&segs, expected) {
+                if !self.cfg.latency_sim_model {
+                    return err(format!(
+                        "float constant {} is excluded from the synth subset (MVP); opt into EmitConfig::latency_sim_model(true) for the NON-SYNTHESIZABLE simulation model",
+                        segs.join("::")
+                    ));
+                }
+                self.shape("float-packed");
+                return Ok(Value::new(
+                    int_literal(bits as i128, w),
+                    Ty::Float { w },
+                ));
             }
         }
         // Enum unit variant / Bits::ZERO / qualified const.
@@ -3601,6 +4594,10 @@ impl<'w> Emitter<'w> {
                         "probe field {} read in checked code (probe layers, spec §1): probes are observation only",
                         f.name
                     )),
+                    FieldClass::Ghost => err(format!(
+                        "ghost field {} read in checked code (Tier 2 ghost state): ghost state is formal-only history and is not in the SV path",
+                        f.name
+                    )),
                 }
             }
         }
@@ -3649,6 +4646,9 @@ impl<'w> Emitter<'w> {
                         }
                         FieldClass::Probe => err(format!(
                             "probe field {name} read in checked code (probe layers, spec §1): probes are observation only and never feed design logic"
+                        )),
+                        FieldClass::Ghost => err(format!(
+                            "ghost field {name} read in checked code (Tier 2 ghost state): ghost state is formal-only history, readable in contracts/invariants/sva! and the test harness, never in design logic or SV emission"
                         )),
                     };
                 }
@@ -3948,6 +4948,17 @@ impl<'w> Emitter<'w> {
         match u.op {
             UnOp::Not(_) => {
                 let v = self.lower_expr(&u.expr, env, expected)?;
+                if v.ty.contains_probe_val() {
+                    return err(format!(
+                        "probe payload (spec §1): operator ! over {} reads a ProbeVal<T> tag into design logic; probe payload is write/transform-only and excluded from SV/VPP emission",
+                        v.ty.describe()
+                    ));
+                }
+                if v.ty.is_float() {
+                    return err(
+                        "float operator ! in the latency simulation model is a named refusal",
+                    );
+                }
                 let ty = v.ty.clone();
                 // Rust `!` is logical not on bool and bitwise
                 // not on Bits/integers (`!x` in pop_count_at_least
@@ -3979,6 +4990,18 @@ impl<'w> Emitter<'w> {
                 }
                 let v = self.lower_expr(&u.expr, env, expected)?;
                 match &v.ty {
+                    Ty::Float { w } => {
+                        // Sign-bit flip: exact for both widths,
+                        // NaN payload preserved (Rust -x).
+                        let w = *w;
+                        let ty = v.ty.clone();
+                        let v = self.materialize(v);
+                        self.shape("float-packed");
+                        Ok(Value::new(
+                            format!("{{~{}[{}], {}[{}:0]}}", v.expr, w - 1, v.expr, w - 2),
+                            ty,
+                        ))
+                    }
                     Ty::Bits { .. } => {
                         let ty = v.ty.clone();
                         Ok(Value::new(
@@ -4038,6 +5061,13 @@ impl<'w> Emitter<'w> {
         let target = self.resolver.resolve_type(&c.ty, &env.subst)?;
         // Enum -> int discriminant.
         let src = self.lower_expr(&c.expr, env, None)?;
+        if src.ty.contains_probe_val() || target.contains_probe_val() {
+            return err(format!(
+                "probe payload (spec §1): cast from {} to {} would read or launder a ProbeVal<T> tag; probe payload is write/transform-only and excluded from SV/VPP emission",
+                src.ty.describe(),
+                target.describe()
+            ));
+        }
         if let Ty::Enum { .. } = &src.ty {
             let (tag_w, payload_w) = src.ty.enum_parts().unwrap();
             let src_m = self.materialize(src);
@@ -4057,6 +5087,26 @@ impl<'w> Emitter<'w> {
             self.shape("enum-discriminant-cast");
             return self.coerce(v, &target);
         }
+        if src.ty.is_float() || target.is_float() {
+            self.shape("cast");
+            return match (&src.ty, &target) {
+                (Ty::Float { w: a }, Ty::Float { w: b }) if a == b => Ok(src),
+                (Ty::Float { w: 32 }, Ty::Float { w: 64 })
+                | (Ty::Float { w: 64 }, Ty::Float { w: 32 }) => {
+                    Err(self.f32_sim_refusal("cast to/from f64"))
+                }
+                (Ty::Float { .. }, _) => err(format!(
+                    "float cast to {} in the latency simulation model is a named refusal (Rust float->int saturates with NaN -> 0, which Verilog $rtoi does not spell; use the autosynth registry fcvt path or a blackbox FP unit)",
+                    target.describe()
+                )),
+                (_, Ty::Float { w: 32 }) => Err(self.f32_sim_refusal("cast from integer")),
+                (_, Ty::Float { w: 64 }) => self.int_to_f64(src),
+                _ => err(format!(
+                    "cast to {} is not lowerable in the synth subset",
+                    target.describe()
+                )),
+            };
+        }
         if target.is_int_like() || target == Ty::Bool {
             self.shape("cast");
             return self.coerce(src, &target);
@@ -4065,6 +5115,100 @@ impl<'w> Emitter<'w> {
             "cast to {} is not lowerable in the synth subset",
             target.describe()
         ))
+    }
+
+    /// Both-operands-constant fold for binary ops. Returns
+    /// None when either operand is not a literal or the
+    /// operation would fault in CL (plain overflow, div/rem
+    /// by zero or MIN/-1, shift amount out of range): the
+    /// unfolder path then emits the fault assertion, so a
+    /// fold never hides a fault.
+    fn fold_const_binary(&self, op: BinOp, lhs: &Value, rhs: &Value) -> Option<Value> {
+        let ty = &lhs.ty;
+        if !(ty.is_int_like() || *ty == Ty::Bool) {
+            return None;
+        }
+        let w = ty.width().max(1);
+        if w >= 127 {
+            return None;
+        }
+        let lc = const_of_expr(&lhs.expr)?;
+        let rc = const_of_expr(&rhs.expr)?;
+        let signed = ty.is_signed();
+        let interp = |v: i128, w: u32, signed: bool| -> i128 {
+            if signed && v >= (1i128 << (w - 1)) {
+                v - (1i128 << w)
+            } else {
+                v
+            }
+        };
+        let l = interp(lc, w, signed);
+        let (min, max) = if signed {
+            (-(1i128 << (w - 1)), (1i128 << (w - 1)) - 1)
+        } else {
+            (0, (1i128 << w) - 1)
+        };
+        let lit = |v: i128| Value::new(int_literal(v, w), ty.clone());
+        match op {
+            BinOp::Eq(_) => Some(Value::bool_lit(lc == rc)),
+            BinOp::Ne(_) => Some(Value::bool_lit(lc != rc)),
+            BinOp::Lt(_) | BinOp::Le(_) | BinOp::Gt(_) | BinOp::Ge(_) => {
+                let r = interp(rc, w, signed);
+                Some(Value::bool_lit(match op {
+                    BinOp::Lt(_) => l < r,
+                    BinOp::Le(_) => l <= r,
+                    BinOp::Gt(_) => l > r,
+                    _ => l >= r,
+                }))
+            }
+            BinOp::Add(_) | BinOp::Sub(_) | BinOp::Mul(_) => {
+                let r = interp(rc, w, signed);
+                let v = match op {
+                    BinOp::Add(_) => l.checked_add(r)?,
+                    BinOp::Sub(_) => l.checked_sub(r)?,
+                    _ => l.checked_mul(r)?,
+                };
+                if matches!(ty, Ty::Bits { .. }) {
+                    // Bits arithmetic wraps by definition.
+                    Some(lit(v))
+                } else if v < min || v > max {
+                    None
+                } else {
+                    Some(lit(v))
+                }
+            }
+            BinOp::Div(_) | BinOp::Rem(_) => {
+                let r = interp(rc, w, signed);
+                if r == 0 || (l == min && r == -1) {
+                    return None;
+                }
+                Some(lit(if matches!(op, BinOp::Div(_)) {
+                    l / r
+                } else {
+                    l % r
+                }))
+            }
+            BinOp::BitAnd(_) => Some(lit(lc & rc)),
+            BinOp::BitOr(_) => Some(lit(lc | rc)),
+            BinOp::BitXor(_) => Some(lit(lc ^ rc)),
+            BinOp::Shl(_) | BinOp::Shr(_) => {
+                // Shift amount is the rhs in its own type.
+                let rw = rhs.ty.width().max(1);
+                let amt = interp(rc, rw, rhs.ty.is_signed());
+                if amt < 0 || amt >= w as i128 {
+                    return None;
+                }
+                let amt = amt as u32;
+                if matches!(op, BinOp::Shl(_)) {
+                    Some(lit(lc << amt))
+                } else if signed {
+                    Some(lit(l >> amt))
+                } else {
+                    Some(lit(lc >> amt))
+                }
+            }
+            _ => None,
+        }
     }
 
     fn lower_binary(
@@ -4086,7 +5230,9 @@ impl<'w> Emitter<'w> {
                 };
                 self.line(format!("if ({cond}) begin"));
                 self.indent += 1;
+                env.push_const_scope();
                 let rhs = self.lower_expr(&b.right, env, Some(&Ty::Bool))?;
+                env.pop_const_scope();
                 let rhs = self.coerce(rhs, &Ty::Bool)?;
                 self.line(format!("{} = {};", result.expr, rhs.expr));
                 self.indent -= 1;
@@ -4155,6 +5301,26 @@ impl<'w> Emitter<'w> {
         } else {
             (lhs, rhs)
         };
+        // Probe payload (spec §1): no arithmetic, comparison,
+        // or bitwise op over a ProbeVal-carrying value — the
+        // tag is excluded from SV and must not feed logic
+        // (nor silently drop out of a struct comparison).
+        if lhs.ty.contains_probe_val() || rhs.ty.contains_probe_val() {
+            return err(format!(
+                "probe payload (spec §1): operator over {} / {} reads a ProbeVal<T> tag into design logic; probe payload is write/transform-only (ProbeVal::new, propagation, wrapping_add/wrapping_sub) and excluded from SV/VPP emission",
+                lhs.ty.describe(),
+                rhs.ty.describe()
+            ));
+        }
+        if lhs.ty.is_float() || rhs.ty.is_float() {
+            return self.float_binary_values(lhs, rhs, b.op);
+        }
+        if is_compare && (lhs.ty.contains_float() || rhs.ty.contains_float()) {
+            return err(format!(
+                "comparison of {} containing a float in the latency simulation model is a named refusal (packed bit equality is not float equality for NaN / signed zero; compare the float fields)",
+                lhs.ty.describe()
+            ));
+        }
         let ty = lhs.ty.clone();
         let w = ty.width().max(1);
         let op_str = match b.op {
@@ -4176,6 +5342,19 @@ impl<'w> Emitter<'w> {
             BinOp::Ge(_) => ">=",
             _ => return err("unsupported binary operator in synth action"),
         };
+        if let Some(v) = self.fold_const_binary(b.op, &lhs, &rhs) {
+            if matches!(b.op, BinOp::Div(_) | BinOp::Rem(_)) {
+                self.record_divmod(env, b, &lhs, &rhs);
+            }
+            self.shape(if is_compare {
+                "comparison"
+            } else if is_shift {
+                "shift"
+            } else {
+                "arithmetic"
+            });
+            return Ok(v);
+        }
         if is_compare {
             if lhs.ty != rhs.ty {
                 return err(format!(
@@ -4395,8 +5574,10 @@ impl<'w> Emitter<'w> {
     /// trailing state).
     fn assign_result(&mut self, result: &str, value: &str, env: &Env) {
         match &env.done_flag {
-            Some(done) => self.line(format!("if (!{done}) {result} = {value};")),
-            None => self.line(format!("{result} = {value};")),
+            Some(done) if self.flags_may_set.contains(done) => {
+                self.line(format!("if (!{done}) {result} = {value};"))
+            }
+            _ => self.line(format!("{result} = {value};")),
         }
     }
 
@@ -4415,9 +5596,11 @@ impl<'w> Emitter<'w> {
             let result = self.temp(&result_ty, None);
             self.line(format!("if ({cond}) begin"));
             self.indent += 1;
+            env.push_const_scope();
             let saved = env.locals.clone();
             self.bind_pattern(&let_e.pat, &scrut, env)?;
             let v = self.lower_block_value(&i.then_branch, env, expected)?;
+            env.pop_const_scope();
             if result_ty.width() > 0 {
                 let v = self.coerce(v, &result_ty)?;
                 self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -4427,7 +5610,9 @@ impl<'w> Emitter<'w> {
             if let Some((_, els)) = &i.else_branch {
                 self.line("end else begin");
                 self.indent += 1;
+                env.push_const_scope();
                 let v = self.lower_expr(els, env, expected)?;
+                env.pop_const_scope();
                 if result_ty.width() > 0 {
                     let v = self.coerce(v, &result_ty)?;
                     self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -4442,7 +5627,7 @@ impl<'w> Emitter<'w> {
         // width comparison): lower only the taken branch, so a
         // dead branch's unlowerable loop/helper never blocks
         // emission (`if DADDA { dadda_target(..) } else { .. }`).
-        if let Some(cv) = self.eval_const(&i.cond, env) {
+        if let Some(cv) = self.eval_const_sound(&i.cond, env) {
             self.shape("if-expr");
             if cv != 0 {
                 return self.lower_block_value(&i.then_branch, env, expected);
@@ -4478,8 +5663,10 @@ impl<'w> Emitter<'w> {
         let result = self.temp(&result_ty, None);
         self.line(format!("if ({}) begin", cond.expr));
         self.indent += 1;
+        env.push_const_scope();
         let saved = env.locals.clone();
         let v = self.lower_block_value(&i.then_branch, env, branch_expected.as_ref())?;
+        env.pop_const_scope();
         if result_ty.width() > 0 {
             let v = self.coerce(v, &result_ty)?;
             self.line(format!("{} = {};", result.expr, v.expr));
@@ -4489,7 +5676,9 @@ impl<'w> Emitter<'w> {
         if let Some((_, els)) = &i.else_branch {
             self.line("end else begin");
             self.indent += 1;
+            env.push_const_scope();
             let v = self.lower_expr(els, env, branch_expected.as_ref())?;
+            env.pop_const_scope();
             if result_ty.width() > 0 {
                 let v = self.coerce(v, &result_ty)?;
                 self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -4539,9 +5728,11 @@ impl<'w> Emitter<'w> {
                 self.line(format!("end else if ({cond}) begin"));
             }
             self.indent += 1;
+            env.push_const_scope();
             let saved = env.locals.clone();
             self.bind_pattern(&arm.pat, &scrut, env)?;
             let v = self.lower_expr(&arm.body, env, arm_expected.as_ref())?;
+            env.pop_const_scope();
             if result_ty.width() > 0 {
                 let v = self.coerce(v, &result_ty)?;
                 self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -4731,12 +5922,14 @@ impl<'w> Emitter<'w> {
             Pat::Wild(_) | Pat::Lit(_) | Pat::Path(_) => Ok(()),
             Pat::Ident(id) => {
                 let name = id.ident.to_string();
+                *self.local_epoch.entry(name.clone()).or_insert(0) += 1;
                 if name != "_" {
                     let sv = self.new_var(&name, &scrut.ty);
                     if scrut.width() > 0 {
                         self.line(format!("{sv} = {};", scrut.expr));
                     }
                     env.const_locals.remove(&name);
+                    env.const_sound.remove(&name);
                     env.upper_bounds.remove(&name);
                     env.locals.insert(
                         name,
@@ -4896,6 +6089,11 @@ impl<'w> Emitter<'w> {
     ) -> Result<Value, EmitError> {
         let name = path_last(&m.mac.path);
         match name.as_str() {
+            // Tier 2 ghost / stateful probe update: stripped
+            // from SV emission (byte-identical output
+            // with/without ghost/stateful-probe fields); no
+            // shape is recorded.
+            "ghost" | "probe" => Ok(Value::new("1'b0", Ty::Unit)),
             // const_lit!(expr) (§1 Const<T>): transparent; the
             // argument is a literal/const-generic expression and
             // folds like any elaboration constant.
@@ -4976,6 +6174,12 @@ impl<'w> Emitter<'w> {
     }
 
     pub fn lower_return(&mut self, expr: Option<&Expr>, env: &mut Env) -> Result<(), EmitError> {
+        let rc = expr.and_then(|e| self.eval_const_sound(e, env));
+        env.return_const = Some(match (env.return_const, rc) {
+            (None, v) => v,
+            (Some(Some(a)), Some(b)) if a == b => Some(a),
+            _ => None,
+        });
         if let Some((var, ty)) = env.return_var.clone() {
             if ty.width() > 0 {
                 if let Some(e) = expr {
@@ -4990,6 +6194,7 @@ impl<'w> Emitter<'w> {
             let _ = self.lower_expr(e, env, None)?;
         }
         if let Some(done) = env.done_flag.clone() {
+            self.flags_may_set.insert(done.clone());
             self.line(format!("{done} = 1'b1;"));
         }
         self.shape("early-return");
@@ -6221,12 +7426,21 @@ impl SiteScan<'_> {
                 }
             }
             Stmt::Macro(m) => {
-                if let Ok(args) =
-                    syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
-                        .parse2(m.mac.tokens.clone())
-                {
-                    for a in &args {
-                        self.expr(a, action);
+                let name = m
+                    .mac
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.ident.to_string())
+                    .unwrap_or_default();
+                if name != "ghost" && name != "probe" {
+                    if let Ok(args) =
+                        syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated
+                            .parse2(m.mac.tokens.clone())
+                    {
+                        for a in &args {
+                            self.expr(a, action);
+                        }
                     }
                 }
             }
@@ -6581,6 +7795,14 @@ impl<'w> Emitter<'w> {
         expected: Option<&Ty>,
     ) -> Result<Value, EmitError> {
         let method = mc.method.to_string();
+        // Probe payload read ban (spec §1): .probe_value() is
+        // testbench-only; SV/VPP emission excludes ProbeVal<T>
+        // entirely, so there is no value to read back.
+        if method == "probe_value" {
+            return err(
+                "probe payload (spec §1): `.probe_value()` in checked code reads a ProbeVal<T> tag back into design logic; probe payload is write/transform-only in design code, excluded from SV/VPP emission, and read from testbench code only",
+            );
+        }
         let args: Vec<Expr> = mc.args.iter().cloned().collect();
         let turbo: Vec<u32> = mc
             .turbofish
@@ -6872,6 +8094,56 @@ impl<'w> Emitter<'w> {
             }
         }
         // Receiver is a component field / alias?
+        // Nested-index State/Plain receiver
+        // (`self.p_q[r][c].wrapping_add(..)`): receiver_field
+        // keeps only the outermost index, so the field branch
+        // below would apply it to the whole field and hand
+        // value_method a row array instead of the element.
+        // Skip the field branch and fall through to the generic
+        // value path, which recurses through lower_index_expr
+        // (its nested_state precedent) and selects each level
+        // from the flattened packed field. A nested Poison
+        // element keeps a named refusal: get/set/is_init on
+        // `self.mem[r][c]` would otherwise reach value_method
+        // as a payload/array method with a misleading hole.
+        let nested_state_plain = {
+            let mut depth = 0usize;
+            let mut cur = &*mc.receiver;
+            loop {
+                match cur {
+                    Expr::Index(ix) => {
+                        depth += 1;
+                        cur = &ix.expr;
+                    }
+                    Expr::Paren(p) => cur = &p.expr,
+                    Expr::Group(g) => cur = &g.expr,
+                    _ => break,
+                }
+            }
+            if depth >= 2 {
+                receiver_field(&mc.receiver, env)
+                    .and_then(|(name, _)| self.field_clone(&name))
+                    .filter(|f| matches!(f.class, FieldClass::State | FieldClass::Plain))
+            } else {
+                None
+            }
+        };
+        if let Some(field) = &nested_state_plain {
+            let ty = self.state_ty(field);
+            let mut elem = &ty;
+            while let Ty::Array(inner, _) = elem {
+                elem = inner;
+            }
+            if matches!(elem, Ty::Poison(_))
+                && matches!(method.as_str(), "get" | "set" | "is_init")
+            {
+                return err(format!(
+                    "nested Poison element self.{}[..][..].{method}() is not lowerable (named hole: Poison get/set/is_init lowers on a single-index state element or a local Poison array element; bind the row to a local first)",
+                    field.name
+                ));
+            }
+        }
+        if nested_state_plain.is_none() {
         if let Some((field_name, idx_expr)) = receiver_field(&mc.receiver, env) {
             if let Some(field) = self.field_clone(&field_name) {
                 let idx = match idx_expr {
@@ -6906,6 +8178,10 @@ impl<'w> Emitter<'w> {
                     FieldClass::Next => self.next_op(&field, idx, &method, &args, env),
                     FieldClass::Probe => err(format!(
                         "probe field {} method {method} in checked code (probe layers, spec §1): probes are observation only",
+                        field.name
+                    )),
+                    FieldClass::Ghost => err(format!(
+                        "ghost field {} method {method} in checked code (Tier 2 ghost state): ghost state is formal-only history and is not in the SV path",
                         field.name
                     )),
                     FieldClass::Caller => {
@@ -6974,6 +8250,7 @@ impl<'w> Emitter<'w> {
                     }
                 };
             }
+        }
         }
         // self.cfg_<field>() (§1 Const<T>): const read of a plain
         // (config) field; lowers as the config value itself
@@ -7577,8 +8854,15 @@ impl<'w> Emitter<'w> {
         }
         let saved_locals = env.locals.clone();
         let saved_consts = env.const_locals.clone();
+        let saved_sound = env.const_sound.clone();
+        let saved_depth = env.cond_depth;
+        let saved_stack = env.const_stack.clone();
+        env.cond_depth = 0;
+        env.const_stack.clear();
         let saved_loops = env.loop_flags.clone();
         let saved_return = env.return_var.clone();
+        let saved_return_const = env.return_const;
+        env.return_const = None;
         let saved_done = env.done_flag.clone();
         for (name, local) in &ctx.move_copies {
             env.locals.insert(name.clone(), local.clone());
@@ -7658,15 +8942,21 @@ impl<'w> Emitter<'w> {
         })();
         env.locals = saved_locals;
         env.const_locals = saved_consts;
+        env.const_sound = saved_sound;
+        env.cond_depth = saved_depth;
+        env.const_stack = saved_stack;
         // A captured local the closure assigned is no longer an
         // elaboration constant for later unroll bounds.
         for name in &ctx.assigned_roots {
             if !ctx.move_copies.contains_key(name) {
                 env.const_locals.remove(name);
+                env.const_sound.remove(name);
+                *self.local_epoch.entry(name.clone()).or_insert(0) += 1;
             }
         }
         env.loop_flags = saved_loops;
         env.return_var = saved_return;
+        env.return_const = saved_return_const;
         env.done_flag = saved_done;
         result
     }
@@ -8536,6 +9826,9 @@ impl<'w> Emitter<'w> {
         expected: Option<&Ty>,
         collect_target: Option<&Ty>,
     ) -> Result<Value, EmitError> {
+        if base.ty.is_float() {
+            return self.float_method(base, method, args, env);
+        }
         // Const<T> extraction/casts (§1) are transparent: the
         // wrapper carries no bits. Guarded to value types a Const
         // can wrap, so Poison/Option/slot get forms keep their
@@ -8738,6 +10031,22 @@ impl<'w> Emitter<'w> {
                     "width" => Ok(Value::new(int_literal(w as i128, 32), Ty::Usize)),
                     "wrapping_add" | "wrapping_sub" | "wrapping_mul" => {
                         let rhs = self.lower_expr(&args[0], env, Some(&base_m.ty))?;
+                        if let (Some(l), Some(r)) =
+                            (const_of_expr(&base_m.expr), const_of_expr(&rhs.expr))
+                        {
+                            let v = match method {
+                                "wrapping_add" => l.checked_add(r),
+                                "wrapping_sub" => l.checked_sub(r),
+                                _ => l.checked_mul(r),
+                            };
+                            if let Some(v) = v {
+                                self.shape("bits-arithmetic");
+                                return Ok(Value::new(
+                                    int_literal(v, base_m.width()),
+                                    base_m.ty.clone(),
+                                ));
+                            }
+                        }
                         let op = match method {
                             "wrapping_add" => "+",
                             "wrapping_sub" => "-",
@@ -8774,6 +10083,41 @@ impl<'w> Emitter<'w> {
                     | "wrapping_rem" => {
                         let rhs = self.lower_expr(&args[0], env, Some(&ty))?;
                         let rhs = self.coerce(rhs, &ty)?;
+                        if w < 127 {
+                            if let (Some(l), Some(r)) =
+                                (const_of_expr(&base.expr), const_of_expr(&rhs.expr))
+                            {
+                            let interp = |v: i128| -> i128 {
+                                if signed && v >= (1i128 << (w - 1)) {
+                                    v - (1i128 << w)
+                                } else {
+                                    v
+                                }
+                            };
+                            let (l, r) = (interp(l), interp(r));
+                            let v = match method {
+                                "wrapping_add" => l.checked_add(r),
+                                "wrapping_sub" => l.checked_sub(r),
+                                "wrapping_mul" => l.checked_mul(r),
+                                "wrapping_div" if r != 0 => Some(l / r),
+                                "wrapping_rem" if r != 0 => Some(l % r),
+                                _ => None,
+                            };
+                            if let Some(v) = v {
+                                if method == "wrapping_div" || method == "wrapping_rem" {
+                                    self.record_divmod_source(
+                                        env,
+                                        method == "wrapping_div",
+                                        w,
+                                        true,
+                                        format!("{method}({})", args[0].to_token_stream()),
+                                    );
+                                }
+                                self.shape("wrapping-arithmetic");
+                                return Ok(Value::new(int_literal(v, w), ty.clone()));
+                            }
+                            }
+                        }
                         let op = match method {
                             "wrapping_add" => "+",
                             "wrapping_sub" => "-",
@@ -9520,6 +10864,28 @@ impl<'w> Emitter<'w> {
                 }
                 _ => err(format!("bool method {method} is a named P1 hole")),
             },
+            Ty::ProbeVal(inner) => {
+                let inner = (**inner).clone();
+                match method {
+                    // Transform-without-read: lower the offset
+                    // for its own checks/assertions, discard
+                    // it; the result is still zero-width.
+                    "wrapping_add" | "wrapping_sub" => {
+                        let rhs = self.lower_expr(&args[0], env, Some(&inner))?;
+                        let _ = self.coerce(rhs, &inner)?;
+                        self.shape("probe-val");
+                        Ok(Value::new("1'b0", Ty::ProbeVal(Box::new(inner))))
+                    }
+                    "clone" => Ok(Value::new("1'b0", Ty::ProbeVal(Box::new(inner)))),
+                    "probe_value" => err(
+                        "probe payload (spec §1): `.probe_value()` in checked code reads a ProbeVal<T> tag back into design logic; probe payload is excluded from SV/VPP emission and read from testbench code only",
+                    ),
+                    _ => err(format!(
+                        "probe payload (spec §1): method {method} on ProbeVal<{}> is not lowerable; design code may only stamp (ProbeVal::new), propagate, clone, and wrapping_add/wrapping_sub a probe payload value",
+                        inner.describe()
+                    )),
+                }
+            }
             Ty::Struct { name, .. } | Ty::Enum { name, .. } => {
                 // cl_pure impl method on a value type.
                 let name = name.clone();
@@ -9570,6 +10936,70 @@ impl<'w> Emitter<'w> {
                     return Ok(Value::new("1'b1", result_ty));
                 }
                 return Ok(Value::new(format!("{{1'b1, ({})}}", v.expr), result_ty));
+            }
+            // ProbeVal<T> construction (spec §1 probe
+            // payload): stamp a tag, zero-width in SV. The
+            // argument is lowered for its own checks and
+            // discarded; inner type from turbofish
+            // (`ProbeVal::<u64>::new(x)`), expected type, or
+            // the argument type.
+            if segs.len() >= 2
+                && segs[segs.len() - 2] == "ProbeVal"
+                && matches!(last.as_str(), "new" | "default" | "from")
+            {
+                let seg = &p.path.segments[segs.len() - 2];
+                let seg_ty = {
+                    let mut path = syn::Path {
+                        leading_colon: None,
+                        segments: syn::punctuated::Punctuated::new(),
+                    };
+                    path.segments.push(seg.clone());
+                    self.resolver
+                        .resolve_type(&Type::Path(syn::TypePath { qself: None, path }), &env.subst)
+                        .ok()
+                        .filter(|t| matches!(t, Ty::ProbeVal(_)))
+                };
+                let inner_exp = match expected {
+                    Some(Ty::ProbeVal(e)) => Some((**e).clone()),
+                    _ => match &seg_ty {
+                        Some(Ty::ProbeVal(e)) => Some((**e).clone()),
+                        _ => None,
+                    },
+                };
+                let arg_ty = if last == "default" {
+                    None
+                } else {
+                    let a = args.first().ok_or_else(|| {
+                        EmitError("ProbeVal::new needs exactly one argument".into())
+                    })?;
+                    let v = self.lower_expr(a, env, inner_exp.as_ref())?;
+                    if let Some(e) = &inner_exp {
+                        let _ = self.coerce(v.clone(), e)?;
+                    }
+                    Some(v.ty.clone())
+                };
+                let ty = match (seg_ty, expected, inner_exp, arg_ty) {
+                    (Some(t), _, _, _) => t,
+                    (_, Some(t @ Ty::ProbeVal(_)), _, _) => t.clone(),
+                    (_, _, Some(e), _) => Ty::ProbeVal(Box::new(e)),
+                    (_, _, _, Some(a)) => Ty::ProbeVal(Box::new(a)),
+                    _ => {
+                        return err(
+                            "ProbeVal::default() needs a type annotation or turbofish (let x: ProbeVal<u64> = ProbeVal::default();)",
+                        )
+                    }
+                };
+                self.shape("probe-val");
+                return Ok(Value::new("1'b0", ty));
+            }
+            // `Default::default()` at a ProbeVal<T> expected type.
+            if segs.len() >= 2
+                && segs[segs.len() - 2] == "Default"
+                && last == "default"
+                && matches!(expected, Some(Ty::ProbeVal(_)))
+            {
+                self.shape("probe-val");
+                return Ok(Value::new("1'b0", expected.unwrap().clone()));
             }
             // Local PendingBatch / Poison constructors:
             // `PendingBatch::new()` / `::default()` (empty,
@@ -9648,6 +11078,52 @@ impl<'w> Emitter<'w> {
                     }
                 };
             }
+            // Associated float functions: f64::from_bits(x),
+            // f64::sqrt(a), f64::min(a, b), ... (simulation
+            // model; named refusal without the opt-in).
+            if segs.len() >= 2
+                && matches!(segs[segs.len() - 2].as_str(), "f32" | "f64")
+            {
+                if !self.cfg.latency_sim_model {
+                    return err(format!(
+                        "float function {} is excluded from the synth subset (MVP); opt into EmitConfig::latency_sim_model(true) for the NON-SYNTHESIZABLE simulation model",
+                        segs.join("::")
+                    ));
+                }
+                let w = if segs[segs.len() - 2] == "f32" { 32 } else { 64 };
+                let ty = Ty::Float { w };
+                if last == "from_bits" {
+                    if args.len() != 1 {
+                        return err("f64::from_bits needs exactly one argument");
+                    }
+                    let v = self.lower_expr(
+                        &args[0],
+                        env,
+                        Some(&Ty::Int {
+                            w,
+                            signed: false,
+                        }),
+                    )?;
+                    let v = self.coerce(
+                        v,
+                        &Ty::Int {
+                            w,
+                            signed: false,
+                        },
+                    )?;
+                    self.shape("float-packed");
+                    return Ok(Value::new(v.expr, ty));
+                }
+                if args.is_empty() {
+                    return err(format!(
+                        "float function {} needs a receiver argument",
+                        segs.join("::")
+                    ));
+                }
+                let base = self.lower_expr(&args[0], env, Some(&ty))?;
+                let base = self.coerce(base, &ty)?;
+                return self.float_method(base, &last, &args[1..], env);
+            }
             // Enum tuple variant construction.
             if let Some(v) = self.try_variant_construct(&segs, &args, env, expected)? {
                 return Ok(v);
@@ -9671,14 +11147,14 @@ impl<'w> Emitter<'w> {
                             }
                             _ => Vec::new(),
                         };
-                        let mut parts = Vec::new();
+                        let mut parts: Vec<(String, u32)> = Vec::new();
                         for (a, ft) in args.iter().zip(field_tys.iter()) {
                             let v = self.lower_expr(a, env, Some(ft))?;
                             let v = self.coerce(v, ft)?;
-                            parts.push(v.expr.clone());
+                            parts.push((v.expr.clone(), ft.width()));
                         }
                         self.shape("tuple-struct-value");
-                        return Ok(Value::new(concat_parts(&parts), ty));
+                        return Ok(Value::new(concat_typed(&parts), ty));
                     }
                 }
             }
@@ -9930,14 +11406,147 @@ impl<'w> Emitter<'w> {
                 f.qual
             ));
         }
-        self.inline_stack.push(key);
+        // Pure-helper CSE. Key: phase/action/invocation/guard
+        // depth + qual + argument shapes with local epochs +
+        // subst + turbofish seed. Only simple argument shapes
+        // qualify, so argument values are pinned by the key.
+        // A hit reuses the first call's result var; its
+        // fault-assert temps execute under the same invocation
+        // and guard depth, i.e. whenever this call executes.
         let seed = self.turbofish_seed(&f.sig, path, env);
+        let arg_keys: Option<Vec<String>> =
+            args.iter().map(|a| self.cse_arg_key(a, env)).collect();
+        // Guard depth 0 only: at depth > 0 two calls can sit
+        // under different guard conditions (short-circuit
+        // RHS, match arms, branches), so the first call's
+        // result var may never have been assigned when the
+        // second executes. At depth 0 within one invocation
+        // every call executes whenever the invocation does.
+        let cse_key = if env.cond_depth == 0 {
+            arg_keys.as_ref().map(|aks| {
+                format!(
+                    "{:?}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                    self.phase,
+                    env.action,
+                    env.inline_id,
+                    f.qual,
+                    aks.join(","),
+                    env.subst.consts,
+                    env.subst
+                        .types
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.describe()))
+                        .collect::<Vec<_>>(),
+                    seed.consts,
+                    seed.types
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.describe()))
+                        .collect::<Vec<_>>(),
+                    expected.map(|t| t.describe()),
+                )
+            })
+        } else {
+            None
+        };
+        if let Some(k) = &cse_key {
+            if let Some(v) = self.cse_cache.get(k).cloned() {
+                self.shape("pure-helper-inline");
+                return Ok(v);
+            }
+        }
+        // Const-arg calls whose lowering added no assert temps
+        // or cost sites cache per phase across invocations.
+        let const_args: Option<Vec<i128>> =
+            args.iter().map(|a| self.eval_const_sound(a, env)).collect();
+        let const_key = const_args.as_ref().map(|cas| {
+            format!(
+                "{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+                self.phase,
+                f.qual,
+                cas,
+                env.subst.consts,
+                env.subst
+                    .types
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.describe()))
+                    .collect::<Vec<_>>(),
+                seed.consts,
+                seed.types
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.describe()))
+                    .collect::<Vec<_>>(),
+                expected.map(|t| t.describe()),
+            )
+        });
+        if let Some(k) = &const_key {
+            if let Some(v) = self.const_cse_cache.get(k).cloned() {
+                self.shape("pure-helper-inline");
+                return Ok(v);
+            }
+        }
+        let asserts_before = self.assert_temps.len() + self.reset_assert_temps.len();
+        let cost_before = self.cost.len();
+        self.inline_stack.push(key);
         let r = self.inline_body(
             &f.sig, &f.block, None, args, env, expected, &f.qual, None, seed,
         );
         self.inline_stack.pop();
         self.shape("pure-helper-inline");
+        if let Ok(v) = &r {
+            if let Some(k) = cse_key {
+                self.cse_cache.insert(k, v.clone());
+            }
+            if let Some(k) = const_key {
+                // Literal results only: a result var assigned
+                // under one guard may hold its default when a
+                // later call under another guard reuses it.
+                if const_of_expr(&v.expr).is_some()
+                    && self.assert_temps.len() + self.reset_assert_temps.len() == asserts_before
+                    && self.cost.len() == cost_before
+                {
+                    self.const_cse_cache.insert(k, v.clone());
+                }
+            }
+        }
         r
+    }
+
+    fn cse_arg_key(&self, e: &Expr, env: &Env) -> Option<String> {
+        match e {
+            Expr::Path(p) if p.path.segments.len() == 1 => {
+                let name = p.path.segments[0].ident.to_string();
+                if env.locals.contains_key(&name) {
+                    Some(format!(
+                        "{name}@{}",
+                        self.local_epoch.get(&name).copied().unwrap_or(0)
+                    ))
+                } else if let Some(v) = env.subst.consts.get(&name) {
+                    Some(format!("const:{name}={v}"))
+                } else {
+                    None
+                }
+            }
+            Expr::Lit(_) => Some(e.to_token_stream().to_string()),
+            Expr::Paren(p) => self.cse_arg_key(&p.expr, env),
+            Expr::Group(g) => self.cse_arg_key(&g.expr, env),
+            Expr::Cast(c) => Some(format!(
+                "({} as {})",
+                self.cse_arg_key(&c.expr, env)?,
+                c.ty.to_token_stream()
+            )),
+            Expr::Unary(u) => Some(format!(
+                "({}{})",
+                u.op.to_token_stream(),
+                self.cse_arg_key(&u.expr, env)?
+            )),
+            Expr::Binary(b) => Some(format!(
+                "({}{}{})",
+                self.cse_arg_key(&b.left, env)?,
+                b.op.to_token_stream(),
+                self.cse_arg_key(&b.right, env)?
+            )),
+            _ => None,
+        }
     }
 
     fn inline_method(
@@ -10016,7 +11625,7 @@ impl<'w> Emitter<'w> {
         // Evaluate arguments in caller env first (except &mut
         // aliases, which bind by reference).
         enum Bound {
-            Value(String, Value, Ty, Option<i128>, Option<i128>),
+            Value(String, Value, Ty, Option<i128>, Option<i128>, bool),
             Alias(String, Alias, Option<(String, Local)>),
         }
         let mut bound: Vec<Bound> = Vec::new();
@@ -10063,6 +11672,7 @@ impl<'w> Emitter<'w> {
                     }
                     None
                 });
+                let sound_arg = self.eval_const_sound(arg, env).is_some();
                 let upper_arg = self.expr_upper_bound(arg, env, 0);
                 let v = self.lower_expr(arg, env, None)?;
                 unify_type(pty, &v.ty, &mut subst, self);
@@ -10076,6 +11686,7 @@ impl<'w> Emitter<'w> {
                     resolved,
                     const_arg,
                     upper_arg,
+                    sound_arg,
                 ));
             }
         }
@@ -10097,8 +11708,13 @@ impl<'w> Emitter<'w> {
         let saved_locals = env.locals.clone();
         let saved_aliases = env.aliases.clone();
         let saved_consts = env.const_locals.clone();
+        let saved_sound = env.const_sound.clone();
+        let saved_depth = env.cond_depth;
+        let saved_stack = env.const_stack.clone();
         let saved_upper = env.upper_bounds.clone();
         let saved_return = env.return_var.clone();
+        let saved_return_const = env.return_const;
+        let saved_inline_id = env.inline_id;
         let saved_done = env.done_flag.clone();
         let saved_loops = env.loop_flags.clone();
         let saved_body = env.body_id.clone();
@@ -10107,6 +11723,9 @@ impl<'w> Emitter<'w> {
         env.locals.clear();
         env.aliases.clear();
         env.const_locals.clear();
+        env.const_sound.clear();
+        env.cond_depth = 0;
+        env.const_stack.clear();
         env.upper_bounds.clear();
         env.loop_flags.clear();
         env.body_id = body_id.to_string();
@@ -10130,16 +11749,23 @@ impl<'w> Emitter<'w> {
             }
             // Component plain method: `self` stays the component.
         }
+        let mut alias_locals: Vec<String> = Vec::new();
         for b in bound {
             match b {
-                Bound::Value(pname, v, resolved, const_arg, upper_arg) => {
+                Bound::Value(pname, v, resolved, const_arg, upper_arg, sound_arg) => {
                     let v = self.coerce(v.clone(), &resolved).unwrap_or(v);
                     let sv = self.new_var(&pname, &resolved);
                     if resolved.width() > 0 {
                         self.line(format!("{sv} = {};", v.expr));
                     }
                     if let Some(cv) = const_arg {
-                        env.const_locals.insert(pname.clone(), cv);
+                        env.const_locals.insert(
+                            pname.clone(),
+                            Self::norm_const(cv, &resolved),
+                        );
+                        if sound_arg {
+                            env.const_sound.insert(pname.clone());
+                        }
                     }
                     if let Some(ub) = upper_arg {
                         env.upper_bounds.insert(pname.clone(), ub);
@@ -10152,6 +11778,7 @@ impl<'w> Emitter<'w> {
                     // env (locals are otherwise cleared) so
                     // reads/writes land on the same SV var.
                     if let Some((name, local)) = caller_local {
+                        alias_locals.push(name.clone());
                         env.locals.entry(name).or_insert(local);
                     }
                     env.aliases.insert(pname, alias);
@@ -10161,6 +11788,12 @@ impl<'w> Emitter<'w> {
         }
         let ret_var = self.new_var("ret", &ret_ty);
         let done = self.flag("done");
+        env.return_const = None;
+        env.inline_id = {
+            static NEXT_HELPER_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1 << 40);
+            NEXT_HELPER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        };
         env.return_var = Some((ret_var.clone(), ret_ty.clone()));
         env.done_flag = Some(done.clone());
         let result = (|| -> Result<Value, EmitError> {
@@ -10180,13 +11813,25 @@ impl<'w> Emitter<'w> {
                         self.indent -= 1;
                         self.line("end");
                     } else if ret_ty.width() > 0 {
-                        self.line(format!("if (!{done}) begin"));
-                        self.indent += 1;
-                        let v = self.lower_expr(e, env, Some(&ret_ty))?;
-                        let v = self.coerce(v, &ret_ty)?;
-                        self.line(format!("if (!{done}) {ret_var} = {};", v.expr));
-                        self.indent -= 1;
-                        self.line("end");
+                        let tc = self.eval_const_sound(e, env);
+                        env.return_const = Some(match (env.return_const, tc) {
+                            (None, v) => v,
+                            (Some(Some(a)), Some(b)) if a == b => Some(a),
+                            _ => None,
+                        });
+                        if self.flags_may_set.contains(&done) {
+                            self.line(format!("if (!{done}) begin"));
+                            self.indent += 1;
+                            let v = self.lower_expr(e, env, Some(&ret_ty))?;
+                            let v = self.coerce(v, &ret_ty)?;
+                            self.line(format!("if (!{done}) {ret_var} = {};", v.expr));
+                            self.indent -= 1;
+                            self.line("end");
+                        } else {
+                            let v = self.lower_expr(e, env, Some(&ret_ty))?;
+                            let v = self.coerce(v, &ret_ty)?;
+                            self.line(format!("{ret_var} = {};", v.expr));
+                        }
                     } else {
                         self.line(format!("if (!{done}) begin"));
                         self.indent += 1;
@@ -10196,13 +11841,31 @@ impl<'w> Emitter<'w> {
                     }
                 }
             }
-            Ok(Value::new(ret_var.clone(), ret_ty.clone()))
+            match env.return_const {
+                Some(Some(v)) if ret_ty.width() > 0 => Ok(Value::new(
+                    int_literal(Self::norm_const(v, &ret_ty), ret_ty.width()),
+                    ret_ty.clone(),
+                )),
+                _ => Ok(Value::new(ret_var.clone(), ret_ty.clone())),
+            }
         })();
         env.locals = saved_locals;
         env.aliases = saved_aliases;
         env.const_locals = saved_consts;
+        env.const_sound = saved_sound;
+        env.cond_depth = saved_depth;
+        env.const_stack = saved_stack;
+        // A &mut local alias may have been assigned inside the
+        // helper; its caller constant no longer holds.
+        for name in &alias_locals {
+            env.const_locals.remove(name);
+            env.const_sound.remove(name);
+            *self.local_epoch.entry(name.clone()).or_insert(0) += 1;
+        }
         env.upper_bounds = saved_upper;
         env.return_var = saved_return;
+        env.return_const = saved_return_const;
+        env.inline_id = saved_inline_id;
         env.done_flag = saved_done;
         env.loop_flags = saved_loops;
         env.body_id = saved_body;
@@ -10327,6 +11990,7 @@ pub fn field_full_ty(f: &Field) -> Ty {
         }
         Shape::Plain { ty, .. } => ty.clone(),
         Shape::Probe { ty, .. } => ty.clone(),
+        Shape::Ghost { ty } => ty.clone(),
     }
 }
 
@@ -10438,6 +12102,8 @@ pub fn unify_type(pat: &Type, concrete: &Ty, subst: &mut Subst, em: &Emitter) {
                     | "i128"
                     | "usize"
                     | "isize"
+                    | "f32"
+                    | "f64"
                     | "Bits"
                     | "Pending"
                     | "PendingBatch"
@@ -10668,10 +12334,57 @@ impl<'w> Emitter<'w> {
             }
             _ => None,
         };
+        // Sound-constant assignment tracking: a plain local
+        // assigned a sound-constant value (or compound-updated
+        // from a sound constant by a sound constant) stays
+        // foldable. Under a data guard the binding is
+        // branch-local: pop_const_scope invalidates it if the
+        // guard may not have executed.
+        let assign_const: Option<(String, i128)> = match left {
+            Expr::Path(p) if p.path.segments.len() == 1 => {
+                let name = p.path.segments[0].ident.to_string();
+                if env.locals.contains_key(&name) {
+                    let v = match compound {
+                        None => self.eval_const_sound(right, env),
+                        Some(op) => {
+                            let old = if env.const_sound.contains(&name) {
+                                env.const_locals.get(&name).copied()
+                            } else {
+                                None
+                            };
+                            match (old, self.eval_const_sound(right, env)) {
+                                (Some(o), Some(r)) => match op {
+                                    BinOp::Add(_) => o.checked_add(r),
+                                    BinOp::Sub(_) => o.checked_sub(r),
+                                    BinOp::Mul(_) => o.checked_mul(r),
+                                    BinOp::Div(_) => o.checked_div(r),
+                                    BinOp::Rem(_) => o.checked_rem(r),
+                                    BinOp::BitAnd(_) => Some(o & r),
+                                    BinOp::BitOr(_) => Some(o | r),
+                                    BinOp::BitXor(_) => Some(o ^ r),
+                                    BinOp::Shl(_) => u32::try_from(r)
+                                        .ok()
+                                        .and_then(|r| o.checked_shl(r)),
+                                    BinOp::Shr(_) => u32::try_from(r)
+                                        .ok()
+                                        .and_then(|r| o.checked_shr(r)),
+                                    _ => None,
+                                },
+                                _ => None,
+                            }
+                        }
+                    };
+                    v.map(|v| (name, v))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         let value = if let Some(op) = compound {
             let cur = self.lower_expr(left, env, None)?;
             let rhs = self.lower_expr(right, env, Some(&cur.ty))?;
-            if matches!(op, BinOp::Div(_) | BinOp::Rem(_)) {
+            if matches!(op, BinOp::Div(_) | BinOp::Rem(_)) && !cur.ty.is_float() {
                 self.record_divmod_source(
                     env,
                     matches!(op, BinOp::Div(_)),
@@ -10695,6 +12408,13 @@ impl<'w> Emitter<'w> {
             }
         };
         self.assign_place(left, value, env)?;
+        if let Some((name, cv)) = assign_const {
+            if let Some(ty) = env.locals.get(&name).map(|l| l.ty.clone()) {
+                env.const_locals
+                    .insert(name.clone(), Self::norm_const(cv, &ty));
+                env.const_sound.insert(name);
+            }
+        }
         if let Some((name, ub)) = assign_upper {
             env.upper_bounds.insert(name, ub);
         }
@@ -10708,6 +12428,10 @@ impl<'w> Emitter<'w> {
         op: BinOp,
         env: &mut Env,
     ) -> Result<Value, EmitError> {
+        if lhs.ty.is_float() || rhs.ty.is_float() {
+            let rhs = self.coerce(rhs, &lhs.ty.clone())?;
+            return self.float_binary_values(lhs, rhs, op);
+        }
         let ty = lhs.ty.clone();
         // A shift amount keeps its own type: coercing it to the
         // shifted type would truncate a faulting amount into
@@ -10806,7 +12530,7 @@ impl<'w> Emitter<'w> {
                                         }
                                         _ => Ty::Unit,
                                     },
-                                    FieldClass::Caller | FieldClass::Probe => Ty::Unit,
+                                    FieldClass::Caller | FieldClass::Probe | FieldClass::Ghost => Ty::Unit,
                                 });
                             }
                         }
@@ -10881,7 +12605,9 @@ impl<'w> Emitter<'w> {
                         self.line(format!("{} = {};", local.sv, v.expr));
                     }
                     env.const_locals.remove(&name);
+                    env.const_sound.remove(&name);
                     env.upper_bounds.remove(&name);
+                    *self.local_epoch.entry(name).or_insert(0) += 1;
                     return Ok(());
                 }
                 if let Some(alias) = env.aliases.get(&name).cloned() {
@@ -11035,6 +12761,8 @@ impl<'w> Emitter<'w> {
                 if local.ty.width() > 0 {
                     self.line(format!("{} = {};", local.sv, v.expr));
                 }
+                env.const_locals.remove(name);
+                env.const_sound.remove(name);
                 Ok(())
             }
             Alias::Field(field, idx) => {
@@ -11188,7 +12916,8 @@ impl<'w> Emitter<'w> {
                                 self.line(format!("{var} = {};", v.expr));
                             }
                             if n > 0 {
-                                self.line(format!("{init} = '1;"));
+                                let ones = self.ones_lit(n as u32);
+                                self.line(format!("{init} = {ones};"));
                             }
                         }
                         self.shape("poison-set");
@@ -11205,6 +12934,10 @@ impl<'w> Emitter<'w> {
             }
             FieldClass::Plain => err(format!(
                 "config field {} is construct-time only and cannot be assigned in an action",
+                f.name
+            )),
+            FieldClass::Ghost => err(format!(
+                "ghost field {} assigned in checked code (Tier 2 ghost state): ghost fields are written only through ghost!(..), which strips from SV emission",
                 f.name
             )),
             _ => err(format!(
@@ -11275,6 +13008,7 @@ impl Field {
             FieldClass::Caller => "#[caller]",
             FieldClass::Plain => "plain",
             FieldClass::Probe => "#[probe]",
+            FieldClass::Ghost => "#[ghost]",
         }
     }
 }
@@ -11396,7 +13130,9 @@ impl<'w> Emitter<'w> {
                         } else {
                             self.line(format!("if ({}) begin", guards.join(" && ")));
                             self.indent += 1;
+                            env.push_const_scope();
                             let _ = self.lower_expr(e, env, None)?;
+                            env.pop_const_scope();
                             self.indent -= 1;
                             self.line("end");
                         }
@@ -11441,7 +13177,9 @@ impl<'w> Emitter<'w> {
                     let result = self.temp(&result_ty, None);
                     self.line(format!("if ({}) begin", guards.join(" && ")));
                     self.indent += 1;
+                    env.push_const_scope();
                     let v = self.lower_expr(e, env, expected)?;
+                    env.pop_const_scope();
                     if result_ty.width() > 0 {
                         let v = self.coerce(v, &result_ty)?;
                         self.assign_result(&result.expr.clone(), &v.expr.clone(), env);
@@ -11475,22 +13213,26 @@ impl<'w> Emitter<'w> {
         } else {
             self.line(format!("if ({}) begin", guards.join(" && ")));
             self.indent += 1;
+            env.push_const_scope();
             self.lower_stmt(stmt, env)?;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
         if stmt_may_return(stmt) {
             if let Some(done) = &env.done_flag {
-                guards.push(format!("(!{done})"));
+                if self.flags_may_set.contains(done) {
+                    guards.push(format!("(!{done})"));
+                }
             }
         }
         let (may_brk, may_cont) = stmt_may_break_continue(stmt);
         if may_brk || may_cont {
             if let Some((brk, cont)) = env.loop_flags.last().cloned() {
-                if may_brk {
+                if may_brk && self.flags_may_set.contains(&brk) {
                     guards.push(format!("(!{brk})"));
                 }
-                if may_cont {
+                if may_cont && self.flags_may_set.contains(&cont) {
                     guards.push(format!("(!{cont})"));
                 }
             }
@@ -11532,6 +13274,7 @@ impl<'w> Emitter<'w> {
                             return err("let-else in synth action is a named P1 hole");
                         }
                         let const_val = self.eval_const(&init.expr, env);
+                        let sound_val = self.eval_const_sound(&init.expr, env);
                         let inferred = match &ann_ty {
                             Some(_) => None,
                             None => self.infer_ty(&init.expr, env),
@@ -11583,6 +13326,27 @@ impl<'w> Emitter<'w> {
                         self.bind_pattern(&pat, &v, env)?;
                         if let (Pat::Ident(id), Some(cv)) = (&pat, const_val) {
                             env.const_locals.insert(id.ident.to_string(), cv);
+                        }
+                        if let Pat::Ident(id) = &pat {
+                            let name = id.ident.to_string();
+                            match sound_val {
+                                Some(cv) => {
+                                    let ty = env
+                                        .locals
+                                        .get(&name)
+                                        .map(|l| l.ty.clone());
+                                    if let Some(ty) = ty {
+                                        env.const_locals.insert(
+                                            name.clone(),
+                                            Self::norm_const(cv, &ty),
+                                        );
+                                    }
+                                    env.const_sound.insert(name);
+                                }
+                                _ => {
+                                    env.const_sound.remove(&name);
+                                }
+                            }
                         }
                         if let (Pat::Ident(id), Some(ub)) = (&pat, upper_val) {
                             env.upper_bounds.insert(id.ident.to_string(), ub);
@@ -11648,22 +13412,26 @@ impl<'w> Emitter<'w> {
             let cond = self.pattern_cond(&let_e.pat, &scrut, env)?;
             self.line(format!("if ({cond}) begin"));
             self.indent += 1;
+            env.push_const_scope();
             let saved = env.locals.clone();
             self.bind_pattern(&let_e.pat, &scrut, env)?;
             self.lower_block_stmts(&i.then_branch, env)?;
             env.locals = saved;
+            env.pop_const_scope();
             self.indent -= 1;
             if let Some((_, els)) = &i.else_branch {
                 self.line("end else begin");
                 self.indent += 1;
+                env.push_const_scope();
                 self.lower_expr_stmt(els, env)?;
+                env.pop_const_scope();
                 self.indent -= 1;
             }
             self.line("end");
             self.shape("if-let");
             return Ok(());
         }
-        if let Some(cv) = self.eval_const(&i.cond, env) {
+        if let Some(cv) = self.eval_const_sound(&i.cond, env) {
             self.shape("if-stmt");
             if cv != 0 {
                 let saved = env.locals.clone();
@@ -11678,21 +13446,27 @@ impl<'w> Emitter<'w> {
         let cond = self.coerce(cond, &Ty::Bool)?;
         self.line(format!("if ({}) begin", cond.expr));
         self.indent += 1;
+        env.push_const_scope();
         let saved = env.locals.clone();
         self.lower_block_stmts(&i.then_branch, env)?;
         env.locals = saved;
+        env.pop_const_scope();
         self.indent -= 1;
         if let Some((_, els)) = &i.else_branch {
             if let Expr::If(inner) = &**els {
                 self.line("end else begin");
                 self.indent += 1;
+                env.push_const_scope();
                 self.lower_if_stmt(inner, env)?;
+                env.pop_const_scope();
                 self.indent -= 1;
                 self.line("end");
             } else {
                 self.line("end else begin");
                 self.indent += 1;
+                env.push_const_scope();
                 self.lower_expr_stmt(els, env)?;
+                env.pop_const_scope();
                 self.indent -= 1;
                 self.line("end");
             }
@@ -11927,6 +13701,18 @@ impl<'w> Emitter<'w> {
         self.expr_upper_bound(trailing?, &env2, depth + 1)
     }
 
+    /// Body with no break/continue/return: its unrolled
+    /// iterations execute unconditionally (the brk/done guards
+    /// are constant-false), so sound constants flow through
+    /// iterations and a sound-constant while condition can
+    /// stop the unroll.
+    fn plain_loop_body(block: &syn::Block) -> bool {
+        block.stmts.iter().all(|stmt| {
+            !stmt_may_return(stmt)
+                && stmt_may_break_continue(stmt) == (false, false)
+        })
+    }
+
     fn lower_loop(&mut self, l: &syn::ExprLoop, env: &mut Env) -> Result<(), EmitError> {
         let bound = self.loop_bound(l, env).ok_or_else(|| {
             EmitError(
@@ -11938,17 +13724,28 @@ impl<'w> Emitter<'w> {
         let cont = self.flag("cont");
         env.loop_flags.push((brk.clone(), cont.clone()));
         let saved_locals = env.locals.clone();
+        let plain = Self::plain_loop_body(&l.body);
         for _ in 0..bound {
-            self.line(format!("{cont} = 1'b0;"));
+            if !plain {
+                self.line(format!("{cont} = 1'b0;"));
+            }
+            if plain {
+                let iter_saved = env.locals.clone();
+                self.lower_block_stmts(&l.body, env)?;
+                env.locals = iter_saved;
+                continue;
+            }
             let done_guard = match &env.done_flag {
                 Some(d) => format!(" && (!{d})"),
                 None => String::new(),
             };
             self.line(format!("if (!{brk}{done_guard}) begin"));
             self.indent += 1;
+            env.push_const_scope();
             let iter_saved = env.locals.clone();
             self.lower_block_stmts(&l.body, env)?;
             env.locals = iter_saved;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
@@ -11959,6 +13756,9 @@ impl<'w> Emitter<'w> {
     }
 
     fn loop_bound(&self, l: &syn::ExprLoop, env: &Env) -> Option<usize> {
+        if let Some(b) = self.countdown_loop_bound(l, env) {
+            return Some(b);
+        }
         let mut counter: Option<(String, i128)> = None;
         let mut increments: Vec<String> = Vec::new();
         for stmt in &l.body.stmts {
@@ -12039,10 +13839,14 @@ impl<'w> Emitter<'w> {
                 // `=` would be another `=`), or compound
                 // `var +=` / `var <<=`.
                 match (&w[1], &w[2]) {
-                    (
-                        proc_macro2::TokenTree::Punct(p),
-                        proc_macro2::TokenTree::Punct(q),
-                    ) if p.as_char() == '=' && q.as_char() != '=' => {
+                    (proc_macro2::TokenTree::Punct(p), next)
+                        if p.as_char() == '='
+                            && !matches!(
+                                next,
+                                proc_macro2::TokenTree::Punct(q)
+                                    if q.as_char() == '='
+                            ) =>
+                    {
                         assigns += 1;
                     }
                     (
@@ -12063,6 +13867,181 @@ impl<'w> Emitter<'w> {
         if assigns != 1 { return None; }
         let bound = ub - init + 2;
         if (0..=4096).contains(&bound) { Some(bound as usize) } else { None }
+    }
+
+
+    /// Countdown `loop` bound: a const-initialized local
+    /// `pos` with a top-level `if pos == 0 { break; }` before
+    /// its single top-level decrement (`pos -= 1` /
+    /// `pos = pos.wrapping_sub(1)` / `pos = pos - 1`), no
+    /// other assignment to `pos` anywhere in the body, and
+    /// no `continue` that could skip the decrement. Every
+    /// non-breaking iteration decrements once, so iterations
+    /// are at most init + 1 (the unroll adds one guarded
+    /// spare). This is the posit regime-run scan shape.
+    fn countdown_loop_bound(&self, l: &syn::ExprLoop, env: &Env) -> Option<usize> {
+        if l.body
+            .stmts
+            .iter()
+            .any(|stmt| stmt_may_break_continue(stmt).1)
+        {
+            return None;
+        }
+        let is_var = |e: &Expr, var: &str| -> bool {
+            matches!(e, Expr::Path(p) if p.path.is_ident(var))
+        };
+        // Candidate decrement statements (top level only).
+        let mut found: Option<(String, usize)> = None;
+        for (idx, stmt) in l.body.stmts.iter().enumerate() {
+            let Stmt::Expr(e, _) = stmt else { continue };
+            let var = match e {
+                Expr::Binary(b) if matches!(b.op, BinOp::SubAssign(_)) => {
+                    match &*b.left {
+                        Expr::Path(p) if p.path.segments.len() == 1
+                            && self.eval_const(&b.right, env) == Some(1) =>
+                        {
+                            Some(p.path.segments[0].ident.to_string())
+                        }
+                        _ => None,
+                    }
+                }
+                Expr::Assign(a) => match &*a.left {
+                    Expr::Path(p) if p.path.segments.len() == 1 => {
+                        let var = p.path.segments[0].ident.to_string();
+                        let dec = match &*a.right {
+                            Expr::MethodCall(mc) => {
+                                mc.method == "wrapping_sub"
+                                    && mc.args.len() == 1
+                                    && is_var(&mc.receiver, &var)
+                                    && self.eval_const(&mc.args[0], env) == Some(1)
+                            }
+                            Expr::Binary(b) if matches!(b.op, BinOp::Sub(_)) => {
+                                is_var(&b.left, &var)
+                                    && self.eval_const(&b.right, env) == Some(1)
+                            }
+                            _ => false,
+                        };
+                        if dec {
+                            Some(var)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(var) = var {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((var, idx));
+            }
+        }
+        let (var, dec_idx) = found?;
+        // Top-level break-if-zero before the decrement.
+        let break_zero = l.body.stmts[..dec_idx].iter().any(|stmt| {
+            let Stmt::Expr(Expr::If(i), _) = stmt else {
+                return false;
+            };
+            let cond_zero = match &*i.cond {
+                Expr::Binary(b) if matches!(b.op, BinOp::Eq(_)) => {
+                    (is_var(&b.left, &var) && self.eval_const(&b.right, env) == Some(0))
+                        || (is_var(&b.right, &var)
+                            && self.eval_const(&b.left, env) == Some(0))
+                }
+                _ => false,
+            };
+            cond_zero
+                && i.then_branch.stmts.iter().any(|s| {
+                    matches!(s, Stmt::Expr(Expr::Break(_), _))
+                })
+        });
+        if !break_zero {
+            return None;
+        }
+        // Exactly one assignment to var in the whole body
+        // (the decrement), and no shadowing `let var`.
+        fn flatten(
+            ts: proc_macro2::TokenStream,
+            out: &mut Vec<proc_macro2::TokenTree>,
+        ) {
+            for tt in ts {
+                match tt {
+                    proc_macro2::TokenTree::Group(g) => flatten(g.stream(), out),
+                    other => out.push(other),
+                }
+            }
+        }
+        let mut toks: Vec<proc_macro2::TokenTree> = Vec::new();
+        flatten(l.body.to_token_stream(), &mut toks);
+        let mut assigns = 0usize;
+        for w in toks.windows(3) {
+            if let proc_macro2::TokenTree::Ident(id) = &w[0] {
+                if id == "let" {
+                    if let proc_macro2::TokenTree::Ident(next) = &w[1] {
+                        if next.to_string() == var {
+                            return None;
+                        }
+                    }
+                    continue;
+                }
+                if id.to_string() != var {
+                    continue;
+                }
+                match (&w[1], &w[2]) {
+                    (proc_macro2::TokenTree::Punct(p), next)
+                        if p.as_char() == '='
+                            && !matches!(
+                                next,
+                                proc_macro2::TokenTree::Punct(q)
+                                    if q.as_char() == '='
+                            ) =>
+                    {
+                        assigns += 1;
+                    }
+                    (
+                        proc_macro2::TokenTree::Punct(p),
+                        proc_macro2::TokenTree::Punct(q),
+                    ) if q.as_char() == '='
+                        && matches!(
+                            p.as_char(),
+                            '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^'
+                        ) =>
+                    {
+                        assigns += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if assigns != 1 {
+            return None;
+        }
+        // Init value: exact const local, or (unsigned var
+        // only) its tracked upper bound — a `let pos = N - 2`
+        // under an early-return guard loses its const_local
+        // at the guard scope pop but keeps the upper bound.
+        let unsigned = matches!(
+            env.locals.get(&var).map(|l| &l.ty),
+            Some(Ty::Usize) | Some(Ty::Int { signed: false, .. })
+        );
+        let init = env.const_locals.get(&var).copied().or_else(|| {
+            if unsigned {
+                env.upper_bounds.get(&var).copied()
+            } else {
+                None
+            }
+        })?;
+        if init < 0 {
+            return None;
+        }
+        let bound = init + 2;
+        if (0..=4096).contains(&bound) {
+            Some(bound as usize)
+        } else {
+            None
+        }
     }
 
     fn lower_while(&mut self, w: &syn::ExprWhile, env: &mut Env) -> Result<(), EmitError> {
@@ -12141,15 +14120,31 @@ impl<'w> Emitter<'w> {
         let cont = self.flag("cont");
         env.loop_flags.push((brk.clone(), cont.clone()));
         let saved_locals = env.locals.clone();
+        let plain = Self::plain_loop_body(&w.body);
         for _ in 0..bound {
-            self.line(format!("{cont} = 1'b0;"));
+            if !plain {
+                self.line(format!("{cont} = 1'b0;"));
+            }
+            if plain {
+                if let Some(cv) = self.eval_const_sound(&w.cond, env) {
+                    if cv == 0 {
+                        break;
+                    }
+                    let iter_saved = env.locals.clone();
+                    self.lower_block_stmts(&w.body, env)?;
+                    env.locals = iter_saved;
+                    continue;
+                }
+            }
             let cond = self.lower_expr(&w.cond, env, Some(&Ty::Bool))?;
             let cond = self.coerce(cond, &Ty::Bool)?;
             self.line(format!("if (!{brk} && ({})) begin", cond.expr));
             self.indent += 1;
+            env.push_const_scope();
             let iter_saved = env.locals.clone();
             self.lower_block_stmts(&w.body, env)?;
             env.locals = iter_saved;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
@@ -12167,19 +14162,34 @@ impl<'w> Emitter<'w> {
     /// early-return upper bounds are not constants, but a const
     /// local's value is (`let n = K; while i < n`, `let v = c`).
     pub fn eval_const(&self, e: &Expr, env: &Env) -> Option<i128> {
+        self.eval_const_inner(e, env, false)
+    }
+
+    /// Sound-constant evaluation: like `eval_const`, but a
+    /// local only counts when its binding is in `const_sound`.
+    /// This is the only form allowed to fold reads, prune
+    /// branches, or stop a loop unroll.
+    pub fn eval_const_sound(&self, e: &Expr, env: &Env) -> Option<i128> {
+        self.eval_const_inner(e, env, true)
+    }
+
+    fn eval_const_inner(&self, e: &Expr, env: &Env, sound_only: bool) -> Option<i128> {
         match e {
             Expr::Path(p) if p.path.segments.len() == 1 => {
                 let name = p.path.segments[0].ident.to_string();
                 if let Some(v) = env.const_locals.get(&name) {
-                    return Some(*v);
+                    if !sound_only || env.const_sound.contains(&name) {
+                        return Some(*v);
+                    }
+                    return None;
                 }
                 self.resolver.const_eval(e, &env.subst)
             }
-            Expr::Paren(p) => self.eval_const(&p.expr, env),
-            Expr::Group(g) => self.eval_const(&g.expr, env),
-            Expr::Cast(c) => self.eval_const(&c.expr, env),
+            Expr::Paren(p) => self.eval_const_inner(&p.expr, env, sound_only),
+            Expr::Group(g) => self.eval_const_inner(&g.expr, env, sound_only),
+            Expr::Cast(c) => self.eval_const_inner(&c.expr, env, sound_only),
             Expr::Unary(u) => {
-                let v = self.eval_const(&u.expr, env)?;
+                let v = self.eval_const_inner(&u.expr, env, sound_only)?;
                 match u.op {
                     UnOp::Neg(_) => v.checked_neg(),
                     // Bool `!` is logical: `!true` const-folded
@@ -12213,8 +14223,8 @@ impl<'w> Emitter<'w> {
                 }
             }
             Expr::Binary(b) => {
-                let l = self.eval_const(&b.left, env)?;
-                let r = self.eval_const(&b.right, env)?;
+                let l = self.eval_const_inner(&b.left, env, sound_only)?;
+                let r = self.eval_const_inner(&b.right, env, sound_only)?;
                 match b.op {
                     BinOp::Add(_) => l.checked_add(r),
                     BinOp::Sub(_) => l.checked_sub(r),
@@ -12238,11 +14248,11 @@ impl<'w> Emitter<'w> {
                 }
             }
             Expr::MethodCall(mc) => {
-                let recv = self.eval_const(&mc.receiver, env)?;
+                let recv = self.eval_const_inner(&mc.receiver, env, sound_only)?;
                 let arg = mc
                     .args
                     .first()
-                    .and_then(|a| self.eval_const(a, env));
+                    .and_then(|a| self.eval_const_inner(a, env, sound_only));
                 match (mc.method.to_string().as_str(), arg) {
                     ("wrapping_shl", Some(a)) => {
                         u32::try_from(a).ok().and_then(|a| recv.checked_shl(a))
@@ -12262,6 +14272,21 @@ impl<'w> Emitter<'w> {
                 }
             }
             _ => self.resolver.const_eval(e, &env.subst),
+        }
+    }
+
+    /// Wrap a constant to a local's type width/signedness, as
+    /// the SV assignment truncates it.
+    pub fn norm_const(v: i128, ty: &Ty) -> i128 {
+        let w = ty.width();
+        if w == 0 || w >= 128 {
+            return v;
+        }
+        let masked = (v as u128) & ((1u128 << w) - 1);
+        if ty.is_signed() && masked >= (1u128 << (w - 1)) {
+            masked as i128 - (1i128 << w)
+        } else {
+            masked as i128
         }
     }
 
@@ -13281,17 +15306,33 @@ impl<'w> Emitter<'w> {
             let brk = self.flag("brk");
             let cont = self.flag("cont");
             env.loop_flags.push((brk.clone(), cont.clone()));
+            let plain = Self::plain_loop_body(&fl.body);
             for i in 0..count {
-                self.line(format!("{cont} = 1'b0;"));
-                self.line(format!("if (!{brk}) begin"));
-                self.indent += 1;
+                if !plain {
+                    self.line(format!("{cont} = 1'b0;"));
+                }
+                if !plain {
+                    self.line(format!("if (!{brk}) begin"));
+                    self.indent += 1;
+                    env.push_const_scope();
+                }
                 let saved = env.locals.clone();
                 let v = Value::new(int_literal(start + i, 32), Ty::Usize);
                 self.bind_pattern(&fl.pat, &v, env)?;
+                if let Pat::Ident(id) = &*fl.pat {
+                    let name = id.ident.to_string();
+                    env.const_locals.insert(name.clone(), start + i);
+                    if plain {
+                        env.const_sound.insert(name);
+                    }
+                }
                 self.lower_block_stmts(&fl.body, env)?;
                 env.locals = saved;
-                self.indent -= 1;
-                self.line("end");
+                if !plain {
+                    env.pop_const_scope();
+                    self.indent -= 1;
+                    self.line("end");
+                }
             }
             env.loop_flags.pop();
             self.shape("for-range-unroll");
@@ -13393,6 +15434,7 @@ impl<'w> Emitter<'w> {
             self.line(format!("{cont} = 1'b0;"));
             self.line(format!("if (!{brk}) begin"));
             self.indent += 1;
+            env.push_const_scope();
             let saved = env.locals.clone();
             let idx = Value::new(int_literal(i as i128, 32), Ty::Usize);
             let sel = self.elem_select(&base.expr, &idx, elem, len);
@@ -13401,6 +15443,7 @@ impl<'w> Emitter<'w> {
             self.bind_pattern(&fl.pat, &v, env)?;
             self.lower_block_stmts(&fl.body, env)?;
             env.locals = saved;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
@@ -13451,6 +15494,7 @@ impl<'w> Emitter<'w> {
                 int_literal(i as i128, cw)
             ));
             self.indent += 1;
+            env.push_const_scope();
             self.line(format!(
                 "{consumed} = ({consumed} + {});",
                 int_literal(1, cw + 1)
@@ -13468,6 +15512,7 @@ impl<'w> Emitter<'w> {
             self.bind_pattern(&fl.pat, &v, env)?;
             self.lower_block_stmts(&fl.body, env)?;
             env.locals = saved;
+            env.pop_const_scope();
             self.indent -= 1;
             self.line("end");
         }
@@ -13588,8 +15633,13 @@ impl<'w> Emitter<'w> {
             locals: env.locals.clone(),
             aliases: env.aliases.clone(),
             const_locals: env.const_locals.clone(),
+            const_sound: env.const_sound.clone(),
+            cond_depth: env.cond_depth,
+            const_stack: env.const_stack.clone(),
             upper_bounds: env.upper_bounds.clone(),
             return_var: env.return_var.clone(),
+            return_const: None,
+            inline_id: env.inline_id,
             done_flag: env.done_flag.clone(),
             loop_flags: env.loop_flags.clone(),
             body_id: env.body_id.clone(),
@@ -13679,6 +15729,9 @@ impl<'w> Emitter<'w> {
                     w: 32,
                     signed: true,
                 })),
+                syn::Lit::Float(f) => Some(Ty::Float {
+                    w: if f.suffix() == "f32" { 32 } else { 64 },
+                }),
                 _ => None,
             },
             Expr::Paren(p) => self.infer_ty(&p.expr, env),
@@ -13700,6 +15753,9 @@ impl<'w> Emitter<'w> {
                         .map(|w| Ty::Bits { w });
                 }
                 if segs.len() >= 2 {
+                    if let Some((w, _)) = float_assoc_const(&segs, None) {
+                        return Some(Ty::Float { w });
+                    }
                     let type_name = if segs[segs.len() - 2] == "Self" {
                         env.self_type.clone().unwrap_or_default()
                     } else {
@@ -14031,7 +16087,10 @@ impl<'w> Emitter<'w> {
                 let method = mc.method.to_string();
                 match method.as_str() {
                     "valid" | "consumed" | "is_some" | "is_none" | "is_empty" | "is_full"
-                    | "is_init" | "rdy" => return Some(Ty::Bool),
+                    | "is_init" | "rdy" | "is_nan" | "is_infinite" | "is_finite"
+                    | "is_normal" | "is_sign_positive" | "is_sign_negative" => {
+                        return Some(Ty::Bool)
+                    }
                     "len" | "capacity" | "count" => return Some(Ty::Usize),
                     _ => {}
                 }
@@ -14304,6 +16363,10 @@ impl<'w> Emitter<'w> {
                         signed: true,
                     }),
                     "to_bool" | "is_zero" => Some(Ty::Bool),
+                    "to_bits" => match receiver_ty.clone() {
+                        Some(Ty::Float { w }) => Some(Ty::Bits { w }),
+                        _ => None,
+                    },
                     "width" => Some(Ty::Usize),
                     // Bits width-changing methods: turbofish M
                     // (literal or bare const ident).
@@ -15109,7 +17172,10 @@ impl<'w> Emitter<'w> {
                     m.name
                 ));
             }
-            if ops.state_write {
+            if ops.state_write && !field_name.starts_with("__lat_") {
+                // __lat_* queue fields are latency-unit state
+                // injected by World::expand_latency; accept/resp
+                // callees write them as next-state versions.
                 return err(format!(
                     "callee {} writes #[state] field {field_name}: phase violation (callee may not write state; CL elaboration rejects this)",
                     m.name
@@ -15426,41 +17492,167 @@ impl<'w> Emitter<'w> {
 
 // ============================ module assembly ============================
 
-fn port_decls(groups: &[PortGroup]) -> Vec<String> {
-    let mut ports: Vec<String> = vec![
-        "    input logic clk".to_string(),
-        "    input logic rst".to_string(),
-    ];
-    for g in groups {
-        let p = &g.prefix;
-        match g.kind {
-            PortKind::Callee => {
-                ports.push(format!("    input logic {p}_valid"));
-                ports.push(format!("    output logic {p}_ready"));
+/// One extra output port beyond the ready/valid groups
+/// (formal-observation `obs_*`, probe ports): name, width, and
+/// an optional trailing comment (SV) / preceding comment (VPP).
+pub(crate) type ExtraPort = (String, u32, Option<String>);
+
+/// Port-group items in declaration order: (suffix, width,
+/// is_input). A `rdy`-only caller site has only `ready`.
+pub(crate) fn group_items(g: &PortGroup) -> Vec<(&'static str, u32, bool)> {
+    let mut items = Vec::new();
+    match g.kind {
+        PortKind::Callee => {
+            items.push(("valid", 1, true));
+            items.push(("ready", 1, false));
+            if g.arg_width > 0 {
+                items.push(("arg", g.arg_width, true));
+            }
+            if g.ret_width > 0 {
+                items.push(("ret", g.ret_width, false));
+            }
+        }
+        PortKind::Caller => {
+            if g.rdy_only {
+                items.push(("ready", 1, true));
+            } else {
+                items.push(("valid", 1, false));
+                items.push(("ready", 1, true));
                 if g.arg_width > 0 {
-                    ports.push(format!("    input {} {p}_arg", logic_decl(g.arg_width)));
+                    items.push(("arg", g.arg_width, false));
                 }
                 if g.ret_width > 0 {
-                    ports.push(format!("    output {} {p}_ret", logic_decl(g.ret_width)));
-                }
-            }
-            PortKind::Caller => {
-                if g.rdy_only {
-                    ports.push(format!("    input logic {p}_ready"));
-                } else {
-                    ports.push(format!("    output logic {p}_valid"));
-                    ports.push(format!("    input logic {p}_ready"));
-                    if g.arg_width > 0 {
-                        ports.push(format!("    output {} {p}_arg", logic_decl(g.arg_width)));
-                    }
-                    if g.ret_width > 0 {
-                        ports.push(format!("    input {} {p}_ret", logic_decl(g.ret_width)));
-                    }
+                    items.push(("ret", g.ret_width, true));
                 }
             }
         }
     }
-    ports
+    items
+}
+
+/// One VPP `defsl` block: items are (name, width, is_input)
+/// with baked integer widths (no `let`/`defpl`).
+pub(crate) fn vpp_defsl(sl_name: &str, items: &[(String, u32, bool)]) -> String {
+    let mut out = format!("`defsl {sl_name}\n");
+    for (name, width, is_input) in items {
+        out.push_str(&format!(
+            "    `item {name}, {width}, io={}\n",
+            if *is_input { "i" } else { "o" }
+        ));
+    }
+    out
+}
+
+/// Shared module-header renderer for leaf, blackbox shell, and
+/// hierarchy wrapper. SV: plain port list. VPP: one
+/// module-qualified `defsl` per port group
+/// (`<module>__<prefix>_if`, items valid/ready/arg/ret, cloned
+/// with `pfx="<prefix>_"` so port names are unchanged), a
+/// clk/rst list, one synthetic one-item list per extra output,
+/// and `PPIO` lines (`last=1` on the final list) inside a
+/// backtick-`module` header so `PPINST` can find the module.
+pub(crate) fn render_module_header(
+    module_name: &str,
+    groups: &[PortGroup],
+    extras: &[ExtraPort],
+    dialect: Dialect,
+) -> String {
+    match dialect {
+        Dialect::Sv => {
+            let mut ports: Vec<String> = vec![
+                "    input logic clk".to_string(),
+                "    input logic rst".to_string(),
+            ];
+            for g in groups {
+                for (suffix, width, is_input) in group_items(g) {
+                    ports.push(format!(
+                        "    {} {} {}_{suffix}",
+                        if is_input { "input" } else { "output" },
+                        logic_decl(width),
+                        g.prefix
+                    ));
+                }
+            }
+            for (i, (name, width, comment)) in extras.iter().enumerate() {
+                let mut decl = format!("    output {} {name}", logic_decl(*width));
+                if let Some(comment) = comment {
+                    if i + 1 == extras.len() {
+                        decl.push_str(&format!(" // {comment}"));
+                    } else {
+                        // A line comment would comment out the
+                        // join comma before the next port.
+                        decl.push_str(&format!(" /* {comment} */"));
+                    }
+                }
+                ports.push(decl);
+            }
+            format!("module {module_name} (\n{}\n);\n", ports.join(",\n"))
+        }
+        Dialect::Vpp => {
+            // (defsl name, items, clone prefix, comment)
+            let mut sections: Vec<(String, Vec<(String, u32, bool)>, String, Option<String>)> =
+                Vec::new();
+            sections.push((
+                format!("{module_name}__clk_rst_if"),
+                vec![
+                    ("clk".to_string(), 1, true),
+                    ("rst".to_string(), 1, true),
+                ],
+                String::new(),
+                None,
+            ));
+            for g in groups {
+                sections.push((
+                    format!("{module_name}__{}_if", g.prefix),
+                    group_items(g)
+                        .into_iter()
+                        .map(|(suffix, width, is_input)| {
+                            (suffix.to_string(), width, is_input)
+                        })
+                        .collect(),
+                    format!("{}_", g.prefix),
+                    None,
+                ));
+            }
+            for (name, width, comment) in extras {
+                sections.push((
+                    format!("{module_name}__{name}_xif"),
+                    vec![(name.clone(), *width, false)],
+                    String::new(),
+                    comment.clone(),
+                ));
+            }
+            let mut out = String::new();
+            for (sl_name, items, _, comment) in &sections {
+                if let Some(comment) = comment {
+                    out.push_str(&format!("// {comment}\n"));
+                }
+                out.push_str(&vpp_defsl(sl_name, items));
+            }
+            out.push_str(&format!("`module {module_name} (\n"));
+            let last = sections.len() - 1;
+            for (i, (sl_name, _, pfx, _)) in sections.iter().enumerate() {
+                if i == last {
+                    out.push_str(&format!(
+                        "`PPIO({sl_name}._clone(pfx=\"{pfx}\"), last=1)\n"
+                    ));
+                } else {
+                    out.push_str(&format!("`PPIO({sl_name}._clone(pfx=\"{pfx}\"))\n"));
+                }
+            }
+            out.push_str(");\n");
+            out
+        }
+    }
+}
+
+/// Verilog-2001 register declaration fragment for a width.
+pub(crate) fn reg_decl(w: u32) -> String {
+    if w <= 1 {
+        "reg".to_string()
+    } else {
+        format!("reg [{}:0]", w - 1)
+    }
 }
 
 impl<'w> Emitter<'w> {
@@ -15572,22 +17764,44 @@ impl<'w> Emitter<'w> {
                     self.shape("config-specialized");
                 }
                 Shape::Caller { .. } => {}
-                Shape::Probe { ty, layer, rw, .. } => {
+                // Tier 2 ghost state declares no SV signal and
+                // records no shape: emission is byte-identical
+                // with/without ghost fields.
+                Shape::Ghost { .. } => {}
+                Shape::Probe { ty, layer, rw, state, .. } => {
                     if *rw {
                         self.shape("probe-rw");
                     }
-                    match self.probe_policy(layer) {
-                        crate::ProbePolicy::Strip => self.shape("probe-strip"),
-                        crate::ProbePolicy::Ports => {
-                            self.shape("probe-ports");
-                        }
-                        crate::ProbePolicy::Bind => {
-                            self.shape("probe-bind");
-                            if ty.width() > 0 {
-                                self.decl(
-                                    &format!("probe_{}_w", field.name),
-                                    ty.width(),
-                                );
+                    if *state {
+                        // Stateful accumulator: CL-sim only,
+                        // always stripped whatever the layer
+                        // policy (no SV storage to observe).
+                        self.shape("probe-state-strip");
+                    } else {
+                        match self.probe_policy(layer) {
+                            crate::ProbePolicy::Strip => {
+                                self.shape("probe-strip")
+                            }
+                            crate::ProbePolicy::Ports => {
+                                self.shape("probe-ports");
+                                if self.is_vpp() && ty.width() > 0 {
+                                    // PPIO output is a wire: comb
+                                    // probe value lands in a shadow
+                                    // reg, continuous-assign to port.
+                                    self.decl(
+                                        &format!("probe_{}_w", field.name),
+                                        ty.width(),
+                                    );
+                                }
+                            }
+                            crate::ProbePolicy::Bind => {
+                                self.shape("probe-bind");
+                                if ty.width() > 0 {
+                                    self.decl(
+                                        &format!("probe_{}_w", field.name),
+                                        ty.width(),
+                                    );
+                                }
                             }
                         }
                     }
@@ -15602,7 +17816,8 @@ impl<'w> Emitter<'w> {
                 Shape::Pending { elem, len, .. } => {
                     if *len > 0 {
                         self.line(format!("{}_valid_v = {}_valid_q;", field.name, field.name));
-                        self.line(format!("{}_consumed_v = '0;", field.name));
+                        let z = self.zero_lit(*len as u32);
+                        self.line(format!("{}_consumed_v = {z};", field.name));
                     }
                     if elem.width() > 0 && *len > 0 {
                         self.line(format!(
@@ -15644,10 +17859,12 @@ impl<'w> Emitter<'w> {
                 }
                 Shape::Next { elem, len, .. } => {
                     if *len > 0 {
-                        self.line(format!("{}_valid_v = '0;", field.name));
+                        let z = self.zero_lit(*len as u32);
+                        self.line(format!("{}_valid_v = {z};", field.name));
                     }
                     if elem.width() > 0 && *len > 0 {
-                        self.line(format!("{}_value_v = '0;", field.name));
+                        let z = self.zero_lit(elem.width() * *len as u32);
+                        self.line(format!("{}_value_v = {z};", field.name));
                     }
                 }
                 _ => {}
@@ -15790,32 +18007,39 @@ impl<'w> Emitter<'w> {
                         self.line(format!("{}_rc = {};", field.name, lit));
                     }
                     if *poison && poison_init_width(ty) > 0 {
-                        self.line(format!("{}_init_rc = '0;", field.name));
+                        let z = self.zero_lit(poison_init_width(ty));
+                        self.line(format!("{}_init_rc = {z};", field.name));
                     }
                 }
                 Shape::Pending { elem, len, .. } => {
                     if *len > 0 {
-                        self.line(format!("{}_valid_rc = '0;", field.name));
-                        self.line(format!("{}_consumed_rc = '0;", field.name));
+                        let z = self.zero_lit(*len as u32);
+                        self.line(format!("{}_valid_rc = {z};", field.name));
+                        self.line(format!("{}_consumed_rc = {z};", field.name));
                     }
                     if elem.width() > 0 && *len > 0 {
-                        self.line(format!("{}_payload_rc = '0;", field.name));
+                        let z = self.zero_lit(elem.width() * *len as u32);
+                        self.line(format!("{}_payload_rc = {z};", field.name));
                     }
                 }
                 Shape::Batch { elem, cap, len, .. } => {
                     if *len > 0 {
-                        self.line(format!("{}_count_rc = '0;", field.name));
+                        let z = self.zero_lit((Ty::count_width(*cap) + 1) * *len as u32);
+                        self.line(format!("{}_count_rc = {z};", field.name));
                     }
                     if elem.width() > 0 && *cap > 0 && *len > 0 {
-                        self.line(format!("{}_entries_rc = '0;", field.name));
+                        let z = self.zero_lit(elem.width() * *cap as u32 * *len as u32);
+                        self.line(format!("{}_entries_rc = {z};", field.name));
                     }
                 }
                 Shape::Next { elem, len, .. } => {
                     if *len > 0 {
-                        self.line(format!("{}_valid_rc = '0;", field.name));
+                        let z = self.zero_lit(*len as u32);
+                        self.line(format!("{}_valid_rc = {z};", field.name));
                     }
                     if elem.width() > 0 && *len > 0 {
-                        self.line(format!("{}_value_rc = '0;", field.name));
+                        let z = self.zero_lit(elem.width() * *len as u32);
+                        self.line(format!("{}_value_rc = {z};", field.name));
                     }
                 }
                 _ => {}
@@ -15941,11 +18165,19 @@ impl<'w> Emitter<'w> {
     }
 
     pub fn probe_policy(&self, layer: &str) -> crate::ProbePolicy {
-        self.cfg
+        let policy = self
+            .cfg
             .probe_policy
             .get(layer)
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // VPP/Verilog has no bind equivalent: Bind degrades to
+        // Ports (named deviation, noted in assemble).
+        if self.is_vpp() && policy == crate::ProbePolicy::Bind {
+            crate::ProbePolicy::Ports
+        } else {
+            policy
+        }
     }
 
     /// Lower probe observation assigns at the end of the ONCE
@@ -15968,10 +18200,14 @@ impl<'w> Emitter<'w> {
                 expr,
                 rw,
                 target: rw_target,
+                state,
             } = &field.shape
             else {
                 continue;
             };
+            if *state {
+                continue;
+            }
             let policy = self.probe_policy(layer);
             if policy == crate::ProbePolicy::Strip {
                 continue;
@@ -16003,8 +18239,12 @@ impl<'w> Emitter<'w> {
             };
             let v = self.coerce(v, ty)?;
             let target = match policy {
-                crate::ProbePolicy::Ports => format!("probe_{}", field.name),
-                crate::ProbePolicy::Bind => format!("probe_{}_w", field.name),
+                crate::ProbePolicy::Ports if !self.is_vpp() => {
+                    format!("probe_{}", field.name)
+                }
+                crate::ProbePolicy::Ports | crate::ProbePolicy::Bind => {
+                    format!("probe_{}_w", field.name)
+                }
                 crate::ProbePolicy::Strip => unreachable!(),
             };
             let target_disp = rw_target.as_ref().map(|(tname, tidx)| match tidx {
@@ -16100,6 +18340,74 @@ impl<'w> Emitter<'w> {
         }
     }
 
+    /// Explicit sensitivity list for a VPP comb phase block,
+    /// matching `always_comb` semantics in Verilog-2001 event
+    /// simulation: every candidate signal (input ports, decls,
+    /// config localparams) the phase reads but does not assign,
+    /// plus `ratchet_vpp_init`, whose initial assignment
+    /// triggers each block once at time zero. Plain `always @*`
+    /// is not enough: it never fires for the reset phase (all
+    /// inputs constant, so `*_rd` would stay x and async reset
+    /// would load x), and its implicit list is simulator-defined
+    /// for signals written in the block. Synthesis ignores the
+    /// list (it is complete by construction).
+    fn vpp_sensitivity(&self, defaults: &[String], lines: &[String]) -> String {
+        let mut candidates: Vec<String> = vec!["clk".to_string(), "rst".to_string()];
+        for g in &self.ports {
+            for (suffix, _, is_input) in group_items(g) {
+                if is_input {
+                    candidates.push(format!("{}_{suffix}", g.prefix));
+                }
+            }
+        }
+        for (name, _) in &self.decls {
+            candidates.push(name.clone());
+        }
+        for field in &self.model.fields {
+            if let Shape::Plain { ty, .. } = &field.shape {
+                if state_payload_width(ty) > 0 {
+                    candidates.push(format!("cfg_{}", field.name));
+                }
+            }
+        }
+        let cand_set: HashSet<&str> = candidates.iter().map(|c| c.as_str()).collect();
+        let tokens = |line: &str| -> Vec<String> {
+            line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|t| !t.is_empty())
+                .map(|t| t.to_string())
+                .collect()
+        };
+        let mut assigned: HashSet<String> = HashSet::new();
+        for line in defaults.iter().chain(lines.iter()) {
+            let t = line.trim();
+            let lhs_end = [" = ", " += ", " -= ", " &= ", " |= ", " ^= ", " <<= ", " >>= "]
+                .iter()
+                .filter_map(|op| t.find(op))
+                .min();
+            if let Some(end) = lhs_end {
+                for tok in tokens(&t[..end]) {
+                    if cand_set.contains(tok.as_str()) {
+                        assigned.insert(tok);
+                    }
+                }
+            }
+        }
+        let mut read: HashSet<String> = HashSet::new();
+        for line in defaults.iter().chain(lines.iter()) {
+            for tok in tokens(line) {
+                if cand_set.contains(tok.as_str()) && !assigned.contains(&tok) {
+                    read.insert(tok);
+                }
+            }
+        }
+        let mut sens: Vec<String> = candidates
+            .into_iter()
+            .filter(|c| read.contains(c))
+            .collect();
+        sens.push("ratchet_vpp_init".to_string());
+        sens.join(" or ")
+    }
+
     fn assemble(
         &mut self,
         module_name: &str,
@@ -16109,59 +18417,216 @@ impl<'w> Emitter<'w> {
         reset_lines: &[String],
         cost: &CostReport,
     ) -> Result<String, EmitError> {
+        if self.is_vpp() {
+            self.shape("vpp-dialect");
+            if self
+                .cfg
+                .probe_policy
+                .values()
+                .any(|p| *p == crate::ProbePolicy::Bind)
+            {
+                self.shape("probe-bind-degraded-ports");
+                let note = "probe Bind policy degraded to Ports in VPP dialect (no Verilog bind equivalent)".to_string();
+                if !self.notes.contains(&note) {
+                    self.notes.push(note);
+                }
+            }
+        }
+        // VPP continuous port/probe assigns live in assembly, not
+        // in the phase lines: seed the dead-temp read scan with
+        // them or the version temps they read look dead.
+        let vpp_assign_lines: Vec<String> = if self.is_vpp() {
+            let mut lines: Vec<String> = self
+                .port_assigns
+                .iter()
+                .map(|(port, _, _)| format!("assign {port} = {port}_w;"))
+                .collect();
+            for pp in &self.probe_ports {
+                if pp.policy == crate::ProbePolicy::Ports {
+                    lines.push(format!("assign {} = {}_w;", pp.name, pp.name));
+                }
+            }
+            lines
+        } else {
+            Vec::new()
+        };
+        // Dead-temp elimination: emitter temps/locals/flags
+        // (names ending _<counter>) that no emitted line reads
+        // — sound-constant locals whose reads substituted to
+        // literals, ret vars of constant-returning helpers,
+        // never-set done/brk/cont flags, temps feeding only
+        // dead assigns — lose their decl, phase defaults, and
+        // simple assign lines, iterated to a fixpoint. Assert
+        // temps (a_*) are kept: the sampling block reads them.
+        // State/version/port signals never end in _<digits>
+        // and are not candidates; partial (bit-select) assigns
+        // count as reads, so a var written that way stays.
+        let mut once_lines: Vec<String> = once_lines.to_vec();
+        let mut commit_lines: Vec<String> = commit_lines.to_vec();
+        let mut reset_lines: Vec<String> = reset_lines.to_vec();
+        {
+            let is_candidate = |name: &str| -> bool {
+                !name.starts_with("a_")
+                    && name
+                        .rsplit('_')
+                        .next()
+                        .is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+                    && name.contains('_')
+            };
+            let simple_assign_lhs = |line: &str| -> Option<String> {
+                let t = line.trim();
+                let (lhs, _) = t.split_once(" = ")?;
+                let lhs = lhs.rsplit(' ').next()?;
+                if lhs.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                    Some(lhs.to_string())
+                } else {
+                    None
+                }
+            };
+            loop {
+                let mut reads: HashMap<String, usize> = HashMap::new();
+                let scan = |line: &str, reads: &mut HashMap<String, usize>| {
+                    let lhs = simple_assign_lhs(line);
+                    let mut lhs_skipped = false;
+                    for tok in line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                        if tok.is_empty() {
+                            continue;
+                        }
+                        if !lhs_skipped && lhs.as_deref() == Some(tok) {
+                            lhs_skipped = true;
+                            continue;
+                        }
+                        if is_candidate(tok) {
+                            *reads.entry(tok.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                };
+                for line in once_lines
+                    .iter()
+                    .chain(&commit_lines)
+                    .chain(&reset_lines)
+                    .chain(&vpp_assign_lines)
+                {
+                    scan(line, &mut reads);
+                }
+                let dead: HashSet<String> = self
+                    .decls
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .filter(|n| is_candidate(n) && reads.get(n).copied().unwrap_or(0) == 0)
+                    .collect();
+                if dead.is_empty() {
+                    break;
+                }
+                self.shape("dead-temp-elimination");
+                let keep_line = |line: &String| -> bool {
+                    match simple_assign_lhs(line) {
+                        Some(lhs) => !dead.contains(&lhs),
+                        None => true,
+                    }
+                };
+                once_lines.retain(keep_line);
+                commit_lines.retain(keep_line);
+                reset_lines.retain(keep_line);
+                self.once_defaults.retain(keep_line);
+                self.commit_defaults.retain(keep_line);
+                self.reset_defaults.retain(keep_line);
+                self.decls.retain(|(n, _)| !dead.contains(n));
+            }
+        }
+        let once_lines = &once_lines;
+        let commit_lines = &commit_lines;
+        let reset_lines = &reset_lines;
         let mut out = String::new();
         out.push_str(&format!(
             "// Generated by ratchet-sv from component {}.\n",
             self.model.def.name
         ));
+        if self.latency_sim_used {
+            out.push_str(
+                "// NON-SYNTHESIZABLE SIMULATION MODEL: float latency compute\n// uses Verilog real arithmetic at accept (see note below);\n// queue/countdown/handshake and cycle contract are exact,\n// f64 ports/storage are packed 64-bit IEEE patterns.\n",
+            );
+        }
+        if self.is_vpp() {
+            out.push_str(
+                "// VPP dialect (.vpp): DO NOT EDIT -- re-emit from the Ratchet\n// source to reconfigure (widths/topology are baked per\n// specialization; editing a defsl desyncs the body). Run\n// through VPP to obtain Verilog.\n// Ready/valid paths between explicit-sensitivity phase blocks\n// form block-level combinational cycles that are logically\n// acyclic (ready at a schedule point does not depend on the\n// valid it gates; the CL schedule is a DAG, and the SV\n// SV comb form lints clean), so Verilator UNOPTFLAT is\n// suppressed for this module and it settles by iteration.\n/*verilator lint_off UNOPTFLAT*/\n",
+            );
+        }
         out.push_str(&format!(
             "// Schedule (ONCE order): {}\n",
             schedule_names.join(" -> ")
         ));
+        if self.is_vpp() {
+            out.push_str(
+                "// Async active-high rst (D9b): CL runs COMMIT before the first\n// ONCE, so reset values are the commit transform of the defaults\n// (reset_phase computes *_rd from defaults / empty slots / invalid\n// next; state no commit writes resets to its default, Poison\n// payload and slot payload registers are otherwise not reset, D5).\n// Equivalence is stated under edge-aligned reset.\n//\n// Fault assertions (D3/D5): define RATCHET_SV_ASSERT for\n// simulation/formal. Each CL fault site drives a bool temp\n// a_<class>_<action>_<n> (pass condition, default pass) at its\n// program point; the sampling block at the end of the module\n// checks every temp at the posedge (reset-phase temps while rst\n// is held: initial-COMMIT faults), grouped by fault class,\n// $fatal naming [class] and site. Without the define there is\n// no sampling block: the temps are dead combinational logic\n// synthesis prunes, and arithmetic wraps/truncates. Callee ret\n// is meaningful when the site fires (valid && ready) and is\n// driven 0 otherwise.\n",
+            );
+        } else {
         out.push_str(
             "// Async active-high rst (D9b): CL runs COMMIT before the first\n// ONCE, so reset values are the commit transform of the defaults\n// (reset_phase computes *_rd from defaults / empty slots / invalid\n// next; state no commit writes resets to its default, Poison\n// payload and slot payload registers are otherwise not reset, D5).\n// Equivalence is stated under edge-aligned reset.\n//\n// Fault assertions (D3/D5): define RATCHET_SV_ASSERT for\n// simulation/formal. Each CL fault site drives a bool temp\n// a_<class>_<action>_<n> (pass condition, default pass) at its\n// program point; the ifdef'd sampling block at the end of the\n// module asserts every temp at the posedge (reset-phase temps\n// while rst is held: initial-COMMIT faults), grouped by fault\n// class, $fatal naming [class] and site (an if/$fatal pair\n// beside each assert, so simulation fires without a tool\n// assertion-enable flag). Without the define\n// there is no sampling block: the temps are dead combinational\n// logic synthesis prunes, and arithmetic wraps/truncates. Callee ret is meaningful when the site fires\n// (valid && ready) and is driven 0 otherwise.\n",
         );
+        }
         out.push_str(&cost_comment(cost));
         for note in &self.notes {
             out.push_str(&format!("// note: {note}\n"));
         }
-        out.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
-        out.push_str(&format!("module {module_name} (\n"));
-        let mut decls = port_decls(&self.ports);
+        if !self.is_vpp() {
+            out.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
+        } else {
+            out.push('\n');
+        }
+        let mut extras: Vec<ExtraPort> = Vec::new();
         for sig in &self.signals {
             for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
                 if let Some(ps) = slot {
                     if let Some(obs) = &ps.obs {
-                        decls.push(format!(
-                            "    output {} {obs}",
-                            logic_decl(ps.width)
-                        ));
+                        extras.push((obs.clone(), ps.width, None));
                     }
                 }
             }
         }
         for pp in &self.probe_ports {
             if pp.policy == crate::ProbePolicy::Ports {
-                decls.push(format!(
-                    "    output {} {} // probe layer={}",
-                    logic_decl(pp.width),
-                    pp.name,
-                    pp.layer
+                extras.push((
+                    pp.name.clone(),
+                    pp.width,
+                    Some(format!("probe layer={}", pp.layer)),
                 ));
             }
         }
-        out.push_str(&decls.join(",\n"));
-        out.push_str("\n);\n\n");
+        out.push_str(&render_module_header(
+            module_name,
+            &self.ports,
+            &extras,
+            self.dialect(),
+        ));
+        out.push('\n');
         for field in &self.model.fields.clone() {
             if let Shape::Plain { ty, .. } = &field.shape {
                 if state_payload_width(ty) > 0 {
                     let lit = self.config_literal(field)?;
-                    out.push_str(&format!(
-                        "    localparam {} cfg_{} = {};\n",
-                        logic_decl(state_payload_width(ty)),
-                        field.name,
-                        lit
-                    ));
+                    if self.is_vpp() {
+                        let w = state_payload_width(ty);
+                        if w > 1 {
+                            out.push_str(&format!(
+                                "    localparam [{}:0] cfg_{} = {};\n",
+                                w - 1,
+                                field.name,
+                                lit
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "    localparam cfg_{} = {};\n",
+                                field.name, lit
+                            ));
+                        }
+                    } else {
+                        out.push_str(&format!(
+                            "    localparam {} cfg_{} = {};\n",
+                            logic_decl(state_payload_width(ty)),
+                            field.name,
+                            lit
+                        ));
+                    }
                 }
             }
         }
@@ -16175,9 +18640,30 @@ impl<'w> Emitter<'w> {
             // unused-signal lint finding in generated RTL.
             out.push_str("    /*verilator lint_off UNUSEDSIGNAL*/\n");
             for (name, width) in &self.decls {
-                out.push_str(&format!("    {} {};\n", logic_decl(*width), name));
+                if self.is_vpp() {
+                    out.push_str(&format!("    {} {};\n", reg_decl(*width), name));
+                } else {
+                    out.push_str(&format!("    {} {};\n", logic_decl(*width), name));
+                }
             }
             out.push_str("    /*verilator lint_on UNUSEDSIGNAL*/\n");
+        }
+        if self.is_vpp() {
+            // Shadow regs for comb port outputs (see
+            // emit_port_assigns) and the time-zero comb trigger
+            // (see vpp_sensitivity).
+            let mut widths: HashMap<String, u32> = HashMap::new();
+            for g in &self.ports {
+                for (suffix, width, _) in group_items(g) {
+                    widths.insert(format!("{}_{suffix}", g.prefix), width);
+                }
+            }
+            for (port, _, _) in &self.port_assigns {
+                let w = widths.get(port).copied().unwrap_or(1);
+                out.push_str(&format!("    {} {port}_w;\n", reg_decl(w)));
+            }
+            out.push_str("    reg ratchet_vpp_init;\n");
+            out.push_str("    initial ratchet_vpp_init = 1'b0;\n");
         }
         out.push('\n');
         // Formal-observation assigns (C3): each obs port is a
@@ -16202,7 +18688,38 @@ impl<'w> Emitter<'w> {
             out.push('\n');
             self.shape("expose-versions");
         }
-        out.push_str("    always_comb begin : once_phase\n");
+        if self.is_vpp() {
+            // Comb outputs: PPIO outputs are wires, driven by
+            // continuous assign from the version temps (the
+            // in-phase end-of-phase assigns are skipped).
+            if !self.port_assigns.is_empty() {
+                out.push_str("    // port outputs from shadow regs (end-of-phase assigns)\n");
+                for (port, _, _) in &self.port_assigns {
+                    out.push_str(&format!("    assign {port} = {port}_w;\n"));
+                }
+            }
+            for pp in &self.probe_ports {
+                if pp.policy == crate::ProbePolicy::Ports {
+                    out.push_str(&format!("    assign {} = {}_w;\n", pp.name, pp.name));
+                }
+            }
+            if !self.port_assigns.is_empty()
+                || self
+                    .probe_ports
+                    .iter()
+                    .any(|pp| pp.policy == crate::ProbePolicy::Ports)
+            {
+                out.push('\n');
+            }
+        }
+        if self.is_vpp() {
+            out.push_str(&format!(
+                "    always @({}) begin : once_phase\n",
+                self.vpp_sensitivity(&self.once_defaults, once_lines)
+            ));
+        } else {
+            out.push_str("    always_comb begin : once_phase\n");
+        }
         for line in &self.once_defaults {
             out.push_str("        ");
             out.push_str(line);
@@ -16214,7 +18731,14 @@ impl<'w> Emitter<'w> {
             out.push('\n');
         }
         out.push_str("    end\n\n");
-        out.push_str("    always_comb begin : commit_phase\n");
+        if self.is_vpp() {
+            out.push_str(&format!(
+                "    always @({}) begin : commit_phase\n",
+                self.vpp_sensitivity(&self.commit_defaults, commit_lines)
+            ));
+        } else {
+            out.push_str("    always_comb begin : commit_phase\n");
+        }
         for line in &self.commit_defaults {
             out.push_str("        ");
             out.push_str(line);
@@ -16230,7 +18754,14 @@ impl<'w> Emitter<'w> {
             out.push_str(
                 "    // Initial COMMIT over reset inputs: *_rd are the async-reset\n    // values (all inputs constant, so *_rd constant-folds).\n",
             );
-            out.push_str("    always_comb begin : reset_phase\n");
+            if self.is_vpp() {
+                out.push_str(&format!(
+                    "    always @({}) begin : reset_phase\n",
+                    self.vpp_sensitivity(&self.reset_defaults, reset_lines)
+                ));
+            } else {
+                out.push_str("    always_comb begin : reset_phase\n");
+            }
             for line in &self.reset_defaults {
                 out.push_str("        ");
                 out.push_str(line);
@@ -16243,7 +18774,11 @@ impl<'w> Emitter<'w> {
             }
             out.push_str("    end\n\n");
         }
-        out.push_str("    always_ff @(posedge clk or posedge rst) begin\n        if (rst) begin\n");
+        out.push_str(if self.is_vpp() {
+            "    always @(posedge clk or posedge rst) begin\n        if (rst) begin\n"
+        } else {
+            "    always_ff @(posedge clk or posedge rst) begin\n        if (rst) begin\n"
+        });
         for field in &self.model.fields.clone() {
             match &field.shape {
                 Shape::State {
@@ -16264,7 +18799,8 @@ impl<'w> Emitter<'w> {
                             ));
                         }
                     } else if *poison && poison_init_width(ty) > 0 {
-                        out.push_str(&format!("            {}_init_q <= '0;\n", field.name));
+                        let z = self.zero_lit(poison_init_width(ty));
+                        out.push_str(&format!("            {}_init_q <= {z};\n", field.name));
                     } else if !uninit && state_payload_width(ty) > 0 {
                         let lit = self.state_default_literal(field)?;
                         out.push_str(&format!("            {}_q <= {};\n", field.name, lit));
@@ -16285,7 +18821,8 @@ impl<'w> Emitter<'w> {
                             ));
                         }
                     } else {
-                        out.push_str(&format!("            {}_valid_q <= '0;\n", field.name));
+                        let z = self.zero_lit(*len as u32);
+                        out.push_str(&format!("            {}_valid_q <= {z};\n", field.name));
                     }
                 }
                 Shape::Batch { elem, cap, len, .. } => {
@@ -16303,7 +18840,8 @@ impl<'w> Emitter<'w> {
                             ));
                         }
                     } else {
-                        out.push_str(&format!("            {}_count_q <= '0;\n", field.name));
+                        let z = self.zero_lit(Ty::count_width(*cap) * *len as u32);
+                        out.push_str(&format!("            {}_count_q <= {z};\n", field.name));
                     }
                 }
                 _ => {}
@@ -16373,24 +18911,47 @@ impl<'w> Emitter<'w> {
                 });
                 idx.into_iter().map(|i| &temps[i]).collect()
             }
-            out.push_str("\n`ifdef RATCHET_SV_ASSERT\n");
+            // VPP: double backtick escapes to a native Verilog
+            // ifdef in the preprocessed output.
+            out.push_str(if self.is_vpp() {
+                "\n``ifdef RATCHET_SV_ASSERT\n"
+            } else {
+                "\n`ifdef RATCHET_SV_ASSERT\n"
+            });
             // rst is the async reset of the register block and
             // the synchronous sample gate here (edge-aligned
             // reset); that dual use is the design, not a bug.
             out.push_str("    /*verilator lint_off SYNCASYNCNET*/\n");
             if !self.assert_temps.is_empty() {
-                out.push_str("    always_ff @(posedge clk) begin\n        if (!rst) begin\n");
+                out.push_str(if self.is_vpp() {
+                    "    always @(posedge clk) begin\n        if (!rst) begin\n"
+                } else {
+                    "    always_ff @(posedge clk) begin\n        if (!rst) begin\n"
+                });
                 let mut cur_class = "";
                 for t in grouped(&self.assert_temps) {
                     if t.class != cur_class {
                         cur_class = &t.class;
                         out.push_str(&format!("            // fault class: {cur_class}\n"));
                     }
-                    let label = t.label.replace('"', "'");
-                    out.push_str(&format!(
-                        "            assert ({}) else $fatal(1, \"ratchet-sv fault [{}]: {label}\");\n            if (!{}) $fatal(1, \"ratchet-sv fault [{}]: {label}\");\n",
-                        t.name, t.class, t.name, t.class
-                    ));
+                    // A backtick in a $fatal string is a VPP
+                    // directive, not text: sanitize in VPP only.
+                    let label = if self.is_vpp() {
+                        t.label.replace('"', "'").replace('`', "'")
+                    } else {
+                        t.label.replace('"', "'")
+                    };
+                    if self.is_vpp() {
+                        out.push_str(&format!(
+                            "            if (!{}) $fatal(1, \"ratchet-sv fault [{}]: {label}\");\n",
+                            t.name, t.class
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "            assert ({}) else $fatal(1, \"ratchet-sv fault [{}]: {label}\");\n            if (!{}) $fatal(1, \"ratchet-sv fault [{}]: {label}\");\n",
+                            t.name, t.class, t.name, t.class
+                        ));
+                    }
                 }
                 out.push_str("        end\n    end\n");
             }
@@ -16399,25 +18960,43 @@ impl<'w> Emitter<'w> {
                 // the reset comb inputs are the exact values the
                 // first CL COMMIT sees, so these neither fire
                 // spuriously at reset nor repeat after it.
-                out.push_str("    always_ff @(posedge clk) begin\n        if (rst) begin\n");
+                out.push_str(if self.is_vpp() {
+                    "    always @(posedge clk) begin\n        if (rst) begin\n"
+                } else {
+                    "    always_ff @(posedge clk) begin\n        if (rst) begin\n"
+                });
                 let mut cur_class = "";
                 for t in grouped(&self.reset_assert_temps) {
                     if t.class != cur_class {
                         cur_class = &t.class;
                         out.push_str(&format!("            // fault class: {cur_class}\n"));
                     }
-                    let label = t.label.replace('"', "'");
-                    out.push_str(&format!(
-                        "            assert ({}) else $fatal(1, \"ratchet-sv fault (initial commit) [{}]: {label}\");\n            if (!{}) $fatal(1, \"ratchet-sv fault (initial commit) [{}]: {label}\");\n",
-                        t.name, t.class, t.name, t.class
-                    ));
+                    let label = if self.is_vpp() {
+                        t.label.replace('"', "'").replace('`', "'")
+                    } else {
+                        t.label.replace('"', "'")
+                    };
+                    if self.is_vpp() {
+                        out.push_str(&format!(
+                            "            if (!{}) $fatal(1, \"ratchet-sv fault (initial commit) [{}]: {label}\");\n",
+                            t.name, t.class
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "            assert ({}) else $fatal(1, \"ratchet-sv fault (initial commit) [{}]: {label}\");\n            if (!{}) $fatal(1, \"ratchet-sv fault (initial commit) [{}]: {label}\");\n",
+                            t.name, t.class, t.name, t.class
+                        ));
+                    }
                 }
                 out.push_str("        end\n    end\n");
             }
             out.push_str("    /*verilator lint_on SYNCASYNCNET*/\n");
-            out.push_str("`endif\n");
+            out.push_str(if self.is_vpp() { "``endif\n" } else { "`endif\n" });
         }
         out.push_str("\nendmodule\n");
+        if self.is_vpp() {
+            out.push_str("/*verilator lint_on UNOPTFLAT*/\n");
+        }
         // Bind-policy probe layers (Q8): one bind module per
         // layer observing the internal probe wires.
         let mut bind_layers: Vec<String> = Vec::new();
@@ -16452,7 +19031,9 @@ impl<'w> Emitter<'w> {
                 conns.join(", ")
             ));
         }
-        out.push_str("`default_nettype wire\n");
+        if !self.is_vpp() {
+            out.push_str("`default_nettype wire\n");
+        }
         Ok(out)
     }
 }
@@ -16807,6 +19388,11 @@ fn emit_component_pass(
         inline_stack: Vec::new(),
         signals: Vec::new(),
         probe_ports: Vec::new(),
+        flags_may_set: HashSet::new(),
+        cse_cache: HashMap::new(),
+        const_cse_cache: HashMap::new(),
+        local_epoch: HashMap::new(),
+        latency_sim_used: false,
     };
     emitter.shape("async-reset");
     emitter.shape("schedule-versioned-signals");
@@ -16945,6 +19531,7 @@ fn emit_component_pass(
     )?;
     Ok(Emitted {
         sv,
+        dialect: cfg.dialect,
         module_name,
         component: model.def.name.clone(),
         ports: emitter.ports.clone(),
@@ -17000,7 +19587,11 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
                 };
                 stub.push(format!("    assign {}_ready = 1'b0;", prefix));
                 if ret_ty.width() > 0 {
-                    stub.push(format!("    assign {}_ret = '0;", prefix));
+                    stub.push(format!(
+                        "    assign {}_ret = {};",
+                        prefix,
+                        zero_lit(cfg.dialect, ret_ty.width())
+                    ));
                 }
                 port_groups.push(PortGroup {
                     prefix,
@@ -17062,7 +19653,10 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
                     if site.form != CallForm::Rdy {
                         stub.push(format!("    assign {prefix}_valid = 1'b0;"));
                         if arg.width() > 0 {
-                            stub.push(format!("    assign {prefix}_arg = '0;"));
+                            stub.push(format!(
+                                "    assign {prefix}_arg = {};",
+                                zero_lit(cfg.dialect, arg.width())
+                            ));
                         }
                     }
                     port_groups.push(PortGroup {
@@ -17093,6 +19687,16 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
         "// Blackbox shell for {} (D8): port groups generated; replace the stub\n// assigns with the external implementation. Caller port groups are one\n// per textual call/try_call/rdy site (per caller-array element), in CL\n// schedule + program order, as in synth lowering; a rdy site has only\n// its ready input. A site reached from several actions (helper or\n// loop instances) is one group: the external body's instance count\n// is not statically known, so repeated evaluations of one textual\n// site in a cycle must be mutually exclusive. Callee ready/ret are\n// the body's obligation: ready\n// is the guard conjoined with the derived slot/batch-free condition\n// at the callee's schedule point, ret is meaningful when the site\n// fires (valid && ready). Async active-high rst (D9b), edge-aligned\n// equivalence as for synth modules.\n",
         model.def.name
     ));
+    if port_groups.iter().any(|g| {
+        g.arg_type.contains("f32")
+            || g.arg_type.contains("f64")
+            || g.ret_type.contains("f32")
+            || g.ret_type.contains("f64")
+    }) {
+        out.push_str(
+            "// Float ports are packed IEEE bit patterns (f32 32-bit / f64\n// 64-bit); the external body owns the float compute.\n",
+        );
+    }
     if !site_lines.is_empty() {
         out.push_str("// Caller sites:\n");
         for line in &site_lines {
@@ -17100,18 +19704,35 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
             out.push('\n');
         }
     }
-    out.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
+    if cfg.dialect == Dialect::Vpp {
+        out.push_str(
+            "// VPP dialect (.vpp) shell: DO NOT EDIT the defsl/PPIO port\n// surface -- re-emit from the Ratchet source to reconfigure\n// (widths are baked per specialization). Replace the stub\n// assigns with the external implementation, then run through\n// VPP to obtain Verilog.\n\n",
+        );
+    } else {
+        out.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
+    }
     out.push_str("/* verilator lint_off UNUSEDSIGNAL */\n");
-    out.push_str(&format!("module {module_name} (\n"));
-    out.push_str(&port_decls(&port_groups).join(",\n"));
-    out.push_str("\n);\n\n");
+    out.push_str(&render_module_header(
+        &module_name,
+        &port_groups,
+        &[],
+        cfg.dialect,
+    ));
+    out.push('\n');
     for line in &stub {
         out.push_str(line);
         out.push('\n');
     }
     out.push_str("/* verilator lint_on UNUSEDSIGNAL */\n");
-    out.push_str("\nendmodule\n`default_nettype wire\n");
+    if cfg.dialect == Dialect::Vpp {
+        out.push_str("\nendmodule\n");
+    } else {
+        out.push_str("\nendmodule\n`default_nettype wire\n");
+    }
     let mut shapes = BTreeSet::new();
+    if cfg.dialect == Dialect::Vpp {
+        shapes.insert("vpp-dialect".to_string());
+    }
     shapes.insert("blackbox-shell".to_string());
     shapes.insert("async-reset".to_string());
     if multi_site {
@@ -17119,6 +19740,7 @@ fn emit_blackbox(world: &World, cfg: &EmitConfig, model: &CompModel) -> Result<E
     }
     Ok(Emitted {
         sv: out,
+        dialect: cfg.dialect,
         module_name,
         component: model.def.name.clone(),
         ports: port_groups,
@@ -17177,8 +19799,8 @@ fn ty_leaves(
 ) {
     let w = hi + 1 - lo;
     match ty {
-        Ty::Unit | Ty::Caller(..) => {}
-        Ty::Bool | Ty::Int { .. } | Ty::Bits { .. } | Ty::Usize | Ty::Isize => {
+        Ty::Unit | Ty::Caller(..) | Ty::ProbeVal(..) => {}
+        Ty::Bool | Ty::Int { .. } | Ty::Bits { .. } | Ty::Float { .. } | Ty::Usize | Ty::Isize => {
             if w > 0 {
                 out.push((String::new(), slice_expr(signal, hi, lo, total), w, hi, lo, 0));
             }
@@ -17622,7 +20244,7 @@ pub fn version_signals(model: &CompModel, expose: bool) -> Vec<VersionSignal> {
                     }
                 }
             }
-            Shape::Caller { .. } | Shape::Plain { .. } | Shape::Probe { .. } => {}
+            Shape::Caller { .. } | Shape::Plain { .. } | Shape::Probe { .. } | Shape::Ghost { .. } => {}
         }
     }
     if expose {

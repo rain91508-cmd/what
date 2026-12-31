@@ -233,9 +233,21 @@ impl Ctx {
         note_progress();
     }
 
-    /// Named RNG stream forked from the master seed.
+    /// Named RNG stream forked from the master seed. Unscoped:
+    /// two components asking for the same stream name get the
+    /// identical stream. Prefer [`Ctx::rng_scoped`] inside
+    /// composed sub-envs.
     pub fn rng(&self, stream: &str) -> Rng {
         Rng::new(self.inner.seed).fork(stream)
+    }
+
+    /// Path-scoped RNG stream: forked by `<ctx.path>/<stream>`,
+    /// so same-named agents/sequences in different sub-envs draw
+    /// independent stimulus from the one master seed, and adding
+    /// a sibling sub-env does not reshuffle existing streams.
+    /// Sequence and agent helpers use this form.
+    pub fn rng_scoped(&self, stream: &str) -> Rng {
+        Rng::new(self.inner.seed).fork(&format!("{}/{stream}", self.path))
     }
 
     // ----- reporting -----
@@ -542,6 +554,10 @@ impl Children {
     pub fn add(&mut self, name: &str, comp: impl Component + 'static) {
         self.items.push((name.to_string(), Box::new(comp)));
     }
+
+    pub fn add_boxed(&mut self, name: &str, comp: Box<dyn Component>) {
+        self.items.push((name.to_string(), comp));
+    }
 }
 
 /// A testbench component. All phases default to no-op; write only
@@ -573,7 +589,26 @@ impl Node {
     fn build(&mut self, ctx: &Ctx) {
         let mut children = Children { items: Vec::new() };
         self.comp.build(ctx, &mut children);
+        let mut seen: Vec<String> = Vec::new();
         for (name, comp) in children.items {
+            // Duplicate/empty/dotted names make path attribution
+            // (knobs, scoped RNG, reports) ambiguous: named
+            // error, child skipped, never silent aliasing.
+            if name.is_empty() || name.contains('.') {
+                ctx.error(format!(
+                    "child name {name:?} under {}: names must be non-empty and dot-free",
+                    ctx.path()
+                ));
+                continue;
+            }
+            if seen.contains(&name) {
+                ctx.error(format!(
+                    "duplicate child name {name:?} under {}: second registration skipped",
+                    ctx.path()
+                ));
+                continue;
+            }
+            seen.push(name.clone());
             let mut node = Node {
                 name: name.clone(),
                 comp,
@@ -710,10 +745,86 @@ impl RunConfig {
         self.knobs.set_str(name, value);
         self
     }
+
+    /// Apply the `RATCHET_VERIFY_SEED` environment override if
+    /// set: a failing seed from a regression report replays
+    /// without editing the test. Malformed values are a named
+    /// error, never a silent fallback to the configured seed.
+    pub fn seed_from_env(mut self) -> Result<Self, String> {
+        match seed_override_from_env()? {
+            Some(seed) => {
+                self.seed = seed;
+                Ok(self)
+            }
+            None => Ok(self),
+        }
+    }
+
+    /// Apply a `--seed N` / `--seed=N` CLI override if present
+    /// (see [`parse_seed_cli`]).
+    pub fn seed_from_cli(mut self, args: &[String]) -> Result<Self, String> {
+        match parse_seed_cli(args)? {
+            Some(seed) => {
+                self.seed = seed;
+                Ok(self)
+            }
+            None => Ok(self),
+        }
+    }
+}
+
+/// `RATCHET_VERIFY_SEED` override, if set. Decimal or `0x` hex.
+pub fn seed_override_from_env() -> Result<Option<u64>, String> {
+    match std::env::var("RATCHET_VERIFY_SEED") {
+        Ok(v) => parse_seed_value(&v).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(e) => Err(format!("RATCHET_VERIFY_SEED: {e}")),
+    }
+}
+
+/// Parse `--seed N` / `--seed=N` from an argument list; other
+/// arguments are ignored (knob parsing owns the rest). Decimal
+/// or `0x` hex; malformed or repeated seeds are named errors.
+pub fn parse_seed_cli(args: &[String]) -> Result<Option<u64>, String> {
+    let mut seed: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let value = if args[i] == "--seed" {
+            i += 1;
+            Some(
+                args.get(i)
+                    .ok_or_else(|| "--seed without a value".to_string())?
+                    .clone(),
+            )
+        } else if let Some(v) = args[i].strip_prefix("--seed=") {
+            Some(v.to_string())
+        } else {
+            None
+        };
+        if let Some(v) = value {
+            if seed.is_some() {
+                return Err("--seed given more than once".to_string());
+            }
+            seed = Some(parse_seed_value(&v)?);
+        }
+        i += 1;
+    }
+    Ok(seed)
+}
+
+fn parse_seed_value(v: &str) -> Result<u64, String> {
+    let v = v.trim();
+    let parsed = match v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => v.parse::<u64>(),
+    };
+    parsed.map_err(|_| format!("seed {v:?}: expected u64 (decimal or 0x hex)"))
 }
 
 pub struct TestResult {
     pub passed: bool,
+    /// Master seed this run used (the reproduction key).
+    pub seed: u64,
     pub cycles: u64,
     pub errors: usize,
     pub warnings: usize,
@@ -1091,8 +1202,10 @@ pub fn run_test(
     let passed = report.errors == 0 && deadlock.is_none();
     let mut text = String::new();
     text.push_str(&format!(
-        "=== test {name}: {} ===\nseed {}\ncycles {}\nerrors {} warnings {} suppressed {}\n{}\n",
+        "=== test {name}: {} ===\nseed {}\nreplay: RATCHET_VERIFY_SEED={} (or --seed {}) with the knobs below\ncycles {}\nerrors {} warnings {} suppressed {}\n{}\n",
         if passed { "PASS" } else { "FAIL" },
+        config.seed,
+        config.seed,
         config.seed,
         sim.cycle(),
         report.errors,
@@ -1114,6 +1227,7 @@ pub fn run_test(
     }
     TestResult {
         passed,
+        seed: config.seed,
         cycles: sim.cycle(),
         errors: report.errors,
         warnings: report.warnings,

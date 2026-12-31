@@ -13,6 +13,7 @@
 //!   - counterexample rendering from a solver model.
 
 use crate::smt::{check_both, Expr, Query, SolverResult, Sort};
+use crate::solver::SolverConfig;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
@@ -26,6 +27,74 @@ pub struct Assign {
     pub target: String,
     pub sort: Sort,
     pub expr: Expr,
+}
+
+/// Source location of one encoded site: index into the
+/// `sources` slice passed to `encode` (named by
+/// `SourceMap::source_names`), 1-based lines, 0-based
+/// columns (proc-macro2 `span-locations` convention).
+/// Recorded by the encoder while lowering the statement /
+/// expression that produced an SSA assignment; synthetic
+/// encoder assignments outside any source statement carry
+/// `None`, never a fabricated location.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourceSpan {
+    pub source: usize,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+impl SourceSpan {
+    /// `name:line:col` (end appended when it differs).
+    pub fn render(&self, source_name: &str) -> String {
+        if self.end_line == self.start_line {
+            format!(
+                "{source_name}:{}:{}-{}",
+                self.start_line, self.start_col, self.end_col
+            )
+        } else {
+            format!(
+                "{source_name}:{}:{}-{}:{}",
+                self.start_line, self.start_col, self.end_line, self.end_col
+            )
+        }
+    }
+}
+
+/// Encoder source map for one transition system: the
+/// source-span sidecar `Encoded::source_map` carries next
+/// to `Encoded::ts` (the transition system itself stays
+/// span-free so hand-built systems and every existing
+/// consumer are untouched). Span vectors are parallel to
+/// `ts.step` / `ts.next_state` / `ts.outputs`; a consumer
+/// validating against a transition system refuses by name
+/// on length drift instead of misattributing lines.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SourceMap {
+    /// Label per `sources` index (`EncodeConfig::source_names`,
+    /// defaulting to `source#<i>`).
+    pub source_names: Vec<String>,
+    pub step_spans: Vec<Option<SourceSpan>>,
+    pub next_state_spans: Vec<Option<SourceSpan>>,
+    pub output_spans: Vec<Option<SourceSpan>>,
+}
+
+impl SourceMap {
+    pub fn source_name(&self, source: usize) -> String {
+        self.source_names
+            .get(source)
+            .cloned()
+            .unwrap_or_else(|| format!("source#{source}"))
+    }
+    /// (spanned, total) over step assignments.
+    pub fn step_coverage(&self) -> (usize, usize) {
+        (
+            self.step_spans.iter().filter(|s| s.is_some()).count(),
+            self.step_spans.len(),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -416,6 +485,547 @@ impl TransitionSystem {
     }
 }
 
+/// Result of a sliced one-tick proof query: how many step
+/// assignments survived cone-of-influence slicing plus
+/// constant propagation, and the two-solver verdict pair.
+/// Proven means UNSAT on both solvers (pair-required).
+pub struct SlicedProof {
+    pub assignments: usize,
+    pub result: (SolverResult, SolverResult),
+}
+
+impl SlicedProof {
+    pub fn proven(&self) -> bool {
+        self.result.0.is_unsat() && self.result.1.is_unsat()
+    }
+    pub fn summary(&self) -> String {
+        let verdict = if self.proven() {
+            "UNSAT"
+        } else if self.result.0.is_sat() || self.result.1.is_sat() {
+            "SAT"
+        } else {
+            "UNKNOWN"
+        };
+        format!(
+            "{verdict} ({} assignments, {} {:.3}s, {} {:.3}s)",
+            self.assignments,
+            self.result.0.solver,
+            self.result.0.elapsed.as_secs_f64(),
+            self.result.1.solver,
+            self.result.1.elapsed.as_secs_f64()
+        )
+    }
+}
+
+impl TransitionSystem {
+    /// Cone-of-influence slice of the step for `roots`
+    /// (one-tick expressions), with `consts` substituted and
+    /// constant propagation in assignment order: assignments
+    /// that simplify to a literal or a bare variable are
+    /// substituted downstream instead of asserted. Returns the
+    /// surviving assignments and the substitution map (case
+    /// constants plus collapsed assignments), for simplifying
+    /// assume/constraint/goal expressions consistently.
+    fn sliced_assignments(
+        &self,
+        roots: &[Expr],
+        consts: &BTreeMap<String, Expr>,
+        include_constraints: bool,
+    ) -> (Vec<(String, Sort, Expr)>, BTreeMap<String, Expr>) {
+        // Backward slice from roots (+ legality constraints
+        // unless the caller proves unconditionally).
+        let defs: BTreeMap<String, usize> = self
+            .step
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.target.clone(), i))
+            .collect();
+        let mut needed: std::collections::BTreeSet<String> = Default::default();
+        let mut stack: Vec<String> = Vec::new();
+        let constraint_roots: &[Expr] = if include_constraints {
+            &self.constraints
+        } else {
+            &[]
+        };
+        for r in roots.iter().chain(constraint_roots.iter()) {
+            let mut fv = BTreeMap::new();
+            r.free_vars(&mut fv);
+            stack.extend(fv.into_keys());
+        }
+        while let Some(v) = stack.pop() {
+            if needed.insert(v.clone()) {
+                if let Some(&i) = defs.get(&v) {
+                    let mut fv = BTreeMap::new();
+                    self.step[i].expr.free_vars(&mut fv);
+                    stack.extend(fv.into_keys());
+                }
+            }
+        }
+        // Constant propagation over the slice in order.
+        let mut subst = consts.clone();
+        let mut assigns: Vec<(String, Sort, Expr)> = Vec::new();
+        for a in &self.step {
+            if !needed.contains(&a.target) {
+                continue;
+            }
+            let e = a.expr.simplify(&subst);
+            match &e {
+                Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {
+                    subst.insert(a.target.clone(), e);
+                }
+                _ => assigns.push((a.target.clone(), a.sort, e)),
+            }
+        }
+        // Second slice: only assignments the simplified roots
+        // and constraints still reference.
+        let mut need2: std::collections::BTreeSet<String> = Default::default();
+        for r in roots.iter().chain(constraint_roots.iter()) {
+            let mut fv = BTreeMap::new();
+            r.simplify(&subst).free_vars(&mut fv);
+            need2.extend(fv.into_keys());
+        }
+        loop {
+            let mut changed = false;
+            for (t, _, e) in &assigns {
+                if need2.contains(t) {
+                    let mut fv = BTreeMap::new();
+                    e.free_vars(&mut fv);
+                    for k in fv.into_keys() {
+                        if need2.insert(k) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        assigns.retain(|(t, _, _)| need2.contains(t));
+        (assigns, subst)
+    }
+
+    /// Assert the sliced tick (assignments + legality
+    /// constraints) at cycle 0, the `assume` state clauses at
+    /// cycle 0, and the `env` environment assumptions.
+    /// Environment expressions name call inputs by their plain
+    /// input name and next-boundary state leaves as
+    /// `name@1`; those next leaves are defined from the
+    /// sliced next-state expressions.
+    fn assert_sliced_tick(
+        &self,
+        q: &mut Query,
+        assigns: &[(String, Sort, Expr)],
+        subst: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        include_constraints: bool,
+    ) {
+        for (t, s, e) in assigns {
+            q.assert(Expr::eq(
+                Expr::var(format!("{t}@0"), *s),
+                e.rename(&|x: &str| format!("{x}@0")),
+            ));
+        }
+        for a in assume {
+            q.assert(self.state_at(&a.simplify(subst), 0));
+        }
+        if include_constraints {
+            for c in &self.constraints {
+                q.assert(self.at_cycle(&c.simplify(subst), 0));
+            }
+        }
+        let input_names: std::collections::BTreeSet<String> =
+            self.inputs.iter().map(|v| v.name.clone()).collect();
+        let mut env_next: std::collections::BTreeSet<String> = Default::default();
+        for e in env {
+            let mut fv = BTreeMap::new();
+            e.free_vars(&mut fv);
+            for k in fv.into_keys() {
+                if let Some(name) = k.strip_suffix("@1") {
+                    env_next.insert(name.to_string());
+                }
+            }
+            q.assert(e.rename(&|x: &str| {
+                if input_names.contains(x) {
+                    format!("{x}@0")
+                } else {
+                    x.to_string()
+                }
+            }));
+        }
+        for (name, e) in &self.next_state {
+            if env_next.contains(name) {
+                q.assert(Expr::eq(
+                    Expr::var(
+                        format!("{name}@1"),
+                        self.state_sort(name).expect("next var"),
+                    ),
+                    e.simplify(subst).rename(&|x: &str| format!("{x}@0")),
+                ));
+            }
+        }
+    }
+
+    /// One-tick clause-preservation proof by decomposition:
+    /// `assume` state clauses at the boundary, `env`
+    /// environment assumptions, legality constraints, and no
+    /// obligation violation this tick imply the `goal` state
+    /// clauses at the next boundary. `consts` are case
+    /// constants over boundary state leaves (e.g. a pending
+    /// occupancy case split); the caller is responsible for
+    /// the cases covering the assume clauses. The query is
+    /// cone-of-influence sliced to the goal leaves and
+    /// constant-propagated, which is what makes large
+    /// encodings (thousands of step assignments) discharge
+    /// where the full unrolled step query times out.
+    /// Soundness: slicing keeps every assignment the goal,
+    /// constraints, and environment next-leaves transitively
+    /// reference; simplification folds only literals and
+    /// syntactic identities.
+    pub fn prove_step_sliced(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        goal: &[Expr],
+    ) -> SlicedProof {
+        self.prove_step_sliced_inner(consts, assume, env, goal, true, None)
+    }
+
+    /// One-tick clause-preservation proof with no
+    /// no-fault assumption and no legality constraints:
+    /// `assume` + `env` alone imply `goal` at the next
+    /// boundary, even on ticks where an obligation
+    /// fires or a call is illegal. The slice is the goal
+    /// cone only -- neither `obligations_bad` nor the
+    /// legality constraints are roots or asserted -- so
+    /// this discharges where those cones (helper unrolls
+    /// behind every callee) make the conditional query
+    /// Unknown. Stronger than `prove_step_sliced` for
+    /// the same assume/env, so callers typically widen
+    /// `env` with the caller precondition the safety
+    /// legs already use; safety itself remains a
+    /// separate `prove_safety_sliced` obligation and is
+    /// not implied by this proof. Dropping assumptions
+    /// is sound for preservation: UNSAT here implies
+    /// the conditional preservation.
+    pub fn prove_step_sliced_unconditional(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        goal: &[Expr],
+    ) -> SlicedProof {
+        self.prove_step_sliced_inner(consts, assume, env, goal, false, None)
+    }
+
+    /// Unconditional preservation under an explicit
+    /// solver configuration (any two independent engines
+    /// pair-required, per the standing ruling): for
+    /// cones where the default pair's second engine is
+    /// Unknown at cap but another independent engine
+    /// discharges. The configuration's timeout is the
+    /// per-query cap; exactly two engines are required
+    /// so the verdict pair is never single-engine.
+    pub fn prove_step_sliced_unconditional_with_config(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        goal: &[Expr],
+        cfg: &SolverConfig,
+    ) -> SlicedProof {
+        assert_eq!(
+            cfg.engines.len(),
+            2,
+            "sliced preservation pair needs exactly two engines"
+        );
+        self.prove_step_sliced_inner(consts, assume, env, goal, false, Some(cfg))
+    }
+
+    fn prove_step_sliced_inner(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        goal: &[Expr],
+        assume_no_fault: bool,
+        cfg: Option<&SolverConfig>,
+    ) -> SlicedProof {
+        let mut goal_vars: std::collections::BTreeSet<String> = Default::default();
+        for g in goal {
+            let mut fv = BTreeMap::new();
+            g.free_vars(&mut fv);
+            goal_vars.extend(fv.into_keys());
+        }
+        let mut roots: Vec<Expr> = Vec::new();
+        for (name, e) in &self.next_state {
+            if goal_vars.contains(name) {
+                roots.push(e.clone());
+            }
+        }
+        // Environment next-leaves are roots too: their
+        // definitions must be in the slice.
+        for e in env {
+            let mut fv = BTreeMap::new();
+            e.free_vars(&mut fv);
+            for k in fv.into_keys() {
+                if let Some(name) = k.strip_suffix("@1") {
+                    if let Some((_, ne)) =
+                        self.next_state.iter().find(|(n, _)| n == name)
+                    {
+                        roots.push(ne.clone());
+                    }
+                }
+            }
+        }
+        if assume_no_fault {
+            roots.push(self.obligations_bad());
+        }
+        let (assigns, subst) =
+            self.sliced_assignments(&roots, consts, assume_no_fault);
+        let mut q = Query::new();
+        self.assert_sliced_tick(
+            &mut q,
+            &assigns,
+            &subst,
+            assume,
+            env,
+            assume_no_fault,
+        );
+        if assume_no_fault {
+            q.assert(
+                self.at_cycle(&self.obligations_bad().simplify(&subst), 0)
+                    .not(),
+            );
+        }
+        for (name, e) in &self.next_state {
+            if goal_vars.contains(name) {
+                q.assert(Expr::eq(
+                    Expr::var(
+                        format!("{name}@1"),
+                        self.state_sort(name).expect("next var"),
+                    ),
+                    e.simplify(&subst).rename(&|x: &str| format!("{x}@0")),
+                ));
+            }
+        }
+        let goal_next: Vec<Expr> = goal
+            .iter()
+            .map(|g| g.rename(&|x: &str| format!("{x}@1")))
+            .collect();
+        q.assert(Expr::and(goal_next).not());
+        let result = match cfg {
+            Some(cfg) => {
+                let mut it = cfg
+                    .check(&q)
+                    .unwrap_or_else(|e| panic!("solver configuration: {e}"))
+                    .into_iter();
+                (
+                    it.next().expect("first engine result"),
+                    it.next().expect("second engine result"),
+                )
+            }
+            None => check_both(&q),
+        };
+        SlicedProof {
+            assignments: assigns.len(),
+            result,
+        }
+    }
+
+    /// One-tick safety proof by decomposition: `assume`
+    /// state clauses, `env` environment assumptions, and
+    /// legality constraints imply the obligation expression
+    /// `bad` (one obligation class, or `obligations_bad()`
+    /// for all) does not fire this tick. Sliced and
+    /// constant-propagated like `prove_step_sliced`.
+    pub fn prove_safety_sliced(
+        &self,
+        consts: &BTreeMap<String, Expr>,
+        assume: &[Expr],
+        env: &[Expr],
+        bad: &Expr,
+    ) -> SlicedProof {
+        let mut roots = vec![bad.clone()];
+        for e in env {
+            let mut fv = BTreeMap::new();
+            e.free_vars(&mut fv);
+            for k in fv.into_keys() {
+                if let Some(name) = k.strip_suffix("@1") {
+                    if let Some((_, ne)) =
+                        self.next_state.iter().find(|(n, _)| n == name)
+                    {
+                        roots.push(ne.clone());
+                    }
+                }
+            }
+        }
+        let (assigns, subst) = self.sliced_assignments(&roots, consts, true);
+        let mut q = Query::new();
+        self.assert_sliced_tick(&mut q, &assigns, &subst, assume, env, true);
+        q.assert(self.at_cycle(&bad.simplify(&subst), 0));
+        SlicedProof {
+            assignments: assigns.len(),
+            result: check_both(&q),
+        }
+    }
+
+    /// BMC by cone-of-influence slicing across cycles: same
+    /// query as `bmc(depth, bad)` (init, `depth` legal ticks,
+    /// `bad` at some tick), but only assignments/next-state
+    /// links transitively referenced by `bad` or the legality
+    /// constraints at some tick are asserted, with per-cycle
+    /// constant propagation (assignments simplifying to a
+    /// literal or bare variable are substituted downstream
+    /// within the cycle). Soundness: every asserted
+    /// expression of the unsliced query that can influence
+    /// `bad`/constraints is kept with its transitive
+    /// dependencies; dropped assignments define variables no
+    /// kept expression reads, so satisfiability is unchanged.
+    /// Differentially gated against `bmc` in the unknowns
+    /// sliced test (SAT and UNSAT shapes).
+    pub fn bmc_sliced(&self, depth: usize, bad: &Expr) -> SlicedProof {
+        self.bmc_sliced_inner(depth, bad, None)
+    }
+
+    /// Sliced BMC with a boundary invariant asserted at
+    /// every cycle. Sound when the caller has discharged
+    /// init => inv and inv /\ tick /\ !bad => inv' (the
+    /// mutual-induction legs of `prove_safety`): if `bad`
+    /// first fired at cycle k, inv held at every cycle
+    /// <= k, so UNSAT here still means unreachable. The
+    /// invariant prunes solver search over unreachable
+    /// boundary states the plain BMC cone admits.
+    pub fn bmc_sliced_with_invariant(
+        &self,
+        depth: usize,
+        bad: &Expr,
+        inv: &Expr,
+    ) -> SlicedProof {
+        self.bmc_sliced_inner(depth, bad, Some(inv))
+    }
+
+    fn bmc_sliced_inner(
+        &self,
+        depth: usize,
+        bad: &Expr,
+        inv: Option<&Expr>,
+    ) -> SlicedProof {
+        use std::collections::BTreeSet;
+        let defs: BTreeMap<String, usize> = self
+            .step
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.target.clone(), i))
+            .collect();
+        let next_map: BTreeMap<&str, &Expr> = self
+            .next_state
+            .iter()
+            .map(|(n, e)| (n.as_str(), e))
+            .collect();
+        // needed[t]: one-tick variable names read at tick t
+        // (state/inputs/internals); needed[depth] is boundary
+        // state after the last tick (only via next links).
+        let mut needed: Vec<BTreeSet<String>> = vec![BTreeSet::new(); depth + 1];
+        for t in 0..depth {
+            for r in std::iter::once(bad).chain(self.constraints.iter()) {
+                let mut fv = BTreeMap::new();
+                r.free_vars(&mut fv);
+                needed[t].extend(fv.into_keys());
+            }
+            if let Some(inv) = inv {
+                let mut fv = BTreeMap::new();
+                inv.free_vars(&mut fv);
+                needed[t].extend(fv.into_keys());
+            }
+        }
+        // Backward closure: state needed at t+1 pulls its
+        // next-state expression at t; internals needed at t
+        // pull their defining assignment's reads at t.
+        for t in (0..depth).rev() {
+            let next_needed: Vec<String> = needed[t + 1].iter().cloned().collect();
+            for name in next_needed {
+                if let Some(e) = next_map.get(name.as_str()) {
+                    let mut fv = BTreeMap::new();
+                    e.free_vars(&mut fv);
+                    needed[t].extend(fv.into_keys());
+                }
+            }
+            let mut stack: Vec<String> = needed[t].iter().cloned().collect();
+            while let Some(v) = stack.pop() {
+                if let Some(&i) = defs.get(&v) {
+                    let mut fv = BTreeMap::new();
+                    self.step[i].expr.free_vars(&mut fv);
+                    for k in fv.into_keys() {
+                        if needed[t].insert(k.clone()) {
+                            stack.push(k);
+                        }
+                    }
+                }
+            }
+        }
+        let mut q = Query::new();
+        // Init for boundary state read at tick 0.
+        for (name, expr) in &self.init {
+            if needed[0].contains(name) {
+                q.assert(Expr::eq(
+                    Expr::var(format!("{name}@0"), self.state_sort(name).expect("init var")),
+                    expr.clone(),
+                ));
+            }
+        }
+        let mut asserted = 0usize;
+        let mut bads: Vec<Expr> = Vec::new();
+        for t in 0..depth {
+            let rename = |n: &str| format!("{n}@{t}");
+            let mut subst: BTreeMap<String, Expr> = BTreeMap::new();
+            for a in &self.step {
+                if !needed[t].contains(&a.target) {
+                    continue;
+                }
+                let e = a.expr.simplify(&subst);
+                match &e {
+                    Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {
+                        subst.insert(a.target.clone(), e);
+                    }
+                    _ => {
+                        asserted += 1;
+                        q.assert(Expr::eq(
+                            Expr::var(format!("{}@{t}", a.target), a.sort),
+                            e.rename(&rename),
+                        ));
+                    }
+                }
+            }
+            for c in &self.constraints {
+                q.assert(c.simplify(&subst).rename(&rename));
+            }
+            for (name, e) in &self.next_state {
+                if needed[t + 1].contains(name) {
+                    q.assert(Expr::eq(
+                        Expr::var(
+                            format!("{name}@{}", t + 1),
+                            self.state_sort(name).expect("next var"),
+                        ),
+                        e.simplify(&subst).rename(&rename),
+                    ));
+                }
+            }
+            if let Some(inv) = inv {
+                q.assert(inv.rename(&rename));
+            }
+            bads.push(bad.simplify(&subst).rename(&rename));
+        }
+        q.assert(Expr::or(bads));
+        SlicedProof {
+            assignments: asserted,
+            result: check_both(&q),
+        }
+    }
+}
+
 pub struct SafetyProof {
     pub base: (SolverResult, SolverResult),
     pub step: (SolverResult, SolverResult),
@@ -458,6 +1068,16 @@ impl SafetyProof {
 pub struct Env {
     pub cur: BTreeMap<String, Expr>,
     pub assigns: Vec<Assign>,
+    /// Span of the source statement/expression currently
+    /// lowering, set by the encoder; stamped onto every
+    /// assignment created under it.
+    pub cur_span: Option<SourceSpan>,
+    /// Parallel to `assigns`: span stamped at creation.
+    pub assign_spans: Vec<Option<SourceSpan>>,
+    /// Last-write span per named quantity, for attributing
+    /// next-state / output sites to the statement that last
+    /// wrote the value they carry.
+    pub cur_spans: BTreeMap<String, SourceSpan>,
     counter: usize,
 }
 
@@ -466,6 +1086,9 @@ impl Env {
         Env::default()
     }
     pub fn define(&mut self, name: &str, e: Expr) {
+        if let Some(span) = self.cur_span {
+            self.cur_spans.insert(name.to_string(), span);
+        }
         self.cur.insert(name.to_string(), e);
     }
     pub fn read(&self, name: &str) -> Expr {
@@ -484,6 +1107,10 @@ impl Env {
             sort,
             expr: e,
         });
+        self.assign_spans.push(self.cur_span);
+        if let Some(span) = self.cur_span {
+            self.cur_spans.insert(name.to_string(), span);
+        }
         let v = Expr::var(target, sort);
         self.cur.insert(name.to_string(), v.clone());
         v

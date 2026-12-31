@@ -15,7 +15,10 @@
 //!   `#[once]`, `#[commit]`, plain methods and `#[cl_pure]`
 //!   helpers inlined (incl. the `&mut self.field` form);
 //! - bodies: if/else, match, if-let, let-else, bounded
-//!   while/for unrolling, early return, break/continue,
+//!   while/for unrolling (data-dependent `while`/`loop`
+//!   bounded-unroll with a named `loop-bound` fault-on-exceed
+//!   obligation, never assumed; `#[total]` refuses them),
+//!   early return, break/continue,
 //!   struct/tuple/array/Option/enum values, slot/batch/next/
 //!   poison/caller operations, wrapping/saturating/checked
 //!   arithmetic, `Bits` operations, casts (sign-aware),
@@ -36,10 +39,12 @@
 //! caller's gate. Anything outside the subset is a named
 //! error, never a silent skip.
 
-use crate::contract::{lower_contract_expr, Contract, ContractCensus};
+use crate::contract::{
+    lower_contract_expr, lower_probe_expr, Contract, ContractCensus,
+};
 use crate::prop::Prop;
 use crate::smt::{Expr, Sort};
-use crate::ts::{Env, TransitionSystem, Var};
+use crate::ts::{Env, SourceMap, SourceSpan, TransitionSystem, Var};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::parse::Parser as _;
 
@@ -76,6 +81,12 @@ pub struct EncodeConfig {
     /// transition system's assumptions; never set by corpus
     /// configs.
     pub schedule_drop_edges: Vec<(usize, usize)>,
+    /// Labels for the `sources` slice, parallel to it, for
+    /// source-span attribution (`Encoded::source_map`).
+    /// Empty = `source#<i>` labels; a non-empty list whose
+    /// length differs from the source count refuses by name
+    /// at encode time.
+    pub source_names: Vec<String>,
 }
 
 impl EncodeConfig {
@@ -126,6 +137,10 @@ impl EncodeConfig {
         self.schedule_drop_edges.push((a, b));
         self
     }
+    pub fn source_names(mut self, names: Vec<String>) -> Self {
+        self.source_names = names;
+        self
+    }
 }
 
 /// One ONCE schedule action (callee pseudo-action or once
@@ -150,6 +165,850 @@ pub struct ScheduleDag {
     pub actions: Vec<ScheduleAction>,
     pub edges: Vec<(usize, usize)>,
     pub order: Vec<usize>,
+}
+
+/// Scanner re-derivation surface (Tier 3): the elaborator
+/// scanner's census, method/helper ASTs (abstracted to
+/// exactly the distinctions `Scanner::scan_expr` makes),
+/// per-action summaries, resolved slot visibility, and the
+/// derived DAG, exposed so the Lean mirror
+/// (`formal-lean/RatchetFormalLean/Scanner.lean`) can
+/// recompute summaries/census/DAG from the ASTs and be
+/// differentially gated against this actual derivation on
+/// the whole corpus. Names are scanner-internal
+/// (`owner__method` in a hierarchy); the exposed
+/// `schedule_dag` action names are renamed `owner.method`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CensusField {
+    pub name: String,
+    /// state | pending | batch | next | caller | plain |
+    /// probe | ghost
+    pub kind: String,
+    pub vis: Option<String>,
+    pub family: Option<usize>,
+    pub cap: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanTouch {
+    pub field: String,
+    /// whole | family | dynamic | index:<n>
+    pub elem: String,
+    pub op: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ScanSummary {
+    pub touches: Vec<ScanTouch>,
+    pub state_reads: Vec<String>,
+    pub state_writes: Vec<String>,
+}
+
+/// Abstract statement: exactly the `Scanner::scan_stmt`
+/// distinctions (item statements drop, as in the scanner).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanStmtAst {
+    Local {
+        init: Option<Box<ScanExprAst>>,
+        diverge: Option<Box<ScanExprAst>>,
+    },
+    Expr(Box<ScanExprAst>),
+    Macro {
+        name: String,
+        args: Vec<ScanExprAst>,
+    },
+    Other,
+}
+
+/// Abstract expression: exactly the `Scanner::scan_expr` /
+/// `Scanner::place` distinctions. Unhandled syn kinds are
+/// `Other` and scan to nothing, mirroring the scanner's
+/// fallthrough arm (children included).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScanExprAst {
+    MethodCall {
+        method: String,
+        receiver: Box<ScanExprAst>,
+        args: Vec<ScanExprAst>,
+    },
+    Call {
+        /// Last path segment, if the callee is a path.
+        fname: Option<String>,
+        args: Vec<ScanExprAst>,
+    },
+    Field {
+        base: Box<ScanExprAst>,
+        member: String,
+    },
+    Index {
+        base: Box<ScanExprAst>,
+        index: Box<ScanExprAst>,
+    },
+    Assign {
+        left: Box<ScanExprAst>,
+        right: Box<ScanExprAst>,
+    },
+    Binary {
+        compound_assign: bool,
+        left: Box<ScanExprAst>,
+        right: Box<ScanExprAst>,
+    },
+    If {
+        cond: Box<ScanExprAst>,
+        then_block: Vec<ScanStmtAst>,
+        else_branch: Option<Box<ScanExprAst>>,
+    },
+    Match {
+        scrut: Box<ScanExprAst>,
+        /// (pattern class, guard, body). Pattern class is
+        /// recorded (`bare-ident:None` for the bare-`None`
+        /// binding-pattern shape) but, as in the scanner,
+        /// does not gate scanning: every arm is scanned.
+        arms: Vec<(String, Option<Box<ScanExprAst>>, Box<ScanExprAst>)>,
+    },
+    While {
+        cond: Box<ScanExprAst>,
+        body: Vec<ScanStmtAst>,
+    },
+    ForLoop {
+        expr: Box<ScanExprAst>,
+        body: Vec<ScanStmtAst>,
+    },
+    Loop(Vec<ScanStmtAst>),
+    Block(Vec<ScanStmtAst>),
+    Paren(Box<ScanExprAst>),
+    Group(Box<ScanExprAst>),
+    Unary {
+        deref: bool,
+        expr: Box<ScanExprAst>,
+    },
+    Cast(Box<ScanExprAst>),
+    Reference(Box<ScanExprAst>),
+    Return(Option<Box<ScanExprAst>>),
+    Tuple(Vec<ScanExprAst>),
+    Array(Vec<ScanExprAst>),
+    Repeat {
+        expr: Box<ScanExprAst>,
+        len: Box<ScanExprAst>,
+    },
+    Struct {
+        fields: Vec<ScanExprAst>,
+        rest: Option<Box<ScanExprAst>>,
+    },
+    Range {
+        start: Option<Box<ScanExprAst>>,
+        end: Option<Box<ScanExprAst>>,
+    },
+    Let(Box<ScanExprAst>),
+    Macro {
+        name: String,
+        /// Token stream parsed as the scanner parses it:
+        /// single expression, else comma expression list,
+        /// else empty. `ghost!` args are recorded; the
+        /// scanner (and mirror) scan nothing for `ghost!`.
+        args: Vec<ScanExprAst>,
+    },
+    /// Path expression: last segment + single-segment flag
+    /// (`self` recognition is single-segment only).
+    Path {
+        name: String,
+        single: bool,
+    },
+    LitInt(usize),
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanMethod {
+    pub name: String,
+    /// callee | once | commit | plain
+    pub kind: String,
+    pub vis: Option<String>,
+    pub family: bool,
+    pub family_param: Option<String>,
+    pub usable: bool,
+    pub guard: Option<ScanExprAst>,
+    pub block: Vec<ScanStmtAst>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanHelper {
+    pub name: String,
+    pub args: Vec<String>,
+    pub block: Vec<ScanStmtAst>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScanAction {
+    pub index: usize,
+    /// Scanner-internal method name (`owner__method`).
+    pub method: String,
+    pub display: String,
+    pub kind: String,
+    pub family_idx: Option<usize>,
+    pub site: usize,
+    pub summary: ScanSummary,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ScannerDerivation {
+    pub fields: Vec<CensusField>,
+    pub methods: Vec<ScanMethod>,
+    /// Helper fns reachable by name from method/helper
+    /// bodies (the scanner expansion closure).
+    pub helpers: Vec<ScanHelper>,
+    /// Internal caller field -> callee method.
+    pub binds: Vec<(String, String)>,
+    pub actions: Vec<ScanAction>,
+    /// Resolved slot visibility (field, bypass|pipe).
+    pub slot_vis: Vec<(String, String)>,
+    pub order_before: Vec<(String, String)>,
+    pub edges: Vec<(usize, usize)>,
+    pub order: Vec<usize>,
+    /// Raw inputs for census/AST re-derivation: field
+    /// declarations, method/helper raw bodies, and the
+    /// const environment classification evaluates against.
+    pub raw_fields: Vec<RawFieldDecl>,
+    pub raw_methods: Vec<RawMethodBody>,
+    pub raw_helpers: Vec<RawHelperBody>,
+    /// Every world fn/helper candidate (name, arg names) in
+    /// collection order, duplicates kept: the Lean mirror
+    /// re-derives the reachable closure selection from the
+    /// method call graph against this inventory.
+    pub all_helpers: Vec<(String, Vec<String>)>,
+    pub cfg_consts: Vec<(String, i64)>,
+    pub cfg_bools: Vec<(String, bool)>,
+    pub world_consts: Vec<(String, RawExpr)>,
+    /// Resolved field payload types aligned with `fields`
+    /// (caller: [arg, ret]; other classes: [payload];
+    /// plain config field: [type]). The Lean mirror
+    /// recomputes these from the raw declarations and the
+    /// type environment below (`resolveTy`).
+    pub field_payloads: Vec<Vec<TyRes>>,
+    /// Config type parameters: name -> parsed type shape
+    /// (`None` when the config text does not parse as a
+    /// type; referencing it then refuses resolution).
+    pub cfg_type_params: Vec<(String, Option<RawType>)>,
+    /// World struct/enum/interface definitions in collection
+    /// order, duplicates kept: resolution selects the first
+    /// definition of a name, re-derived in the mirror.
+    pub world_structs: Vec<RawStructDef>,
+    pub world_enums: Vec<RawEnumDef>,
+    pub world_interfaces: Vec<RawInterfaceDef>,
+    /// Forwarded top caller field -> callee method
+    /// (hierarchy external interface), sorted by field.
+    pub forwarded: Vec<(String, String)>,
+    /// Raw hierarchy inputs (top field declarations,
+    /// instances, construct statements) when the component
+    /// flattened a bind graph; `None` for a plain component.
+    pub hierarchy: Option<RawHierarchy>,
+    /// Subcomponent body token renamings (hierarchy only;
+    /// empty for a plain component).
+    pub renames: Vec<RawRename>,
+    /// Body-local type-resolution sites recorded during
+    /// lowering, deduplicated.
+    pub body_sites: Vec<BodyTySite>,
+    /// Helper-inlining type-resolution sites, deduplicated.
+    pub helper_sites: Vec<HelperTySite>,
+    /// Raw world fn/helper signature inventory in collection
+    /// order (duplicates kept): the Lean mirror re-derives
+    /// each helper site's parameter/return shapes and the
+    /// `all_helpers` arg names from these raw inputs, so
+    /// signature shape transcription is checked, not trusted.
+    pub raw_helper_sigs: Vec<RawHelperSig>,
+    /// Deduplicated local-binding events referenced by the
+    /// body/helper sites' snapshot provenance (by `seq`).
+    pub local_events: Vec<LocalEvent>,
+}
+
+/// Resolved value type, transcribed from the encoder `Ty`
+/// for the Lean type-resolution mirror. Binary-encoded
+/// cons lists mirror the Lean `TyRes` inductive exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TyRes {
+    Bool,
+    Int { width: u32, signed: bool, bits: bool },
+    Unit,
+    Struct(String, Box<TyRes>),
+    Field(String, Box<TyRes>),
+    Tuple(Box<TyRes>),
+    Array(Box<TyRes>, usize),
+    Option(Box<TyRes>),
+    Enum(String, Box<TyRes>),
+    Variant(String, Box<TyRes>),
+    Cons(Box<TyRes>, Box<TyRes>),
+    Nil,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawStructDef {
+    pub name: String,
+    /// Generic parameters in declaration order:
+    /// ("type"|"const"|"lifetime", name).
+    pub params: Vec<(String, String)>,
+    pub fields: Vec<(String, RawType)>,
+    pub tuple_fields: Option<Vec<RawType>>,
+    /// Declared generic defaults, aligned with the type /
+    /// const parameters in declaration order.
+    pub type_defaults: Vec<Option<RawType>>,
+    pub const_defaults: Vec<Option<RawExpr>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawEnumDef {
+    pub name: String,
+    pub params: Vec<(String, String)>,
+    pub variants: Vec<(String, Vec<RawType>)>,
+    /// Named variant field names aligned with `variants`
+    /// payloads (`None` for tuple/unit payloads): pattern
+    /// bind projection re-derives from these.
+    pub variant_fields: Vec<Vec<Option<String>>>,
+    pub type_defaults: Vec<Option<RawType>>,
+    pub const_defaults: Vec<Option<RawExpr>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawInterfaceDef {
+    pub name: String,
+    pub type_params: Vec<String>,
+    /// (method, arg types, return type) in declaration order.
+    pub methods: Vec<(String, Vec<RawType>, RawType)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHierarchy {
+    pub component: String,
+    /// Every top field declaration, handle fields included,
+    /// in declaration order: instance discovery re-derives
+    /// from these.
+    pub top_fields: Vec<RawFieldDecl>,
+    /// (instance, CompHandle inner type) in declaration order.
+    pub instances: Vec<(String, RawType)>,
+    pub construct: Vec<RawConstructStmt>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawConstructStmt {
+    Local {
+        pat: Option<String>,
+        init: Option<RawExpr>,
+        /// Token text of the initializer contains `cl_new`
+        /// (the top-variable scan); the mirror checks the
+        /// rendered-shape predicate agrees.
+        init_has_cl_new: bool,
+    },
+    Expr(RawExpr),
+    Other(String),
+}
+
+/// Raw field declaration as transcribed from syn, before
+/// `parse_field` classification: attribute path segments,
+/// meta form, token trees + rendered token text, the type
+/// shape, and the config context classification reads
+/// (config-value presence, frozen Vec family length,
+/// instance const substitution). The Lean mirror
+/// (`Scanner.lean::classifyField`) recomputes the census
+/// kind/vis/family/cap from this; syn parsing and token
+/// rendering are the named remaining boundary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawFieldDecl {
+    pub name: String,
+    pub attrs: Vec<RawAttr>,
+    pub ty: RawType,
+    /// `ty_text`: token-stream rendering, spaces removed.
+    pub ty_text: String,
+    pub config_value: bool,
+    pub field_len: Option<usize>,
+    pub subst_consts: Vec<(String, i64)>,
+    /// Instance generic type substitution the field was
+    /// parsed under (empty for a plain/top field); the
+    /// mirror re-derives it from the handle type.
+    pub subst_types: Vec<(String, TyRes)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawAttr {
+    pub segments: Vec<String>,
+    /// path | list | name-value
+    pub meta: String,
+    pub tokens: Vec<RawToken>,
+    pub tokens_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawToken {
+    Ident(String),
+    Punct(char),
+    Literal(String),
+    Group(String, Vec<RawToken>),
+}
+
+/// Type shape transcription: path segments + last-segment
+/// generic arguments, array element/length, tuple elements,
+/// reference/paren/group wrappers; anything else `Other`
+/// with the syn variant name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawType {
+    Path {
+        segments: Vec<String>,
+        args: Vec<RawGenericArg>,
+    },
+    Array {
+        elem: Box<RawType>,
+        len: RawExpr,
+    },
+    Tuple(Vec<RawType>),
+    Reference(Box<RawType>),
+    Paren(Box<RawType>),
+    Group(Box<RawType>),
+    Other(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawGenericArg {
+    Type(RawType),
+    Const(RawExpr),
+    Other(String),
+}
+
+/// Raw syn expression/statement/pattern shape, transcribed
+/// variant-for-variant before `expr_ast` abstraction.
+/// Unhandled variants are `Other` with the syn variant name
+/// and no children (the scanner drops them too; if
+/// `expr_ast` ever handles one, the corpus theorem fails).
+/// Macro token re-parsing (single expression vs comma list
+/// vs neither) is syn parsing, recorded as the outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawExpr {
+    MethodCall {
+        method: String,
+        receiver: Box<RawExpr>,
+        args: Vec<RawExpr>,
+    },
+    Call {
+        func: Box<RawExpr>,
+        args: Vec<RawExpr>,
+    },
+    Field {
+        base: Box<RawExpr>,
+        member: String,
+        named: bool,
+    },
+    Index {
+        base: Box<RawExpr>,
+        index: Box<RawExpr>,
+    },
+    Assign {
+        left: Box<RawExpr>,
+        right: Box<RawExpr>,
+    },
+    Binary {
+        op: String,
+        left: Box<RawExpr>,
+        right: Box<RawExpr>,
+    },
+    If {
+        cond: Box<RawExpr>,
+        then_block: Vec<RawExpr>,
+        else_branch: Option<Box<RawExpr>>,
+    },
+    Match {
+        scrut: Box<RawExpr>,
+        arms: Vec<RawExpr>,
+    },
+    Arm {
+        pat: Box<RawExpr>,
+        guard: Option<Box<RawExpr>>,
+        body: Box<RawExpr>,
+    },
+    PatIdent(String),
+    PatPath(Vec<String>),
+    PatTupleStruct(Vec<String>),
+    PatStruct(Vec<String>),
+    PatWild,
+    PatOr,
+    PatOther(String),
+    While {
+        cond: Box<RawExpr>,
+        body: Vec<RawExpr>,
+    },
+    ForLoop {
+        expr: Box<RawExpr>,
+        body: Vec<RawExpr>,
+    },
+    Loop(Vec<RawExpr>),
+    Block(Vec<RawExpr>),
+    Paren(Box<RawExpr>),
+    Group(Box<RawExpr>),
+    Unary {
+        op: String,
+        expr: Box<RawExpr>,
+    },
+    Cast(Box<RawExpr>),
+    Reference(Box<RawExpr>),
+    Return(Option<Box<RawExpr>>),
+    Tuple(Vec<RawExpr>),
+    Array(Vec<RawExpr>),
+    Repeat {
+        expr: Box<RawExpr>,
+        len: Box<RawExpr>,
+    },
+    Struct {
+        fields: Vec<RawExpr>,
+        rest: Option<Box<RawExpr>>,
+    },
+    StructField {
+        name: Option<String>,
+        expr: Box<RawExpr>,
+    },
+    Range {
+        start: Option<Box<RawExpr>>,
+        end: Option<Box<RawExpr>>,
+    },
+    Let(Box<RawExpr>),
+    Macro {
+        name: String,
+        outcome: Box<RawExpr>,
+    },
+    MacroSingle(Box<RawExpr>),
+    MacroList(Vec<RawExpr>),
+    MacroNone,
+    Path {
+        segments: Vec<String>,
+        qself: bool,
+    },
+    Lit {
+        kind: String,
+        text: String,
+    },
+    Other(String),
+    StmtLocal {
+        init: Option<Box<RawExpr>>,
+        diverge: Option<Box<RawExpr>>,
+    },
+    StmtExpr(Box<RawExpr>),
+    StmtMacro {
+        name: String,
+        outcome: Box<RawExpr>,
+    },
+    StmtOther(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawMethodBody {
+    pub name: String,
+    pub guard: Option<RawExpr>,
+    pub block: Vec<RawExpr>,
+    /// Raw method attributes: kind/vis/family/guard-presence
+    /// are re-derived from these in the Lean mirror.
+    pub attrs: Vec<RawAttr>,
+    /// Typed signature args in order: (name, resolve-ok);
+    /// None marks the family parameter, skipped before
+    /// type resolution. Resolve-ok is recomputed by the
+    /// Lean mirror from `sig_arg_tys` and the type
+    /// environment; usable re-derives from it.
+    pub sig_args: Vec<(String, Option<bool>)>,
+    pub ret_resolve_ok: bool,
+    /// Signature arg type shapes aligned with `sig_args`,
+    /// and the return type shape (`None` = default unit).
+    pub sig_arg_tys: Vec<RawType>,
+    pub sig_ret_ty: Option<RawType>,
+    /// Resolved arg types (family parameter excluded; a
+    /// plain method's failed resolve records unit) and the
+    /// resolved return type.
+    pub resolved_args: Vec<TyRes>,
+    pub resolved_ret: TyRes,
+    /// Instance generic substitution the method was parsed
+    /// under (empty for a plain/top method).
+    pub subst_types: Vec<(String, TyRes)>,
+    pub subst_consts: Vec<(String, i64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHelperBody {
+    pub name: String,
+    pub block: Vec<RawExpr>,
+}
+
+/// One subcomponent method body/guard/contract token
+/// renaming (hierarchy flattening): the rename map and the
+/// pre/post token trees. The Lean mirror recomputes the
+/// post trees from the pre trees (`renameTokens`); reparse
+/// success is the encoder's, token identity is checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawRename {
+    pub method: String,
+    pub rename: Vec<(String, String)>,
+    pub block_pre: Vec<RawToken>,
+    pub block_post: Vec<RawToken>,
+    pub guard_pre: Option<Vec<RawToken>>,
+    pub guard_post: Option<Vec<RawToken>>,
+    pub requires_pre: Option<Vec<RawToken>>,
+    pub requires_post: Option<Vec<RawToken>>,
+    pub ensures_pre: Option<Vec<RawToken>>,
+    pub ensures_post: Option<Vec<RawToken>>,
+    /// Raw syn shapes before/after renaming: the Lean mirror
+    /// recomputes the post shape as the rename applied to the
+    /// pre shape (`renameRaw`), so reparse shape preservation
+    /// is checked, not trusted.
+    pub block_pre_shape: Vec<RawExpr>,
+    pub block_post_shape: Vec<RawExpr>,
+    pub guard_pre_shape: Option<RawExpr>,
+    pub guard_post_shape: Option<RawExpr>,
+    pub requires_pre_shape: Option<RawExpr>,
+    pub requires_post_shape: Option<RawExpr>,
+    pub ensures_pre_shape: Option<RawExpr>,
+    pub ensures_post_shape: Option<RawExpr>,
+}
+
+/// Inference inputs a body-local resolution depended on:
+/// struct-literal generic inference from field/rest value
+/// types, or enum-variant selection (qualified name if
+/// spelled, else search; `unit` = unit-variant search).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BodyInfer {
+    Struct {
+        name: String,
+        fields: Vec<(String, TyRes, ValueTyDeriv)>,
+        rest: Option<(TyRes, ValueTyDeriv)>,
+    },
+    Enum {
+        variant: String,
+        qualified: Option<String>,
+        unit: bool,
+    },
+}
+
+/// One body-local type-resolution decision during lowering
+/// (cast, struct literal, enum variant, associated const,
+/// let ascription): raw type shape, ambient substitution,
+/// inference inputs, and the resolved type (`None` = the
+/// resolution refused and lowering took the fallback).
+/// Deduplicated by equality; the Lean mirror recomputes
+/// inference + `resolveTy` for every site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BodyTySite {
+    pub kind: String,
+    pub ty: RawType,
+    pub subst_types: Vec<(String, TyRes)>,
+    pub subst_consts: Vec<(String, i64)>,
+    pub resolved: Option<TyRes>,
+    pub infer: Option<BodyInfer>,
+    /// Local-variable type snapshot at the site (unmangled
+    /// names): the environment value-type derivations read.
+    pub locals: Vec<(String, TyRes)>,
+    /// Mangling prefix the snapshot was taken under, and the
+    /// dependency-closed local-binding events that produced
+    /// it: the Lean mirror replays the events (each origin
+    /// recomputed) and re-derives the snapshot exactly.
+    pub locals_prefix: String,
+    pub locals_provenance: Vec<usize>,
+}
+
+/// One helper-call argument as lowering classified it:
+/// field alias (parameter type resolution outcome, `None`
+/// = refused/no parameter, unit recorded), local alias
+/// (no parameter resolution), or value (its type drives
+/// generic inference).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HelperArg {
+    FieldAlias(Option<TyRes>),
+    LocalAlias,
+    Val(TyRes, ValueTyDeriv),
+}
+
+/// One helper inlining's type-resolution decisions:
+/// parameter/return shapes, argument classification,
+/// turbofish const binds, ambient substitution, and the
+/// return + per-argument coercion resolution outcomes
+/// (`coerce_resolved` aligned with `args`; outer `None` =
+/// no coercion resolution for that argument). The Lean
+/// mirror replays alias resolution, generic inference in
+/// argument order, then return/coercion resolution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperTySite {
+    pub name: String,
+    pub params: Vec<RawType>,
+    pub ret: Option<RawType>,
+    pub args: Vec<HelperArg>,
+    pub turbo_consts: Vec<(String, i64)>,
+    pub subst_types: Vec<(String, TyRes)>,
+    pub subst_consts: Vec<(String, i64)>,
+    pub ret_resolved: Option<TyRes>,
+    pub coerce_resolved: Vec<Option<Option<TyRes>>>,
+    /// Local-variable type snapshot at the call site.
+    pub locals: Vec<(String, TyRes)>,
+    /// Snapshot prefix + dependency-closed binding events
+    /// (see `BodyTySite::locals_provenance`).
+    pub locals_prefix: String,
+    pub locals_provenance: Vec<usize>,
+}
+
+/// One raw helper signature input as transcribed from syn:
+/// receiver, typed ident pattern (kept as a parameter), or
+/// typed other pattern (skipped by collection).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHelperInput {
+    pub kind: String,
+    pub name: Option<String>,
+    pub ty: Option<RawType>,
+}
+
+/// Raw world fn/helper signature: generic parameter names,
+/// raw inputs, return shape (`None` = default unit). The
+/// Lean mirror re-derives the collected parameter list
+/// (typed-ident inputs only) and ties every helper site's
+/// shapes to the first definition of its name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RawHelperSig {
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub const_params: Vec<String>,
+    pub inputs: Vec<RawHelperInput>,
+    pub ret: Option<RawType>,
+}
+
+/// Detailed pattern shape for pattern-bind type projection:
+/// exactly the distinctions `pattern_match` / `bind_pattern`
+/// make when deriving a bound local's type from the
+/// scrutinee type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawPat {
+    Ident(String),
+    Wild,
+    Tuple(Vec<RawPat>),
+    TupleStruct { segments: Vec<String>, elems: Vec<RawPat> },
+    Struct { segments: Vec<String>, fields: Vec<(String, RawPat)> },
+    Or(Vec<RawPat>),
+    Paren(Box<RawPat>),
+    Reference(Box<RawPat>),
+    Type(Box<RawPat>),
+    Other(String),
+}
+
+/// How one local binding's type was derived. The Lean mirror
+/// recomputes the type from the origin inputs (declared type
+/// shape, value derivation tree, pattern projection against
+/// the scrutinee derivation, parameter coercion, previous
+/// binding) against the replayed snapshot at `deriv_prefix`;
+/// `Recorded` is the named fallback for a binding shape with
+/// no origin yet (counted in the scanner gate; the corpus
+/// must carry none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalOrigin {
+    FixedU64,
+    Declared {
+        ty: RawType,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Value {
+        deriv: ValueTyDeriv,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Pattern {
+        scrut: ValueTyDeriv,
+        pat: RawPat,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    IterElem {
+        deriv: ValueTyDeriv,
+        pat: RawPat,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Param {
+        arg: Option<ValueTyDeriv>,
+        param: Option<RawType>,
+        coerce: bool,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Previous,
+    PreviousKey(String),
+    ArrayUpgrade {
+        deriv: ValueTyDeriv,
+        len: usize,
+        deriv_prefix: String,
+        subst_types: Vec<(String, TyRes)>,
+        subst_consts: Vec<(String, i64)>,
+    },
+    Recorded,
+}
+
+/// One local-type binding event during lowering: a write to
+/// `local_tys[key]` (and, for a helper alias bind, the
+/// simultaneous `aliases[alias_key] = key`). A site's
+/// provenance is the dependency closure of the events that
+/// determine its snapshot entries, in sequence order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalEvent {
+    pub seq: usize,
+    pub prefix: String,
+    pub name: String,
+    pub key: String,
+    pub ty: TyRes,
+    pub origin: LocalOrigin,
+    pub alias_key: Option<String>,
+}
+
+/// Value-type derivation tree for one lowered expression
+/// feeding generic inference (struct-literal field/rest
+/// value, helper argument value): the expression shape with
+/// the type-relevant details raw shapes drop (cast target,
+/// struct path type, literal suffix text, macro outcome).
+/// Binary cons-encoded like `RawExpr` so Lean `decide`
+/// kernel-reduces. The Lean mirror recomputes the lowered
+/// value type from this tree against the census/payloads,
+/// helper signature inventory, type environment, ambient
+/// substitution, and the recorded local-type snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ValueTyDeriv {
+    Lit { kind: String, text: String },
+    Path { segments: Vec<String>, bits_width: Option<Box<RawExpr>> },
+    Field { base: Box<ValueTyDeriv>, member: String, named: bool },
+    MethodCall { method: String, receiver: Box<ValueTyDeriv>, args: Box<ValueTyDeriv>, turbo: Vec<RawExpr> },
+    Call { func: Box<ValueTyDeriv>, args: Box<ValueTyDeriv>, turbo: Vec<RawExpr> },
+    Index { base: Box<ValueTyDeriv>, index: Box<ValueTyDeriv> },
+    Binary { op: String, left: Box<ValueTyDeriv>, right: Box<ValueTyDeriv> },
+    Unary { op: String, expr: Box<ValueTyDeriv> },
+    Cast { expr: Box<ValueTyDeriv>, ty: RawType },
+    Reference(Box<ValueTyDeriv>),
+    Paren(Box<ValueTyDeriv>),
+    Group(Box<ValueTyDeriv>),
+    Tuple(Box<ValueTyDeriv>),
+    Array(Box<ValueTyDeriv>),
+    Repeat { expr: Box<ValueTyDeriv>, len: RawExpr },
+    Struct { ty: RawType, fields: Box<ValueTyDeriv>, rest: Option<Box<ValueTyDeriv>> },
+    StructField { name: Option<String>, expr: Box<ValueTyDeriv> },
+    Range { start: Option<Box<ValueTyDeriv>>, end: Option<Box<ValueTyDeriv>> },
+    If { then_block: Box<ValueTyDeriv>, else_branch: Option<Box<ValueTyDeriv>> },
+    Match { arms: Box<ValueTyDeriv> },
+    Arm { body: Box<ValueTyDeriv> },
+    Block(Box<ValueTyDeriv>),
+    StmtExpr(Box<ValueTyDeriv>),
+    StmtLocal,
+    StmtMacro { name: String, outcome: Box<ValueTyDeriv> },
+    StmtOther(String),
+    Macro { name: String, outcome: Box<ValueTyDeriv> },
+    MacroSingle(Box<ValueTyDeriv>),
+    MacroList(Box<ValueTyDeriv>),
+    MacroNone,
+    Return,
+    Let(Box<ValueTyDeriv>),
+    While,
+    ForLoop,
+    Loop,
+    Assign,
+    Other(String),
+    Cons(Box<ValueTyDeriv>, Box<ValueTyDeriv>),
+    Nil,
 }
 
 pub type EncResult<T> = Result<T, String>;
@@ -188,6 +1047,12 @@ enum Ty {
     Array(Box<Ty>, usize),
     Option(Box<Ty>),
     Enum(String, Vec<(String, Vec<Ty>)>),
+    /// Probe payload `ProbeVal<T>` (spec §1): no leaves,
+    /// excluded from the transition system. Propagation and
+    /// wrapping transforms encode as the empty value; reading
+    /// it back (.probe_value(), arithmetic, comparison,
+    /// branch) is a named refusal.
+    ProbeVal(Box<Ty>),
 }
 
 impl Ty {
@@ -218,6 +1083,7 @@ impl Ty {
             Ty::Bool => out.push((prefix.into(), Sort::Bool)),
             Ty::Int { width, .. } => out.push((prefix.into(), Sort::Bv(*width))),
             Ty::Unit => {}
+            Ty::ProbeVal(_) => {}
             Ty::Struct(_, fields) => {
                 for (n, t) in fields {
                     t.leaves_at(&format!("{prefix}.{n}"), out);
@@ -268,6 +1134,19 @@ impl Ty {
             Ty::Array(t, n) => format!("[{}; {n}]", t.describe()),
             Ty::Option(t) => format!("Option<{}>", t.describe()),
             Ty::Enum(n, _) => n.clone(),
+            Ty::ProbeVal(t) => format!("ProbeVal<{}>", t.describe()),
+        }
+    }
+    fn contains_probe_val(&self) -> bool {
+        match self {
+            Ty::ProbeVal(_) => true,
+            Ty::Struct(_, fields) => fields.iter().any(|(_, t)| t.contains_probe_val()),
+            Ty::Tuple(ts) => ts.iter().any(|t| t.contains_probe_val()),
+            Ty::Array(t, _) | Ty::Option(t) => t.contains_probe_val(),
+            Ty::Enum(_, variants) => variants
+                .iter()
+                .any(|(_, ts)| ts.iter().any(|t| t.contains_probe_val())),
+            _ => false,
         }
     }
 }
@@ -391,11 +1270,82 @@ fn expand_none(val: &Val, ty: &Ty) -> Val {
     }
 }
 
+/// Coerce a value's scalar leaves to the declared type's
+/// widths, recursively. Struct-literal field values can
+/// carry a width inferred from the value expression alone
+/// (`Bits::ZERO` without turbofish defaults to the ambient
+/// `W` substitution); the declared field type is the width
+/// truth, exactly as Rust type inference fixes it. Without
+/// this, `FpDivSqrtState::IDLE { dvd: Bits::ZERO, .. }`
+/// encoded the `Bits<128>` dvd leaf at width W=8 and every
+/// later assignment truncated to 8 bits (found by the
+/// FpDivSqrtCL simulator differential).
+fn coerce_val_width(val: &Val, ty: &Ty) -> Val {
+    match (ty, &val.ty) {
+        (
+            Ty::Int { width, .. },
+            Ty::Int { width: vw, signed, .. },
+        ) if width != vw => Val::scalar(
+            ty.clone(),
+            coerce_signed(val.expr(), *signed, Sort::Bv(*width)),
+        ),
+        (Ty::Struct(_, fields), Ty::Struct(_, vfields)) => {
+            let mut leaves = BTreeMap::new();
+            for (fname, fty) in fields {
+                let vty = vfields
+                    .iter()
+                    .find(|(n, _)| n == fname)
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or_else(|| fty.clone());
+                let sub = val.sub(&format!(".{fname}"), vty);
+                coerce_val_width(&sub, fty)
+                    .with_prefix(&format!(".{fname}"), &mut leaves);
+            }
+            for (k, v) in &val.leaves {
+                leaves.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            Val { ty: ty.clone(), leaves }
+        }
+        (Ty::Option(inner), Ty::Option(vinner)) => {
+            let mut leaves = BTreeMap::new();
+            leaves.insert(
+                ".is_some".to_string(),
+                val.leaves
+                    .get(".is_some")
+                    .cloned()
+                    .unwrap_or(Expr::Bool(false)),
+            );
+            let sub = val.sub(".value", (**vinner).clone());
+            coerce_val_width(&sub, inner)
+                .with_prefix(".value", &mut leaves);
+            Val { ty: ty.clone(), leaves }
+        }
+        (Ty::Tuple(ts), Ty::Tuple(vts)) if ts.len() == vts.len() => {
+            let mut leaves = BTreeMap::new();
+            for (i, (t, vt)) in ts.iter().zip(vts.iter()).enumerate() {
+                let sub = val.sub(&format!(".{i}"), vt.clone());
+                coerce_val_width(&sub, t)
+                    .with_prefix(&format!(".{i}"), &mut leaves);
+            }
+            for (k, v) in &val.leaves {
+                leaves.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            Val { ty: ty.clone(), leaves }
+        }
+        _ => val.clone(),
+    }
+}
+
 fn zero_expr(sort: Sort) -> Expr {
     match sort {
-        Sort::Bool => Expr::Bool(false),
+                Sort::Bool => Expr::Bool(false),
         Sort::Bv(w) => Expr::bv(0, w),
         Sort::Int => Expr::int(0),
+        Sort::Data(name) => {
+            panic!(
+                "zero_expr of datatype sort `{name}` (named refusal; transition state is scalar)"
+            )
+        }
     }
 }
 
@@ -444,7 +1394,14 @@ fn ty_text(ty: &syn::Type) -> String {
 #[derive(Clone)]
 struct StructDef {
     type_params: Vec<String>,
+    /// Default type per type parameter (`P = ()`), parallel
+    /// to `type_params`; applied when an instantiation omits
+    /// the argument. Without it the parameter fell through
+    /// to the component config substitution of the same name
+    /// (PacketBeat<Bits<FROM>> param encoded as config P).
+    type_defaults: Vec<Option<syn::Type>>,
     const_params: Vec<String>,
+    const_defaults: Vec<Option<syn::Expr>>,
     fields: Vec<(String, syn::Type)>,
     tuple_fields: Option<Vec<syn::Type>>,
 }
@@ -452,7 +1409,9 @@ struct StructDef {
 #[derive(Clone)]
 struct EnumDef {
     type_params: Vec<String>,
+    type_defaults: Vec<Option<syn::Type>>,
     const_params: Vec<String>,
+    const_defaults: Vec<Option<syn::Expr>>,
     variants: Vec<(String, Vec<syn::Type>)>,
     /// Struct-variant field names, parallel to variants.
     variant_fields: Vec<Vec<Option<String>>>,
@@ -461,11 +1420,89 @@ struct EnumDef {
 #[derive(Clone)]
 struct FnDef {
     name: String,
+    /// Index into the `sources` slice this helper was
+    /// parsed from (source-span attribution).
+    source: usize,
     type_params: Vec<String>,
     const_params: Vec<String>,
     args: Vec<(String, syn::Type)>,
     ret: Option<syn::Type>,
     block: syn::Block,
+    /// `#[total(variant = <expr>)]` termination variant for
+    /// data-dependent loops in this helper (evaluated in the
+    /// loop's local environment at each iteration).
+    total_variant: Option<syn::Expr>,
+    /// Malformed/duplicate total marker on this helper,
+    /// refused by name when the helper is inlined
+    /// (collect_world is infallible).
+    total_variant_err: Option<String>,
+}
+
+/// Parse a `#[total]` attribute: bare, or
+/// `#[total(variant = <expr>)]` (termination variant).
+fn parse_total_variant(
+    a: &syn::Attribute,
+    ctx: &str,
+) -> EncResult<Option<syn::Expr>> {
+    match &a.meta {
+        syn::Meta::Path(_) => Ok(None),
+        syn::Meta::List(l) => {
+            let nv: syn::MetaNameValue =
+                syn::parse2(l.tokens.clone()).map_err(|_| {
+                    format!(
+                        "{ctx}: #[total] takes no arguments or variant = <expr> (named refusal)"
+                    )
+                })?;
+            if !nv.path.is_ident("variant") {
+                return err(format!(
+                    "{ctx}: #[total] takes no arguments or variant = <expr> (named refusal)"
+                ));
+            }
+            Ok(Some(nv.value.clone()))
+        }
+        _ => err(format!(
+            "{ctx}: #[total] takes no arguments or variant = <expr> (named refusal)"
+        )),
+    }
+}
+
+/// Total-marker scan for free/plain helpers (infallible
+/// collection): returns (variant, error).
+fn helper_total_variant(
+    attrs: &[syn::Attribute],
+    ctx: &str,
+) -> (Option<syn::Expr>, Option<String>) {
+    let mut variant = None;
+    let mut seen = false;
+    for a in attrs {
+        match attr_name(a).as_str() {
+            "total" => {
+                if seen {
+                    return (
+                        None,
+                        Some(format!(
+                            "{ctx}: duplicate #[total] attribute (named refusal)"
+                        )),
+                    );
+                }
+                seen = true;
+                match parse_total_variant(a, ctx) {
+                    Ok(v) => variant = v,
+                    Err(e) => return (None, Some(e)),
+                }
+            }
+            "never_panics" => {
+                return (
+                    None,
+                    Some(format!(
+                        "{ctx}: #[never_panics] applies to #[callee]/#[once]/#[commit] methods only, not pure helpers (named refusal)"
+                    )),
+                );
+            }
+            _ => {}
+        }
+    }
+    (variant, None)
 }
 
 #[derive(Default)]
@@ -480,6 +1517,13 @@ struct World {
     /// the assume/guarantee boundary checked at elaboration, not
     /// re-proved here.
     interfaces: BTreeMap<String, (Vec<String>, Vec<(String, Vec<syn::Type>, syn::Type)>)>,
+    /// Definition inventories in collection order (duplicates
+    /// kept) for the Lean type-resolution mirror, which
+    /// re-derives first-definition selection.
+    raw_structs: Vec<RawStructDef>,
+    raw_enums: Vec<RawEnumDef>,
+    raw_interfaces: Vec<RawInterfaceDef>,
+    raw_fns: Vec<RawHelperSig>,
 }
 
 fn generic_names(g: &syn::Generics) -> (Vec<String>, Vec<String>) {
@@ -495,7 +1539,35 @@ fn generic_names(g: &syn::Generics) -> (Vec<String>, Vec<String>) {
     (tys, consts)
 }
 
-fn collect_world(items: &[syn::Item], world: &mut World) {
+fn generic_defaults(
+    g: &syn::Generics,
+) -> (Vec<Option<syn::Type>>, Vec<Option<syn::Expr>>) {
+    let mut tys = Vec::new();
+    let mut consts = Vec::new();
+    for p in &g.params {
+        match p {
+            syn::GenericParam::Type(t) => tys.push(t.default.clone()),
+            syn::GenericParam::Const(c) => consts.push(c.default.clone()),
+            syn::GenericParam::Lifetime(_) => {}
+        }
+    }
+    (tys, consts)
+}
+
+fn raw_generic_params(g: &syn::Generics) -> Vec<(String, String)> {
+    g.params
+        .iter()
+        .map(|p| match p {
+            syn::GenericParam::Type(t) => ("type".into(), t.ident.to_string()),
+            syn::GenericParam::Const(c) => ("const".into(), c.ident.to_string()),
+            syn::GenericParam::Lifetime(l) => {
+                ("lifetime".into(), l.lifetime.ident.to_string())
+            }
+        })
+        .collect()
+}
+
+fn collect_world(items: &[syn::Item], source: usize, world: &mut World) {
     for item in items {
         match item {
             syn::Item::Struct(s) => {
@@ -517,9 +1589,43 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                     ),
                     syn::Fields::Unit => (Vec::new(), None),
                 };
+                let (td, cd) = generic_defaults(&s.generics);
+                world.raw_structs.push(RawStructDef {
+                    name: s.ident.to_string(),
+                    params: raw_generic_params(&s.generics),
+                    fields: match &s.fields {
+                        syn::Fields::Named(named) => named
+                            .named
+                            .iter()
+                            .map(|f| {
+                                (
+                                    f.ident.as_ref().unwrap().to_string(),
+                                    raw_type(&f.ty),
+                                )
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    },
+                    tuple_fields: match &s.fields {
+                        syn::Fields::Unnamed(u) => Some(
+                            u.unnamed.iter().map(|f| raw_type(&f.ty)).collect(),
+                        ),
+                        _ => None,
+                    },
+                    type_defaults: td
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_type))
+                        .collect(),
+                    const_defaults: cd
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_expr))
+                        .collect(),
+                });
                 world.structs.entry(s.ident.to_string()).or_insert(StructDef {
                     type_params: tp,
+                    type_defaults: td,
                     const_params: cp,
+                    const_defaults: cd,
                     fields,
                     tuple_fields,
                 });
@@ -542,7 +1648,7 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                         (v.ident.to_string(), ts)
                     })
                     .collect();
-                let variant_fields = e
+                let variant_fields: Vec<Vec<Option<String>>> = e
                     .variants
                     .iter()
                     .map(|v| match &v.fields {
@@ -557,9 +1663,45 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                         syn::Fields::Unit => Vec::new(),
                     })
                     .collect();
+                let (td, cd) = generic_defaults(&e.generics);
+                world.raw_enums.push(RawEnumDef {
+                    name: e.ident.to_string(),
+                    params: raw_generic_params(&e.generics),
+                    variants: e
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            let ts = match &v.fields {
+                                syn::Fields::Unnamed(u) => u
+                                    .unnamed
+                                    .iter()
+                                    .map(|f| raw_type(&f.ty))
+                                    .collect(),
+                                syn::Fields::Named(named) => named
+                                    .named
+                                    .iter()
+                                    .map(|f| raw_type(&f.ty))
+                                    .collect(),
+                                syn::Fields::Unit => Vec::new(),
+                            };
+                            (v.ident.to_string(), ts)
+                        })
+                        .collect(),
+                    variant_fields: variant_fields.clone(),
+                    type_defaults: td
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_type))
+                        .collect(),
+                    const_defaults: cd
+                        .iter()
+                        .map(|d| d.as_ref().map(raw_expr))
+                        .collect(),
+                });
                 world.enums.entry(e.ident.to_string()).or_insert(EnumDef {
                     type_params: tp,
+                    type_defaults: td,
                     const_params: cp,
+                    const_defaults: cd,
                     variants,
                     variant_fields,
                 });
@@ -587,6 +1729,20 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                         methods.push((m.sig.ident.to_string(), args, ret));
                     }
                 }
+                world.raw_interfaces.push(RawInterfaceDef {
+                    name: t.ident.to_string(),
+                    type_params: tp.clone(),
+                    methods: methods
+                        .iter()
+                        .map(|(n, args, ret)| {
+                            (
+                                n.clone(),
+                                args.iter().map(raw_type).collect(),
+                                raw_type(ret),
+                            )
+                        })
+                        .collect(),
+                });
                 world
                     .interfaces
                     .entry(t.ident.to_string())
@@ -608,13 +1764,24 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                     syn::ReturnType::Default => None,
                     syn::ReturnType::Type(_, ty) => Some((**ty).clone()),
                 };
+                let (total_variant, total_variant_err) =
+                    helper_total_variant(&f.attrs, &f.sig.ident.to_string());
+                world.raw_fns.push(raw_helper_sig(
+                    &f.sig.ident.to_string(),
+                    &f.sig.generics,
+                    &f.sig.inputs,
+                    &f.sig.output,
+                ));
                 world.fns.push(FnDef {
                     name: f.sig.ident.to_string(),
+                    source,
                     type_params: tp,
                     const_params: cp,
                     args,
                     ret,
                     block: (*f.block).clone(),
+                    total_variant,
+                    total_variant_err,
                 });
             }
             syn::Item::Const(c) => {
@@ -625,7 +1792,7 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
             }
             syn::Item::Mod(m) => {
                 if let Some((_, items)) = &m.content {
-                    collect_world(items, world);
+                    collect_world(items, source, world);
                 }
             }
             syn::Item::Impl(imp) => {
@@ -674,13 +1841,27 @@ fn collect_world(items: &[syn::Item], world: &mut World) {
                             syn::ReturnType::Default => None,
                             syn::ReturnType::Type(_, ty) => Some((**ty).clone()),
                         };
+                        let (total_variant, total_variant_err) =
+                            helper_total_variant(
+                                &m.attrs,
+                                &m.sig.ident.to_string(),
+                            );
+                        world.raw_fns.push(raw_helper_sig(
+                            &m.sig.ident.to_string(),
+                            &m.sig.generics,
+                            &m.sig.inputs,
+                            &m.sig.output,
+                        ));
                         world.fns.push(FnDef {
                             name: m.sig.ident.to_string(),
+                            source,
                             type_params: tp,
                             const_params: cp,
                             args,
                             ret,
                             block: m.block.clone(),
+                            total_variant,
+                            total_variant_err,
                         });
                     }
                 }
@@ -867,6 +2048,15 @@ fn resolve_ty(
                     _ => None,
                 })
                 .collect();
+            // A bare path (struct literal) infers its
+            // parameters from field values via the ambient
+            // substitution; declared defaults apply only to
+            // an angle-bracketed instantiation that omits
+            // trailing arguments.
+            let has_angle = matches!(
+                seg.arguments,
+                syn::PathArguments::AngleBracketed(_)
+            );
             let int_ty = |width: u32, signed: bool| Ty::Int {
                 width,
                 signed,
@@ -907,6 +2097,14 @@ fn resolve_ty(
                         .ok_or("Poison without type argument")?;
                     resolve_ty(inner, cfg, subst, world)?
                 }
+                // ProbeVal<T> (spec §1 probe payload): no
+                // leaves, excluded from the transition system.
+                "ProbeVal" => {
+                    let inner = type_args
+                        .first()
+                        .ok_or("ProbeVal without type argument")?;
+                    Ty::ProbeVal(Box::new(resolve_ty(inner, cfg, subst, world)?))
+                }
                 // Const<T> (§1): an elaboration constant; encodes
                 // as its inner type with the config value, exactly
                 // as the plain config field it was minted from.
@@ -923,11 +2121,33 @@ fn resolve_ty(
                             if let Some(t) = type_args.get(i) {
                                 sub.types
                                     .insert(tp.clone(), resolve_ty(t, cfg, subst, world)?);
+                            } else if has_angle {
+                                if let Some(Some(d)) = def.type_defaults.get(i) {
+                                // Omitted argument with a
+                                // declared default: the default
+                                // wins over any same-named
+                                // component config parameter.
+                                // Resolved against `sub` so a
+                                // default may name earlier
+                                // parameters.
+                                let d = d.clone();
+                                let v = resolve_ty(&d, cfg, &sub, world)?;
+                                sub.types.insert(tp.clone(), v);
+                                }
                             }
                         }
                         for (i, cp) in def.const_params.iter().enumerate() {
                             if let Some(v) = const_args.get(i) {
                                 sub.consts.insert(cp.clone(), *v);
+                            } else if has_angle {
+                                if let Some(Some(d)) = def.const_defaults.get(i) {
+                                let d = d.clone();
+                                if let Ok(v) =
+                                    const_eval_int(&d, cfg, &sub, world)
+                                {
+                                    sub.consts.insert(cp.clone(), v);
+                                }
+                                }
                             }
                         }
                         if let Some(tfs) = &def.tuple_fields {
@@ -952,11 +2172,33 @@ fn resolve_ty(
                             if let Some(t) = type_args.get(i) {
                                 sub.types
                                     .insert(tp.clone(), resolve_ty(t, cfg, subst, world)?);
+                            } else if has_angle {
+                                if let Some(Some(d)) = def.type_defaults.get(i) {
+                                // Omitted argument with a
+                                // declared default: the default
+                                // wins over any same-named
+                                // component config parameter.
+                                // Resolved against `sub` so a
+                                // default may name earlier
+                                // parameters.
+                                let d = d.clone();
+                                let v = resolve_ty(&d, cfg, &sub, world)?;
+                                sub.types.insert(tp.clone(), v);
+                                }
                             }
                         }
                         for (i, cp) in def.const_params.iter().enumerate() {
                             if let Some(v) = const_args.get(i) {
                                 sub.consts.insert(cp.clone(), *v);
+                            } else if has_angle {
+                                if let Some(Some(d)) = def.const_defaults.get(i) {
+                                let d = d.clone();
+                                if let Ok(v) =
+                                    const_eval_int(&d, cfg, &sub, world)
+                                {
+                                    sub.consts.insert(cp.clone(), v);
+                                }
+                                }
                             }
                         }
                         let variants = def
@@ -1096,7 +2338,7 @@ fn infer_subst(
 
 // ---------- component parse ----------
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum FieldKind {
     State { ty: Ty, poison: bool },
     Pending { payload: Ty, vis: Option<Vis>, family: Option<usize> },
@@ -1107,13 +2349,36 @@ enum FieldKind {
     Plain { ty: Option<Ty> },
     /// Probe field (probe layers): observation only, excluded
     /// from the transition system — no state variable, no
-    /// schedule touch, no property leaf. Referencing it in a
-    /// body/property is a named refusal (checked code may not
-    /// read probes; the macro/driver layers reject it first).
-    /// An `rw` probe (force/release Q7) is excluded likewise:
-    /// force is a testbench action, not modeled as an input;
-    /// proofs are stated under no-force (named exclusion).
-    Probe { ty: Ty, rw: bool },
+    /// schedule touch, no obligation. A read probe's
+    /// `expr = ...` additionally becomes a derived property
+    /// leaf (probe-in-assertion): contracts/SVA/evaluator may
+    /// read it, design code still may not (named refusal;
+    /// the macro/driver layers reject it first). An `rw`
+    /// probe (force/release Q7) has no derived leaf: force
+    /// is a testbench action, not modeled as an input;
+    /// proofs are stated under no-force (named exclusion),
+    /// and reading it in a contract/assertion refuses by name.
+    /// A stateful probe (`state`, `ProbeState<T>` accumulator
+    /// written through `probe!(..)`) likewise has no derived
+    /// leaf and no encoding: updates strip, reading it in a
+    /// contract/assertion refuses by name (formal history is
+    /// `#[ghost]`).
+    Probe {
+        ty: Ty,
+        rw: bool,
+        layer: String,
+        expr: Option<syn::Expr>,
+        state: bool,
+    },
+    /// Ghost field (Tier 2 ghost state): formal-only history
+    /// state. Encoded as extra boundary-state leaves with
+    /// init from its default and updates only through
+    /// `ghost!(self.<field> = ..)` statements at their
+    /// program points; readable in contracts/invariants/
+    /// properties and by the test harness, never by model
+    /// code (a read outside `ghost!` refuses by name), and
+    /// excluded from SV/FST/KDB by the other layers.
+    Ghost { ty: Ty },
 }
 
 #[derive(Clone)]
@@ -1122,6 +2387,10 @@ struct Field {
     kind: FieldKind,
     default: Option<syn::Expr>,
     uninit: bool,
+    /// Raw declaration transcription for census
+    /// re-derivation (name renamed with the field in a
+    /// hierarchy; config context captured pre-rename).
+    raw: RawFieldDecl,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1135,6 +2404,9 @@ enum MethodKind {
 #[derive(Clone)]
 struct Method {
     name: String,
+    /// Index into the `sources` slice this method was
+    /// parsed from (source-span attribution).
+    source: usize,
     kind: MethodKind,
     guard: Option<syn::Expr>,
     vis: Option<Vis>,
@@ -1147,10 +2419,36 @@ struct Method {
     /// callee methods only; lowered in encode().
     requires: Option<syn::Expr>,
     ensures: Option<syn::Expr>,
+    /// Tier 2 totality markers: `#[never_panics]` /
+    /// `#[total]` on callee/once/commit methods. `total`
+    /// implies `never_panics` plus the bounded-loop census.
+    never_panics: bool,
+    total: bool,
+    /// `#[total(variant = <expr>)]` termination variant:
+    /// data-dependent loops in this method (or, for a plain
+    /// helper, in the helper) carry a decrease +
+    /// bounded-below obligation per iteration instead of
+    /// refusing by name. The bounded-unroll loop-bound
+    /// obligation still stands and must also discharge.
+    total_variant: Option<syn::Expr>,
+    /// Tier 2 axiom contract: `#[axiom]` /
+    /// `#[axiom(name = "...")]` on a callee with ensures.
+    /// Outer None = no axiom; inner None = default listing
+    /// name (`<component>.<method>`).
+    axiom: Option<Option<String>>,
     /// False for plain methods whose signature is outside the
     /// subset (constructors returning Self, Sim arguments):
     /// they are never inlined; calling one refuses by name.
     usable: bool,
+    /// Raw attributes + signature resolve outcomes, exposed
+    /// for the Lean metadata re-derivation (syn trust).
+    raw_attrs: Vec<RawAttr>,
+    sig_args: Vec<(String, Option<bool>)>,
+    ret_resolve_ok: bool,
+    sig_arg_tys: Vec<RawType>,
+    sig_ret_ty: Option<RawType>,
+    subst_types: Vec<(String, TyRes)>,
+    subst_consts: Vec<(String, i64)>,
 }
 
 struct Component {
@@ -1173,10 +2471,34 @@ struct Component {
     /// from the CompHandle type), applied while lowering
     /// that instance's method bodies.
     instance_substs: BTreeMap<String, Subst>,
+    /// Tier 1 `#[spec]` predicate helpers from the source set.
+    specs: crate::spec::SpecRegistry,
+    /// Raw hierarchy inputs for bind-resolution
+    /// re-derivation; `None` for a plain component.
+    hierarchy: Option<RawHierarchy>,
+    /// Subcomponent token renamings for re-derivation.
+    renames: Vec<RawRename>,
+}
+
+/// One stripped probe field (see `Encoded::probe_layers`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeLayer {
+    pub field: String,
+    pub layer: String,
+    pub rw: bool,
+    /// Stateful accumulator probe: stripped like the others,
+    /// with no derived leaf.
+    pub state: bool,
 }
 
 pub struct Encoded {
     pub ts: TransitionSystem,
+    /// Source-span sidecar parallel to `ts.step` /
+    /// `ts.next_state` / `ts.outputs`: the statement /
+    /// expression each SSA assignment was lowered from,
+    /// for source-line code coverage. Synthetic encoder
+    /// assignments carry `None`, never a fabricated line.
+    pub source_map: SourceMap,
     pub invariant: Option<Prop>,
     pub props: Vec<(String, Prop)>,
     pub assumes: Vec<(String, Prop)>,
@@ -1192,6 +2514,111 @@ pub struct Encoded {
     pub methods: Vec<MethodSummary>,
     /// Derived schedule DAG + executed order (C4).
     pub schedule_dag: ScheduleDag,
+    /// Tier 2 ghost state leaves (boundary leaf names):
+    /// formal-only history with no SV/FST/KDB counterpart.
+    /// Refinement/monitor binding excludes/refuses these by
+    /// name; they are never design-observable.
+    pub ghost_leaves: Vec<String>,
+    /// Probe layers stripped from the formal encoding:
+    /// every `#[probe(layer = "...")]` field by name, layer,
+    /// and rw flag. Probes contribute no state/input/output/
+    /// obligation (strip-asserted in tests: the transition
+    /// system is identical to the same component without
+    /// probes, modulo this ledger, the shape vocabulary, and
+    /// read-probe derived leaves in `probe_leaves`). The
+    /// layer name is the identity SV emission policy
+    /// (`ProbePolicy`) keys on; formal discharge is always
+    /// under strip + no-force.
+    pub probe_layers: Vec<ProbeLayer>,
+    /// Read-probe derived property leaves (probe-in-
+    /// assertion): leaf names in `ts.leaves` whose expression
+    /// is the probe `expr = ...` over boundary state (the
+    /// settled state at the cycle boundary; runtime trace
+    /// rows present the same snapshot). Native SVA/monitor
+    /// binding expands the expression inline over the bound
+    /// state leaves — the probe itself is not emitted to SV.
+    /// `rw` probes never appear here.
+    pub probe_leaves: Vec<String>,
+    /// Tier 2 totality attribution: per-action fault
+    /// predicates (every obligation class raised while
+    /// lowering that action, including inlined helpers and
+    /// bound callees, plus `call-fault` attempt-and-not-ready
+    /// terms) and the bounded-loop census recorded for the
+    /// action. The whole-tick obligation set in
+    /// `ts.obligations` is unchanged; this is the per-action
+    /// projection `#[never_panics]`/`#[total]` discharge
+    /// reads.
+    pub action_faults: Vec<ActionFaults>,
+    /// Per-action SSA program slices (COMMIT first when not
+    /// a schedule subset, then ONCE actions in executed
+    /// order): assign range in `ts.step`, boundary-leaf
+    /// pre/post snapshot expressions, and outputs produced.
+    /// This is the per-action body source for Lean corpus
+    /// action generation; whole-tick `ts.step` is unchanged.
+    pub action_programs: Vec<ActionProgram>,
+    /// Scanner derivation (census/summaries/DAG + abstract
+    /// ASTs) for the Lean scanner mirror differential.
+    pub scanner: ScannerDerivation,
+}
+
+/// One action's SSA slice of a tick (see
+/// `Encoded::action_programs`).
+#[derive(Clone, Debug)]
+pub struct ActionProgram {
+    /// Schedule DAG action index; `None` for COMMIT.
+    pub action_index: Option<usize>,
+    pub display: String,
+    /// "commit" | "once" | "callee".
+    pub kind: String,
+    pub assign_start: usize,
+    pub assign_end: usize,
+    pub pre: Vec<(String, Expr)>,
+    pub post: Vec<(String, Expr)>,
+    pub outputs: Vec<(String, Expr)>,
+}
+
+/// One action's (callee site / once / commit) fault
+/// attribution and loop census (Tier 2 totality).
+#[derive(Clone, Debug)]
+pub struct ActionFaults {
+    /// Method name as in `Contract::method`
+    /// (`instance.method` in a hierarchy encoding).
+    pub method: String,
+    /// Action base (`enq`, `recv_0`, once/commit name).
+    pub base: String,
+    /// Display name (`Component.method` /
+    /// `instance.method`).
+    pub action: String,
+    /// "callee" | "once" | "commit".
+    pub kind: String,
+    pub family_idx: Option<usize>,
+    /// (class, bad) fault terms raised in this action.
+    /// Classes are the obligation classes (overflow,
+    /// div-zero, slot-lifecycle, assert, ...) plus
+    /// `call-fault` (a `call` attempt while downstream is
+    /// not ready) and `guard-*` readiness-evaluation faults.
+    pub faults: Vec<(String, Expr)>,
+    /// Tick legality constraints this action's own `call`
+    /// sites contributed (`attempt => ok`). Never-panics
+    /// discharge excludes exactly these, so the call fault
+    /// is proved, not assumed by legality.
+    pub call_constraints: Vec<Expr>,
+    /// Bounded-loop census entries recorded while lowering
+    /// this action (`bounded: ...` / `unbounded: ...`).
+    /// An unbounded entry in a `#[total]` action refuses at
+    /// encode time by name, so a total action's census is
+    /// all-bounded by construction.
+    pub loops: Vec<String>,
+    /// Loop-invariant assumption-cut head facts raised in
+    /// this action: `iter_cond => invariant` per annotated
+    /// loop iteration. These are NOT obligations and never
+    /// enter `ts.obligations` (C1/C3 discharge stays
+    /// uncut). Contract discharge may assert them as
+    /// assumptions in ensures / never-panics / variant
+    /// legs only after this action's `loop-invariant`
+    /// entry+preservation leg proves pair-required; an
+    /// unproven invariant assumes nothing.
+    pub loop_inv_cuts: Vec<Expr>,
 }
 
 /// One textual caller-field site (per family element when
@@ -1292,10 +2719,10 @@ fn parse_component(
 ) -> EncResult<(Component, World)> {
     let mut world = World::default();
     let mut files = Vec::new();
-    for src in sources {
+    for (source_idx, src) in sources.iter().enumerate() {
         let file: syn::File =
             syn::parse_str(src).map_err(|e| format!("source parse: {e}"))?;
-        collect_world(&file.items, &mut world);
+        collect_world(&file.items, source_idx, &mut world);
         files.push(file);
     }
     // Hierarchy dispatch: a top with CompHandle fields is
@@ -1319,6 +2746,7 @@ fn parse_component(
             }
         }
     }
+    let specs = crate::spec::parse_specs(&files)?;
     let subst = Subst::default();
     let mut fields = None;
     let mut methods = Vec::new();
@@ -1326,23 +2754,23 @@ fn parse_component(
     let mut props = Vec::new();
     let mut assumes = Vec::new();
     let mut covers = Vec::new();
-    for file in &files {
+    for (source_idx, file) in files.iter().enumerate() {
         for item in &file.items {
             match item {
                 syn::Item::Struct(s) if s.ident == cfg.component => {
                     for a in &s.attrs {
                         match attr_name(a).as_str() {
                             "invariant" => {
-                                invariant = Some(crate::prop::parse_prop_attr(a)?);
+                                invariant = Some(crate::prop::parse_prop_attr_with_specs(a, &specs)?);
                             }
                             "assert_prop" => {
-                                props.push(crate::prop::parse_named_prop_attr(a)?)
+                                props.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?)
                             }
                             "assume_prop" => {
-                                assumes.push(crate::prop::parse_named_prop_attr(a)?)
+                                assumes.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?)
                             }
                             "cover_prop" => {
-                                covers.push(crate::prop::parse_named_prop_attr(a)?)
+                                covers.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?)
                             }
                             _ => {}
                         }
@@ -1350,7 +2778,7 @@ fn parse_component(
                     let mut fs = Vec::new();
                     if let syn::Fields::Named(named) = &s.fields {
                         for f in &named.named {
-                            fs.push(parse_field(f, cfg, &subst, &world)?);
+                            fs.push(parse_field(f, cfg, &subst, &world, None)?);
                         }
                     } else {
                         return err("component must have named fields");
@@ -1372,7 +2800,7 @@ fn parse_component(
                     }
                     for it in &imp.items {
                         if let syn::ImplItem::Fn(m) = it {
-                            methods.push(parse_method(m, cfg, &subst, &world)?);
+                            methods.push(parse_method(m, source_idx, cfg, &subst, &world)?);
                         }
                     }
                 }
@@ -1393,6 +2821,9 @@ fn parse_component(
             forwarded: BTreeMap::new(),
             instances: Vec::new(),
             instance_substs: BTreeMap::new(),
+            specs,
+            hierarchy: None,
+            renames: Vec::new(),
         },
         world,
     ))
@@ -1428,9 +2859,9 @@ fn find_struct<'a>(
 fn impl_methods<'a>(
     files: &'a [syn::File],
     name: &str,
-) -> Vec<&'a syn::ImplItemFn> {
+) -> Vec<(usize, &'a syn::ImplItemFn)> {
     let mut out = Vec::new();
-    for file in files {
+    for (source_idx, file) in files.iter().enumerate() {
         for item in &file.items {
             if let syn::Item::Impl(imp) = item {
                 let self_name = match &*imp.self_ty {
@@ -1445,7 +2876,7 @@ fn impl_methods<'a>(
                 if self_name == name {
                     for it in &imp.items {
                         if let syn::ImplItem::Fn(m) = it {
-                            out.push(m);
+                            out.push((source_idx, m));
                         }
                     }
                 }
@@ -1713,6 +3144,7 @@ fn parse_hierarchy(
 ) -> EncResult<Component> {
     let top = find_struct(files, &cfg.component)
         .ok_or_else(|| format!("component {} not found", cfg.component))?;
+    let specs = crate::spec::parse_specs(files)?;
     let mut invariant = None;
     let mut props = Vec::new();
     let mut assumes = Vec::new();
@@ -1720,9 +3152,9 @@ fn parse_hierarchy(
     for a in &top.attrs {
         match attr_name(a).as_str() {
             "invariant" => invariant = Some(crate::prop::parse_prop_attr(a)?),
-            "assert_prop" => props.push(crate::prop::parse_named_prop_attr(a)?),
-            "assume_prop" => assumes.push(crate::prop::parse_named_prop_attr(a)?),
-            "cover_prop" => covers.push(crate::prop::parse_named_prop_attr(a)?),
+            "assert_prop" => props.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?),
+            "assume_prop" => assumes.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?),
+            "cover_prop" => covers.push(crate::prop::parse_named_prop_attr_with_specs(a, &specs)?),
             _ => {}
         }
     }
@@ -1732,7 +3164,9 @@ fn parse_hierarchy(
     };
     let mut fields: Vec<Field> = Vec::new();
     let mut instances: Vec<(String, syn::Type)> = Vec::new();
+    let mut top_raw_fields: Vec<RawFieldDecl> = Vec::new();
     for f in &named.named {
+        top_raw_fields.push(raw_field_decl(f, cfg, &Subst::default(), None));
         let name = f.ident.as_ref().unwrap().to_string();
         if ty_text(&f.ty).contains("CompHandle") {
             let (outer, tys, _) = generic_parts(&f.ty)
@@ -1748,15 +3182,16 @@ fn parse_hierarchy(
                 .clone();
             instances.push((name, inner));
         } else {
-            fields.push(parse_field(f, cfg, &Subst::default(), world)?);
+            fields.push(parse_field(f, cfg, &Subst::default(), world, None)?);
         }
     }
     // Top methods (once blocks, plain construct).
     let mut methods: Vec<Method> = Vec::new();
-    for m in impl_methods(files, &cfg.component) {
-        methods.push(parse_method(m, cfg, &Subst::default(), world)?);
+    for (source_idx, m) in impl_methods(files, &cfg.component) {
+        methods.push(parse_method(m, source_idx, cfg, &Subst::default(), world)?);
     }
     // Subcomponents.
+    let mut renames: Vec<RawRename> = Vec::new();
     let mut instance_substs: BTreeMap<String, Subst> = BTreeMap::new();
     for (inst, inner) in &instances {
         let (type_name, subst) = instance_subst(inner, files, cfg, world)?;
@@ -1785,19 +3220,40 @@ fn parse_hierarchy(
                     "subcomponent {inst} field {fname}: nested hierarchy (named refusal; one flattening level in C2)"
                 ));
             }
-            let mut field = parse_field(f, cfg, &subst, world)?;
+            let config_alias = format!("{inst}__{fname}");
+            let mut field =
+                parse_field(f, cfg, &subst, world, Some(&config_alias))?;
             rename.insert(fname.clone(), format!("{inst}__{fname}"));
             field.name = format!("{inst}__{fname}");
+            field.raw.name = field.name.clone();
             sub_fields.push(field);
         }
         let raw_methods = impl_methods(files, &type_name);
-        for m in &raw_methods {
+        for (_, m) in &raw_methods {
             let mname = m.sig.ident.to_string();
             rename.insert(mname.clone(), format!("{inst}__{mname}"));
         }
-        for m in raw_methods {
-            let mut method = parse_method(m, cfg, &subst, world)?;
+        for (source_idx, m) in raw_methods {
+            let mut method = parse_method(m, source_idx, cfg, &subst, world)?;
             method.name = format!("{inst}__{}", method.name);
+            let toks = |b: &syn::Block| {
+                raw_tokens(quote::ToTokens::to_token_stream(b))
+            };
+            let etoks = |e: &Option<syn::Expr>| {
+                e.as_ref()
+                    .map(|e| raw_tokens(quote::ToTokens::to_token_stream(e)))
+            };
+            let block_pre = toks(&method.block);
+            let guard_pre = etoks(&method.guard);
+            let requires_pre = etoks(&method.requires);
+            let ensures_pre = etoks(&method.ensures);
+            let block_pre_shape = raw_block(&method.block);
+            let guard_pre_shape =
+                method.guard.as_ref().map(raw_expr);
+            let requires_pre_shape =
+                method.requires.as_ref().map(raw_expr);
+            let ensures_pre_shape =
+                method.ensures.as_ref().map(raw_expr);
             method.block = rename_block(&method.block, &rename)?;
             if let Some(g) = &method.guard {
                 method.guard = Some(rename_expr(g, &rename)?);
@@ -1808,6 +3264,35 @@ fn parse_hierarchy(
             if let Some(e) = &method.ensures {
                 method.ensures = Some(rename_expr(e, &rename)?);
             }
+            renames.push(RawRename {
+                method: method.name.clone(),
+                rename: rename
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+                block_pre,
+                block_post: toks(&method.block),
+                guard_pre,
+                guard_post: etoks(&method.guard),
+                requires_pre,
+                requires_post: etoks(&method.requires),
+                ensures_pre,
+                ensures_post: etoks(&method.ensures),
+                block_pre_shape,
+                block_post_shape: raw_block(&method.block),
+                guard_pre_shape,
+                guard_post_shape: method.guard.as_ref().map(raw_expr),
+                requires_pre_shape,
+                requires_post_shape: method
+                    .requires
+                    .as_ref()
+                    .map(raw_expr),
+                ensures_pre_shape,
+                ensures_post_shape: method
+                    .ensures
+                    .as_ref()
+                    .map(raw_expr),
+            });
             methods.push(method);
         }
         fields.extend(sub_fields);
@@ -1815,6 +3300,7 @@ fn parse_hierarchy(
     // Bind graph from construct().
     let construct = impl_methods(files, &cfg.component)
         .into_iter()
+        .map(|(_, m)| m)
         .find(|m| m.sig.ident == "construct")
         .ok_or_else(|| {
             format!(
@@ -2009,6 +3495,22 @@ fn parse_hierarchy(
         forwarded,
         instances: instances.iter().map(|(n, _)| n.clone()).collect(),
         instance_substs,
+        specs,
+        hierarchy: Some(RawHierarchy {
+            component: cfg.component.clone(),
+            top_fields: top_raw_fields,
+            instances: instances
+                .iter()
+                .map(|(n, t)| (n.clone(), raw_type(t)))
+                .collect(),
+            construct: construct
+                .block
+                .stmts
+                .iter()
+                .map(raw_construct_stmt)
+                .collect(),
+        }),
+        renames,
     })
 }
 
@@ -2017,13 +3519,19 @@ fn parse_field(
     cfg: &EncodeConfig,
     subst: &Subst,
     world: &World,
+    config_alias: Option<&str>,
 ) -> EncResult<Field> {
     let name = f.ident.as_ref().unwrap().to_string();
+    let raw = raw_field_decl(f, cfg, subst, config_alias);
     let mut class = "plain";
     let mut vis = None;
     let mut default = None;
     let mut uninit = false;
     let mut probe_rw = false;
+    let mut probe_state = false;
+    let mut probe_default = false;
+    let mut probe_layer: Option<String> = None;
+    let mut probe_expr: Option<syn::Expr> = None;
     for a in &f.attrs {
         match attr_name(a).as_str() {
             "state" => {
@@ -2054,6 +3562,22 @@ fn parse_field(
             }
             "next" => class = "next",
             "caller" => class = "caller",
+            "ghost" => {
+                class = "ghost";
+                if let syn::Meta::List(l) = &a.meta {
+                    let toks: Vec<_> = l.tokens.clone().into_iter().collect();
+                    if let Some(pos) = toks.iter().position(|t| {
+                        matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == '=')
+                    }) {
+                        let rhs: proc_macro2::TokenStream =
+                            toks[pos + 1..].iter().cloned().collect();
+                        default = Some(
+                            syn::parse2::<syn::Expr>(rhs)
+                                .map_err(|e| format!("field {name} ghost default: {e}"))?,
+                        );
+                    }
+                }
+            }
             "probe" => {
                 class = "probe";
                 if let syn::Meta::List(l) = &a.meta {
@@ -2063,6 +3587,70 @@ fn parse_field(
                     probe_rw = l.tokens.clone().into_iter().any(|t| {
                         matches!(&t, proc_macro2::TokenTree::Ident(i) if i == "rw")
                     });
+                    probe_state = l.tokens.clone().into_iter().any(|t| {
+                        matches!(&t, proc_macro2::TokenTree::Ident(i) if i == "state")
+                    });
+                    // layer = "..." : flat layer name (Q9),
+                    // the identity SV policy keys on.
+                    let toks: Vec<_> =
+                        l.tokens.clone().into_iter().collect();
+                    for w in toks.windows(3) {
+                        if let (
+                            proc_macro2::TokenTree::Ident(i),
+                            proc_macro2::TokenTree::Punct(eq),
+                            proc_macro2::TokenTree::Literal(lit),
+                        ) = (&w[0], &w[1], &w[2])
+                        {
+                            if i == "layer" && eq.as_char() == '=' {
+                                let text = lit.to_string();
+                                probe_layer = Some(
+                                    text.trim_matches('"').to_string(),
+                                );
+                            }
+                        }
+                    }
+                    // expr = ... / target = ... : top-level
+                    // comma split (the expression may contain
+                    // commas inside groups); the segment after
+                    // `expr =`/`target =` parses as syn::Expr.
+                    let mut segs: Vec<Vec<proc_macro2::TokenTree>> =
+                        vec![Vec::new()];
+                    for t in &toks {
+                        if matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == ',')
+                        {
+                            segs.push(Vec::new());
+                        } else {
+                            segs.last_mut().unwrap().push(t.clone());
+                        }
+                    }
+                    for seg in &segs {
+                        if seg.len() > 2 {
+                            if let (
+                                proc_macro2::TokenTree::Ident(i),
+                                proc_macro2::TokenTree::Punct(eq),
+                            ) = (&seg[0], &seg[1])
+                            {
+                                if i == "default" && eq.as_char() == '=' {
+                                    probe_default = true;
+                                }
+                                if (i == "expr" || i == "target")
+                                    && eq.as_char() == '='
+                                {
+                                    let rhs: proc_macro2::TokenStream =
+                                        seg[2..].iter().cloned().collect();
+                                    probe_expr = Some(
+                                        syn::parse2::<syn::Expr>(rhs).map_err(
+                                            |e| {
+                                                format!(
+                                                    "field {name} probe expr: {e}"
+                                                )
+                                            },
+                                        )?,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             _ => {}
@@ -2100,16 +3688,78 @@ fn parse_field(
             FieldKind::Next { ty: resolve_ty(inner, cfg, subst, world)? }
         }
         "caller" => parse_caller_field(&name, &f.ty, cfg, subst, world)?,
+        "ghost" => {
+            if default.is_none() {
+                return err(format!(
+                    "field {name}: #[ghost] requires default = <expr> (the ghost init value; named refusal)"
+                ));
+            }
+            let text = ty_text(&f.ty);
+            if text.contains("CompHandle")
+                || text.contains("Caller")
+                || text.contains("Pending")
+                || text.contains("Next<")
+                || text.contains("Probe")
+                || text.contains("Poison")
+            {
+                return err(format!(
+                    "field {name}: ghost type `{text}` is wiring/slot/probe storage, not ghost data (named refusal)"
+                ));
+            }
+            FieldKind::Ghost {
+                ty: resolve_ty(&f.ty, cfg, subst, world)?,
+            }
+        }
         "probe" => {
             let (outer, tys, _) = generic_parts(&f.ty)
                 .ok_or_else(|| format!("field {name}: probe type"))?;
-            if outer != "Probe" {
-                return err(format!("field {name}: expected Probe<T>, got {outer}"));
+            let want = if probe_state { "ProbeState" } else { "Probe" };
+            if outer != want {
+                return err(format!(
+                    "field {name}: expected {want}<T>, got {outer}"
+                ));
             }
             let inner = tys.first().ok_or("Probe without type argument")?;
+            let layer = probe_layer.ok_or_else(|| {
+                format!(
+                    "field {name}: #[probe] requires layer = \"...\" (flat layer name, probe layers Q9; named refusal)"
+                )
+            })?;
+            if layer.is_empty()
+                || !layer.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '_' || c == '-'
+                })
+            {
+                return err(format!(
+                    "field {name}: probe layer name `{layer}` is not a flat layer identifier (ASCII alphanumeric, `_`, `-`; probe layers Q9; named refusal)"
+                ));
+            }
+            if probe_state && (probe_rw || probe_expr.is_some()) {
+                return err(format!(
+                    "field {name}: #[probe(state, ...)] takes default = expr only, not rw/expr/target (stateful probe; named refusal)"
+                ));
+            }
+            if probe_state && !probe_default {
+                return err(format!(
+                    "field {name}: #[probe(state, ...)] requires default = expr (stateful probe; named refusal)"
+                ));
+            }
+            if !probe_state && probe_default {
+                return err(format!(
+                    "field {name}: #[probe] default = ... requires the state flag (stateful probe; named refusal)"
+                ));
+            }
+            if !probe_rw && !probe_state && probe_expr.is_none() {
+                return err(format!(
+                    "field {name}: read #[probe] requires expr = ... (computed probe; named refusal)"
+                ));
+            }
             FieldKind::Probe {
                 ty: resolve_ty(inner, cfg, subst, world)?,
                 rw: probe_rw,
+                layer,
+                expr: probe_expr,
+                state: probe_state,
             }
         }
         _ => {
@@ -2121,7 +3771,10 @@ fn parse_field(
                     "field {name}: subcomponent handle (hierarchy/composition is C2; named refusal)"
                 ));
             }
-            if cfg.config_values.contains_key(&name) {
+            if cfg.config_values.contains_key(&name)
+                || config_alias
+                    .is_some_and(|alias| cfg.config_values.contains_key(alias))
+            {
                 FieldKind::Plain {
                     ty: Some(resolve_ty(&f.ty, cfg, subst, world)?),
                 }
@@ -2132,7 +3785,7 @@ fn parse_field(
             }
         }
     };
-    Ok(Field { name, kind, default, uninit })
+    Ok(Field { name, kind, default, uninit, raw })
 }
 
 fn family_len(
@@ -2320,6 +3973,7 @@ fn parse_caller_field(
 
 fn parse_method(
     m: &syn::ImplItemFn,
+    source: usize,
     cfg: &EncodeConfig,
     subst: &Subst,
     world: &World,
@@ -2327,6 +3981,10 @@ fn parse_method(
     let mut kind = MethodKind::Plain;
     let mut requires = None;
     let mut ensures = None;
+    let mut never_panics = false;
+    let mut total = false;
+    let mut total_variant: Option<syn::Expr> = None;
+    let mut axiom: Option<Option<String>> = None;
     let mut guard = None;
     let mut vis = None;
     let mut family = false;
@@ -2381,6 +4039,83 @@ fn parse_method(
             }
             "once" => kind = MethodKind::Once,
             "commit" => kind = MethodKind::Commit,
+            "never_panics" | "total" => {
+                let is_total = attr_name(a) == "total";
+                let flag = if is_total {
+                    &mut total
+                } else {
+                    &mut never_panics
+                };
+                if *flag {
+                    return err(format!(
+                        "method {}: duplicate #[{}] attribute (named refusal)",
+                        m.sig.ident,
+                        attr_name(a)
+                    ));
+                }
+                if is_total {
+                    total_variant = parse_total_variant(
+                        a,
+                        &format!("method {}", m.sig.ident),
+                    )?;
+                } else if !matches!(a.meta, syn::Meta::Path(_)) {
+                    return err(format!(
+                        "method {}: #[never_panics] takes no arguments (named refusal)",
+                        m.sig.ident
+                    ));
+                }
+                *flag = true;
+            }
+            "axiom" => {
+                if axiom.is_some() {
+                    return err(format!(
+                        "method {}: duplicate #[axiom] attribute (named refusal)",
+                        m.sig.ident
+                    ));
+                }
+                axiom = Some(match &a.meta {
+                    syn::Meta::Path(_) => None,
+                    syn::Meta::List(l) => {
+                        let nv: syn::MetaNameValue =
+                            syn::parse2(l.tokens.clone()).map_err(|_| {
+                                format!(
+                                    "method {}: #[axiom] takes no argument or name = \"...\" (named refusal)",
+                                    m.sig.ident
+                                )
+                            })?;
+                        if !nv.path.is_ident("name") {
+                            return err(format!(
+                                "method {}: #[axiom] takes no argument or name = \"...\" (named refusal)",
+                                m.sig.ident
+                            ));
+                        }
+                        let name = match &nv.value {
+                            syn::Expr::Lit(el) => match &el.lit {
+                                syn::Lit::Str(s) => s.value(),
+                                _ => String::new(),
+                            },
+                            _ => String::new(),
+                        };
+                        if name.is_empty()
+                            || !name.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')
+                            })
+                        {
+                            return err(format!(
+                                "method {}: #[axiom(name = ...)] name `{name}` is not a flat listing name (ASCII alphanumeric, `_`, `-`, `.`; named refusal)",
+                                m.sig.ident
+                            ));
+                        }
+                        Some(name)
+                    }
+                    _ => {
+                        return err(format!(
+                            "method {}: #[axiom] takes no argument or name = \"...\" (named refusal)",
+                            m.sig.ident
+                        ))
+                    }
+                });
+            }
             "requires" | "ensures" => {
                 let slot = if attr_name(a) == "requires" {
                     &mut requires
@@ -2421,21 +4156,29 @@ fn parse_method(
     let mut args = Vec::new();
     let mut family_param = None;
     let mut usable = true;
+    let mut sig_args: Vec<(String, Option<bool>)> = Vec::new();
+    let mut sig_arg_tys: Vec<RawType> = Vec::new();
     for input in &m.sig.inputs {
         if let syn::FnArg::Typed(t) = input {
+            sig_arg_tys.push(raw_type(&t.ty));
             let name = match &*t.pat {
                 syn::Pat::Ident(p) => p.ident.to_string(),
                 _ => return err(format!("method {}: arg pattern", m.sig.ident)),
             };
             if family && family_param.is_none() {
-                family_param = Some(name);
+                family_param = Some(name.clone());
+                sig_args.push((name, None));
                 continue;
             }
             match resolve_ty(&t.ty, cfg, subst, world) {
-                Ok(ty) => args.push((name, ty)),
+                Ok(ty) => {
+                    sig_args.push((name.clone(), Some(true)));
+                    args.push((name, ty));
+                }
                 Err(e) => {
                     if kind == MethodKind::Plain {
                         usable = false;
+                        sig_args.push((name.clone(), Some(false)));
                         args.push((name, Ty::Unit));
                     } else {
                         return Err(e);
@@ -2444,6 +4187,7 @@ fn parse_method(
             }
         }
     }
+    let mut ret_resolve_ok = true;
     let ret = match &m.sig.output {
         syn::ReturnType::Default => Ty::Unit,
         syn::ReturnType::Type(_, ty) => match resolve_ty(ty, cfg, subst, world) {
@@ -2451,6 +4195,7 @@ fn parse_method(
             Err(e) => {
                 if kind == MethodKind::Plain {
                     usable = false;
+                    ret_resolve_ok = false;
                     Ty::Unit
                 } else {
                     return Err(e);
@@ -2458,14 +4203,39 @@ fn parse_method(
             }
         },
     };
+    if axiom.is_some() && kind != MethodKind::Callee {
+        return err(format!(
+            "method {}: #[axiom] contracts apply to #[callee] methods only (named refusal)",
+            m.sig.ident
+        ));
+    }
     if (requires.is_some() || ensures.is_some()) && kind != MethodKind::Callee {
         return err(format!(
             "method {}: #[requires]/#[ensures] contracts apply to #[callee] methods only (named refusal)",
             m.sig.ident
         ));
     }
+    if kind == MethodKind::Plain
+        && (never_panics || (total && total_variant.is_none()))
+    {
+        return err(format!(
+            "method {}: #[never_panics]/#[total] apply to #[callee]/#[once]/#[commit] methods only, not pure helpers (#[total(variant = <expr>)] on a helper marks its data-dependent loops only; named refusal)",
+            m.sig.ident
+        ));
+    }
+    if axiom.is_some() && ensures.is_none() {
+        return err(format!(
+            "method {}: #[axiom] needs an #[ensures] predicate to assume (named refusal)",
+            m.sig.ident
+        ));
+    }
+    // #[total] is never_panics plus the bounded-loop census
+    // (a plain helper's variant marker is loop-only).
+    let never_panics =
+        never_panics || (total && kind != MethodKind::Plain);
     Ok(Method {
         name: m.sig.ident.to_string(),
+        source,
         kind,
         guard,
         vis,
@@ -2476,7 +4246,29 @@ fn parse_method(
         block: m.block.clone(),
         requires,
         ensures,
+        never_panics,
+        total,
+        total_variant,
+        axiom,
         usable,
+        raw_attrs: m.attrs.iter().map(raw_attr).collect(),
+        sig_args,
+        ret_resolve_ok,
+        sig_arg_tys,
+        sig_ret_ty: match &m.sig.output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, ty) => Some(raw_type(ty)),
+        },
+        subst_types: subst
+            .types
+            .iter()
+            .map(|(k, v)| (k.clone(), ty_res(v)))
+            .collect(),
+        subst_consts: subst
+            .consts
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect(),
     })
 }
 
@@ -2975,6 +4767,15 @@ impl<'a> Scanner<'a> {
             }
             syn::Expr::Let(l) => self.scan_expr(&l.expr, sum),
             syn::Expr::Macro(m) => {
+                // ghost!(..)/probe!(..) updates carry no
+                // schedule touches: both are sinks, their RHS
+                // reads charge nothing (like a probe
+                // expression).
+                if m.mac.path.segments.last().is_some_and(|seg| {
+                    seg.ident == "ghost" || seg.ident == "probe"
+                }) {
+                    return;
+                }
                 // assert!(expr, "msg") and friends: the token
                 // stream is a comma-separated expression list,
                 // not a single expression. Missing these
@@ -3015,6 +4816,1313 @@ fn method_summary(
     }
     scanner.scan_block(&m.block, &mut sum);
     sum
+}
+
+
+// ---------- scanner derivation exposure (Lean mirror) ----------
+
+fn elem_name(e: Elem) -> String {
+    match e {
+        Elem::Whole => "whole".into(),
+        Elem::Family => "family".into(),
+        Elem::Dynamic => "dynamic".into(),
+        Elem::Index(i) => format!("index:{i}"),
+    }
+}
+
+fn summary_public(sum: &Summary) -> ScanSummary {
+    ScanSummary {
+        touches: sum
+            .touches
+            .iter()
+            .map(|(f, e, op)| ScanTouch {
+                field: f.clone(),
+                elem: elem_name(*e),
+                op: op.name().into(),
+            })
+            .collect(),
+        state_reads: sum.state_reads.iter().cloned().collect(),
+        state_writes: sum.state_writes.iter().cloned().collect(),
+    }
+}
+
+fn macro_args_ast(mac: &syn::Macro) -> Vec<ScanExprAst> {
+    if let Ok(e) = syn::parse2::<syn::Expr>(mac.tokens.clone()) {
+        vec![expr_ast(&e)]
+    } else if let Ok(list) =
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())
+    {
+        list.iter().map(expr_ast).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+fn pattern_class(pat: &syn::Pat) -> String {
+    match pat {
+        syn::Pat::Ident(pi) => format!("bare-ident:{}", pi.ident),
+        syn::Pat::Path(pp) => format!(
+            "path:{}",
+            pp.path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default()
+        ),
+        syn::Pat::TupleStruct(ts) => format!(
+            "tuple-struct:{}",
+            ts.path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default()
+        ),
+        syn::Pat::Struct(st) => format!(
+            "struct:{}",
+            st.path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default()
+        ),
+        syn::Pat::Wild(_) => "wild".into(),
+        syn::Pat::Or(_) => "or".into(),
+        _ => "other".into(),
+    }
+}
+
+fn block_ast(block: &syn::Block) -> Vec<ScanStmtAst> {
+    block.stmts.iter().map(stmt_ast).collect()
+}
+
+fn stmt_ast(stmt: &syn::Stmt) -> ScanStmtAst {
+    match stmt {
+        syn::Stmt::Local(l) => ScanStmtAst::Local {
+            init: l.init.as_ref().map(|i| Box::new(expr_ast(&i.expr))),
+            diverge: l
+                .init
+                .as_ref()
+                .and_then(|i| i.diverge.as_ref().map(|(_, d)| Box::new(expr_ast(d)))),
+        },
+        syn::Stmt::Expr(e, _) => ScanStmtAst::Expr(Box::new(expr_ast(e))),
+        syn::Stmt::Macro(m) => ScanStmtAst::Macro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            args: macro_args_ast(&m.mac),
+        },
+        _ => ScanStmtAst::Other,
+    }
+}
+
+fn expr_ast(e: &syn::Expr) -> ScanExprAst {
+    use ScanExprAst as A;
+    match e {
+        syn::Expr::MethodCall(mc) => A::MethodCall {
+            method: mc.method.to_string(),
+            receiver: Box::new(expr_ast(&mc.receiver)),
+            args: mc.args.iter().map(expr_ast).collect(),
+        },
+        syn::Expr::Call(c) => A::Call {
+            fname: match &*c.func {
+                syn::Expr::Path(p) => {
+                    p.path.segments.last().map(|s| s.ident.to_string())
+                }
+                _ => None,
+            },
+            args: c.args.iter().map(expr_ast).collect(),
+        },
+        syn::Expr::Field(f) => A::Field {
+            base: Box::new(expr_ast(&f.base)),
+            member: match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(i) => i.index.to_string(),
+            },
+        },
+        syn::Expr::Index(ix) => A::Index {
+            base: Box::new(expr_ast(&ix.expr)),
+            index: Box::new(expr_ast(&ix.index)),
+        },
+        syn::Expr::Assign(a) => A::Assign {
+            left: Box::new(expr_ast(&a.left)),
+            right: Box::new(expr_ast(&a.right)),
+        },
+        syn::Expr::Binary(b) => A::Binary {
+            compound_assign: matches!(
+                b.op,
+                syn::BinOp::AddAssign(_)
+                    | syn::BinOp::SubAssign(_)
+                    | syn::BinOp::MulAssign(_)
+                    | syn::BinOp::BitAndAssign(_)
+                    | syn::BinOp::BitOrAssign(_)
+                    | syn::BinOp::BitXorAssign(_)
+                    | syn::BinOp::ShlAssign(_)
+                    | syn::BinOp::ShrAssign(_)
+            ),
+            left: Box::new(expr_ast(&b.left)),
+            right: Box::new(expr_ast(&b.right)),
+        },
+        syn::Expr::If(i) => A::If {
+            cond: Box::new(expr_ast(&i.cond)),
+            then_block: block_ast(&i.then_branch),
+            else_branch: i
+                .else_branch
+                .as_ref()
+                .map(|(_, els)| Box::new(expr_ast(els))),
+        },
+        syn::Expr::Match(m) => A::Match {
+            scrut: Box::new(expr_ast(&m.expr)),
+            arms: m
+                .arms
+                .iter()
+                .map(|arm| {
+                    (
+                        pattern_class(&arm.pat),
+                        arm.guard
+                            .as_ref()
+                            .map(|(_, g)| Box::new(expr_ast(g))),
+                        Box::new(expr_ast(&arm.body)),
+                    )
+                })
+                .collect(),
+        },
+        syn::Expr::While(w) => A::While {
+            cond: Box::new(expr_ast(&w.cond)),
+            body: block_ast(&w.body),
+        },
+        syn::Expr::ForLoop(fl) => A::ForLoop {
+            expr: Box::new(expr_ast(&fl.expr)),
+            body: block_ast(&fl.body),
+        },
+        syn::Expr::Loop(l) => A::Loop(block_ast(&l.body)),
+        syn::Expr::Block(b) => A::Block(block_ast(&b.block)),
+        syn::Expr::Paren(p) => A::Paren(Box::new(expr_ast(&p.expr))),
+        syn::Expr::Group(g) => A::Group(Box::new(expr_ast(&g.expr))),
+        syn::Expr::Unary(u) => A::Unary {
+            deref: matches!(u.op, syn::UnOp::Deref(_)),
+            expr: Box::new(expr_ast(&u.expr)),
+        },
+        syn::Expr::Cast(c) => A::Cast(Box::new(expr_ast(&c.expr))),
+        syn::Expr::Reference(r) => A::Reference(Box::new(expr_ast(&r.expr))),
+        syn::Expr::Return(r) => {
+            A::Return(r.expr.as_ref().map(|v| Box::new(expr_ast(v))))
+        }
+        syn::Expr::Tuple(t) => A::Tuple(t.elems.iter().map(expr_ast).collect()),
+        syn::Expr::Array(a) => A::Array(a.elems.iter().map(expr_ast).collect()),
+        syn::Expr::Repeat(r) => A::Repeat {
+            expr: Box::new(expr_ast(&r.expr)),
+            len: Box::new(expr_ast(&r.len)),
+        },
+        syn::Expr::Struct(s) => A::Struct {
+            fields: s.fields.iter().map(|f| expr_ast(&f.expr)).collect(),
+            rest: s.rest.as_ref().map(|r| Box::new(expr_ast(r))),
+        },
+        syn::Expr::Range(r) => A::Range {
+            start: r.start.as_ref().map(|a| Box::new(expr_ast(a))),
+            end: r.end.as_ref().map(|b| Box::new(expr_ast(b))),
+        },
+        syn::Expr::Let(l) => A::Let(Box::new(expr_ast(&l.expr))),
+        syn::Expr::Macro(m) => A::Macro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            args: macro_args_ast(&m.mac),
+        },
+        syn::Expr::Path(p) => A::Path {
+            name: p
+                .path
+                .segments
+                .last()
+                .map(|s| s.ident.to_string())
+                .unwrap_or_default(),
+            single: p.path.segments.len() == 1 && p.qself.is_none(),
+        },
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) => i
+                .base10_parse::<usize>()
+                .map(A::LitInt)
+                .unwrap_or(A::Other),
+            _ => A::Other,
+        },
+        _ => A::Other,
+    }
+}
+
+
+// ---------- raw transcription (census/AST re-derivation) ----------
+//
+// Variant-for-variant syn -> raw shape. No classification
+// or abstraction decisions here: every distinction
+// `parse_field` / `expr_ast` reads is preserved, and the
+// Lean mirror makes the decisions. Syn parsing itself
+// (source text, macro token re-parse) and token-stream
+// rendering (`ty_text`, attr token text) are the boundary.
+
+fn ty_res_list(items: Vec<TyRes>) -> TyRes {
+    let mut out = TyRes::Nil;
+    for item in items.into_iter().rev() {
+        out = TyRes::Cons(Box::new(item), Box::new(out));
+    }
+    out
+}
+
+fn ty_res(ty: &Ty) -> TyRes {
+    match ty {
+        Ty::Bool => TyRes::Bool,
+        Ty::Int { width, signed, bits } => TyRes::Int {
+            width: *width,
+            signed: *signed,
+            bits: *bits,
+        },
+        Ty::Unit => TyRes::Unit,
+        // Probe payload: no leaves; transcription shape is unit.
+        Ty::ProbeVal(_) => TyRes::Unit,
+        Ty::Struct(name, fields) => TyRes::Struct(
+            name.clone(),
+            Box::new(ty_res_list(
+                fields
+                    .iter()
+                    .map(|(n, t)| {
+                        TyRes::Field(n.clone(), Box::new(ty_res(t)))
+                    })
+                    .collect(),
+            )),
+        ),
+        Ty::Tuple(ts) => TyRes::Tuple(Box::new(ty_res_list(
+            ts.iter().map(ty_res).collect(),
+        ))),
+        Ty::Array(t, n) => TyRes::Array(Box::new(ty_res(t)), *n),
+        Ty::Option(t) => TyRes::Option(Box::new(ty_res(t))),
+        Ty::Enum(name, variants) => TyRes::Enum(
+            name.clone(),
+            Box::new(ty_res_list(
+                variants
+                    .iter()
+                    .map(|(n, ts)| {
+                        TyRes::Variant(
+                            n.clone(),
+                            Box::new(ty_res_list(
+                                ts.iter().map(ty_res).collect(),
+                            )),
+                        )
+                    })
+                    .collect(),
+            )),
+        ),
+    }
+}
+
+fn field_payloads(kind: &FieldKind) -> Vec<TyRes> {
+    match kind {
+        FieldKind::State { ty, .. } => vec![ty_res(ty)],
+        FieldKind::Pending { payload, .. } => vec![ty_res(payload)],
+        FieldKind::Batch { payload, .. } => vec![ty_res(payload)],
+        FieldKind::Next { ty } => vec![ty_res(ty)],
+        FieldKind::Caller { arg, ret, .. } => {
+            vec![ty_res(arg), ty_res(ret)]
+        }
+        FieldKind::Plain { ty } => {
+            ty.as_ref().map(|t| vec![ty_res(t)]).unwrap_or_default()
+        }
+        FieldKind::Probe { ty, .. } => vec![ty_res(ty)],
+        FieldKind::Ghost { ty } => vec![ty_res(ty)],
+    }
+}
+
+fn raw_construct_stmt(stmt: &syn::Stmt) -> RawConstructStmt {
+    match stmt {
+        syn::Stmt::Local(l) => RawConstructStmt::Local {
+            pat: match &l.pat {
+                syn::Pat::Ident(p) => Some(p.ident.to_string()),
+                _ => None,
+            },
+            init: l.init.as_ref().map(|init| raw_expr(&init.expr)),
+            init_has_cl_new: l
+                .init
+                .as_ref()
+                .map(|init| {
+                    quote::ToTokens::to_token_stream(&init.expr)
+                        .to_string()
+                        .contains("cl_new")
+                })
+                .unwrap_or(false),
+        },
+        syn::Stmt::Expr(e, _) => RawConstructStmt::Expr(raw_expr(e)),
+        syn::Stmt::Item(_) => RawConstructStmt::Other("item".into()),
+        syn::Stmt::Macro(_) => RawConstructStmt::Other("macro".into()),
+    }
+}
+
+fn raw_tokens(toks: proc_macro2::TokenStream) -> Vec<RawToken> {
+    toks.into_iter()
+        .map(|t| match t {
+            proc_macro2::TokenTree::Ident(i) => RawToken::Ident(i.to_string()),
+            proc_macro2::TokenTree::Punct(p) => RawToken::Punct(p.as_char()),
+            proc_macro2::TokenTree::Literal(l) => {
+                RawToken::Literal(l.to_string())
+            }
+            proc_macro2::TokenTree::Group(g) => RawToken::Group(
+                format!("{:?}", g.delimiter()),
+                raw_tokens(g.stream()),
+            ),
+        })
+        .collect()
+}
+
+fn raw_attr(a: &syn::Attribute) -> RawAttr {
+    let segments = a
+        .path()
+        .segments
+        .iter()
+        .map(|seg| seg.ident.to_string())
+        .collect();
+    match &a.meta {
+        syn::Meta::Path(_) => RawAttr {
+            segments,
+            meta: "path".into(),
+            tokens: Vec::new(),
+            tokens_text: String::new(),
+        },
+        syn::Meta::List(l) => RawAttr {
+            segments,
+            meta: "list".into(),
+            tokens: raw_tokens(l.tokens.clone()),
+            tokens_text: l.tokens.to_string(),
+        },
+        syn::Meta::NameValue(nv) => RawAttr {
+            segments,
+            meta: "name-value".into(),
+            tokens: Vec::new(),
+            tokens_text: quote::ToTokens::to_token_stream(&nv.value)
+                .to_string(),
+        },
+    }
+}
+
+fn raw_type(ty: &syn::Type) -> RawType {
+    match ty {
+        syn::Type::Path(p) => {
+            let seg = p.path.segments.last();
+            let args = match seg.map(|seg| &seg.arguments) {
+                Some(syn::PathArguments::AngleBracketed(ab)) => ab
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        syn::GenericArgument::Type(t) => {
+                            RawGenericArg::Type(raw_type(t))
+                        }
+                        syn::GenericArgument::Const(e) => {
+                            RawGenericArg::Const(raw_expr(e))
+                        }
+                        syn::GenericArgument::Lifetime(_) => {
+                            RawGenericArg::Other("lifetime".into())
+                        }
+                        syn::GenericArgument::AssocType(_) => {
+                            RawGenericArg::Other("assoc-type".into())
+                        }
+                        syn::GenericArgument::AssocConst(_) => {
+                            RawGenericArg::Other("assoc-const".into())
+                        }
+                        syn::GenericArgument::Constraint(_) => {
+                            RawGenericArg::Other("constraint".into())
+                        }
+                        _ => RawGenericArg::Other("other".into()),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            RawType::Path {
+                segments: p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|seg| seg.ident.to_string())
+                    .collect(),
+                args,
+            }
+        }
+        syn::Type::Array(arr) => RawType::Array {
+            elem: Box::new(raw_type(&arr.elem)),
+            len: raw_expr(&arr.len),
+        },
+        syn::Type::Tuple(t) => {
+            RawType::Tuple(t.elems.iter().map(raw_type).collect())
+        }
+        syn::Type::Reference(r) => {
+            RawType::Reference(Box::new(raw_type(&r.elem)))
+        }
+        syn::Type::Paren(p) => RawType::Paren(Box::new(raw_type(&p.elem))),
+        syn::Type::Group(g) => RawType::Group(Box::new(raw_type(&g.elem))),
+        other => RawType::Other(
+            match other {
+                syn::Type::BareFn(_) => "bare-fn",
+                syn::Type::ImplTrait(_) => "impl-trait",
+                syn::Type::Infer(_) => "infer",
+                syn::Type::Macro(_) => "macro",
+                syn::Type::Never(_) => "never",
+                syn::Type::Ptr(_) => "ptr",
+                syn::Type::Slice(_) => "slice",
+                syn::Type::TraitObject(_) => "trait-object",
+                syn::Type::Verbatim(_) => "verbatim",
+                _ => "other",
+            }
+            .into(),
+        ),
+    }
+}
+
+fn raw_field_decl(
+    f: &syn::Field,
+    cfg: &EncodeConfig,
+    subst: &Subst,
+    config_alias: Option<&str>,
+) -> RawFieldDecl {
+    let name = f.ident.as_ref().unwrap().to_string();
+    RawFieldDecl {
+        // A hierarchy plain field may be specialized by its
+        // flattened instance name (`leaf__base`) as well as
+        // the shared unqualified name (`base`); either makes
+        // the raw declaration config-specialized.
+        config_value: cfg.config_values.contains_key(&name)
+            || config_alias
+                .is_some_and(|alias| cfg.config_values.contains_key(alias)),
+        field_len: cfg.field_lens.get(&name).copied(),
+        subst_consts: subst
+            .consts
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect(),
+        subst_types: subst
+            .types
+            .iter()
+            .map(|(k, v)| (k.clone(), ty_res(v)))
+            .collect(),
+        name,
+        attrs: f.attrs.iter().map(raw_attr).collect(),
+        ty: raw_type(&f.ty),
+        ty_text: ty_text(&f.ty),
+    }
+}
+
+fn bin_op_name(op: &syn::BinOp) -> &'static str {
+    use syn::BinOp::*;
+    match op {
+        Add(_) => "Add",
+        Sub(_) => "Sub",
+        Mul(_) => "Mul",
+        Div(_) => "Div",
+        Rem(_) => "Rem",
+        And(_) => "And",
+        Or(_) => "Or",
+        BitXor(_) => "BitXor",
+        BitAnd(_) => "BitAnd",
+        BitOr(_) => "BitOr",
+        Shl(_) => "Shl",
+        Shr(_) => "Shr",
+        Eq(_) => "Eq",
+        Lt(_) => "Lt",
+        Le(_) => "Le",
+        Ne(_) => "Ne",
+        Ge(_) => "Ge",
+        Gt(_) => "Gt",
+        AddAssign(_) => "AddAssign",
+        SubAssign(_) => "SubAssign",
+        MulAssign(_) => "MulAssign",
+        DivAssign(_) => "DivAssign",
+        RemAssign(_) => "RemAssign",
+        BitXorAssign(_) => "BitXorAssign",
+        BitAndAssign(_) => "BitAndAssign",
+        BitOrAssign(_) => "BitOrAssign",
+        ShlAssign(_) => "ShlAssign",
+        ShrAssign(_) => "ShrAssign",
+        _ => "Other",
+    }
+}
+
+fn raw_pat(pat: &syn::Pat) -> RawExpr {
+    let segs = |path: &syn::Path| {
+        path.segments
+            .iter()
+            .map(|seg| seg.ident.to_string())
+            .collect::<Vec<String>>()
+    };
+    match pat {
+        syn::Pat::Ident(pi) => RawExpr::PatIdent(pi.ident.to_string()),
+        syn::Pat::Path(pp) => RawExpr::PatPath(segs(&pp.path)),
+        syn::Pat::TupleStruct(ts) => {
+            RawExpr::PatTupleStruct(segs(&ts.path))
+        }
+        syn::Pat::Struct(st) => RawExpr::PatStruct(segs(&st.path)),
+        syn::Pat::Wild(_) => RawExpr::PatWild,
+        syn::Pat::Or(_) => RawExpr::PatOr,
+        other => RawExpr::PatOther(
+            match other {
+                syn::Pat::Const(_) => "const",
+                syn::Pat::Lit(_) => "lit",
+                syn::Pat::Macro(_) => "macro",
+                syn::Pat::Range(_) => "range",
+                syn::Pat::Reference(_) => "reference",
+                syn::Pat::Rest(_) => "rest",
+                syn::Pat::Slice(_) => "slice",
+                syn::Pat::Tuple(_) => "tuple",
+                syn::Pat::Type(_) => "type",
+                syn::Pat::Verbatim(_) => "verbatim",
+                _ => "other",
+            }
+            .into(),
+        ),
+    }
+}
+
+/// Detailed pattern transcription for bind projection.
+fn raw_pat_detail(pat: &syn::Pat) -> RawPat {
+    let segs = |path: &syn::Path| {
+        path.segments
+            .iter()
+            .map(|seg| seg.ident.to_string())
+            .collect::<Vec<String>>()
+    };
+    match pat {
+        syn::Pat::Ident(pi) => RawPat::Ident(pi.ident.to_string()),
+        syn::Pat::Wild(_) => RawPat::Wild,
+        syn::Pat::Tuple(t) => {
+            RawPat::Tuple(t.elems.iter().map(raw_pat_detail).collect())
+        }
+        syn::Pat::TupleStruct(ts) => RawPat::TupleStruct {
+            segments: segs(&ts.path),
+            elems: ts.elems.iter().map(raw_pat_detail).collect(),
+        },
+        syn::Pat::Struct(st) => RawPat::Struct {
+            segments: segs(&st.path),
+            fields: st
+                .fields
+                .iter()
+                .map(|f| {
+                    (
+                        match &f.member {
+                            syn::Member::Named(id) => id.to_string(),
+                            syn::Member::Unnamed(i) => {
+                                i.index.to_string()
+                            }
+                        },
+                        raw_pat_detail(&f.pat),
+                    )
+                })
+                .collect(),
+        },
+        syn::Pat::Or(o) => {
+            RawPat::Or(o.cases.iter().map(raw_pat_detail).collect())
+        }
+        syn::Pat::Paren(p) => {
+            RawPat::Paren(Box::new(raw_pat_detail(&p.pat)))
+        }
+        syn::Pat::Reference(r) => {
+            RawPat::Reference(Box::new(raw_pat_detail(&r.pat)))
+        }
+        syn::Pat::Type(t) => {
+            RawPat::Type(Box::new(raw_pat_detail(&t.pat)))
+        }
+        other => RawPat::Other(
+            match other {
+                syn::Pat::Const(_) => "const",
+                syn::Pat::Lit(_) => "lit",
+                syn::Pat::Macro(_) => "macro",
+                syn::Pat::Path(_) => "path",
+                syn::Pat::Range(_) => "range",
+                syn::Pat::Rest(_) => "rest",
+                syn::Pat::Slice(_) => "slice",
+                syn::Pat::Verbatim(_) => "verbatim",
+                _ => "other",
+            }
+            .into(),
+        ),
+    }
+}
+
+fn raw_macro_outcome(mac: &syn::Macro) -> RawExpr {
+    if let Ok(e) = syn::parse2::<syn::Expr>(mac.tokens.clone()) {
+        RawExpr::MacroSingle(Box::new(raw_expr(&e)))
+    } else if let Ok(list) =
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())
+    {
+        RawExpr::MacroList(list.iter().map(raw_expr).collect())
+    } else {
+        RawExpr::MacroNone
+    }
+}
+
+fn raw_block(block: &syn::Block) -> Vec<RawExpr> {
+    block.stmts.iter().map(raw_stmt).collect()
+}
+
+fn raw_stmt(stmt: &syn::Stmt) -> RawExpr {
+    match stmt {
+        syn::Stmt::Local(l) => RawExpr::StmtLocal {
+            init: l
+                .init
+                .as_ref()
+                .map(|i| Box::new(raw_expr(&i.expr))),
+            diverge: l.init.as_ref().and_then(|i| {
+                i.diverge
+                    .as_ref()
+                    .map(|(_, d)| Box::new(raw_expr(d)))
+            }),
+        },
+        syn::Stmt::Expr(e, _) => RawExpr::StmtExpr(Box::new(raw_expr(e))),
+        syn::Stmt::Macro(m) => RawExpr::StmtMacro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default(),
+            outcome: Box::new(raw_macro_outcome(&m.mac)),
+        },
+        syn::Stmt::Item(_) => RawExpr::StmtOther("item".into()),
+    }
+}
+
+fn raw_expr(e: &syn::Expr) -> RawExpr {
+    use RawExpr as R;
+    match e {
+        syn::Expr::MethodCall(mc) => R::MethodCall {
+            method: mc.method.to_string(),
+            receiver: Box::new(raw_expr(&mc.receiver)),
+            args: mc.args.iter().map(raw_expr).collect(),
+        },
+        syn::Expr::Call(c) => R::Call {
+            func: Box::new(raw_expr(&c.func)),
+            args: c.args.iter().map(raw_expr).collect(),
+        },
+        syn::Expr::Field(f) => R::Field {
+            base: Box::new(raw_expr(&f.base)),
+            member: match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(i) => i.index.to_string(),
+            },
+            named: matches!(f.member, syn::Member::Named(_)),
+        },
+        syn::Expr::Index(ix) => R::Index {
+            base: Box::new(raw_expr(&ix.expr)),
+            index: Box::new(raw_expr(&ix.index)),
+        },
+        syn::Expr::Assign(a) => R::Assign {
+            left: Box::new(raw_expr(&a.left)),
+            right: Box::new(raw_expr(&a.right)),
+        },
+        syn::Expr::Binary(b) => R::Binary {
+            op: bin_op_name(&b.op).into(),
+            left: Box::new(raw_expr(&b.left)),
+            right: Box::new(raw_expr(&b.right)),
+        },
+        syn::Expr::If(i) => R::If {
+            cond: Box::new(raw_expr(&i.cond)),
+            then_block: raw_block(&i.then_branch),
+            else_branch: i
+                .else_branch
+                .as_ref()
+                .map(|(_, els)| Box::new(raw_expr(els))),
+        },
+        syn::Expr::Match(m) => R::Match {
+            scrut: Box::new(raw_expr(&m.expr)),
+            arms: m
+                .arms
+                .iter()
+                .map(|arm| R::Arm {
+                    pat: Box::new(raw_pat(&arm.pat)),
+                    guard: arm
+                        .guard
+                        .as_ref()
+                        .map(|(_, g)| Box::new(raw_expr(g))),
+                    body: Box::new(raw_expr(&arm.body)),
+                })
+                .collect(),
+        },
+        syn::Expr::While(w) => R::While {
+            cond: Box::new(raw_expr(&w.cond)),
+            body: raw_block(&w.body),
+        },
+        syn::Expr::ForLoop(fl) => R::ForLoop {
+            expr: Box::new(raw_expr(&fl.expr)),
+            body: raw_block(&fl.body),
+        },
+        syn::Expr::Loop(l) => R::Loop(raw_block(&l.body)),
+        syn::Expr::Block(b) => R::Block(raw_block(&b.block)),
+        syn::Expr::Paren(p) => R::Paren(Box::new(raw_expr(&p.expr))),
+        syn::Expr::Group(g) => R::Group(Box::new(raw_expr(&g.expr))),
+        syn::Expr::Unary(u) => R::Unary {
+            op: match u.op {
+                syn::UnOp::Deref(_) => "Deref",
+                syn::UnOp::Not(_) => "Not",
+                syn::UnOp::Neg(_) => "Neg",
+                _ => "Other",
+            }
+            .into(),
+            expr: Box::new(raw_expr(&u.expr)),
+        },
+        syn::Expr::Cast(c) => R::Cast(Box::new(raw_expr(&c.expr))),
+        syn::Expr::Reference(r) => {
+            R::Reference(Box::new(raw_expr(&r.expr)))
+        }
+        syn::Expr::Return(r) => {
+            R::Return(r.expr.as_ref().map(|v| Box::new(raw_expr(v))))
+        }
+        syn::Expr::Tuple(t) => {
+            R::Tuple(t.elems.iter().map(raw_expr).collect())
+        }
+        syn::Expr::Array(a) => {
+            R::Array(a.elems.iter().map(raw_expr).collect())
+        }
+        syn::Expr::Repeat(r) => R::Repeat {
+            expr: Box::new(raw_expr(&r.expr)),
+            len: Box::new(raw_expr(&r.len)),
+        },
+        syn::Expr::Struct(s) => R::Struct {
+            fields: s
+                .fields
+                .iter()
+                .map(|f| R::StructField {
+                    name: match &f.member {
+                        syn::Member::Named(id) => Some(id.to_string()),
+                        syn::Member::Unnamed(_) => None,
+                    },
+                    expr: Box::new(raw_expr(&f.expr)),
+                })
+                .collect(),
+            rest: s.rest.as_ref().map(|r| Box::new(raw_expr(r))),
+        },
+        syn::Expr::Range(r) => R::Range {
+            start: r.start.as_ref().map(|a| Box::new(raw_expr(a))),
+            end: r.end.as_ref().map(|b| Box::new(raw_expr(b))),
+        },
+        syn::Expr::Let(l) => R::Let(Box::new(raw_expr(&l.expr))),
+        syn::Expr::Macro(m) => R::Macro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default(),
+            outcome: Box::new(raw_macro_outcome(&m.mac)),
+        },
+        syn::Expr::Path(p) => R::Path {
+            segments: p
+                .path
+                .segments
+                .iter()
+                .map(|seg| seg.ident.to_string())
+                .collect(),
+            qself: p.qself.is_some(),
+        },
+        syn::Expr::Lit(l) => {
+            let kind = match &l.lit {
+                syn::Lit::Int(_) => "int",
+                syn::Lit::Bool(_) => "bool",
+                syn::Lit::Float(_) => "float",
+                syn::Lit::Str(_) => "str",
+                syn::Lit::Char(_) => "char",
+                syn::Lit::Byte(_) => "byte",
+                syn::Lit::ByteStr(_) => "byte-str",
+                syn::Lit::CStr(_) => "c-str",
+                syn::Lit::Verbatim(_) => "verbatim",
+                _ => "other",
+            };
+            R::Lit {
+                kind: kind.into(),
+                text: quote::ToTokens::to_token_stream(&l.lit).to_string(),
+            }
+        }
+        other => R::Other(
+            match other {
+                syn::Expr::Async(_) => "async",
+                syn::Expr::Await(_) => "await",
+                syn::Expr::Break(_) => "break",
+                syn::Expr::Closure(_) => "closure",
+                syn::Expr::Const(_) => "const",
+                syn::Expr::Continue(_) => "continue",
+                syn::Expr::Infer(_) => "infer",
+                syn::Expr::RawAddr(_) => "raw-addr",
+                syn::Expr::Try(_) => "try",
+                syn::Expr::TryBlock(_) => "try-block",
+                syn::Expr::Unsafe(_) => "unsafe",
+                syn::Expr::Verbatim(_) => "verbatim",
+                syn::Expr::Yield(_) => "yield",
+                _ => "other",
+            }
+            .into(),
+        ),
+    }
+}
+
+
+fn raw_helper_sig(
+    name: &str,
+    generics: &syn::Generics,
+    inputs: &syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]>,
+    output: &syn::ReturnType,
+) -> RawHelperSig {
+    let (tp, cp) = generic_names(generics);
+    RawHelperSig {
+        name: name.into(),
+        type_params: tp,
+        const_params: cp,
+        inputs: inputs
+            .iter()
+            .map(|a| match a {
+                syn::FnArg::Receiver(_) => RawHelperInput {
+                    kind: "receiver".into(),
+                    name: None,
+                    ty: None,
+                },
+                syn::FnArg::Typed(t) => match &*t.pat {
+                    syn::Pat::Ident(pi) => RawHelperInput {
+                        kind: "typed-ident".into(),
+                        name: Some(pi.ident.to_string()),
+                        ty: Some(raw_type(&t.ty)),
+                    },
+                    _ => RawHelperInput {
+                        kind: "typed-other".into(),
+                        name: None,
+                        ty: Some(raw_type(&t.ty)),
+                    },
+                },
+            })
+            .collect(),
+        ret: match output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, ty) => Some(raw_type(ty)),
+        },
+    }
+}
+
+fn deriv_list(items: Vec<ValueTyDeriv>) -> ValueTyDeriv {
+    let mut out = ValueTyDeriv::Nil;
+    for it in items.into_iter().rev() {
+        out = ValueTyDeriv::Cons(Box::new(it), Box::new(out));
+    }
+    out
+}
+
+fn deriv_block(block: &syn::Block) -> ValueTyDeriv {
+    deriv_list(block.stmts.iter().map(deriv_stmt).collect())
+}
+
+fn deriv_stmt(stmt: &syn::Stmt) -> ValueTyDeriv {
+    match stmt {
+        syn::Stmt::Local(_) => ValueTyDeriv::StmtLocal,
+        syn::Stmt::Expr(e, _) => {
+            ValueTyDeriv::StmtExpr(Box::new(value_deriv(e)))
+        }
+        syn::Stmt::Macro(m) => ValueTyDeriv::StmtMacro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default(),
+            outcome: Box::new(deriv_macro_outcome(&m.mac)),
+        },
+        syn::Stmt::Item(_) => ValueTyDeriv::StmtOther("item".into()),
+    }
+}
+
+fn deriv_macro_outcome(mac: &syn::Macro) -> ValueTyDeriv {
+    if let Ok(e) = syn::parse2::<syn::Expr>(mac.tokens.clone()) {
+        ValueTyDeriv::MacroSingle(Box::new(value_deriv(&e)))
+    } else if let Ok(list) =
+        syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+            .parse2(mac.tokens.clone())
+    {
+        ValueTyDeriv::MacroList(Box::new(deriv_list(
+            list.iter().map(value_deriv).collect(),
+        )))
+    } else {
+        ValueTyDeriv::MacroNone
+    }
+}
+
+/// Transcribe one lowered expression into its value-type
+/// derivation tree (shape only; the Lean mirror recomputes
+/// the type). Unhandled variants are `Other` by name.
+fn value_deriv(e: &syn::Expr) -> ValueTyDeriv {
+    use ValueTyDeriv as D;
+    match e {
+        syn::Expr::Lit(l) => {
+            let (kind, text) = match &l.lit {
+                syn::Lit::Int(i) => ("int", i.to_string()),
+                syn::Lit::Bool(b) => {
+                    ("bool", if b.value { "true" } else { "false" }.into())
+                }
+                syn::Lit::Float(f) => ("float", f.to_string()),
+                syn::Lit::Str(v) => ("str", v.value()),
+                syn::Lit::Char(c) => ("char", c.value().to_string()),
+                _ => ("other", String::new()),
+            };
+            D::Lit { kind: kind.into(), text }
+        }
+        syn::Expr::Path(p) => {
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|seg| seg.ident.to_string())
+                .collect();
+            let bits_width = if segs.len() >= 2
+                && segs[segs.len() - 2] == "Bits"
+            {
+                match &p.path.segments[segs.len() - 2].arguments {
+                    syn::PathArguments::AngleBracketed(ab) => ab
+                        .args
+                        .iter()
+                        .find_map(|a| match a {
+                            syn::GenericArgument::Const(e) => {
+                                Some(Box::new(raw_expr(e)))
+                            }
+                            syn::GenericArgument::Type(t) => {
+                                // Named const argument as type path.
+                                Some(Box::new(RawExpr::Path {
+                                    segments: vec![ty_text(t)],
+                                    qself: false,
+                                }))
+                            }
+                            _ => None,
+                        }),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            D::Path { segments: segs, bits_width }
+        }
+        syn::Expr::Field(f) => D::Field {
+            base: Box::new(value_deriv(&f.base)),
+            member: match &f.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(i) => i.index.to_string(),
+            },
+            named: matches!(f.member, syn::Member::Named(_)),
+        },
+        syn::Expr::MethodCall(mc) => D::MethodCall {
+            method: mc.method.to_string(),
+            receiver: Box::new(value_deriv(&mc.receiver)),
+            args: Box::new(deriv_list(
+                mc.args.iter().map(value_deriv).collect(),
+            )),
+            turbo: mc
+                .turbofish
+                .as_ref()
+                .map(|t| {
+                    t.args
+                        .iter()
+                        .filter_map(|a| match a {
+                            syn::GenericArgument::Const(e) => {
+                                Some(raw_expr(e))
+                            }
+                            syn::GenericArgument::Type(t) => {
+                                Some(RawExpr::Path {
+                                    segments: vec![ty_text(t)],
+                                    qself: false,
+                                })
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
+        syn::Expr::Call(c) => D::Call {
+            func: Box::new(value_deriv(&c.func)),
+            args: Box::new(deriv_list(
+                c.args.iter().map(value_deriv).collect(),
+            )),
+            turbo: match &*c.func {
+                syn::Expr::Path(p) => p
+                    .path
+                    .segments
+                    .last()
+                    .and_then(|seg| match &seg.arguments {
+                        syn::PathArguments::AngleBracketed(ab) => {
+                            Some(
+                                ab.args
+                                    .iter()
+                                    .filter_map(|a| match a {
+                                        syn::GenericArgument::Const(e) => {
+                                            Some(raw_expr(e))
+                                        }
+                                        syn::GenericArgument::Type(t) => {
+                                            Some(RawExpr::Path {
+                                                segments: vec![ty_text(t)],
+                                                qself: false,
+                                            })
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect(),
+                            )
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            },
+        },
+        syn::Expr::Index(ix) => D::Index {
+            base: Box::new(value_deriv(&ix.expr)),
+            index: Box::new(value_deriv(&ix.index)),
+        },
+        syn::Expr::Binary(b) => {
+            if is_assign_op(&b.op) {
+                D::Assign
+            } else {
+                D::Binary {
+                    op: bin_op_name(&b.op).into(),
+                    left: Box::new(value_deriv(&b.left)),
+                    right: Box::new(value_deriv(&b.right)),
+                }
+            }
+        }
+        syn::Expr::Unary(u) => D::Unary {
+            op: match u.op {
+                syn::UnOp::Deref(_) => "Deref",
+                syn::UnOp::Not(_) => "Not",
+                syn::UnOp::Neg(_) => "Neg",
+                _ => "Other",
+            }
+            .into(),
+            expr: Box::new(value_deriv(&u.expr)),
+        },
+        syn::Expr::Cast(c) => D::Cast {
+            expr: Box::new(value_deriv(&c.expr)),
+            ty: raw_type(&c.ty),
+        },
+        syn::Expr::Reference(r) => {
+            D::Reference(Box::new(value_deriv(&r.expr)))
+        }
+        syn::Expr::Paren(p) => D::Paren(Box::new(value_deriv(&p.expr))),
+        syn::Expr::Group(g) => D::Group(Box::new(value_deriv(&g.expr))),
+        syn::Expr::Tuple(t) => D::Tuple(Box::new(deriv_list(
+            t.elems.iter().map(value_deriv).collect(),
+        ))),
+        syn::Expr::Array(a) => D::Array(Box::new(deriv_list(
+            a.elems.iter().map(value_deriv).collect(),
+        ))),
+        syn::Expr::Repeat(r) => D::Repeat {
+            expr: Box::new(value_deriv(&r.expr)),
+            len: raw_expr(&r.len),
+        },
+        syn::Expr::Struct(s) => D::Struct {
+            ty: raw_type(&syn::Type::Path(syn::TypePath {
+                qself: None,
+                path: s.path.clone(),
+            })),
+            fields: Box::new(deriv_list(
+                s.fields
+                    .iter()
+                    .map(|f| D::StructField {
+                        name: match &f.member {
+                            syn::Member::Named(id) => {
+                                Some(id.to_string())
+                            }
+                            syn::Member::Unnamed(_) => None,
+                        },
+                        expr: Box::new(value_deriv(&f.expr)),
+                    })
+                    .collect(),
+            )),
+            rest: s.rest.as_ref().map(|r| Box::new(value_deriv(r))),
+        },
+        syn::Expr::Range(r) => D::Range {
+            start: r.start.as_ref().map(|e| Box::new(value_deriv(e))),
+            end: r.end.as_ref().map(|e| Box::new(value_deriv(e))),
+        },
+        syn::Expr::If(i) => D::If {
+            then_block: Box::new(deriv_block(&i.then_branch)),
+            else_branch: i
+                .else_branch
+                .as_ref()
+                .map(|(_, e)| Box::new(value_deriv(e))),
+        },
+        syn::Expr::Match(m) => D::Match {
+            arms: Box::new(deriv_list(
+                m.arms
+                    .iter()
+                    .map(|a| D::Arm {
+                        body: Box::new(value_deriv(&a.body)),
+                    })
+                    .collect(),
+            )),
+        },
+        syn::Expr::Block(b) => D::Block(Box::new(deriv_block(&b.block))),
+        syn::Expr::Macro(m) => D::Macro {
+            name: m
+                .mac
+                .path
+                .segments
+                .last()
+                .map(|seg| seg.ident.to_string())
+                .unwrap_or_default(),
+            outcome: Box::new(deriv_macro_outcome(&m.mac)),
+        },
+        syn::Expr::Return(_) => D::Return,
+        syn::Expr::Let(l) => D::Let(Box::new(value_deriv(&l.expr))),
+        syn::Expr::While(_) => D::While,
+        syn::Expr::ForLoop(_) => D::ForLoop,
+        syn::Expr::Loop(_) => D::Loop,
+        syn::Expr::Assign(_) => D::Assign,
+        other => D::Other(
+            match other {
+                syn::Expr::Async(_) => "async",
+                syn::Expr::Await(_) => "await",
+                syn::Expr::Break(_) => "break",
+                syn::Expr::Closure(_) => "closure",
+                syn::Expr::Const(_) => "const",
+                syn::Expr::Continue(_) => "continue",
+                syn::Expr::Infer(_) => "infer",
+                syn::Expr::Try(_) => "try",
+                syn::Expr::TryBlock(_) => "try-block",
+                syn::Expr::Unsafe(_) => "unsafe",
+                syn::Expr::Verbatim(_) => "verbatim",
+                syn::Expr::Yield(_) => "yield",
+                _ => "other",
+            }
+            .into(),
+        ),
+    }
+}
+
+fn collect_call_names_expr(e: &ScanExprAst, out: &mut BTreeSet<String>) {
+    use ScanExprAst as A;
+    match e {
+        A::Call { fname, args } => {
+            if let Some(f) = fname {
+                out.insert(f.clone());
+            }
+            for a in args {
+                collect_call_names_expr(a, out);
+            }
+        }
+        A::MethodCall { receiver, args, .. } => {
+            collect_call_names_expr(receiver, out);
+            for a in args {
+                collect_call_names_expr(a, out);
+            }
+        }
+        A::Field { base, .. } => collect_call_names_expr(base, out),
+        A::Index { base, index } => {
+            collect_call_names_expr(base, out);
+            collect_call_names_expr(index, out);
+        }
+        A::Assign { left, right } | A::Binary { left, right, .. } => {
+            collect_call_names_expr(left, out);
+            collect_call_names_expr(right, out);
+        }
+        A::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            collect_call_names_expr(cond, out);
+            collect_call_names_block(then_block, out);
+            if let Some(e) = else_branch {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Match { scrut, arms } => {
+            collect_call_names_expr(scrut, out);
+            for (_, g, b) in arms {
+                if let Some(g) = g {
+                    collect_call_names_expr(g, out);
+                }
+                collect_call_names_expr(b, out);
+            }
+        }
+        A::While { cond, body } => {
+            collect_call_names_expr(cond, out);
+            collect_call_names_block(body, out);
+        }
+        A::ForLoop { expr, body } => {
+            collect_call_names_expr(expr, out);
+            collect_call_names_block(body, out);
+        }
+        A::Loop(b) | A::Block(b) => collect_call_names_block(b, out),
+        A::Paren(e)
+        | A::Group(e)
+        | A::Cast(e)
+        | A::Reference(e)
+        | A::Let(e)
+        | A::Unary { expr: e, .. } => collect_call_names_expr(e, out),
+        A::Return(e) => {
+            if let Some(e) = e {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Tuple(v) | A::Array(v) => {
+            for e in v {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Repeat { expr, len } => {
+            collect_call_names_expr(expr, out);
+            collect_call_names_expr(len, out);
+        }
+        A::Struct { fields, rest } => {
+            for e in fields {
+                collect_call_names_expr(e, out);
+            }
+            if let Some(r) = rest {
+                collect_call_names_expr(r, out);
+            }
+        }
+        A::Range { start, end } => {
+            if let Some(e) = start {
+                collect_call_names_expr(e, out);
+            }
+            if let Some(e) = end {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Macro { args, .. } => {
+            for e in args {
+                collect_call_names_expr(e, out);
+            }
+        }
+        A::Path { .. } | A::LitInt(_) | A::Other => {}
+    }
+}
+
+fn collect_call_names_block(b: &[ScanStmtAst], out: &mut BTreeSet<String>) {
+    for st in b {
+        match st {
+            ScanStmtAst::Local { init, diverge } => {
+                if let Some(e) = init {
+                    collect_call_names_expr(e, out);
+                }
+                if let Some(e) = diverge {
+                    collect_call_names_expr(e, out);
+                }
+            }
+            ScanStmtAst::Expr(e) => collect_call_names_expr(e, out),
+            ScanStmtAst::Macro { args, .. } => {
+                for e in args {
+                    collect_call_names_expr(e, out);
+                }
+            }
+            ScanStmtAst::Other => {}
+        }
+    }
 }
 
 /// Derived-`rdy` analysis for one callee (spec §3): which
@@ -3287,6 +6395,11 @@ impl<'a> RdyWalk<'a> {
                 }
             }
             syn::Expr::Macro(m) => {
+                if m.mac.path.segments.last().is_some_and(|seg| {
+                    seg.ident == "ghost" || seg.ident == "probe"
+                }) {
+                    return;
+                }
                 if let Ok(e) = syn::parse2::<syn::Expr>(m.mac.tokens.clone()) {
                     self.walk_expr(&e, dominating);
                 }
@@ -3342,6 +6455,10 @@ struct Lower<'a> {
     world: &'a World,
     cfg: &'a EncodeConfig,
     env: Env,
+    /// Source index of the method/helper body currently
+    /// lowering (source-span attribution); set at every
+    /// body entry, restored on exit.
+    cur_source: usize,
     constraints: Vec<Expr>,
     obligations: BTreeMap<String, Vec<Expr>>,
     shapes: BTreeSet<String>,
@@ -3371,11 +6488,452 @@ struct Lower<'a> {
     oblig_prefix: String,
     suppress_obligations: bool,
     in_guard: bool,
+    /// Inside a `ghost!(..)` update RHS: ghost fields are
+    /// readable there (and only there, in model code).
+    in_ghost: bool,
+    /// Tier 2 totality attribution: key of the action
+    /// currently lowering (callee base / once / commit
+    /// name); empty outside actions (COMMIT clearing,
+    /// config specialization).
+    fault_action: String,
+    action_faults: BTreeMap<String, Vec<(String, Expr)>>,
+    action_call_constraints: BTreeMap<String, Vec<Expr>>,
+    action_loops: BTreeMap<String, Vec<String>>,
+    action_loop_inv_cuts: BTreeMap<String, Vec<Expr>>,
+    /// `#[total]` methods whose bodies are currently
+    /// lowering (the action itself, plus any bound callee
+    /// or variant-marked helper inlined into it): an
+    /// unbounded loop inside refuses by name against the
+    /// innermost total context unless that context carries
+    /// a termination variant, in which case each iteration
+    /// carries a decrease + bounded-below obligation.
+    total_context: Vec<(String, Option<syn::Expr>)>,
+    /// Body-local / helper type-resolution sites for the
+    /// Lean re-derivation (deduplicated on record).
+    body_sites: Vec<BodyTySite>,
+    helper_sites: Vec<HelperTySite>,
+    /// Append-only local-binding event log (snapshot
+    /// provenance; sites carry the dependency closure).
+    local_events: Vec<LocalEvent>,
+    /// RHS derivation of the assignment currently lowering
+    /// (array-element type upgrade origin).
+    assign_deriv: Option<(ValueTyDeriv, String, Subst)>,
 }
 
 impl<'a> Lower<'a> {
     fn shape(&mut self, s: &str) {
         self.shapes.insert(s.to_string());
+    }
+
+    /// Convert a syn span to a source span under the
+    /// current body source. A span with no real location
+    /// (line 0: synthesized / re-parsed tokens) maps to
+    /// `None` -- never a fabricated line.
+    fn source_span(&self, span: proc_macro2::Span) -> Option<SourceSpan> {
+        let start = span.start();
+        let end = span.end();
+        if start.line == 0 {
+            return None;
+        }
+        Some(SourceSpan {
+            source: self.cur_source,
+            start_line: start.line as u32,
+            start_col: start.column as u32,
+            end_line: end.line as u32,
+            end_col: end.column as u32,
+        })
+    }
+
+    /// Lower a method/helper body under its own source
+    /// index, restoring the caller's afterwards.
+    fn body_value(
+        &mut self,
+        source: usize,
+        block: &syn::Block,
+        cond: &Expr,
+    ) -> EncResult<Val> {
+        let saved_source = self.cur_source;
+        let saved_span = self.env.cur_span;
+        self.cur_source = source;
+        self.env.cur_span = None;
+        let r = self.block_value(block, cond);
+        self.cur_source = saved_source;
+        self.env.cur_span = saved_span;
+        r
+    }
+
+    fn subst_snapshot(
+        subst: &Subst,
+    ) -> (Vec<(String, TyRes)>, Vec<(String, i64)>) {
+        (
+            subst
+                .types
+                .iter()
+                .map(|(k, v)| (k.clone(), ty_res(v)))
+                .collect(),
+            subst
+                .consts
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+        )
+    }
+
+    fn locals_snapshot(&self) -> Vec<(String, TyRes)> {
+        let mut out: Vec<(String, TyRes)> = Vec::new();
+        for (k, ty) in &self.local_tys {
+            if let Some(name) = k.strip_prefix(&self.prefix) {
+                if !name.is_empty()
+                    && !out.iter().any(|(n, _)| n == name)
+                {
+                    out.push((name.to_string(), ty_res(ty)));
+                }
+            }
+        }
+        // Reference aliases read through to the aliased type.
+        for (mangled, target) in &self.aliases {
+            if let Some(name) = mangled.strip_prefix(&self.prefix) {
+                if let Some(ty) = self.local_tys.get(target) {
+                    if let Some(slot) =
+                        out.iter_mut().find(|(n, _)| n == name)
+                    {
+                        slot.1 = ty_res(ty);
+                    } else {
+                        out.push((name.to_string(), ty_res(ty)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn record_local_event(
+        &mut self,
+        name: &str,
+        key: String,
+        ty: &Ty,
+        origin: LocalOrigin,
+        alias_key: Option<String>,
+    ) {
+        let seq = self.local_events.len();
+        self.local_events.push(LocalEvent {
+            seq,
+            prefix: self.prefix.clone(),
+            name: name.to_string(),
+            key,
+            ty: ty_res(ty),
+            origin,
+            alias_key,
+        });
+    }
+
+    fn value_origin(&self, e: &syn::Expr) -> LocalOrigin {
+        let (subst_types, subst_consts) =
+            Self::subst_snapshot(&self.subst);
+        LocalOrigin::Value {
+            deriv: value_deriv(e),
+            deriv_prefix: self.prefix.clone(),
+            subst_types,
+            subst_consts,
+        }
+    }
+
+    fn pattern_origin(
+        &self,
+        scrut: &syn::Expr,
+        pat: &syn::Pat,
+    ) -> LocalOrigin {
+        let (subst_types, subst_consts) =
+            Self::subst_snapshot(&self.subst);
+        LocalOrigin::Pattern {
+            scrut: value_deriv(scrut),
+            pat: raw_pat_detail(pat),
+            deriv_prefix: self.prefix.clone(),
+            subst_types,
+            subst_consts,
+        }
+    }
+
+    fn declared_origin(&self, ty: &RawType) -> LocalOrigin {
+        let (subst_types, subst_consts) =
+            Self::subst_snapshot(&self.subst);
+        LocalOrigin::Declared {
+            ty: ty.clone(),
+            subst_types,
+            subst_consts,
+        }
+    }
+
+    /// Dependency-closed provenance for the current snapshot:
+    /// the determining binding event of every snapshot entry
+    /// (alias override included), plus recursively the events
+    /// determining every local an origin derivation reads.
+    /// Selection is by last write before the site; an origin
+    /// whose recomputed type disagrees with the snapshot
+    /// entry fails the Lean replay, so a mis-selected event
+    /// cannot silently mint a snapshot type.
+    fn locals_provenance(
+        &self,
+        snapshot: &[(String, TyRes)],
+    ) -> Vec<usize> {
+        fn deriv_refs(d: &ValueTyDeriv, out: &mut Vec<String>) {
+            use ValueTyDeriv as D;
+            match d {
+                D::Path { segments, .. } => {
+                    if segments.len() == 1 {
+                        out.push(segments[0].clone());
+                    }
+                }
+                D::Field { base, .. } => deriv_refs(base, out),
+                D::MethodCall { receiver, args, .. } => {
+                    deriv_refs(receiver, out);
+                    deriv_refs(args, out);
+                }
+                D::Call { func, args, .. } => {
+                    deriv_refs(func, out);
+                    deriv_refs(args, out);
+                }
+                D::Index { base, index } => {
+                    deriv_refs(base, out);
+                    deriv_refs(index, out);
+                }
+                D::Binary { left, right, .. } => {
+                    deriv_refs(left, out);
+                    deriv_refs(right, out);
+                }
+                D::Unary { expr, .. }
+                | D::Cast { expr, .. }
+                | D::Reference(expr)
+                | D::Paren(expr)
+                | D::Group(expr)
+                | D::Tuple(expr)
+                | D::Array(expr)
+                | D::Block(expr)
+                | D::StmtExpr(expr)
+                | D::Let(expr)
+                | D::MacroSingle(expr)
+                | D::MacroList(expr) => deriv_refs(expr, out),
+                D::Repeat { expr, .. } => deriv_refs(expr, out),
+                D::Struct { fields, rest, .. } => {
+                    deriv_refs(fields, out);
+                    if let Some(r) = rest {
+                        deriv_refs(r, out);
+                    }
+                }
+                D::StructField { expr, .. } => {
+                    deriv_refs(expr, out)
+                }
+                D::Range { start, end } => {
+                    if let Some(e) = start {
+                        deriv_refs(e, out);
+                    }
+                    if let Some(e) = end {
+                        deriv_refs(e, out);
+                    }
+                }
+                D::If { then_block, else_branch } => {
+                    deriv_refs(then_block, out);
+                    if let Some(e) = else_branch {
+                        deriv_refs(e, out);
+                    }
+                }
+                D::Match { arms } => deriv_refs(arms, out),
+                D::Arm { body } => deriv_refs(body, out),
+                D::StmtMacro { outcome, .. }
+                | D::Macro { outcome, .. } => {
+                    deriv_refs(outcome, out)
+                }
+                D::Cons(h, t) => {
+                    deriv_refs(h, out);
+                    deriv_refs(t, out);
+                }
+                _ => {}
+            }
+        }
+        // Last event writing local_tys[key] before `before`.
+        let last_write = |key: &str, before: usize| {
+            self.local_events[..before]
+                .iter()
+                .rev()
+                .find(|e| e.key == key)
+                .map(|e| e.seq)
+        };
+        // Last alias event binding aliases[alias_key].
+        let last_alias = |alias_key: &str, before: usize| {
+            self.local_events[..before]
+                .iter()
+                .rev()
+                .find(|e| e.alias_key.as_deref() == Some(alias_key))
+                .map(|e| e.seq)
+        };
+        let mut selected: std::collections::BTreeSet<usize> =
+            std::collections::BTreeSet::new();
+        // Worklist of (prefix, name, before): snapshot entry
+        // determination at a point in the log.
+        let mut work: Vec<(String, String, usize)> = snapshot
+            .iter()
+            .map(|(n, _)| {
+                (self.prefix.clone(), n.clone(), self.local_events.len())
+            })
+            .collect();
+        let mut seen: std::collections::BTreeSet<(String, String, usize)> =
+            std::collections::BTreeSet::new();
+        while let Some((prefix, name, before)) = work.pop() {
+            if !seen.insert((prefix.clone(), name.clone(), before)) {
+                continue;
+            }
+            let key = format!("{prefix}{name}");
+            let mut deps: Vec<usize> = Vec::new();
+            if let Some(seq) = last_write(&key, before) {
+                deps.push(seq);
+            }
+            if let Some(seq) = last_alias(&key, before) {
+                // Alias override reads the target's current
+                // type: the alias event is itself the last
+                // write to the target only if nothing wrote
+                // the target since.
+                let target = self.local_events[seq].key.clone();
+                deps.push(seq);
+                if let Some(tseq) = last_write(&target, before) {
+                    deps.push(tseq);
+                }
+            }
+            for seq in deps {
+                if !selected.insert(seq) {
+                    continue;
+                }
+                let ev = &self.local_events[seq];
+                let mut refs: Vec<(String, String)> = Vec::new();
+                match &ev.origin {
+                    LocalOrigin::Value { deriv, deriv_prefix, .. }
+                    | LocalOrigin::ArrayUpgrade {
+                        deriv,
+                        deriv_prefix,
+                        ..
+                    } => {
+                        let mut names = Vec::new();
+                        deriv_refs(deriv, &mut names);
+                        refs.extend(
+                            names
+                                .into_iter()
+                                .map(|n| (deriv_prefix.clone(), n)),
+                        );
+                    }
+                    LocalOrigin::Pattern {
+                        scrut,
+                        deriv_prefix,
+                        ..
+                    }
+                    | LocalOrigin::IterElem {
+                        deriv: scrut,
+                        deriv_prefix,
+                        ..
+                    } => {
+                        let mut names = Vec::new();
+                        deriv_refs(scrut, &mut names);
+                        refs.extend(
+                            names
+                                .into_iter()
+                                .map(|n| (deriv_prefix.clone(), n)),
+                        );
+                    }
+                    LocalOrigin::Param {
+                        arg: Some(deriv),
+                        deriv_prefix,
+                        ..
+                    } => {
+                        let mut names = Vec::new();
+                        deriv_refs(deriv, &mut names);
+                        refs.extend(
+                            names
+                                .into_iter()
+                                .map(|n| (deriv_prefix.clone(), n)),
+                        );
+                    }
+                    LocalOrigin::Previous => {
+                        if let Some(pseq) =
+                            last_write(&ev.key.clone(), seq)
+                        {
+                            // Re-queue through the entry path:
+                            // the previous write determines the
+                            // same key under its own prefix.
+                            let pev = &self.local_events[pseq];
+                            work.push((
+                                pev.prefix.clone(),
+                                pev.name.clone(),
+                                seq,
+                            ));
+                        }
+                    }
+                    LocalOrigin::PreviousKey(k) => {
+                        if let Some(pseq) = last_write(k, seq) {
+                            let pev = &self.local_events[pseq];
+                            work.push((
+                                pev.prefix.clone(),
+                                pev.name.clone(),
+                                seq,
+                            ));
+                        }
+                    }
+                    _ => {}
+                }
+                for (p, n) in refs {
+                    work.push((p, n, seq));
+                }
+            }
+        }
+        selected.into_iter().collect()
+    }
+
+    fn record_body_site(
+        &mut self,
+        kind: &str,
+        ty: &syn::Type,
+        subst: &Subst,
+        resolved: Option<&Ty>,
+        infer: Option<BodyInfer>,
+    ) {
+        let (subst_types, subst_consts) = Self::subst_snapshot(subst);
+        let locals = self.locals_snapshot();
+        let site = BodyTySite {
+            kind: kind.into(),
+            ty: raw_type(ty),
+            subst_types,
+            subst_consts,
+            resolved: resolved.map(ty_res),
+            infer,
+            locals_provenance: self.locals_provenance(&locals),
+            locals_prefix: self.prefix.clone(),
+            locals,
+        };
+        if !self.body_sites.iter().any(|s| {
+            s.kind == site.kind
+                && s.ty == site.ty
+                && s.subst_types == site.subst_types
+                && s.subst_consts == site.subst_consts
+                && s.resolved == site.resolved
+                && s.infer == site.infer
+                && s.locals == site.locals
+        }) {
+            self.body_sites.push(site);
+        }
+    }
+
+    fn record_helper_site(&mut self, site: HelperTySite) {
+        if !self.helper_sites.iter().any(|s| {
+            s.name == site.name
+                && s.params == site.params
+                && s.ret == site.ret
+                && s.args == site.args
+                && s.turbo_consts == site.turbo_consts
+                && s.subst_types == site.subst_types
+                && s.subst_consts == site.subst_consts
+                && s.ret_resolved == site.ret_resolved
+                && s.coerce_resolved == site.coerce_resolved
+                && s.locals == site.locals
+        }) {
+            self.helper_sites.push(site);
+        }
     }
 
     fn oblig(&mut self, class: &str, cond: &Expr, violation: Expr) {
@@ -3387,7 +6945,327 @@ impl<'a> Lower<'a> {
             return;
         }
         let name = format!("{}{}", self.oblig_prefix, class);
+        // Tier 2 totality: the same fault term is attributed
+        // to the action lowering it (inlined helpers and
+        // bound callees charge to the containing action).
+        if !self.fault_action.is_empty() {
+            self.action_faults
+                .entry(self.fault_action.clone())
+                .or_default()
+                .push((name.clone(), bad.clone()));
+        }
         self.obligations.entry(name).or_default().push(bad);
+    }
+
+    /// Record a `call` readiness fault for the containing
+    /// action: attempting a must-call while downstream is
+    /// not ready. This is not a whole-tick obligation (tick
+    /// legality already constrains attempt => ok); it is
+    /// the per-action term `#[never_panics]` discharge
+    /// proves, excluding the action's own call constraints.
+    fn call_fault(&mut self, cond: &Expr, ok: &Expr) {
+        if self.suppress_obligations || self.fault_action.is_empty() {
+            return;
+        }
+        let bad = Expr::and(vec![cond.clone(), ok.clone().not()]);
+        if !matches!(bad, Expr::Bool(false)) {
+            self.action_faults
+                .entry(self.fault_action.clone())
+                .or_default()
+                .push(("call-fault".to_string(), bad));
+        }
+        self.action_call_constraints
+            .entry(self.fault_action.clone())
+            .or_default()
+            .push(Expr::implies(cond.clone(), ok.clone()));
+    }
+
+    fn record_loop(&mut self, entry: String) {
+        if !self.fault_action.is_empty() {
+            self.action_loops
+                .entry(self.fault_action.clone())
+                .or_default()
+                .push(entry);
+        }
+    }
+
+    /// Named refusal for an unbounded/data-dependent loop
+    /// inside a `#[total]` body, if one is lowering and
+    /// the innermost context carries no termination
+    /// variant.
+    fn total_loop_refusal(&self, what: &str) -> Option<String> {
+        match self.total_context.last() {
+            Some((ctx, None)) => Some(format!(
+                "method {ctx}: #[total] body contains {what}: unbounded/data-dependent loop refuses by name (bounded-loop census only; #[total(variant = <expr>)] carries a decrease + bounded-below obligation instead; named refusal)"
+            )),
+            _ => None,
+        }
+    }
+
+    /// Innermost termination variant, if the innermost
+    /// total context carries one.
+    fn total_variant(&self) -> Option<(String, syn::Expr)> {
+        match self.total_context.last() {
+            Some((ctx, Some(v))) => Some((ctx.clone(), v.clone())),
+            _ => None,
+        }
+    }
+
+    /// Evaluate the innermost variant expression in the
+    /// current local environment. Variant arithmetic is
+    /// specification, not model code: its own faults are
+    /// not charged (wrapping/totalized semantics of the
+    /// lowered expression stand). The variant must be a
+    /// scalar integer; anything else refuses by name.
+    fn eval_variant(
+        &mut self,
+        cond: &Expr,
+    ) -> EncResult<Option<(Expr, bool, u32)>> {
+        let Some((ctx, vexpr)) = self.total_variant() else {
+            return Ok(None);
+        };
+        let saved = self.suppress_obligations;
+        self.suppress_obligations = true;
+        let v = self.expr(&vexpr, cond);
+        self.suppress_obligations = saved;
+        let v = v.map_err(|e| {
+            format!(
+                "method {ctx}: #[total(variant = {})] does not evaluate in this loop's environment: {e} (named refusal)",
+                quote::ToTokens::to_token_stream(&vexpr)
+            )
+        })?;
+        match v.ty {
+            Ty::Int { width, signed, .. } => {
+                Ok(Some((v.expr(), signed, width)))
+            }
+            other => err(format!(
+                "method {ctx}: #[total(variant = {})] must be a scalar integer, got {} (named refusal)",
+                quote::ToTokens::to_token_stream(&vexpr),
+                other.describe()
+            )),
+        }
+    }
+
+    /// Per-iteration termination obligation: on every path
+    /// that takes the iteration and does not break/return,
+    /// the variant strictly decreases and stays bounded
+    /// below (signed variants stay >= 0; unsigned variants
+    /// are bounded below by construction). Discharged
+    /// pair-required with the action's other fault classes;
+    /// the bounded-unroll loop-bound obligation stands
+    /// alongside it and must also discharge, so a variant
+    /// never licenses silent truncation.
+    fn variant_obligation(
+        &mut self,
+        before: (Expr, bool, u32),
+        iter_cond: &Expr,
+    ) -> EncResult<()> {
+        let (bexpr, bsigned, bwidth) = before;
+        let Some((aexpr, asigned, awidth)) =
+            self.eval_variant(iter_cond)?
+        else {
+            return Ok(());
+        };
+        if asigned != bsigned || awidth != bwidth {
+            return err(
+                "#[total(variant = ...)] changes integer type across a loop iteration (named refusal)"
+                    .to_string(),
+            );
+        }
+        // Simplify before/after under the iteration
+        // condition's conjuncts (assign_if ite chains
+        // collapse), then a syntactic decrease rule for
+        // the counter shape `x - 1` under `x > 0`: the
+        // obligation is then false by construction and
+        // no solver leg is needed for that iteration.
+        let assumptions: Vec<Expr> = match iter_cond {
+            Expr::And(parts) => parts.clone(),
+            other => vec![other.clone()],
+        };
+        // Resolve SSA version definitions for the syntactic
+        // check only (the solver obligation keeps the
+        // versioned form): after is then
+        // ite(iter_cond, before - 1, before) for the
+        // counter shape and collapses under assumptions.
+        // One level only: full resolution of assign_if
+        // chains is exponential (each version mentions
+        // its predecessor twice).
+        let resolve_once = |e: &Expr| -> Expr {
+            match e {
+                Expr::Var(name, _) => self
+                    .env
+                    .assigns
+                    .iter()
+                    .rev()
+                    .find(|a| &a.target == name)
+                    .map(|a| a.expr.clone())
+                    .unwrap_or_else(|| e.clone()),
+                other => other.clone(),
+            }
+        };
+        let syntactic_decrease = syntactic_variant_decrease(
+            &assume_simplify(&resolve_once(&aexpr), &assumptions),
+            &assume_simplify(&bexpr, &assumptions),
+            bsigned,
+            &assumptions,
+        );
+        let bexpr = assume_simplify(&bexpr, &assumptions);
+        let aexpr = assume_simplify(&aexpr, &assumptions);
+        let decrease = if syntactic_decrease {
+            Expr::Bool(true)
+        } else if bsigned {
+            Expr::slt(aexpr.clone(), bexpr.clone())
+        } else {
+            Expr::ult(aexpr.clone(), bexpr.clone())
+        };
+        let bounded = if syntactic_decrease {
+            Expr::Bool(true)
+        } else if bsigned {
+            Expr::and(vec![
+                Expr::slt(aexpr, Expr::bv(0, bwidth)).not(),
+                Expr::slt(bexpr, Expr::bv(0, bwidth)).not(),
+            ])
+        } else {
+            Expr::Bool(true)
+        };
+        let (brk, _) = self.loop_flags.last().cloned().unwrap_or((
+            Expr::Bool(false),
+            Expr::Bool(false),
+        ));
+        let violation = Expr::and(vec![
+            brk.not(),
+            self.returned.clone().not(),
+            Expr::and(vec![decrease, bounded]).not(),
+        ]);
+        self.shape("termination-variant");
+        self.oblig("termination-variant", iter_cond, violation);
+        Ok(())
+    }
+
+
+    /// Leading `loop_invariant!(pred);` statements of a loop
+    /// body: returns predicates and the body with them
+    /// stripped. A loop_invariant anywhere else reaches
+    /// macro_expr and refuses by name.
+    fn loop_invariant_preds(
+        body: &syn::Block,
+    ) -> (Vec<syn::Expr>, syn::Block) {
+        let mut preds = Vec::new();
+        let mut stmts = Vec::new();
+        let mut leading = true;
+        for stmt in &body.stmts {
+            let mac = match stmt {
+                syn::Stmt::Macro(m) => Some(&m.mac),
+                syn::Stmt::Expr(syn::Expr::Macro(m), _) => Some(&m.mac),
+                _ => None,
+            };
+            let is_inv = mac.is_some_and(|mac| {
+                mac.path.segments.last().is_some_and(|s| s.ident == "loop_invariant")
+            });
+            if leading && is_inv {
+                if let Ok(e) = syn::parse2::<syn::Expr>(mac.unwrap().tokens.clone()) {
+                    preds.push(e);
+                } else {
+                    // Keep malformed form for named refusal below.
+                    preds.push(syn::parse_quote!(loop_invariant_malformed));
+                }
+            } else {
+                leading = false;
+                stmts.push(stmt.clone());
+            }
+        }
+        (preds, syn::Block { brace_token: body.brace_token, stmts })
+    }
+
+    fn eval_loop_invariant(
+        &mut self,
+        pred: &syn::Expr,
+        cond: &Expr,
+    ) -> EncResult<Expr> {
+        if matches!(pred, syn::Expr::Path(p) if p.path.is_ident("loop_invariant_malformed")) {
+            return err("loop_invariant!(..) argument does not parse as a bool predicate (named refusal)".to_string());
+        }
+        let saved = self.suppress_obligations;
+        self.suppress_obligations = true;
+        let v = self.expr(pred, cond);
+        self.suppress_obligations = saved;
+        let v = v.map_err(|e| format!(
+            "loop_invariant!({}) does not evaluate in this loop's environment: {e} (named refusal)",
+            quote::ToTokens::to_token_stream(pred)))?;
+        match v.ty {
+            Ty::Bool => Ok(v.expr()),
+            other => err(format!(
+                "loop_invariant!({}) must be bool, got {} (named refusal)",
+                quote::ToTokens::to_token_stream(pred), other.describe())),
+        }
+    }
+
+    /// Entry (first iteration) + preservation obligations
+    /// for leading loop invariants. `before` evaluated at
+    /// loop head; call after body lowering for preservation.
+    fn loop_invariant_entry(
+        &mut self,
+        preds: &[syn::Expr],
+        iter_cond: &Expr,
+        first: bool,
+    ) -> EncResult<Vec<Expr>> {
+        let mut befores = Vec::new();
+        for pred in preds {
+            let before = self.eval_loop_invariant(pred, iter_cond)?;
+            // Assumption-cut head fact for this iteration.
+            // Recorded per action, assumed nowhere in the
+            // encoding itself: contract discharge asserts it
+            // only after the entry+preservation leg below
+            // proves pair-required (see ActionFaults).
+            if !self.fault_action.is_empty() && !self.suppress_obligations {
+                let cut = Expr::implies(iter_cond.clone(), before.clone());
+                if !matches!(cut, Expr::Bool(true)) {
+                    self.shape("loop-invariant-cut");
+                    let cuts = self
+                        .action_loop_inv_cuts
+                        .entry(self.fault_action.clone())
+                        .or_default();
+                    if !cuts.contains(&cut) {
+                        cuts.push(cut);
+                    }
+                }
+            }
+            if first {
+                self.shape("loop-invariant");
+                self.oblig("loop-invariant", iter_cond, before.clone().not());
+            }
+            befores.push(before);
+        }
+        Ok(befores)
+    }
+
+    fn loop_invariant_preserve(
+        &mut self,
+        preds: &[syn::Expr],
+        befores: &[Expr],
+        iter_cond: &Expr,
+    ) -> EncResult<()> {
+        if preds.is_empty() { return Ok(()); }
+        let (brk, _) = self.loop_flags.last().cloned()
+            .unwrap_or((Expr::Bool(false), Expr::Bool(false)));
+        for (pred, before) in preds.iter().zip(befores) {
+            let after = self.eval_loop_invariant(pred, iter_cond)?;
+            let violation = Expr::and(vec![
+                before.clone(), brk.clone().not(),
+                self.returned.clone().not(), after.not(),
+            ]);
+            self.shape("loop-invariant");
+            self.oblig("loop-invariant", iter_cond, violation);
+        }
+        Ok(())
+    }
+
+    fn record_loop_invariants(&mut self, preds: &[syn::Expr], what: &str) {
+        for pred in preds {
+            self.record_loop(format!(
+                "invariant: {what} loop_invariant!({}) (entry + preservation obligation; assumption cut gated on proof)",
+                quote::ToTokens::to_token_stream(pred)));
+        }
     }
 
     fn field(&self, name: &str) -> EncResult<&'a Field> {
@@ -3437,8 +7315,21 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn define_local(&mut self, name: &str, val: Val, cond: &Expr) {
+    fn define_local_origin(
+        &mut self,
+        name: &str,
+        val: Val,
+        cond: &Expr,
+        origin: LocalOrigin,
+    ) {
         let mangled = self.mangle(name);
+        self.record_local_event(
+            name,
+            mangled.clone(),
+            &val.ty,
+            origin,
+            None,
+        );
         self.local_tys.insert(mangled.clone(), val.ty.clone());
         self.set_concrete(&mangled, &val, cond);
         self.write_leaves(&mangled, &val, cond);
@@ -4091,13 +7982,20 @@ impl<'a> Lower<'a> {
             }
         }
         self.prefix = format!("__bind{}_", self.call_counter);
+        // A bound callee marked #[total] keeps its loop
+        // census wherever its body is inlined.
+        let pushed_total = m.total;
+        if pushed_total {
+            self.total_context
+                .push((callee_name.to_string(), m.total_variant.clone()));
+        }
         if let Some(fp) = &m.family_param {
             let v = Val::scalar(
                 Ty::Int { width: 64, signed: false, bits: false },
                 Expr::bv(elem.unwrap_or(0) as u128, 64),
             );
             self.params.insert(self.mangle(fp));
-            self.define_local(fp, v, cond);
+            self.define_local_origin(fp, v, cond, LocalOrigin::FixedU64);
         }
         let result = (|| -> EncResult<Val> {
             let legality = self.callee_legality(&m, elem)?;
@@ -4118,6 +8016,7 @@ impl<'a> Lower<'a> {
                         "caller-bound-try-call"
                     });
                     if op == "call" {
+                        self.call_fault(cond, &ok);
                         self.constraints
                             .push(Expr::implies(cond.clone(), ok.clone()));
                     }
@@ -4128,12 +8027,24 @@ impl<'a> Lower<'a> {
                     };
                     if let (Some((name, _)), Some(v)) = (m.args.first(), arg) {
                         self.params.insert(self.mangle(name));
-                        self.define_local(name, v, &exec_cond);
+                        let raw = m.sig_arg_tys
+                            .get(usize::from(m.family_param.is_some()))
+                            .cloned();
+                        let origin = match &raw {
+                            Some(t) => self.declared_origin(t),
+                            None => LocalOrigin::Recorded,
+                        };
+                        self.define_local_origin(
+                            name,
+                            v,
+                            &exec_cond,
+                            origin,
+                        );
                     }
                     self.returned = Expr::Bool(false);
                     self.ret_ty = m.ret.clone();
                     self.helper_depth += 1;
-                    let tail = self.block_value(&m.block, &exec_cond);
+                    let tail = self.body_value(m.source, &m.block, &exec_cond);
                     self.helper_depth -= 1;
                     let ret = self.finish_value(tail?);
                     if op == "call" {
@@ -4158,6 +8069,9 @@ impl<'a> Lower<'a> {
         self.ret_val = saved_ret;
         self.ret_ty = saved_ret_ty;
         self.subst = saved_subst;
+        if pushed_total {
+            self.total_context.pop();
+        }
         result
     }
 
@@ -4306,6 +8220,9 @@ impl<'a> Lower<'a> {
                 self.shape("caller-call-site");
                 // Environment assumption: a must-call site is
                 // only executed when downstream is ready.
+                // The readiness fault itself is recorded per
+                // action for #[never_panics] discharge.
+                self.call_fault(cond, &ok);
                 self.constraints
                     .push(Expr::implies(cond.clone(), ok));
                 Ok(ret)
@@ -4400,6 +8317,137 @@ fn coerce_signed(e: Expr, signed: bool, target: Sort) -> Expr {
     }
 }
 
+/// Simplify an expression under assumed-true conjuncts:
+/// assumed subterms fold to true, ite on an assumed (or
+/// assumed-false) condition collapses. Sound by
+/// construction; used for variant obligations, whose
+/// before/after trees carry assign_if ite chains keyed
+/// on the iteration condition.
+fn assume_simplify(e: &Expr, assumptions: &[Expr]) -> Expr {
+    if assumptions.iter().any(|a| a == e) {
+        return Expr::Bool(true);
+    }
+    match e {
+        Expr::Not(a) => {
+            if assumptions.iter().any(|x| x == &**a) {
+                Expr::Bool(false)
+            } else {
+                assume_simplify(a, assumptions).not()
+            }
+        }
+        Expr::And(parts) => Expr::and(
+            parts
+                .iter()
+                .map(|p| assume_simplify(p, assumptions))
+                .collect(),
+        ),
+        Expr::Or(parts) => Expr::or(
+            parts
+                .iter()
+                .map(|p| assume_simplify(p, assumptions))
+                .collect(),
+        ),
+        Expr::Implies(a, b) => Expr::implies(
+            assume_simplify(a, assumptions),
+            assume_simplify(b, assumptions),
+        ),
+        Expr::Eq(a, b) => Expr::eq(
+            assume_simplify(a, assumptions),
+            assume_simplify(b, assumptions),
+        ),
+        Expr::Ite(c, a, b) => {
+            let c = assume_simplify(c, assumptions);
+            match c {
+                Expr::Bool(true) => assume_simplify(a, assumptions),
+                Expr::Bool(false) => assume_simplify(b, assumptions),
+                c => Expr::ite(
+                    c,
+                    assume_simplify(a, assumptions),
+                    assume_simplify(b, assumptions),
+                ),
+            }
+        }
+        Expr::BvBin(op, a, b) => Expr::BvBin(
+            op,
+            Box::new(assume_simplify(a, assumptions)),
+            Box::new(assume_simplify(b, assumptions)),
+        ),
+        Expr::BvCmp(op, a, b) => Expr::BvCmp(
+            op,
+            Box::new(assume_simplify(a, assumptions)),
+            Box::new(assume_simplify(b, assumptions)),
+        ),
+        Expr::BvNot(a) => {
+            Expr::BvNot(Box::new(assume_simplify(a, assumptions)))
+        }
+        Expr::BvNeg(a) => {
+            Expr::BvNeg(Box::new(assume_simplify(a, assumptions)))
+        }
+        Expr::ZExt(a, w) => {
+            Expr::ZExt(Box::new(assume_simplify(a, assumptions)), *w)
+        }
+        Expr::SExt(a, w) => {
+            Expr::SExt(Box::new(assume_simplify(a, assumptions)), *w)
+        }
+        Expr::Extract(a, hi, lo) => Expr::Extract(
+            Box::new(assume_simplify(a, assumptions)),
+            *hi,
+            *lo,
+        ),
+        Expr::Concat(a, b) => Expr::Concat(
+            Box::new(assume_simplify(a, assumptions)),
+            Box::new(assume_simplify(b, assumptions)),
+        ),
+        Expr::App(name, args, sort) => Expr::App(
+            name.clone(),
+            args.iter()
+                .map(|a| assume_simplify(a, assumptions))
+                .collect(),
+            *sort,
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Syntactic variant decrease for the counter shape:
+/// after is `before - 1` (BV sub by literal 1) and an
+/// assumption gives before > 0 (ugt/sgt against 0, or
+/// before != 0 unsigned). Then after < before in the
+/// variant's signedness and after >= 0, with no wrap.
+fn syntactic_variant_decrease(
+    after: &Expr,
+    before: &Expr,
+    signed: bool,
+    assumptions: &[Expr],
+) -> bool {
+    let Expr::BvBin("bvsub", a, b) = after else {
+        return false;
+    };
+    if &**a != before || !matches!(&**b, Expr::Bv(1, _)) {
+        return false;
+    }
+    assumptions.iter().any(|x| match x {
+        Expr::BvCmp(op, lhs, rhs) => {
+            &**lhs == before
+                && matches!(&**rhs, Expr::Bv(0, _))
+                && if signed {
+                    *op == "bvsgt"
+                } else {
+                    *op == "bvugt"
+                }
+        }
+        Expr::Not(inner) => match &**inner {
+            Expr::Eq(lhs, rhs) => {
+                !signed
+                    && &**lhs == before
+                    && matches!(&**rhs, Expr::Bv(0, _))
+            }
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
 impl<'a> Lower<'a> {
     fn concrete_get(&self, mangled: &str, cond: &Expr) -> Option<i128> {
         let (v, assign_cond) = self.concrete.get(mangled)?;
@@ -4474,9 +8522,12 @@ impl<'a> Lower<'a> {
             .filter_map(|(k, (v, _))| match self.env.cur.get(k) {
                 Some(Expr::Var(n, sort)) => {
                     let lit = match sort {
-                        Sort::Bool => Expr::Bool(*v != 0),
+                                                Sort::Bool => Expr::Bool(*v != 0),
                         Sort::Bv(w) => Expr::bv(*v as u128, *w),
                         Sort::Int => Expr::int(*v),
+                        Sort::Data(name) => {
+                            panic!("concrete local of datatype sort `{name}` (named refusal; transition state is scalar)")
+                        }
                     };
                     Some((n.clone(), lit))
                 }
@@ -4502,7 +8553,7 @@ impl<'a> Lower<'a> {
             "add" => {
                 if signed {
                     let ext = Expr::add(a.clone().sext(width + 1), b.clone().sext(width + 1));
-                    let lo = Expr::bv(1u128 << width, width + 1); // -2^(w-1) in w+1 bits
+                    let lo = Expr::bv(1u128 << (width - 1), width).sext(width + 1);
                     let hi = Expr::bv((1u128 << (width - 1)) - 1, width + 1);
                     Expr::or(vec![
                         Expr::slt(ext.clone(), lo),
@@ -4515,7 +8566,7 @@ impl<'a> Lower<'a> {
             "sub" => {
                 if signed {
                     let ext = Expr::sub(a.clone().sext(width + 1), b.clone().sext(width + 1));
-                    let lo = Expr::bv(1u128 << width, width + 1);
+                    let lo = Expr::bv(1u128 << (width - 1), width).sext(width + 1);
                     let hi = Expr::bv((1u128 << (width - 1)) - 1, width + 1);
                     Expr::or(vec![
                         Expr::slt(ext.clone(), lo),
@@ -4529,9 +8580,10 @@ impl<'a> Lower<'a> {
                 if signed {
                     let w2 = width * 2;
                     let ext = Expr::mul(a.clone().sext(w2), b.clone().sext(w2));
-                    let lo = Expr::bv((1u128 << (w2 - 1)) + (1u128 << (width - 1)), w2);
+                    let lo = Expr::bv(1u128 << (width - 1), width).sext(w2);
                     let hi = Expr::bv((1u128 << (width - 1)) - 1, w2);
-                    // lo encodes -2^(w-1); careful when width=128 (w2=256 unsupported)
+                    // lo is MIN sign-extended; width>=64 keeps
+                    // the named no-obligation form below.
                     if width >= 64 {
                         Expr::Bool(false)
                     } else {
@@ -4565,6 +8617,13 @@ impl<'a> Lower<'a> {
         cond: &Expr,
     ) -> EncResult<Val> {
         use syn::BinOp::*;
+        if a.ty.contains_probe_val() || b.ty.contains_probe_val() {
+            return err(format!(
+                "probe payload (spec §1): operator over {} / {} reads a ProbeVal<T> tag into design logic; probe payload is write/transform-only (ProbeVal::new, propagation, wrapping_add/wrapping_sub), excluded from the formal encoding, and .probe_value() is testbench-only (named refusal)",
+                a.ty.describe(),
+                b.ty.describe()
+            ));
+        }
         // Composite equality: any non-scalar leaf key (enum
         // .tag, struct fields, option payload). A unit-variant
         // enum has exactly one leaf (.tag); comparing Val::expr
@@ -4619,31 +8678,43 @@ impl<'a> Lower<'a> {
             }
             e
         };
-        let a_expr = adapt(a_expr, &b_expr);
+                let a_expr = adapt(a_expr, &b_expr);
         let b_expr = adapt(b_expr, &a_expr);
         let (x, y) = unify_signed(a_expr, b_expr, signed);
-        let width = match x.sort() {
-            Sort::Bv(w) => w,
-            Sort::Bool => {
-                return Ok(Val::bool_v(match op {
-                    Eq(_) => Expr::eq(x, y),
-                    Ne(_) => Expr::eq(x, y).not(),
-                    _ => return err("bool binary op outside formal subset"),
-                }))
-            }
-            Sort::Int => {
-                return Ok(Val::bool_v(match op {
-                    Eq(_) => Expr::eq(x, y),
-                    Ne(_) => Expr::eq(x, y).not(),
-                    Lt(_) => Expr::ult(x, y),
-                    Le(_) => Expr::ule(x, y),
-                    Gt(_) => Expr::ugt(x, y),
-                    Ge(_) => Expr::uge(x, y),
-                    _ => return err("Int binary op outside formal subset"),
-                }))
-            }
-        };
-        let result_ty = Ty::Int { width, signed, bits };
+        let width =
+            match x.sort() {
+                Sort::Bv(w) => w,
+                Sort::Bool => {
+                    return Ok(Val::bool_v(match op {
+                        Eq(_) => Expr::eq(x, y),
+                        Ne(_) => Expr::eq(x, y).not(),
+                        _ => return err("bool binary op outside formal subset"),
+                    }))
+                }
+                Sort::Data(_) => {
+                    return Ok(Val::bool_v(match op {
+                        Eq(_) => Expr::eq(x, y),
+                        Ne(_) => Expr::eq(x, y).not(),
+                        _ => return err(
+                            "datatype binary op outside formal subset (only ==/!=; named refusal)",
+                        ),
+                    }))
+                }
+                Sort::Int => {
+                    return Ok(Val::bool_v(match op {
+                        Eq(_) => Expr::eq(x, y),
+                        Ne(_) => Expr::eq(x, y).not(),
+                        Lt(_) => Expr::ult(x, y),
+                        Le(_) => Expr::ule(x, y),
+                        Gt(_) => Expr::ugt(x, y),
+                        Ge(_) => Expr::uge(x, y),
+                        _ => return err("Int binary op outside formal subset"),
+                    }))
+                }
+            };
+        let result_ty = Ty::Int {
+            width,
+            signed, bits };
         let cmp = |e: Expr| Ok(Val::bool_v(e));
         Ok(match op {
             Add(_) => {
@@ -4779,6 +8850,17 @@ impl<'a> Lower<'a> {
     }
 
     fn expr(&mut self, e: &syn::Expr, cond: &Expr) -> EncResult<Val> {
+        use syn::spanned::Spanned as _;
+        let saved = self.env.cur_span;
+        if let Some(span) = self.source_span(e.span()) {
+            self.env.cur_span = Some(span);
+        }
+        let r = self.expr_inner(e, cond);
+        self.env.cur_span = saved;
+        r
+    }
+
+    fn expr_inner(&mut self, e: &syn::Expr, cond: &Expr) -> EncResult<Val> {
         match e {
             syn::Expr::Lit(l) => match &l.lit {
                 syn::Lit::Int(i) => {
@@ -4938,7 +9020,16 @@ impl<'a> Lower<'a> {
                 self.shape("cast");
                 // Enum discriminant cast.
                 let v = self.expr(&c.expr, cond)?;
-                let target = resolve_ty(&c.ty, self.cfg, &self.subst, self.world)?;
+                let target_res =
+                    resolve_ty(&c.ty, self.cfg, &self.subst, self.world);
+                self.record_body_site(
+                    "cast",
+                    &c.ty,
+                    &self.subst.clone(),
+                    target_res.as_ref().ok(),
+                    None,
+                );
+                let target = target_res?;
                 match (&v.ty, &target) {
                     (Ty::Enum(_, _), Ty::Int { width, .. }) => Ok(Val::scalar(
                         target.clone(),
@@ -5269,12 +9360,21 @@ impl<'a> Lower<'a> {
                     .enumerate()
                     .find(|(_, (n, ts))| n == &last && ts.is_empty())
                 {
-                    let ty = resolve_ty(
-                        &syn::parse_str::<syn::Type>(ename).unwrap(),
-                        self.cfg,
-                        &self.subst,
-                        self.world,
-                    )?;
+                    let ety = syn::parse_str::<syn::Type>(ename).unwrap();
+                    let ty_res =
+                        resolve_ty(&ety, self.cfg, &self.subst, self.world);
+                    self.record_body_site(
+                        "enum-unit",
+                        &ety,
+                        &self.subst.clone(),
+                        ty_res.as_ref().ok(),
+                        Some(BodyInfer::Enum {
+                            variant: last.clone(),
+                            qualified: None,
+                            unit: true,
+                        }),
+                    );
+                    let ty = ty_res?;
                     return Ok(self.enum_val(ty, vi, Vec::new()));
                 }
             }
@@ -5307,6 +9407,15 @@ impl<'a> Lower<'a> {
                 });
             if let Some(ty) = tp_ty {
                 self.shape("associated-const");
+                let pty =
+                    syn::parse_str::<syn::Type>(&tp_name).unwrap();
+                self.record_body_site(
+                    "assoc-const",
+                    &pty,
+                    &self.subst.clone(),
+                    Some(&ty),
+                    None,
+                );
                 return Ok(Val::zero(ty));
             }
         }
@@ -5320,12 +9429,22 @@ impl<'a> Lower<'a> {
                     .enumerate()
                     .find(|(_, (n, _))| n == &last)
                 {
-                    let ty = resolve_ty(
-                        &syn::parse_str::<syn::Type>(ename).unwrap(),
-                        self.cfg,
-                        &self.subst,
-                        self.world,
-                    )?;
+                    let ety =
+                        syn::parse_str::<syn::Type>(ename).unwrap();
+                    let ty_res =
+                        resolve_ty(&ety, self.cfg, &self.subst, self.world);
+                    self.record_body_site(
+                        "enum-unit",
+                        &ety,
+                        &self.subst.clone(),
+                        ty_res.as_ref().ok(),
+                        Some(BodyInfer::Enum {
+                            variant: last.clone(),
+                            qualified: Some(ename.clone()),
+                            unit: true,
+                        }),
+                    );
+                    let ty = ty_res?;
                     return Ok(self.enum_val(ty, vi, Vec::new()));
                 }
             }
@@ -5424,6 +9543,16 @@ impl<'a> Lower<'a> {
                     FieldKind::Probe { .. } => err(format!(
                         "probe field {member} read in checked code (probe layers, spec §1): probes are excluded from the formal encoding and never feed design logic (named refusal)"
                     )),
+                    FieldKind::Ghost { ty } => {
+                        if self.in_ghost {
+                            self.shape("ghost-read");
+                            Ok(self.read_leaves(&member, ty))
+                        } else {
+                            err(format!(
+                                "ghost field {member} read in model code (Tier 2 ghost state): ghost state is readable only in ghost!(..) updates, contracts, invariants, properties, and the test harness, never by design logic (named refusal)"
+                            ))
+                        }
+                    }
                 };
             }
         }
@@ -5729,15 +9858,34 @@ impl<'a> Lower<'a> {
         }
         // Resolve struct type (generic args from path, else
         // inferred from field values above).
-        let ty = resolve_ty(
-            &syn::Type::Path(syn::TypePath {
-                qself: None,
-                path: s.path.clone(),
+        let sty = syn::Type::Path(syn::TypePath {
+            qself: None,
+            path: s.path.clone(),
+        });
+        let sty_res = resolve_ty(&sty, self.cfg, &subst, self.world);
+        self.record_body_site(
+            "struct-literal",
+            &sty,
+            &self.subst.clone(),
+            sty_res.as_ref().ok(),
+            Some(BodyInfer::Struct {
+                name: name.clone(),
+                fields: field_vals
+                    .iter()
+                    .zip(s.fields.iter())
+                    .map(|((n, v), f)| {
+                        (n.clone(), ty_res(&v.ty), value_deriv(&f.expr))
+                    })
+                    .collect(),
+                rest: rest_base.as_ref().map(|b| {
+                    (
+                        ty_res(&b.ty),
+                        value_deriv(s.rest.as_ref().unwrap()),
+                    )
+                }),
             }),
-            self.cfg,
-            &subst,
-            self.world,
-        )?;
+        );
+        let ty = sty_res?;
         let fields = match &ty {
             Ty::Struct(_, fs) => fs.clone(),
             _ => return err(format!("struct literal {name} is not a struct type")),
@@ -5747,7 +9895,7 @@ impl<'a> Lower<'a> {
         for (fname, v) in &field_vals {
             seen.insert(fname.clone());
             let v = match fields.iter().find(|(n, _)| n == fname) {
-                Some((_, fty)) => expand_none(v, fty),
+                Some((_, fty)) => coerce_val_width(&expand_none(v, fty), fty),
                 None => v.clone(),
             };
             v.with_prefix(&format!(".{fname}"), &mut leaves);
@@ -5801,6 +9949,255 @@ impl<'a> Lower<'a> {
         Ok(Val { ty, leaves })
     }
 
+    /// Tier 2 ghost update lowering: `ghost!(self.<ghost>
+    /// = expr)` and compound `+=`/`-=`/`*=`. The target must
+    /// be a whole `#[ghost]` field; the RHS is a pure
+    /// expression over ghost/state/plain reads, slot/batch
+    /// queries, locals, and arguments — interface calls and
+    /// slot mutations inside `ghost!` refuse by name, since
+    /// a ghost update must not move design state or the
+    /// schedule. Binding is the program point: RHS values
+    /// are the SSA values current here, the write lands
+    /// under the enclosing condition.
+    fn ghost_update(&mut self, inner: &syn::Expr, cond: &Expr) -> EncResult<()> {
+        fn rhs_purity(e: &syn::Expr) -> Result<(), String> {
+            match e {
+                syn::Expr::MethodCall(mc) => {
+                    let mname = mc.method.to_string();
+                    if matches!(
+                        mname.as_str(),
+                        "call" | "try_call" | "rdy" | "set" | "consume"
+                        | "try_consume" | "push" | "drain" | "clear"
+                        | "take" | "peek_mut"
+                    ) {
+                        return Err(format!(
+                            "ghost! update RHS calls .{mname}() (Tier 2 ghost state): a ghost update is a pure expression and must not move design state, call an interface, or consume a slot (named refusal)"
+                        ));
+                    }
+                    rhs_purity(&mc.receiver)?;
+                    for a in &mc.args {
+                        rhs_purity(a)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Assign(_) => Err(
+                    "ghost! update RHS contains an assignment (Tier 2 ghost state; named refusal)"
+                        .to_string(),
+                ),
+                syn::Expr::Binary(b) => {
+                    if matches!(
+                        b.op,
+                        syn::BinOp::AddAssign(_)
+                            | syn::BinOp::SubAssign(_)
+                            | syn::BinOp::MulAssign(_)
+                            | syn::BinOp::DivAssign(_)
+                            | syn::BinOp::RemAssign(_)
+                    ) {
+                        return Err(
+                            "ghost! update RHS contains a compound assignment (Tier 2 ghost state; named refusal)"
+                                .to_string(),
+                        );
+                    }
+                    rhs_purity(&b.left)?;
+                    rhs_purity(&b.right)
+                }
+                syn::Expr::Unary(u) => rhs_purity(&u.expr),
+                syn::Expr::Paren(p) => rhs_purity(&p.expr),
+                syn::Expr::Group(g) => rhs_purity(&g.expr),
+                syn::Expr::Cast(c) => rhs_purity(&c.expr),
+                syn::Expr::Field(f) => rhs_purity(&f.base),
+                syn::Expr::Index(ix) => {
+                    rhs_purity(&ix.expr)?;
+                    rhs_purity(&ix.index)
+                }
+                syn::Expr::Call(c) => {
+                    for a in &c.args {
+                        rhs_purity(a)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::If(i) => {
+                    rhs_purity(&i.cond)?;
+                    for stmt in &i.then_branch.stmts {
+                        if let syn::Stmt::Expr(e, _) = stmt {
+                            rhs_purity(e)?;
+                        }
+                    }
+                    if let Some((_, els)) = &i.else_branch {
+                        rhs_purity(els)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Tuple(t) => {
+                    for e in &t.elems {
+                        rhs_purity(e)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Array(a) => {
+                    for e in &a.elems {
+                        rhs_purity(e)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Struct(st) => {
+                    for f in &st.fields {
+                        rhs_purity(&f.expr)?;
+                    }
+                    Ok(())
+                }
+                syn::Expr::Macro(m) => Err(format!(
+                    "ghost! update RHS contains macro {}! (Tier 2 ghost state; named refusal)",
+                    m.mac
+                        .path
+                        .segments
+                        .last()
+                        .map(|seg| seg.ident.to_string())
+                        .unwrap_or_default()
+                )),
+                _ => Ok(()),
+            }
+        }
+        let (left, right, op) = match inner {
+            syn::Expr::Assign(a) => (&*a.left, &*a.right, None),
+            syn::Expr::Binary(b)
+                if matches!(
+                    b.op,
+                    syn::BinOp::AddAssign(_)
+                        | syn::BinOp::SubAssign(_)
+                        | syn::BinOp::MulAssign(_)
+                ) =>
+            {
+                (&*b.left, &*b.right, Some(b.op))
+            }
+            _ => {
+                return err(
+                    "ghost! takes one update: ghost!(self.<ghost-field> = expr) or +=/-=/*= (Tier 2 ghost state; named refusal)",
+                )
+            }
+        };
+        let field_name = match left {
+            syn::Expr::Field(f) => match (&*f.base, &f.member) {
+                (syn::Expr::Path(p), syn::Member::Named(id))
+                    if p.path.is_ident("self") =>
+                {
+                    id.to_string()
+                }
+                _ => {
+                    return err(
+                        "ghost! target must be self.<ghost-field> (Tier 2 ghost state; named refusal)",
+                    )
+                }
+            },
+            _ => {
+                return err(
+                    "ghost! target must be a whole self.<ghost-field> (element updates are not in the Tier 2 surface; named refusal)",
+                )
+            }
+        };
+        let field = self.field(&field_name)?.clone();
+        let ty = match &field.kind {
+            FieldKind::Ghost { ty } => ty.clone(),
+            _ => {
+                return err(format!(
+                    "ghost! target self.{field_name} is not a #[ghost] field (Tier 2 ghost state; named refusal)"
+                ))
+            }
+        };
+        rhs_purity(right)?;
+        let saved = self.in_ghost;
+        self.in_ghost = true;
+        let rhs = self.expr(right, cond);
+        self.in_ghost = saved;
+        let rhs = rhs?;
+        let v = match op {
+            None => rhs,
+            Some(o) => {
+                let plain_op = match o {
+                    syn::BinOp::AddAssign(_) => syn::BinOp::Add(Default::default()),
+                    syn::BinOp::SubAssign(_) => syn::BinOp::Sub(Default::default()),
+                    syn::BinOp::MulAssign(_) => syn::BinOp::Mul(Default::default()),
+                    _ => unreachable!(),
+                };
+                let cur = self.read_leaves(&field_name, &ty);
+                self.scalar_binary(&plain_op, cur, rhs, cond)?
+            }
+        };
+        // Coerce scalar RHS to the ghost type where the
+        // shapes line up (literal width repair).
+        let v = if v.ty != ty {
+            match (ty.scalar_sort(), v.ty.scalar_sort()) {
+                (Some(sort), Some(_)) => {
+                    Val::scalar(ty.clone(), coerce_signed(v.expr(), v.ty.is_signed(), sort))
+                }
+                _ => v,
+            }
+        } else {
+            v
+        };
+        self.write_leaves(&field_name, &v, cond);
+        Ok(())
+    }
+
+    fn probe_update_strip(&mut self, inner: &syn::Expr) -> EncResult<()> {
+        let (lhs, op_ok) = match inner {
+            syn::Expr::Assign(a) => (&a.left, true),
+            syn::Expr::Binary(b) => (
+                &b.left,
+                matches!(
+                    b.op,
+                    syn::BinOp::AddAssign(_)
+                        | syn::BinOp::SubAssign(_)
+                        | syn::BinOp::MulAssign(_)
+                ),
+            ),
+            _ => {
+                return err(
+                    "probe! form (stateful probe): expected probe!(self.<field> <op> expr) with op =, +=, -=, *= (named refusal)",
+                )
+            }
+        };
+        if !op_ok {
+            return err(
+                "probe! form (stateful probe): op must be =, +=, -=, or *= (named refusal)",
+            );
+        }
+        let name = match &**lhs {
+            syn::Expr::Field(f) => match &*f.base {
+                syn::Expr::Path(p) if p.path.is_ident("self") => {
+                    match &f.member {
+                        syn::Member::Named(id) => id.to_string(),
+                        _ => {
+                            return err(
+                                "probe! target (stateful probe): expected self.<field> (named refusal)",
+                            )
+                        }
+                    }
+                }
+                _ => {
+                    return err(
+                        "probe! target (stateful probe): expected self.<field> (named refusal)",
+                    )
+                }
+            },
+            _ => {
+                return err(
+                    "probe! target (stateful probe): expected self.<field> (named refusal)",
+                )
+            }
+        };
+        let is_state = self.comp.fields.iter().any(|f| {
+            f.name == name
+                && matches!(f.kind, FieldKind::Probe { state: true, .. })
+        });
+        if !is_state {
+            return err(format!(
+                "probe! target {name} is not a stateful probe field (declare #[probe(state, layer, default)] ProbeState<T>; named refusal)"
+            ));
+        }
+        Ok(())
+    }
+
     fn macro_expr(&mut self, m: &syn::ExprMacro, cond: &Expr) -> EncResult<Val> {
         let name = m
             .mac
@@ -5810,6 +10207,43 @@ impl<'a> Lower<'a> {
             .map(|s| s.ident.to_string())
             .unwrap_or_default();
         match name.as_str() {
+            // ghost!(self.<ghost> = expr) / += / -= / *= :
+            // Tier 2 ghost update at this program point. The
+            // RHS reads SSA values current at the point
+            // (pre-update ghost value, state/pending as of
+            // this schedule position, method arguments); the
+            // write is conditional on the enclosing control
+            // flow and action attempt condition, and visible
+            // to later ghost updates in the tick and to the
+            // post-call snapshot. No schedule touch, no
+            // obligation class of its own: RHS arithmetic
+            // obligations (overflow/div-zero) ride the usual
+            // classes, since the simulator evaluates the same
+            // expression concretely.
+            "loop_invariant" => err(
+                "loop_invariant!(..) is only legal as a leading statement of a loop body (named refusal)"
+                    .to_string(),
+            ),
+            "ghost" => {
+                self.shape("ghost-update");
+                let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
+                    .map_err(|e| format!("ghost! parse: {e} (named refusal)"))?;
+                self.ghost_update(&inner, cond)?;
+                Ok(Val::unit())
+            }
+            // probe!(self.<stateful> <op> expr): stripped
+            // from the formal encoding (no leaf, no
+            // obligation — proofs do not cover probe-update
+            // faults). Target form/class still validates so
+            // a probe! on a non-stateful field refuses by
+            // name instead of silently stripping.
+            "probe" => {
+                self.shape("probe-state-update");
+                let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
+                    .map_err(|e| format!("probe! parse: {e} (named refusal)"))?;
+                self.probe_update_strip(&inner)?;
+                Ok(Val::unit())
+            }
             // const_lit!(expr) (§1 Const<T>): transparent.
             "const_lit" => {
                 let inner: syn::Expr = syn::parse2(m.mac.tokens.clone())
@@ -5887,10 +10321,42 @@ impl<'a> Lower<'a> {
                 if p.subpat.is_some() {
                     return err("binding @ pattern outside formal subset");
                 }
-                Ok((
-                    Expr::Bool(true),
-                    vec![(p.ident.to_string(), val.clone())],
-                ))
+                // syn parses a bare None (and bare unit-variant
+                // names) as an identifier pattern, but Rust
+                // resolves them as variant patterns when they
+                // name a variant of the scrutinee type. Treating
+                // None as a binding made the arm unconditional
+                // and every later arm dead (StorageManager
+                // reachable/count_entries walks encoded as
+                // no-ops). A binding genuinely named None on a
+                // non-Option scrutinee still binds.
+                let name = p.ident.to_string();
+                if name == "None" {
+                    if let Ty::Option(_) = &val.ty {
+                        let is_some = val
+                            .leaves
+                            .get(".is_some")
+                            .cloned()
+                            .unwrap_or(Expr::Bool(false));
+                        return Ok((is_some.not(), Vec::new()));
+                    }
+                }
+                if let Ty::Enum(_, variants) = &val.ty {
+                    if let Some((vi, _)) =
+                        variants.iter().enumerate().find(|(_, (n, _))| n == &name)
+                    {
+                        let tag = val
+                            .leaves
+                            .get(".tag")
+                            .cloned()
+                            .unwrap_or(Expr::bv(0, 8));
+                        return Ok((
+                            Expr::eq(tag, Expr::bv(vi as u128, 8)),
+                            Vec::new(),
+                        ));
+                    }
+                }
+                Ok((Expr::Bool(true), vec![(name, val.clone())]))
             }
             syn::Pat::Tuple(t) => {
                 let tys = match &val.ty {
@@ -6146,11 +10612,19 @@ impl<'a> Lower<'a> {
                 remaining.clone(),
                 pc.clone(),
             ]);
+            let origin = self.pattern_origin(&m.expr, &arm.pat);
             for (name, v) in binds {
-                self.define_local(&name, v, &arm_cond);
+                self.define_local_origin(
+                    &name,
+                    v,
+                    &arm_cond,
+                    origin.clone(),
+                );
             }
+            let mut effective = pc.clone();
             if let Some((_, guard)) = &arm.guard {
                 let g = self.expr(guard, &arm_cond)?;
+                effective = Expr::and(vec![pc.clone(), g.expr()]);
                 arm_cond = Expr::and(vec![arm_cond, g.expr()]);
             }
             let v = self.expr(&arm.body, &arm_cond)?;
@@ -6161,7 +10635,12 @@ impl<'a> Lower<'a> {
                 }
                 Some(prev) => self.merge_val(&arm_cond, v, prev),
             });
-            remaining = Expr::and(vec![remaining, pc.not()]);
+            // A guard that fails falls through to later arms:
+            // remaining excludes only pattern-and-guard, not
+            // the pattern alone (reachable(): the
+            // guarded Some arm must not kill the
+            // unguarded Some advance arm).
+            remaining = Expr::and(vec![remaining, effective.not()]);
         }
         Ok(result.unwrap_or_else(Val::unit))
     }
@@ -6176,8 +10655,14 @@ impl<'a> Lower<'a> {
         let v = self.expr(&l.expr, cond)?;
         let (pc, binds) = self.pattern_match(&l.pat, &v)?;
         let then_cond = Expr::and(vec![cond.clone(), pc.clone()]);
+        let origin = self.pattern_origin(&l.expr, &l.pat);
         for (name, bv) in binds {
-            self.define_local(&name, bv, &then_cond);
+            self.define_local_origin(
+                &name,
+                bv,
+                &then_cond,
+                origin.clone(),
+            );
         }
         let then_v = self.block_value(&i.then_branch, &then_cond)?;
         let else_v = match &i.else_branch {
@@ -6290,6 +10775,11 @@ impl<'a> Lower<'a> {
         cond: &Expr,
     ) -> EncResult<Val> {
         let mname = mc.method.to_string();
+        if mname == "probe_value" {
+            return err(
+                "probe payload (spec §1): `.probe_value()` in checked code reads a ProbeVal<T> tag back into design logic; probe payload is write/transform-only in design code, excluded from the formal encoding, and read from testbench code only (named refusal)",
+            );
+        }
         // self.plain_method(args)
         if let syn::Expr::Path(p) = &*mc.receiver {
             if p.path.is_ident("self") && self.read_local("self").is_none() {
@@ -6445,6 +10935,11 @@ impl<'a> Lower<'a> {
                         "probe field {field} method {mname} in checked code (probe layers, spec §1): probes are excluded from the formal encoding and never feed design logic (named refusal)"
                     ));
                 }
+                FieldKind::Ghost { .. } => {
+                    return err(format!(
+                        "ghost field {field} method {mname} in model code (Tier 2 ghost state): ghost state is readable only in ghost!(..) updates, contracts, invariants, properties, and the test harness (named refusal)"
+                    ));
+                }
             }
         }
         // Local place receiver (for mutating Bits/Option methods).
@@ -6572,6 +11067,23 @@ impl<'a> Lower<'a> {
         let arg = |this: &mut Self, i: usize| -> EncResult<Val> {
             this.expr(&mc.args[i], cond)
         };
+        if let Ty::ProbeVal(inner) = &base.ty {
+            let inner = (**inner).clone();
+            return match mname {
+                "wrapping_add" | "wrapping_sub" => {
+                    // Transform-without-read: evaluate the
+                    // offset for obligations, discard it.
+                    let _ = arg(self, 0)?;
+                    self.shape("probe-val");
+                    Ok(Val { ty: Ty::ProbeVal(Box::new(inner)), leaves: BTreeMap::new() })
+                }
+                "clone" => Ok(base),
+                _ => err(format!(
+                    "probe payload (spec §1): method {mname} on ProbeVal<{}> is not in the formal subset; design code may only stamp (ProbeVal::new), propagate, clone, and wrapping_add/wrapping_sub a probe payload value (named refusal)",
+                    inner.describe()
+                )),
+            };
+        }
         match mname {
             "clone" => Ok(base),
             "into" => Ok(base),
@@ -6770,7 +11282,24 @@ impl<'a> Lower<'a> {
                             ));
                         }
                         let lo_v = arg(self, 0)?;
-                        let lo = const_of_expr(&lo_v.expr()).unwrap_or(0) as u32;
+                        // Slice offset must be a compile-time
+                        // constant (literal or const-generic
+                        // arithmetic W-1); fold it.
+                        // Silent default 0 here encoded
+                        // clmulr slice::<W>(W - 1) as slice
+                        // [W-1:0] (found by Tier 3 simleg
+                        // MultiplierCL differential).
+                        let Some(lo_c) = fold_const(&lo_v.expr()) else {
+                            return err(
+                                "Bits slice offset not a compile-time constant outside formal subset (named refusal)",
+                            );
+                        };
+                        if lo_c < 0 || lo_c as u32 + m > w {
+                            return err(format!(
+                                "Bits slice::<{m}> offset {lo_c} of Bits<{w}> outside formal subset (named refusal)"
+                            ));
+                        }
+                        let lo = lo_c as u32;
                         self.oblig(
                             "oob",
                             cond,
@@ -6816,6 +11345,7 @@ impl<'a> Lower<'a> {
                 }
             }
             "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg"
+            | "wrapping_div" | "wrapping_rem"
             | "saturating_add" | "saturating_sub" | "saturating_mul"
             | "checked_add" | "checked_sub" | "checked_mul"
             | "wrapping_shl" | "wrapping_shr" | "saturating_shl"
@@ -6856,6 +11386,27 @@ impl<'a> Lower<'a> {
                     adapt_literal(other.expr(), &base.expr()),
                     signed,
                 );
+                if mname == "wrapping_div" || mname == "wrapping_rem" {
+                    // Rust wrapping div/rem still panics on a
+                    // zero divisor (named div-zero obligation,
+                    // as plain `/`); the signed MIN / -1 case
+                    // wraps to MIN, which is exactly BV
+                    // bvsdiv/bvsrem semantics, so no overflow
+                    // obligation.
+                    self.shape("divmod");
+                    self.oblig(
+                        "div-zero",
+                        cond,
+                        Expr::eq(y.clone(), Expr::bv(0, width)),
+                    );
+                    let r = match (mname, signed) {
+                        ("wrapping_div", true) => Expr::sdiv(x, y),
+                        ("wrapping_div", false) => Expr::udiv(x, y),
+                        (_, true) => Expr::srem(x, y),
+                        (_, false) => Expr::urem(x, y),
+                    };
+                    return Ok(Val::scalar(ty, r));
+                }
                 let plain = match &mname[mname.find('_').unwrap() + 1..] {
                     "add" => Expr::add(x.clone(), y.clone()),
                     "sub" => Expr::sub(x.clone(), y.clone()),
@@ -6870,6 +11421,7 @@ impl<'a> Lower<'a> {
                     world: self.world,
                     cfg: self.cfg,
                     env: Env::new(),
+                    cur_source: self.cur_source,
                     constraints: Vec::new(),
                     obligations: BTreeMap::new(),
                     shapes: BTreeSet::new(),
@@ -6893,6 +11445,17 @@ impl<'a> Lower<'a> {
                     oblig_prefix: String::new(),
                     suppress_obligations: false,
                     in_guard: false,
+                    in_ghost: false,
+                    fault_action: String::new(),
+                    action_faults: BTreeMap::new(),
+                    action_call_constraints: BTreeMap::new(),
+                    action_loops: BTreeMap::new(),
+                    action_loop_inv_cuts: BTreeMap::new(),
+                    total_context: Vec::new(),
+                    body_sites: Vec::new(),
+                    helper_sites: Vec::new(),
+                    local_events: Vec::new(),
+                    assign_deriv: None,
                 };
                 let opname = &mname[mname.find('_').unwrap() + 1..];
                 probe.arith_oblig(opname, &x, &y, &plain, width, signed, &Expr::Bool(true));
@@ -7111,7 +11674,15 @@ impl<'a> Lower<'a> {
                 if let Some(fdef) = self.world.find_fn(other).cloned() {
                     let arg_exprs: Vec<syn::Expr> =
                         mc.args.iter().cloned().collect();
-                    return self.call_helper(&fdef, &arg_exprs, Some(base), cond, None);
+                    let self_origin = self.value_origin(&mc.receiver);
+                    return self.call_helper(
+                        &fdef,
+                        &arg_exprs,
+                        Some(base),
+                        Some(self_origin),
+                        cond,
+                        None,
+                    );
                 }
                 err(format!(
                     "method call {other} on {} outside formal subset (named refusal)",
@@ -7194,6 +11765,57 @@ impl<'a> Lower<'a> {
             }
             _ => {}
         }
+        // ProbeVal<T> construction (spec §1 probe payload):
+        // stamp a tag; no leaves in the encoding. Inner type
+        // from the turbofish segment or the argument value;
+        // ::default() without either is ProbeVal<u64> shape
+        // only where a declared type coerces it (expand/coerce
+        // paths key on leaves, which are empty either way).
+        if segs.len() >= 2
+            && segs[segs.len() - 2] == "ProbeVal"
+            && matches!(last.as_str(), "new" | "default" | "from")
+        {
+            self.shape("probe-val");
+            let seg_ty = if let syn::Expr::Path(p) = &*c.func {
+                p.path
+                    .segments
+                    .iter()
+                    .find(|seg| seg.ident == "ProbeVal")
+                    .and_then(|seg| {
+                        let mut path = syn::Path {
+                            leading_colon: None,
+                            segments: syn::punctuated::Punctuated::new(),
+                        };
+                        path.segments.push(seg.clone());
+                        resolve_ty(
+                            &syn::Type::Path(syn::TypePath { qself: None, path }),
+                            self.cfg,
+                            &self.subst,
+                            self.world,
+                        )
+                        .ok()
+                    })
+                    .filter(|t| matches!(t, Ty::ProbeVal(_)))
+            } else {
+                None
+            };
+            let arg_ty = if last == "default" {
+                None
+            } else {
+                let a = arg_exprs.first().ok_or("ProbeVal::new needs exactly one argument")?;
+                Some(self.expr(a, cond)?.ty)
+            };
+            let ty = match (seg_ty, arg_ty) {
+                (Some(t), _) => t,
+                (None, Some(a)) => Ty::ProbeVal(Box::new(a)),
+                (None, None) => Ty::ProbeVal(Box::new(Ty::Int {
+                    width: 64,
+                    signed: false,
+                    bits: false,
+                })),
+            };
+            return Ok(Val { ty, leaves: BTreeMap::new() });
+        }
         // Enum tuple variant: Enum::Variant(args) or Variant(args).
         let enum_name = if segs.len() >= 2 {
             Some(segs[segs.len() - 2].clone())
@@ -7210,12 +11832,26 @@ impl<'a> Lower<'a> {
                     def.variants.iter().enumerate().find(|(_, (n, _))| n == &last)
                 {
                     self.shape("enum-value");
-                    let ty = resolve_ty(
-                        &syn::parse_str::<syn::Type>(&ename).unwrap(),
-                        self.cfg,
-                        &self.subst,
-                        self.world,
-                    )?;
+                    let ety =
+                        syn::parse_str::<syn::Type>(&ename).unwrap();
+                    let ty_res =
+                        resolve_ty(&ety, self.cfg, &self.subst, self.world);
+                    self.record_body_site(
+                        "enum-value",
+                        &ety,
+                        &self.subst.clone(),
+                        ty_res.as_ref().ok(),
+                        Some(BodyInfer::Enum {
+                            variant: last.clone(),
+                            qualified: if segs.len() >= 2 {
+                                Some(ename.clone())
+                            } else {
+                                None
+                            },
+                            unit: false,
+                        }),
+                    );
+                    let ty = ty_res?;
                     let mut payload = Vec::new();
                     for a in &arg_exprs {
                         payload.push(self.expr(a, cond)?);
@@ -7252,7 +11888,7 @@ impl<'a> Lower<'a> {
         }
         // Free helper (pure::f or f).
         if let Some(fdef) = self.world.find_fn(&last).cloned() {
-            return self.call_helper(&fdef, &arg_exprs, None, cond, turbo);
+            return self.call_helper(&fdef, &arg_exprs, None, None, cond, turbo);
         }
         err(format!(
             "call to {last} outside formal subset (named refusal)"
@@ -7270,7 +11906,9 @@ impl<'a> Lower<'a> {
             return err("helper inlining depth exceeded (recursive helper outside formal subset)");
         }
         let mut arg_vals = Vec::new();
+        let mut arg_origins = Vec::new();
         for a in arg_exprs {
+            arg_origins.push(self.value_origin(a));
             arg_vals.push(self.expr(a, cond)?);
         }
         self.call_counter += 1;
@@ -7279,15 +11917,27 @@ impl<'a> Lower<'a> {
         let saved_ret = self.ret_val.take();
         let saved_ret_ty = self.ret_ty.clone();
         self.prefix = format!("__h{}_", self.call_counter);
-        for ((name, _), v) in m.args.iter().zip(arg_vals) {
+        for (((name, _), v), origin) in
+            m.args.iter().zip(arg_vals).zip(arg_origins)
+        {
             self.params.insert(self.mangle(name));
-            self.define_local(name, v, cond);
+            self.define_local_origin(name, v, cond, origin);
         }
         self.returned = Expr::Bool(false);
         self.ret_ty = m.ret.clone();
+        // A variant-marked plain helper carries its own
+        // termination context into its loops.
+        let pushed_variant = m.total_variant.is_some();
+        if pushed_variant {
+            self.total_context
+                .push((m.name.clone(), m.total_variant.clone()));
+        }
         self.helper_depth += 1;
-        let tail = self.block_value(&m.block, cond);
+        let tail = self.body_value(m.source, &m.block, cond);
         self.helper_depth -= 1;
+        if pushed_variant {
+            self.total_context.pop();
+        }
         let result = tail.map(|tail| self.finish_value(tail));
         self.prefix = saved_prefix;
         self.returned = saved_returned;
@@ -7311,6 +11961,7 @@ impl<'a> Lower<'a> {
         fdef: &FnDef,
         arg_exprs: &[syn::Expr],
         self_val: Option<Val>,
+        self_origin: Option<LocalOrigin>,
         cond: &Expr,
         turbo: Option<Vec<i64>>,
     ) -> EncResult<Val> {
@@ -7320,15 +11971,19 @@ impl<'a> Lower<'a> {
         }
         // Evaluate args; &mut place args become aliases.
         enum ArgBind {
-            Val(Val),
-            Alias(String, Ty),
+            Val(Val, ValueTyDeriv),
+            Alias(String, Ty, LocalOrigin),
         }
         let mut binds: Vec<ArgBind> = Vec::new();
+        let mut arg_kinds: Vec<HelperArg> = Vec::new();
+        let ambient = self.subst.clone();
+        let mut turbo_consts: Vec<(String, i64)> = Vec::new();
         let mut subst = self.subst.clone();
         if let Some(turbo) = &turbo {
             for (i, cp) in fdef.const_params.iter().enumerate() {
                 if let Some(v) = turbo.get(i) {
                     subst.consts.insert(cp.clone(), *v);
+                    turbo_consts.push((cp.clone(), *v));
                 }
             }
         }
@@ -7345,13 +12000,24 @@ impl<'a> Lower<'a> {
                 {
                     self.shape("helper-mut-field");
                     let prefix = self.slot_prefix(&field, elem);
-                    let ty = param_ty
-                        .as_ref()
-                        .and_then(|t| {
-                            resolve_ty(t, self.cfg, &subst, self.world).ok()
-                        })
-                        .unwrap_or(Ty::Unit);
-                    binds.push(ArgBind::Alias(prefix, ty));
+                    let resolved = param_ty.as_ref().and_then(|t| {
+                        resolve_ty(t, self.cfg, &subst, self.world).ok()
+                    });
+                    arg_kinds.push(HelperArg::FieldAlias(
+                        resolved.as_ref().map(ty_res),
+                    ));
+                    let ty = resolved.unwrap_or(Ty::Unit);
+                    let (subst_types, subst_consts) =
+                        Self::subst_snapshot(&subst);
+                    let origin = LocalOrigin::Param {
+                        arg: None,
+                        param: param_ty.as_ref().map(raw_type),
+                        coerce: false,
+                        deriv_prefix: self.prefix.clone(),
+                        subst_types,
+                        subst_consts,
+                    };
+                    binds.push(ArgBind::Alias(prefix, ty, origin));
                     continue;
                 }
                 if let syn::Expr::Path(p) = place_expr {
@@ -7362,7 +12028,15 @@ impl<'a> Lower<'a> {
                             .get(&self.mangle(&id))
                             .cloned()
                             .unwrap_or(Ty::Unit);
-                        binds.push(ArgBind::Alias(self.mangle(&id), ty));
+                        arg_kinds.push(HelperArg::LocalAlias);
+                        let origin = LocalOrigin::PreviousKey(
+                            self.mangle(&id),
+                        );
+                        binds.push(ArgBind::Alias(
+                            self.mangle(&id),
+                            ty,
+                            origin,
+                        ));
                         continue;
                     }
                 }
@@ -7371,7 +12045,8 @@ impl<'a> Lower<'a> {
             if let Some(pt) = &param_ty {
                 infer_subst(pt, &v.ty, self.cfg, &mut subst, self.world);
             }
-            binds.push(ArgBind::Val(v));
+            arg_kinds.push(HelperArg::Val(ty_res(&v.ty), value_deriv(a)));
+            binds.push(ArgBind::Val(v, value_deriv(a)));
         }
         if let Some(sv) = &self_val {
             // Method-style helper: first param is self by value
@@ -7379,10 +12054,44 @@ impl<'a> Lower<'a> {
             // collected from impls have no self arg entry.
             let _ = sv;
         }
-        let ret_ty = match &fdef.ret {
-            Some(t) => resolve_ty(t, self.cfg, &subst, self.world)?,
-            None => Ty::Unit,
+        let ret_res = match &fdef.ret {
+            Some(t) => resolve_ty(t, self.cfg, &subst, self.world),
+            None => Ok(Ty::Unit),
         };
+        // Coercion resolutions the bind loop below performs
+        // (same inputs: parameter shape + final substitution).
+        let coerce_resolved: Vec<Option<Option<TyRes>>> = binds
+            .iter()
+            .enumerate()
+            .map(|(i, b)| match (b, fdef.args.get(i)) {
+                (ArgBind::Val(..), Some((_, pt))) => Some(
+                    resolve_ty(pt, self.cfg, &subst, self.world)
+                        .ok()
+                        .map(|t| ty_res(&t)),
+                ),
+                _ => None,
+            })
+            .collect();
+        let (subst_types, subst_consts) =
+            Self::subst_snapshot(&ambient);
+        let locals = self.locals_snapshot();
+        let locals_provenance = self.locals_provenance(&locals);
+        let locals_prefix = self.prefix.clone();
+        self.record_helper_site(HelperTySite {
+            name: fdef.name.clone(),
+            params: fdef.args.iter().map(|(_, t)| raw_type(t)).collect(),
+            ret: fdef.ret.as_ref().map(raw_type),
+            args: arg_kinds,
+            turbo_consts,
+            subst_types,
+            subst_consts,
+            ret_resolved: ret_res.as_ref().ok().map(ty_res),
+            coerce_resolved,
+            locals,
+            locals_prefix,
+            locals_provenance,
+        });
+        let ret_ty = ret_res?;
         self.call_counter += 1;
         let saved_prefix = self.prefix.clone();
         let saved_returned = self.returned.clone();
@@ -7392,7 +12101,12 @@ impl<'a> Lower<'a> {
         self.prefix = format!("__h{}_", self.call_counter);
         self.subst = subst;
         if let Some(sv) = self_val {
-            self.define_local("self", sv, cond);
+            self.define_local_origin(
+                "self",
+                sv,
+                cond,
+                self_origin.unwrap_or(LocalOrigin::Recorded),
+            );
         }
         for (i, bind) in binds.into_iter().enumerate() {
             let pname = fdef
@@ -7401,7 +12115,7 @@ impl<'a> Lower<'a> {
                 .map(|(n, _)| n.clone())
                 .unwrap_or_else(|| format!("arg{i}"));
             match bind {
-                ArgBind::Val(v) => {
+                ArgBind::Val(v, deriv) => {
                     // Coerce scalar args to parameter width.
                     let v = if let Some((_, pt)) = fdef.args.get(i) {
                         if let Ok(pty) =
@@ -7430,20 +12144,51 @@ impl<'a> Lower<'a> {
                         v
                     };
                     self.params.insert(self.mangle(&pname));
-                    self.define_local(&pname, v, cond);
+                    let (subst_types, subst_consts) =
+                        Self::subst_snapshot(&self.subst);
+                    let origin = LocalOrigin::Param {
+                        arg: Some(deriv),
+                        param: fdef
+                            .args
+                            .get(i)
+                            .map(|(_, t)| raw_type(t)),
+                        coerce: true,
+                        deriv_prefix: saved_prefix.clone(),
+                        subst_types,
+                        subst_consts,
+                    };
+                    self.define_local_origin(&pname, v, cond, origin);
                 }
-                ArgBind::Alias(prefix, ty) => {
+                ArgBind::Alias(prefix, ty, origin) => {
                     let mangled = self.mangle(&pname);
+                    self.record_local_event(
+                        &pname,
+                        prefix.clone(),
+                        &ty,
+                        origin,
+                        Some(mangled.clone()),
+                    );
                     self.aliases.insert(mangled.clone(), prefix.clone());
                     self.local_tys.insert(prefix, ty);
                 }
             }
         }
+        if let Some(e) = &fdef.total_variant_err {
+            return err(e.clone());
+        }
         self.returned = Expr::Bool(false);
         self.ret_ty = ret_ty;
+        let pushed_variant = fdef.total_variant.is_some();
+        if pushed_variant {
+            self.total_context
+                .push((fdef.name.clone(), fdef.total_variant.clone()));
+        }
         self.helper_depth += 1;
-        let tail = self.block_value(&fdef.block, cond);
+        let tail = self.body_value(fdef.source, &fdef.block, cond);
         self.helper_depth -= 1;
+        if pushed_variant {
+            self.total_context.pop();
+        }
         let result = tail.map(|tail| self.finish_value(tail));
         self.prefix = saved_prefix;
         self.returned = saved_returned;
@@ -7512,6 +12257,17 @@ impl<'a> Lower<'a> {
     }
 
     fn stmt(&mut self, stmt: &syn::Stmt, cond: &Expr) -> EncResult<Val> {
+        use syn::spanned::Spanned as _;
+        let saved = self.env.cur_span;
+        if let Some(span) = self.source_span(stmt.span()) {
+            self.env.cur_span = Some(span);
+        }
+        let r = self.stmt_inner(stmt, cond);
+        self.env.cur_span = saved;
+        r
+    }
+
+    fn stmt_inner(&mut self, stmt: &syn::Stmt, cond: &Expr) -> EncResult<Val> {
         match stmt {
             syn::Stmt::Local(local) => {
                 let init = local
@@ -7526,19 +12282,63 @@ impl<'a> Lower<'a> {
                     let else_cond = Expr::and(vec![cond.clone(), pc.clone().not()]);
                     self.expr(diverge, &else_cond)?;
                     let then_cond = Expr::and(vec![cond.clone(), pc]);
+                    let origin =
+                        self.pattern_origin(&init.expr, &local.pat);
                     for (name, bv) in binds {
-                        self.define_local(&name, bv, &then_cond);
+                        self.define_local_origin(
+                            &name,
+                            bv,
+                            &then_cond,
+                            origin.clone(),
+                        );
                     }
                     return Ok(Val::unit());
                 }
+                // Origin captured before lowering the init:
+                // helper inlining mutates the ambient
+                // substitution, and the snapshot must carry
+                // the substitution the value was lowered
+                // under. A type-ascribed tuple/struct pattern
+                // is a pattern bind, not a value bind.
+                fn pat_inner(pat: &syn::Pat) -> &syn::Pat {
+                    match pat {
+                        syn::Pat::Type(t) => pat_inner(&t.pat),
+                        syn::Pat::Paren(p) => pat_inner(&p.pat),
+                        syn::Pat::Reference(r) => pat_inner(&r.pat),
+                        other => other,
+                    }
+                }
+                let pre_origin = if matches!(
+                    pat_inner(&local.pat),
+                    syn::Pat::Ident(_) | syn::Pat::Wild(_)
+                ) {
+                    self.value_origin(&init.expr)
+                } else {
+                    self.pattern_origin(&init.expr, &local.pat)
+                };
+                let pre_declared = match &local.pat {
+                    syn::Pat::Type(t) => {
+                        Some(self.declared_origin(&raw_type(&t.ty)))
+                    }
+                    _ => None,
+                };
                 let mut v = self.expr(&init.expr, cond)?;
+                let mut ascription_coerced = false;
                 // Type ascription coercion.
                 if let syn::Pat::Type(t) = &local.pat {
-                    if let Ok(pty) =
-                        resolve_ty(&t.ty, self.cfg, &self.subst, self.world)
-                    {
+                    let pty_res =
+                        resolve_ty(&t.ty, self.cfg, &self.subst, self.world);
+                    self.record_body_site(
+                        "let-ascription",
+                        &t.ty,
+                        &self.subst.clone(),
+                        pty_res.as_ref().ok(),
+                        None,
+                    );
+                    if let Ok(pty) = pty_res {
                         if let Some(sort) = pty.scalar_sort() {
                             if v.ty.scalar_sort().is_some() {
+                                ascription_coerced = true;
                                 v = Val::scalar(
                                     pty,
                                     coerce_signed(v.expr(), v.ty.is_signed(), sort),
@@ -7554,12 +12354,18 @@ impl<'a> Lower<'a> {
                                 );
                                 let zero = Val::zero((**inner).clone());
                                 zero.with_prefix(".value", &mut leaves);
+                                ascription_coerced = true;
                                 v = Val { ty: pty, leaves };
                             }
                         }
                     }
                 }
-                self.bind_pattern(&local.pat, v, cond)?;
+                let origin = if ascription_coerced {
+                    pre_declared.unwrap_or(LocalOrigin::Recorded)
+                } else {
+                    pre_origin
+                };
+                self.bind_pattern(&local.pat, v, cond, &origin)?;
                 Ok(Val::unit())
             }
             syn::Stmt::Expr(e, semi) => {
@@ -7588,23 +12394,40 @@ impl<'a> Lower<'a> {
         pat: &syn::Pat,
         val: Val,
         cond: &Expr,
+        origin: &LocalOrigin,
     ) -> EncResult<()> {
         match pat {
             syn::Pat::Ident(p) => {
-                self.define_local(&p.ident.to_string(), val, cond);
+                self.define_local_origin(
+                    &p.ident.to_string(),
+                    val,
+                    cond,
+                    origin.clone(),
+                );
                 Ok(())
             }
             syn::Pat::Wild(_) => Ok(()),
-            syn::Pat::Type(t) => self.bind_pattern(&t.pat, val, cond),
+            syn::Pat::Type(t) => {
+                self.bind_pattern(&t.pat, val, cond, origin)
+            }
             syn::Pat::Tuple(_) | syn::Pat::Struct(_) | syn::Pat::TupleStruct(_) => {
                 let (_, binds) = self.pattern_match(pat, &val)?;
                 for (name, v) in binds {
-                    self.define_local(&name, v, cond);
+                    self.define_local_origin(
+                        &name,
+                        v,
+                        cond,
+                        origin.clone(),
+                    );
                 }
                 Ok(())
             }
-            syn::Pat::Paren(p) => self.bind_pattern(&p.pat, val, cond),
-            syn::Pat::Reference(r) => self.bind_pattern(&r.pat, val, cond),
+            syn::Pat::Paren(p) => {
+                self.bind_pattern(&p.pat, val, cond, origin)
+            }
+            syn::Pat::Reference(r) => {
+                self.bind_pattern(&r.pat, val, cond, origin)
+            }
             other => err(format!(
                 "let pattern outside formal subset: {}",
                 quote::ToTokens::to_token_stream(other)
@@ -7619,8 +12442,15 @@ impl<'a> Lower<'a> {
         op: Option<&syn::BinOp>,
         cond: &Expr,
     ) -> EncResult<()> {
+        self.assign_deriv = Some((
+            value_deriv(right),
+            self.prefix.clone(),
+            self.subst.clone(),
+        ));
         let rhs = self.expr(right, cond)?;
-        self.assign_val(left, rhs, op, cond)
+        let out = self.assign_val(left, rhs, op, cond);
+        self.assign_deriv = None;
+        out
     }
 
     fn assign_val(
@@ -7719,6 +12549,9 @@ impl<'a> Lower<'a> {
                                     )?;
                                     Ok(())
                                 }
+                                FieldKind::Ghost { .. } => err(format!(
+                                    "assign to ghost field {name} outside ghost!(..) (Tier 2 ghost state): ghost updates are spelled ghost!(self.{name} = ..) at a named schedule point (named refusal)"
+                                )),
                                 _ => err(format!(
                                     "assign to field {name} outside formal subset (named refusal)"
                                 )),
@@ -7853,6 +12686,31 @@ impl<'a> Lower<'a> {
                         && (elem_ty == Ty::Unit
                             || matches!(&elem_ty, Ty::Option(inner) if **inner == Ty::Unit))
                     {
+                        let origin = match &self.assign_deriv {
+                            Some((deriv, deriv_prefix, subst)) => {
+                                let (subst_types, subst_consts) =
+                                    Self::subst_snapshot(subst);
+                                LocalOrigin::ArrayUpgrade {
+                                    deriv: deriv.clone(),
+                                    len,
+                                    deriv_prefix: deriv_prefix.clone(),
+                                    subst_types,
+                                    subst_consts,
+                                }
+                            }
+                            None => LocalOrigin::Recorded,
+                        };
+                        let ev_name = prefix
+                            .strip_prefix(&self.prefix.clone())
+                            .unwrap_or(&prefix)
+                            .to_string();
+                        self.record_local_event(
+                            &ev_name,
+                            prefix.clone(),
+                            &Ty::Array(Box::new(v.ty.clone()), len),
+                            origin,
+                            None,
+                        );
                         self.local_tys.insert(
                             prefix.clone(),
                             Ty::Array(Box::new(v.ty.clone()), len),
@@ -7943,6 +12801,13 @@ impl<'a> Lower<'a> {
                         .collect();
                     v = Val { ty: cur_ty, leaves };
                 }
+                self.record_local_event(
+                    &name,
+                    mangled.clone(),
+                    &v.ty,
+                    LocalOrigin::Previous,
+                    None,
+                );
                 self.local_tys.insert(mangled.clone(), v.ty.clone());
                 self.set_concrete(&mangled, &v, cond);
                 self.write_leaves(&mangled, &v, cond);
@@ -8081,9 +12946,12 @@ impl<'a> Lower<'a> {
                 if let Some(cur) = self.env.cur.get(name) {
                     if let Expr::Var(var_name, sort) = cur {
                         let lit = match sort {
-                            Sort::Bool => Expr::Bool(v != 0),
+                                                        Sort::Bool => Expr::Bool(v != 0),
                             Sort::Bv(w) => Expr::bv(v as u128, *w),
                             Sort::Int => Expr::int(v),
+                            Sort::Data(name) => {
+                                panic!("concrete local of datatype sort `{name}` (named refusal; transition state is scalar)")
+                            }
                         };
                         map.insert(var_name.clone(), lit);
                     }
@@ -8212,21 +13080,22 @@ impl<'a> Lower<'a> {
         let syn::Expr::Binary(b) = strip(&w.cond) else {
             return None;
         };
-        let (kname, limit_e, increasing) = match (&b.op, strip(&b.left), strip(&b.right)) {
-            (syn::BinOp::Lt(_), syn::Expr::Path(p), r) => {
-                (p.path.segments.last()?.ident.to_string(), r, true)
-            }
-            (syn::BinOp::Le(_), syn::Expr::Path(p), r) => {
-                (p.path.segments.last()?.ident.to_string(), r, true)
-            }
-            (syn::BinOp::Gt(_), syn::Expr::Path(p), r) => {
-                (p.path.segments.last()?.ident.to_string(), r, false)
-            }
-            (syn::BinOp::Ge(_), syn::Expr::Path(p), r) => {
-                (p.path.segments.last()?.ident.to_string(), r, false)
-            }
-            _ => return None,
-        };
+        let (kname, limit_e, increasing, inclusive) =
+            match (&b.op, strip(&b.left), strip(&b.right)) {
+                (syn::BinOp::Lt(_), syn::Expr::Path(p), r) => {
+                    (p.path.segments.last()?.ident.to_string(), r, true, false)
+                }
+                (syn::BinOp::Le(_), syn::Expr::Path(p), r) => {
+                    (p.path.segments.last()?.ident.to_string(), r, true, true)
+                }
+                (syn::BinOp::Gt(_), syn::Expr::Path(p), r) => {
+                    (p.path.segments.last()?.ident.to_string(), r, false, false)
+                }
+                (syn::BinOp::Ge(_), syn::Expr::Path(p), r) => {
+                    (p.path.segments.last()?.ident.to_string(), r, false, true)
+                }
+                _ => return None,
+            };
         let limit_name = match strip(limit_e) {
             syn::Expr::Path(p) => {
                 Some(p.path.segments.last()?.ident.to_string())
@@ -8435,11 +13304,28 @@ impl<'a> Lower<'a> {
         };
         match (limit_bounds, init_bounds) {
             (Some((ll, lu)), Some((il, iu))) if !limit_mutated => {
+                // Exact worst-case trip count: k starts in
+                // [il, iu] (increasing) against a limit in
+                // [ll, lu]; every non-final iteration runs
+                // the direct increment (a break/return ends
+                // the loop, continue is refused by the scan),
+                // so iteration-start values are spaced by
+                // `step` from the entry value. Exclusive
+                // limit: ceil(span/step) starts below it;
+                // inclusive: floor(span/step)+1. The former
+                // span/step+2 slack encoded provably dead
+                // extra iterations (ArbiterCL: 7 caller sites
+                // for a 4-trip loop, against 4 SV sites).
                 let span = if increasing { lu - il } else { iu - ll };
-                if span < 0 {
-                    return Some((1, true));
+                if span < 0 || (span == 0 && !inclusive) {
+                    return Some((0, true));
                 }
-                Some(((span / step) as usize + 2, true))
+                let trips = if inclusive {
+                    span / step + 1
+                } else {
+                    (span + step - 1) / step
+                };
+                Some((trips as usize, true))
             }
             _ => Some((64, false)),
         }
@@ -8447,13 +13333,31 @@ impl<'a> Lower<'a> {
 
     fn while_stmt(&mut self, w: &syn::ExprWhile, cond: &Expr) -> EncResult<()> {
         self.shape("while-unroll");
+        let (inv_preds, inv_body) = Self::loop_invariant_preds(&w.body);
+        let mut inv_first = true;
         let counter_bound = self.counter_loop_bound(w, cond);
         if counter_bound.is_some() {
             self.shape("counter-loop-bound");
         }
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         let mut symbolic_iters = 0usize;
+        let mut total_iters = 0usize;
+        // Data-dependent loop completed via the bounded-unroll
+        // loop-bound obligation below (fault-on-exceed form,
+        // mirroring the auto-synth bounded-unroll rung): the
+        // census records it unbounded, so #[total] still
+        // refuses by name.
+        let mut data_bound_obligation = false;
+        let mut variant_used = false;
         for _ in 0..256 {
+            // Proven counter bound is a total trip count:
+            // iterations past it are dead by the bound
+            // derivation, concrete and symbolic alike.
+            if let Some((bound, true)) = counter_bound {
+                if total_iters >= bound {
+                    break;
+                }
+            }
             let eff = Expr::and(vec![
                 cond.clone(),
                 self.loop_flags.last().unwrap().0.clone().not(),
@@ -8462,28 +13366,58 @@ impl<'a> Lower<'a> {
             if matches!(eff, Expr::Bool(false)) {
                 break;
             }
-            let (loop_cond, binds) = if let syn::Expr::Let(l) = &*w.cond {
-                let v = self.expr(&l.expr, &eff)?;
-                let (pc, binds) = self.pattern_match(&l.pat, &v)?;
-                (pc, binds)
-            } else {
-                let c = self.expr(&w.cond, &eff)?;
-                (c.expr(), Vec::new())
-            };
+            let (loop_cond, binds, bind_origin) =
+                if let syn::Expr::Let(l) = &*w.cond {
+                    let v = self.expr(&l.expr, &eff)?;
+                    let (pc, binds) =
+                        self.pattern_match(&l.pat, &v)?;
+                    let origin =
+                        self.pattern_origin(&l.expr, &l.pat);
+                    (pc, binds, origin)
+                } else {
+                    let c = self.expr(&w.cond, &eff)?;
+                    (c.expr(), Vec::new(), LocalOrigin::Recorded)
+                };
             match self.const_eval_cond(&loop_cond, cond) {
                 Some(false) => break,
                 Some(true) => {
+                    total_iters += 1;
                     for (name, v) in binds {
-                        self.define_local(&name, v, &eff);
+                        self.define_local_origin(
+                            &name,
+                            v,
+                            &eff,
+                            bind_origin.clone(),
+                        );
                     }
                     self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
-                    self.block_value(&w.body, &eff)?;
+                    let variant_before =
+                        if matches!(counter_bound, Some((_, true))) {
+                            None
+                        } else {
+                            self.eval_variant(&eff)?
+                        };
+                    let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+                    inv_first = false;
+                    self.block_value(&inv_body, &eff)?;
+                    self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
+                    if let Some(before) = variant_before {
+                        variant_used = true;
+                        self.variant_obligation(before, &eff)?;
+                    }
                 }
                 None => {
                     symbolic_iters += 1;
                     if let Some((bound, proven)) = counter_bound {
                         if symbolic_iters > bound {
                             if !proven {
+                                if let Some(msg) = self.total_loop_refusal(&format!(
+                                    "while loop `while {}` with an unproven counter bound",
+                                    quote::ToTokens::to_token_stream(&w.cond)
+                                )) {
+                                    self.loop_flags.pop();
+                                    return err(msg);
+                                }
                                 // Remainder must be dead:
                                 // obligation, discharged by
                                 // solver/BMC, never assumed.
@@ -8500,27 +13434,104 @@ impl<'a> Lower<'a> {
                             break;
                         }
                     } else if symbolic_iters > 64 {
-                        self.loop_flags.pop();
-                        return err(format!(
-                            "while loop unroll bound exceeded at `while {}`: data-dependent loop outside formal subset (named refusal)",
+                        // Bounded unroll of a data-dependent
+                        // loop (64 symbolic iterations, the
+                        // generic cap): the remainder must be
+                        // dead. That is a named `loop-bound`
+                        // obligation -- fault-on-exceed,
+                        // discharged by solver/BMC under the
+                        // invariant and legality, never
+                        // assumed -- exactly the unproven
+                        // counter-bound form above and the
+                        // auto-synth bounded-unroll rung. If
+                        // the obligation is not discharged the
+                        // verdict tables; the encoding never
+                        // silently truncates. #[total] still
+                        // refuses by name: bounded by
+                        // construction only.
+                        if let Some(msg) = self.total_loop_refusal(&format!(
+                            "data-dependent while loop `while {}`",
                             quote::ToTokens::to_token_stream(&w.cond)
-                        ));
+                        )) {
+                            self.loop_flags.pop();
+                            return err(msg);
+                        }
+                        self.shape("data-loop-bound-obligation");
+                        self.oblig("loop-bound", &eff, loop_cond.clone());
+                        data_bound_obligation = true;
+                        break;
                     }
+                    total_iters += 1;
                     let iter_cond = Expr::and(vec![eff, loop_cond]);
                     for (name, v) in binds {
-                        self.define_local(&name, v, &iter_cond);
+                        self.define_local_origin(
+                            &name,
+                            v,
+                            &iter_cond,
+                            bind_origin.clone(),
+                        );
                     }
                     self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
-                    self.block_value(&w.body, &iter_cond)?;
+                    let variant_before =
+                        if matches!(counter_bound, Some((_, true))) {
+                            None
+                        } else {
+                            self.eval_variant(&iter_cond)?
+                        };
+                    let inv_befores = self.loop_invariant_entry(&inv_preds, &iter_cond, inv_first)?;
+                    inv_first = false;
+                    self.block_value(&inv_body, &iter_cond)?;
+                    self.loop_invariant_preserve(&inv_preds, &inv_befores, &iter_cond)?;
+                    if let Some(before) = variant_before {
+                        variant_used = true;
+                        self.variant_obligation(before, &iter_cond)?;
+                    }
                 }
             }
         }
         self.loop_flags.pop();
+        // Bounded-loop census (Tier 2 totality): a proven
+        // counter bound, or a concrete unroll (condition /
+        // break concrete on every path within the cap), is
+        // bounded by construction. An unproven counter bound
+        // completed above only via its loop-bound obligation
+        // (or the total refusal); record it unbounded.
+        self.record_loop_invariants(&inv_preds, "while");
+        let cond_text = quote::ToTokens::to_token_stream(&w.cond).to_string();
+        if variant_used {
+            let vtext = self
+                .total_variant()
+                .map(|(_, v)| {
+                    quote::ToTokens::to_token_stream(&v).to_string()
+                })
+                .unwrap_or_default();
+            self.record_loop(format!(
+                "variant: while {cond_text} (variant `{vtext}`; decrease + bounded-below obligation; bounded unroll + loop-bound obligation)"
+            ));
+        } else {
+            match counter_bound {
+            Some((bound, true)) => self.record_loop(format!(
+                "bounded: while {cond_text} (proven counter bound {bound})"
+            )),
+            Some((bound, false)) if symbolic_iters > bound => self.record_loop(format!(
+                "unbounded: while {cond_text} (counter bound {bound} unproven; loop-bound obligation)"
+            )),
+            _ if data_bound_obligation => self.record_loop(format!(
+                "unbounded: while {cond_text} (data-dependent; bounded unroll 64 + loop-bound obligation)"
+            )),
+                _ => self.record_loop(format!(
+                    "bounded: while {cond_text} (concrete unroll, {symbolic_iters} symbolic iterations)"
+                )),
+            }
+        }
         Ok(())
     }
 
     fn loop_stmt(&mut self, l: &syn::ExprLoop, cond: &Expr) -> EncResult<()> {
         self.shape("while-unroll");
+        let (inv_preds, inv_body) = Self::loop_invariant_preds(&l.body);
+        let mut inv_first = true;
+        let mut variant_used = false;
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         for _ in 0..256 {
             let eff = Expr::and(vec![
@@ -8536,15 +13547,73 @@ impl<'a> Lower<'a> {
                 break;
             }
             self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
-            self.block_value(&l.body, &eff)?;
+            let variant_before = self.eval_variant(&eff)?;
+            let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+            inv_first = false;
+            self.block_value(&inv_body, &eff)?;
+            self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
+            if let Some(before) = variant_before {
+                variant_used = true;
+                self.variant_obligation(before, &eff)?;
+            }
         }
         let brk = self.loop_flags.last().unwrap().0.clone();
         self.loop_flags.pop();
+        self.record_loop_invariants(&inv_preds, "loop");
         if self.const_eval_cond(&brk, cond) != Some(true)
             && self.const_eval_cond(&self.returned.clone(), cond) != Some(true)
         {
-            return err(
-                "loop without concrete break bound outside formal subset (named refusal)",
+            // Bounded unroll (256 iterations): the remainder
+            // must be dead -- named `loop-bound` obligation,
+            // fault-on-exceed, never assumed (the
+            // data-dependent `while` form). #[total] refuses
+            // by name.
+            if let Some(msg) =
+                self.total_loop_refusal("loop without a concrete break bound")
+            {
+                return err(msg);
+            }
+            self.shape("data-loop-bound-obligation");
+            self.oblig(
+                "loop-bound",
+                &Expr::Bool(true),
+                Expr::and(vec![
+                    cond.clone(),
+                    brk.not(),
+                    self.returned.clone().not(),
+                ]),
+            );
+            if variant_used {
+                let vtext = self
+                    .total_variant()
+                    .map(|(_, v)| {
+                        quote::ToTokens::to_token_stream(&v).to_string()
+                    })
+                    .unwrap_or_default();
+                self.record_loop(format!(
+                    "variant: loop (variant `{vtext}`; decrease + bounded-below obligation; bounded unroll 256 + loop-bound obligation)"
+                ));
+            } else {
+                self.record_loop(
+                    "unbounded: loop (data-dependent; bounded unroll 256 + loop-bound obligation)"
+                        .to_string(),
+                );
+            }
+            return Ok(());
+        }
+        if variant_used {
+            let vtext = self
+                .total_variant()
+                .map(|(_, v)| {
+                    quote::ToTokens::to_token_stream(&v).to_string()
+                })
+                .unwrap_or_default();
+            self.record_loop(format!(
+                "variant: loop (variant `{vtext}`; decrease + bounded-below obligation; concrete break bound)"
+            ));
+        } else {
+            self.record_loop(
+                "bounded: loop (concrete break bound)".to_string(),
             );
         }
         Ok(())
@@ -8552,16 +13621,24 @@ impl<'a> Lower<'a> {
 
     fn for_stmt(&mut self, fl: &syn::ExprForLoop, cond: &Expr) -> EncResult<()> {
         self.shape("for-unroll");
+        let (inv_preds, inv_body) = Self::loop_invariant_preds(&fl.body);
+        let mut inv_first = true;
         // Range form: for i in a..b / a..=b with concrete or
         // concrete-local bounds.
         if let syn::Expr::Range(r) = &*fl.expr {
+            let bound_err = |this: &Self, e: String| -> String {
+                this.total_loop_refusal(&format!(
+                    "for loop with a data-dependent bound ({e})"
+                ))
+                .unwrap_or(e)
+            };
             let start = match &r.start {
-                Some(e) => self.const_bound(e, cond)?,
+                Some(e) => self.const_bound(e, cond).map_err(|e| bound_err(self, e))?,
                 None => 0,
             };
             let end = match &r.end {
                 Some(e) => {
-                    let v = self.const_bound(e, cond)?;
+                    let v = self.const_bound(e, cond).map_err(|e| bound_err(self, e))?;
                     if matches!(r.limits, syn::RangeLimits::Closed(_)) {
                         v + 1
                     } else {
@@ -8569,11 +13646,20 @@ impl<'a> Lower<'a> {
                     }
                 }
                 None => {
+                    if let Some(msg) =
+                        self.total_loop_refusal("open-ended for loop range")
+                    {
+                        return err(msg);
+                    }
                     return err(
                         "open-ended range in for loop outside formal subset (named refusal)",
-                    )
+                    );
                 }
             };
+            self.record_loop(format!(
+                "bounded: for range {start}..{end} (trip count {})",
+                end - start
+            ));
             if end - start > 256 {
                 return err("for range unroll bound exceeded (named refusal)");
             }
@@ -8591,11 +13677,22 @@ impl<'a> Lower<'a> {
                     Ty::Int { width: 64, signed: false, bits: false },
                     Expr::bv(i as u128, 64),
                 );
-                self.bind_pattern(&fl.pat, v, &eff)?;
+                self.bind_pattern(&fl.pat, v, &eff, &LocalOrigin::FixedU64)?;
                 self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
-                self.block_value(&fl.body, &eff)?;
+                let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+                inv_first = false;
+                self.block_value(&inv_body, &eff)?;
+                // Preservation is at the next head: rebind
+                // the range variable to i+1 before checking.
+                let nv = Val::scalar(
+                    Ty::Int { width: 64, signed: false, bits: false },
+                    Expr::bv((i + 1) as u128, 64),
+                );
+                self.bind_pattern(&fl.pat, nv, &eff, &LocalOrigin::FixedU64)?;
+                self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
             }
             self.loop_flags.pop();
+            self.record_loop_invariants(&inv_preds, "for");
             return Ok(());
         }
         // Iterator form over a lowered array/drain value:
@@ -8614,7 +13711,13 @@ impl<'a> Lower<'a> {
         if cap > 256 {
             return err("for loop unroll bound exceeded (named refusal)");
         }
+        if !inv_preds.is_empty() {
+            return err("loop_invariant! in iterator for loop outside formal subset (next-element head not modeled; named refusal)".to_string());
+        }
         let len_expr = v.leaves.get(".len").cloned();
+        self.record_loop(format!(
+            "bounded: for iterator over fixed array/batch drain (cap {cap})"
+        ));
         self.loop_flags.push((Expr::Bool(false), Expr::Bool(false)));
         for j in 0..cap {
             let mut eff = Expr::and(vec![
@@ -8653,11 +13756,24 @@ impl<'a> Lower<'a> {
                 })
                 .collect();
             let elem = Val { ty: elem_ty.clone(), leaves };
-            self.bind_pattern(&fl.pat, elem, &eff)?;
+            let (subst_types, subst_consts) =
+                Self::subst_snapshot(&self.subst);
+            let origin = LocalOrigin::IterElem {
+                deriv: value_deriv(&fl.expr),
+                pat: raw_pat_detail(&fl.pat),
+                deriv_prefix: self.prefix.clone(),
+                subst_types,
+                subst_consts,
+            };
+            self.bind_pattern(&fl.pat, elem, &eff, &origin)?;
             self.loop_flags.last_mut().unwrap().1 = Expr::Bool(false);
-            self.block_value(&fl.body, &eff)?;
+            let inv_befores = self.loop_invariant_entry(&inv_preds, &eff, inv_first)?;
+            inv_first = false;
+            self.block_value(&inv_body, &eff)?;
+            self.loop_invariant_preserve(&inv_preds, &inv_befores, &eff)?;
         }
         self.loop_flags.pop();
+        self.record_loop_invariants(&inv_preds, "for");
         Ok(())
     }
 
@@ -8730,6 +13846,7 @@ fn leaf_spec_signed(ty: &Ty) -> Vec<(String, Sort, bool)> {
                 out.push((prefix.into(), Sort::Bv(*width), *signed))
             }
             Ty::Unit => {}
+            Ty::ProbeVal(_) => {}
             Ty::Struct(_, fields) => {
                 for (n, t) in fields {
                     walk(t, &format!("{prefix}.{n}"), out);
@@ -8766,6 +13883,94 @@ fn leaf_spec_signed(ty: &Ty) -> Vec<(String, Sort, bool)> {
 
 /// Boundary-state leaf census for contract lowering,
 /// mirroring the state-variable construction in encode().
+/// Rewrite `self.<field>` in a probe expression to the
+/// flattened hierarchy field name (`self.<inst>__<field>`)
+/// when the probe field itself carries an instance prefix.
+fn rewrite_probe_self(comp: &Component, probe_name: &str, e: &syn::Expr) -> syn::Expr {
+    let Some((inst, _)) = probe_name.split_once("__") else {
+        return e.clone();
+    };
+    if !comp.instances.iter().any(|i| i == inst) {
+        return e.clone();
+    }
+    fn walk(
+        toks: proc_macro2::TokenStream,
+        inst: &str,
+        fields: &[Field],
+    ) -> proc_macro2::TokenStream {
+        let v: Vec<proc_macro2::TokenTree> = toks.into_iter().collect();
+        let mut out: Vec<proc_macro2::TokenTree> = Vec::new();
+        let mut i = 0;
+        while i < v.len() {
+            if i + 2 < v.len() {
+                if let (
+                    proc_macro2::TokenTree::Ident(a),
+                    proc_macro2::TokenTree::Punct(dot),
+                    proc_macro2::TokenTree::Ident(b),
+                ) = (&v[i], &v[i + 1], &v[i + 2])
+                {
+                    let flat = format!("{inst}__{b}");
+                    if a == "self"
+                        && dot.as_char() == '.'
+                        && fields.iter().any(|x| x.name == flat)
+                    {
+                        out.push(v[i].clone());
+                        out.push(v[i + 1].clone());
+                        out.push(proc_macro2::TokenTree::Ident(
+                            proc_macro2::Ident::new(&flat, b.span()),
+                        ));
+                        i += 3;
+                        continue;
+                    }
+                }
+            }
+            match &v[i] {
+                proc_macro2::TokenTree::Group(g) => {
+                    out.push(proc_macro2::TokenTree::Group(
+                        proc_macro2::Group::new(
+                            g.delimiter(),
+                            walk(g.stream(), inst, fields),
+                        ),
+                    ));
+                }
+                t => out.push(t.clone()),
+            }
+            i += 1;
+        }
+        out.into_iter().collect()
+    }
+    let toks = walk(
+        quote::ToTokens::to_token_stream(e),
+        inst,
+        &comp.fields,
+    );
+    syn::parse2::<syn::Expr>(toks).unwrap_or_else(|_| e.clone())
+}
+
+/// Coerce a lowered probe value to the probe type's scalar
+/// sort (width resize / Int literal), refusing sort changes
+/// that would silently reinterpret the value.
+fn coerce_probe_sort(e: Expr, sort: Sort, signed: bool, name: &str) -> EncResult<Expr> {
+    if e.sort() == sort {
+        return Ok(e);
+    }
+    match (e.sort(), sort) {
+        (Sort::Bv(w), Sort::Bv(t)) if w < t => {
+            Ok(if signed { e.sext(t) } else { e.zext(t) })
+        }
+        (Sort::Bv(_), Sort::Bv(t)) => Ok(Expr::Extract(Box::new(e), t - 1, 0)),
+        (Sort::Bv(_), Sort::Int) => match e {
+            Expr::Bv(v, _) => Ok(Expr::int(v as i64 as i128)),
+            _ => err(format!(
+                "probe {name}: BV expression for Int-sorted probe type (named refusal)"
+            )),
+        },
+        (a, b) => err(format!(
+            "probe {name}: expression sort {a:?} does not match probe type sort {b:?} (named refusal)"
+        )),
+    }
+}
+
 fn contract_census(
     comp: &Component,
     cfg: &EncodeConfig,
@@ -8870,7 +14075,57 @@ fn contract_census(
                     );
                 }
             }
-            FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
+            FieldKind::Ghost { ty } => {
+                for (suffix, sort, signed) in leaf_spec_signed(ty) {
+                    let leaf = format!("{}{suffix}", f.name);
+                    census.ghost_leaves.push(leaf.clone());
+                    census.state.insert(leaf, (sort, signed));
+                }
+            }
+            FieldKind::Plain { .. } => {
+                // Config-specialized plain fields are consts
+                // in probe/contract expressions (`self.base`).
+                // In a hierarchy the field name is flattened
+                // (`leaf__base`): an exact flattened config
+                // value wins, else the shared unqualified
+                // value applies — the same resolution the
+                // transition-system lowering uses, so a
+                // subcomponent probe/contract reading
+                // `self.base` resolves in the census.
+                let text = cfg.config_values.get(&f.name).or_else(|| {
+                    comp.instances.iter().find_map(|inst| {
+                        f.name
+                            .strip_prefix(&format!("{inst}__"))
+                            .and_then(|rest| cfg.config_values.get(rest))
+                    })
+                });
+                if let Some(v) =
+                    text.and_then(|t| t.trim().parse::<i64>().ok())
+                {
+                    census.consts.insert(f.name.clone(), v);
+                }
+            }
+            FieldKind::Probe { ty, rw, expr, state, .. } => {
+                if *rw {
+                    census.rw_probes.insert(f.name.clone());
+                } else if *state {
+                    census.state_probes.insert(f.name.clone());
+                } else if let Some(expr) = expr {
+                    // Derived leaf: scalar probe types only;
+                    // composite refuses by name at leaf build.
+                    let leaves = leaf_spec_signed(ty);
+                    if leaves.len() == 1 && leaves[0].0.is_empty() {
+                        census
+                            .state
+                            .insert(f.name.clone(), (leaves[0].1, leaves[0].2));
+                        census.probes.insert(
+                            f.name.clone(),
+                            rewrite_probe_self(comp, &f.name, expr),
+                        );
+                    }
+                }
+            }
+            FieldKind::Caller { .. } => {}
         }
     }
     census
@@ -8883,26 +14138,118 @@ fn build_contracts(
 ) -> EncResult<Vec<Contract>> {
     let mut out = Vec::new();
     for m in &comp.methods {
-        if m.requires.is_none() && m.ensures.is_none() {
+        if m.kind == MethodKind::Plain {
+            // A plain helper's variant marker is loop-only;
+            // it is not a contract.
+            continue;
+        }
+        if m.requires.is_none()
+            && m.ensures.is_none()
+            && !m.never_panics
+            && !m.total
+            && m.axiom.is_none()
+        {
             continue;
         }
         let mut census = contract_census(comp, cfg, m);
+        census.specs = comp.specs.clone();
         if let Some((owner, _)) = m.name.split_once("__") {
             if let Some(subst) = comp.instance_substs.get(owner) {
                 for (k, v) in &subst.consts {
                     census.consts.insert(k.clone(), *v);
                 }
-            }
+                        }
         }
         let ctx = format!("{}.{}", cfg.component, m.name);
-        let requires = match &m.requires {
-            Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
-            None => Expr::Bool(true),
-        };
-        let ensures = match &m.ensures {
-            Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
-            None => Expr::Bool(true),
-        };
+        let (mut requires, mut spec_defs, mut specs_used, mut requires_div_guards, mut datatypes) =
+            match &m.requires {
+                Some(e) => lower_contract_expr(e, &census, false, &ctx)?,
+                None => (
+                    Expr::Bool(true),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            };
+        let (mut ensures, ens_defs, ens_used, mut ensures_div_guards, ens_datatypes) =
+            match &m.ensures {
+                Some(e) => lower_contract_expr(e, &census, true, &ctx)?,
+                None => (
+                    Expr::Bool(true),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            };
+        for dt in ens_datatypes {
+            if !datatypes.iter().any(|d| d.name == dt.name) {
+                datatypes.push(dt);
+            }
+        }
+        // Probe-in-assertion: substitute derived probe
+        // variables with the probe expression lowered at
+        // that phase (probe-of-probe iterates to fixpoint).
+        for _ in 0..=census.probes.len() {
+            let mut changed = false;
+            for (name, pexpr) in &census.probes {
+                for phase in ["pre:", "post:"] {
+                    let var = format!("{phase}{name}");
+                    let mut fv = std::collections::BTreeMap::new();
+                    requires.free_vars(&mut fv);
+                    let in_req = fv.contains_key(&var);
+                    let mut fv = std::collections::BTreeMap::new();
+                    ensures.free_vars(&mut fv);
+                    let in_ens = fv.contains_key(&var);
+                    if !in_req && !in_ens {
+                        continue;
+                    }
+                                        let (val, defs, used, guards, _dts) = lower_probe_expr(
+                        pexpr,
+                        &census,
+                        phase,
+                        &format!("{ctx} probe {name}"),
+                    )?;
+                    let (sort, signed) = census.state[name];
+                    let val = coerce_probe_sort(val, sort, signed, name)?;
+                    let map: std::collections::BTreeMap<String, Expr> =
+                        [(var, val)].into_iter().collect();
+                    if in_req {
+                        requires = requires.subst(&map);
+                        requires_div_guards.extend(guards.iter().cloned());
+                    }
+                    if in_ens {
+                        ensures = ensures.subst(&map);
+                        ensures_div_guards.extend(guards);
+                    }
+                    for d in defs {
+                        if !spec_defs.iter().any(|x| x.name == d.name) {
+                            spec_defs.push(d);
+                        }
+                    }
+                    for n in used {
+                        if !specs_used.contains(&n) {
+                            specs_used.push(n);
+                        }
+                    }
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for d in ens_defs {
+            if !spec_defs.iter().any(|x| x.name == d.name) {
+                spec_defs.push(d);
+            }
+        }
+        for n in ens_used {
+            if !specs_used.contains(&n) {
+                specs_used.push(n);
+            }
+        }
         let arg_shape: Vec<(String, Sort)> = census
             .args
             .values()
@@ -8915,13 +14262,42 @@ fn build_contracts(
             .iter()
             .map(|(suffix, sort, _)| (suffix.clone(), *sort))
             .collect();
+        let (axiom, axiom_explicit) = match &m.axiom {
+            None => (None, false),
+            Some(None) => (
+                Some(format!("{}.{}", cfg.component, m.name)),
+                false,
+            ),
+            Some(Some(name)) => (Some(name.clone()), true),
+        };
         out.push(Contract {
             component: cfg.component.clone(),
             method: m.name.clone(),
             requires,
             ensures,
-            arg_shape: Some(arg_shape),
+                        arg_shape: Some(arg_shape),
             ret_shape: Some(ret_shape),
+            spec_defs,
+            datatypes,
+            specs_used,
+            ghost_leaves: census.ghost_leaves.clone(),
+            requires_div_guards,
+            ensures_div_guards,
+            kind: match m.kind {
+                MethodKind::Callee => "callee",
+                MethodKind::Once => "once",
+                MethodKind::Commit => "commit",
+                MethodKind::Plain => "plain",
+            }
+            .to_string(),
+            has_contract_predicate: m.requires.is_some() || m.ensures.is_some(),
+            never_panics: m.never_panics,
+            total: m.total,
+            total_variant: m.total_variant.as_ref().map(|v| {
+                quote::ToTokens::to_token_stream(v).to_string()
+            }),
+            axiom,
+            axiom_explicit,
         });
     }
     Ok(out)
@@ -8935,6 +14311,8 @@ fn rename_hierarchy(
     summaries: &mut [MethodSummary],
     contracts: &mut [Contract],
     caller_sites: &mut [CallerSite],
+    action_faults: &mut [ActionFaults],
+    action_programs: &mut [ActionProgram],
 ) {
     let rn = |name: &str| -> String {
         let mut out = name.to_string();
@@ -9016,6 +14394,47 @@ fn rename_hierarchy(
         contract.method = rn(&contract.method);
         contract.requires = re(&contract.requires);
         contract.ensures = re(&contract.ensures);
+        if !contract.axiom_explicit {
+            if let Some(name) = &mut contract.axiom {
+                *name = rn(name);
+            }
+        }
+        for g in contract
+            .requires_div_guards
+            .iter_mut()
+            .chain(contract.ensures_div_guards.iter_mut())
+        {
+            *g = re(g);
+        }
+        for leaf in &mut contract.ghost_leaves {
+            *leaf = rn(leaf);
+        }
+    }
+    for rec in action_faults.iter_mut() {
+        rec.method = rn(&rec.method);
+        rec.base = rn(&rec.base);
+        rec.action = rn(&rec.action);
+        for (_, e) in &mut rec.faults {
+            *e = re(e);
+        }
+        for e in &mut rec.call_constraints {
+            *e = re(e);
+        }
+        for e in &mut rec.loop_inv_cuts {
+            *e = re(e);
+        }
+    }
+    for prog in action_programs.iter_mut() {
+        prog.display = rn(&prog.display);
+        for (n, e) in prog
+            .pre
+            .iter_mut()
+            .chain(prog.post.iter_mut())
+            .chain(prog.outputs.iter_mut())
+        {
+            *n = rn(n);
+            *e = re(e);
+        }
     }
     for site in caller_sites.iter_mut() {
         site.action = rn(&site.action);
@@ -9041,12 +14460,38 @@ fn rename_hierarchy(
 /// assumption). No reset tick is modeled: boundary state
 /// starts at field defaults, slots invalid, batches empty.
 pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
+    // Latency units are a named exclusion from formal encoding:
+    // the queue/countdown transition and the resp contract are
+    // not modeled, so a component declaring or calling one
+    // refuses by name rather than encoding a same-cycle
+    // approximation. Proofs about the compute function itself
+    // go through its #[requires]/#[ensures] contract as a pure
+    // function; latency-exactness is SV-simulation checked.
+    for src in sources {
+        if src.contains("#[latency(") || src.contains("LatencyCaller") {
+            return Err(
+                "latency unit: formal encoding of #[latency(N, pipelined|multicycle)] queue/countdown state is a named exclusion (latency contract not encoded; no same-cycle approximation)".to_string());
+        }
+    }
+    if !cfg.source_names.is_empty() && cfg.source_names.len() != sources.len() {
+        return Err(format!(
+            "source_names: {} labels for {} sources (named refusal; labels are parallel to the sources slice)",
+            cfg.source_names.len(),
+            sources.len()
+        ));
+    }
+    let source_names: Vec<String> = if cfg.source_names.is_empty() {
+        (0..sources.len()).map(|i| format!("source#{i}")).collect()
+    } else {
+        cfg.source_names.clone()
+    };
     let (comp, world) = parse_component(sources, cfg)?;
     let contracts = build_contracts(&comp, cfg)?;
     let mut ts = TransitionSystem {
         name: cfg.component.clone(),
         ..Default::default()
     };
+    let mut output_spans: Vec<Option<SourceSpan>> = Vec::new();
     let mut env = Env::new();
     let mut auto_invariant: Vec<Expr> = Vec::new();
     // Boundary state variables + env definitions.
@@ -9193,6 +14638,17 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     );
                 }
             }
+            FieldKind::Ghost { ty } => {
+                for (suffix, sort) in leaf_spec(ty) {
+                    add_state(
+                        &mut ts,
+                        &mut env,
+                        format!("{}{suffix}", f.name),
+                        sort,
+                        zero_expr(sort),
+                    );
+                }
+            }
             FieldKind::Caller { .. } | FieldKind::Plain { .. } | FieldKind::Probe { .. } => {}
         }
     }
@@ -9202,6 +14658,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         world: &world,
         cfg,
         env,
+        cur_source: 0,
         constraints: Vec::new(),
         obligations: BTreeMap::new(),
         shapes: BTreeSet::new(),
@@ -9225,6 +14682,17 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         oblig_prefix: String::new(),
         suppress_obligations: false,
         in_guard: false,
+        in_ghost: false,
+        fault_action: String::new(),
+        action_faults: BTreeMap::new(),
+        action_call_constraints: BTreeMap::new(),
+        action_loops: BTreeMap::new(),
+        action_loop_inv_cuts: BTreeMap::new(),
+        total_context: Vec::new(),
+        body_sites: Vec::new(),
+        helper_sites: Vec::new(),
+        local_events: Vec::new(),
+        assign_deriv: None,
     };
 
     // Plain config fields: specialized from config values;
@@ -9277,9 +14745,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         }
     }
 
-    // State defaults: fold literal defaults into init.
+    // State/ghost defaults: fold literal defaults into init.
     for f in &comp.fields {
-        if let (FieldKind::State { ty, .. }, Some(default)) = (&f.kind, &f.default) {
+        let default_ty = match &f.kind {
+            FieldKind::State { ty, .. } => Some(ty),
+            FieldKind::Ghost { ty } => Some(ty),
+            _ => None,
+        };
+        if let (Some(ty), Some(default)) = (default_ty, &f.default) {
             lower.subst = owner_subst(&comp, &f.name);
             lower.suppress_obligations = true;
             if let Ok(v) = lower.expr(default, &Expr::Bool(true)) {
@@ -9288,13 +14761,14 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         if let Some(c) = fold_const(&coerce(leaf.clone(), sort)) {
                             let name = format!("{}{suffix}", f.name);
                             let init = match sort {
-                                Sort::Bool => Expr::Bool(c != 0),
+                                                                Sort::Bool => Expr::Bool(c != 0),
                                 Sort::Bv(w) => Expr::bv(c as u128, w),
                                 Sort::Int => Expr::int(c),
+                                Sort::Data(name) => {
+                                    panic!("state leaf of datatype sort `{name}` (named refusal; transition state is scalar)")
+                                }
                             };
-                            if let Some(slot) =
-                                ts.init.iter_mut().find(|(n, _)| *n == name)
-                            {
+                            if let Some(slot) = ts.init.iter_mut().find(|(n, _)| *n == name) {
                                 slot.1 = init;
                             }
                         }
@@ -9715,6 +15189,217 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         edges: edges.iter().copied().collect(),
         order: order.clone(),
     };
+    // Scanner derivation exposure for the Lean mirror:
+    // census + abstract ASTs + actual summaries/DAG.
+    let mut scanner_derivation = {
+        let fields: Vec<CensusField> = comp
+            .fields
+            .iter()
+            .map(|f| {
+                let (kind, vis, family, cap) = match &f.kind {
+                    FieldKind::State { .. } => ("state", None, None, None),
+                    FieldKind::Pending { vis, family, .. } => {
+                        ("pending", *vis, *family, None)
+                    }
+                    FieldKind::Batch {
+                        cap, vis, family, ..
+                    } => ("batch", *vis, *family, Some(*cap)),
+                    FieldKind::Next { .. } => ("next", None, None, None),
+                    FieldKind::Caller { family, .. } => {
+                        ("caller", None, *family, None)
+                    }
+                    FieldKind::Plain { .. } => ("plain", None, None, None),
+                    FieldKind::Probe { .. } => ("probe", None, None, None),
+                    FieldKind::Ghost { .. } => ("ghost", None, None, None),
+                };
+                CensusField {
+                    name: f.name.clone(),
+                    kind: kind.into(),
+                    vis: vis.map(|v| v.name().into()),
+                    family,
+                    cap,
+                }
+            })
+            .collect();
+        let methods: Vec<ScanMethod> = comp
+            .methods
+            .iter()
+            .map(|m| ScanMethod {
+                name: m.name.clone(),
+                kind: match m.kind {
+                    MethodKind::Callee => "callee",
+                    MethodKind::Once => "once",
+                    MethodKind::Commit => "commit",
+                    MethodKind::Plain => "plain",
+                }
+                .into(),
+                vis: m.vis.map(|v| v.name().into()),
+                family: m.family,
+                family_param: m.family_param.clone(),
+                usable: m.usable,
+                guard: m.guard.as_ref().map(expr_ast),
+                block: block_ast(&m.block),
+            })
+            .collect();
+        // Reachable helper closure by call name.
+        let mut wanted: BTreeSet<String> = BTreeSet::new();
+        for m in &methods {
+            if let Some(g) = &m.guard {
+                collect_call_names_expr(g, &mut wanted);
+            }
+            collect_call_names_block(&m.block, &mut wanted);
+        }
+        let mut helpers: Vec<ScanHelper> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        loop {
+            let mut added = false;
+            for name in wanted.clone() {
+                if seen.contains(&name) {
+                    continue;
+                }
+                seen.insert(name.clone());
+                if let Some(fdef) = world.find_fn(&name) {
+                    let block = block_ast(&fdef.block);
+                    collect_call_names_block(&block, &mut wanted);
+                    helpers.push(ScanHelper {
+                        name: fdef.name.clone(),
+                        args: fdef.args.iter().map(|(n, _)| n.clone()).collect(),
+                        block,
+                    });
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        helpers.sort_by(|a, b| a.name.cmp(&b.name));
+        let raw_helpers: Vec<RawHelperBody> = helpers
+            .iter()
+            .map(|h| RawHelperBody {
+                name: h.name.clone(),
+                block: world
+                    .find_fn(&h.name)
+                    .map(|f| raw_block(&f.block))
+                    .unwrap_or_default(),
+            })
+            .collect();
+        ScannerDerivation {
+            fields,
+            methods,
+            helpers,
+            binds: comp
+                .binds
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            actions: actions
+                .iter()
+                .enumerate()
+                .map(|(i, a)| ScanAction {
+                    index: i,
+                    method: a.name.clone(),
+                    display: a.display.clone(),
+                    kind: match comp.methods[a.method].kind {
+                        MethodKind::Once => "once",
+                        _ => "callee",
+                    }
+                    .into(),
+                    family_idx: a.family_idx,
+                    site: a.site,
+                    summary: summary_public(&summaries[i]),
+                })
+                .collect(),
+            slot_vis: slot_vis
+                .iter()
+                .map(|(k, v)| (k.clone(), v.name().into()))
+                .collect(),
+            order_before: cfg.order_before.clone(),
+            edges: edges.iter().copied().collect(),
+            order: order.clone(),
+            raw_fields: comp.fields.iter().map(|f| f.raw.clone()).collect(),
+            raw_methods: comp
+                .methods
+                .iter()
+                .map(|m| RawMethodBody {
+                    name: m.name.clone(),
+                    guard: m.guard.as_ref().map(raw_expr),
+                    block: raw_block(&m.block),
+                    attrs: m.raw_attrs.clone(),
+                    sig_args: m.sig_args.clone(),
+                    ret_resolve_ok: m.ret_resolve_ok,
+                    sig_arg_tys: m.sig_arg_tys.clone(),
+                    sig_ret_ty: m.sig_ret_ty.clone(),
+                    resolved_args: m
+                        .args
+                        .iter()
+                        .map(|(_, t)| ty_res(t))
+                        .collect(),
+                    resolved_ret: ty_res(&m.ret),
+                    subst_types: m.subst_types.clone(),
+                    subst_consts: m.subst_consts.clone(),
+                })
+                .collect(),
+            all_helpers: world
+                .fns
+                .iter()
+                .map(|f| {
+                    (
+                        f.name.clone(),
+                        f.args.iter().map(|(n, _)| n.clone()).collect(),
+                    )
+                })
+                .collect(),
+            raw_helpers,
+            cfg_consts: cfg
+                .const_params
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            cfg_bools: cfg
+                .bool_params
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            world_consts: world
+                .consts
+                .iter()
+                .map(|(k, e)| (k.clone(), raw_expr(e)))
+                .collect(),
+            field_payloads: comp
+                .fields
+                .iter()
+                .map(|f| field_payloads(&f.kind))
+                .collect(),
+            cfg_type_params: cfg
+                .type_params
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        syn::parse_str::<syn::Type>(v)
+                            .ok()
+                            .map(|t| raw_type(&t)),
+                    )
+                })
+                .collect(),
+            world_structs: world.raw_structs.clone(),
+            world_enums: world.raw_enums.clone(),
+            world_interfaces: world.raw_interfaces.clone(),
+            forwarded: comp
+                .forwarded
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            hierarchy: comp.hierarchy.clone(),
+            renames: comp.renames.clone(),
+            // Filled after lowering below.
+            body_sites: Vec::new(),
+            helper_sites: Vec::new(),
+            raw_helper_sigs: world.raw_fns.clone(),
+            local_events: Vec::new(),
+        }
+    };
     ts.schedule = order.iter().map(|&i| actions[i].display.clone()).collect();
     ts.assumptions.push(
         "external callee calls occur at their derived-schedule points, at most one per site per tick, in schedule order"
@@ -9751,6 +15436,16 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                 .to_string(),
         );
     }
+
+    // Tier 2 totality attribution records, one per action.
+    let mut action_fault_records: Vec<ActionFaults> = Vec::new();
+    let mut action_programs: Vec<ActionProgram> = Vec::new();
+    let commit_assign_start = lower.env.assigns.len();
+    let commit_pre: Vec<(String, Expr)> = ts
+        .state
+        .iter()
+        .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+        .collect();
 
     // ----- COMMIT phase (skipped for schedule subsets) -----
     if !cfg.schedule_subset {
@@ -9791,14 +15486,46 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     // Commit blocks in declaration order.
     let mut commit_idx = 0usize;
     for m in comp.methods.iter().filter(|m| m.kind == MethodKind::Commit) {
+        lower.cur_source = m.source;
+        lower.env.cur_span = None;
         lower.subst = owner_subst(&comp, &m.name);
         lower.shape("commit-block");
         lower.prefix = format!("__commit{commit_idx}_");
+        let fault_key = format!("commit:{}:{commit_idx}", m.name);
         commit_idx += 1;
         lower.returned = Expr::Bool(false);
         lower.ret_val = None;
         lower.ret_ty = Ty::Unit;
-        lower.block_value(&m.block, &Expr::Bool(true))?;
+        lower.fault_action = fault_key.clone();
+        if m.total {
+            lower.total_context.push((
+                action_display(&comp, cfg, &m.name),
+                m.total_variant.clone(),
+            ));
+        }
+        let commit_result = lower.body_value(m.source, &m.block, &Expr::Bool(true));
+        if m.total {
+            lower.total_context.pop();
+        }
+        lower.fault_action = String::new();
+        commit_result?;
+        action_fault_records.push(ActionFaults {
+            method: m.name.clone(),
+            base: m.name.clone(),
+            action: action_display(&comp, cfg, &m.name),
+            kind: "commit".to_string(),
+            family_idx: None,
+            faults: lower.action_faults.remove(&fault_key).unwrap_or_default(),
+            call_constraints: lower
+                .action_call_constraints
+                .remove(&fault_key)
+                .unwrap_or_default(),
+            loops: lower.action_loops.remove(&fault_key).unwrap_or_default(),
+            loop_inv_cuts: lower
+                .action_loop_inv_cuts
+                .remove(&fault_key)
+                .unwrap_or_default(),
+        });
     }
     lower.prefix = String::new();
     // Clear consumed pending slots at end of COMMIT.
@@ -9827,7 +15554,22 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             }
         }
     }
-
+    }
+    if !cfg.schedule_subset {
+        action_programs.push(ActionProgram {
+            action_index: None,
+            display: format!("{}.commit", cfg.component),
+            kind: "commit".to_string(),
+            assign_start: commit_assign_start,
+            assign_end: lower.env.assigns.len(),
+            pre: commit_pre,
+            post: ts
+                .state
+                .iter()
+                .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+                .collect(),
+            outputs: Vec::new(),
+        });
     }
     // Post-COMMIT boundary snapshot (C3): the SV register
     // values during this tick's cycle.
@@ -9841,8 +15583,17 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     let mut method_summaries: Vec<MethodSummary> = Vec::new();
     for &ai in &order {
         let a = &actions[ai];
+        let prog_assign_start = lower.env.assigns.len();
+        let prog_outputs_start = ts.outputs.len();
+        let prog_pre: Vec<(String, Expr)> = ts
+            .state
+            .iter()
+            .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+            .collect();
         lower.current_action = a.display.clone();
         let m = comp.methods[a.method].clone();
+        lower.cur_source = m.source;
+        lower.env.cur_span = None;
         lower.subst = owner_subst(&comp, &m.name);
         lower.returned = Expr::Bool(false);
         lower.ret_val = None;
@@ -9851,7 +15602,42 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             MethodKind::Once => {
                 lower.shape("once-block");
                 lower.prefix = format!("__once_{}_", m.name);
-                lower.block_value(&m.block, &Expr::Bool(true))?;
+                let fault_key = format!("once:{}", m.name);
+                lower.fault_action = fault_key.clone();
+                if m.total {
+                    lower
+                        .total_context
+                        .push((a.display.clone(), m.total_variant.clone()));
+                }
+                let once_result = lower.body_value(m.source, &m.block, &Expr::Bool(true));
+                if m.total {
+                    lower.total_context.pop();
+                }
+                lower.fault_action = String::new();
+                once_result?;
+                action_fault_records.push(ActionFaults {
+                    method: m.name.clone(),
+                    base: m.name.clone(),
+                    action: a.display.clone(),
+                    kind: "once".to_string(),
+                    family_idx: None,
+                    faults: lower
+                        .action_faults
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    call_constraints: lower
+                        .action_call_constraints
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loops: lower
+                        .action_loops
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loop_inv_cuts: lower
+                        .action_loop_inv_cuts
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                });
             }
             MethodKind::Callee => {
                 lower.shape("callee-call");
@@ -9861,6 +15647,13 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     (None, None, 1) => m.name.clone(),
                     (None, None, _) => format!("{}_site{}", m.name, a.site),
                 };
+                let fault_key = format!("callee:{base}");
+                lower.fault_action = fault_key.clone();
+                if m.total {
+                    lower
+                        .total_context
+                        .push((a.display.clone(), m.total_variant.clone()));
+                }
                 let called = lower.add_input(format!("{base}_called"), Sort::Bool);
                 // Guard + exact derived rdy, evaluated at the
                 // call's schedule point.
@@ -9871,7 +15664,12 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         Expr::bv(a.family_idx.unwrap_or(0) as u128, 64),
                     );
                     lower.params.insert(lower.mangle(fp));
-                    lower.define_local(fp, v, &called);
+                    lower.define_local_origin(
+                        fp,
+                        v,
+                        &called,
+                        LocalOrigin::FixedU64,
+                    );
                 }
                 let legality = lower.callee_legality(&m, a.family_idx)?;
                 if !legality.is_empty() {
@@ -9908,15 +15706,27 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                         leaves.insert(suffix, v);
                     }
                     arg_inputs.push((name.clone(), input_leaves));
+                    let raw = m
+                        .sig_arg_tys
+                        .get(
+                            usize::from(m.family_param.is_some())
+                                + arg_i,
+                        )
+                        .cloned();
                     arg_i += 1;
                     lower.params.insert(lower.mangle(name));
-                    lower.define_local(
+                    let origin = match &raw {
+                        Some(t) => lower.declared_origin(t),
+                        None => LocalOrigin::Recorded,
+                    };
+                    lower.define_local_origin(
                         name,
                         Val { ty: ty.clone(), leaves },
                         &called,
+                        origin,
                     );
                 }
-                let tail = lower.block_value(&m.block, &called)?;
+                let tail = lower.body_value(m.source, &m.block, &called)?;
                 let ret = lower.finish_value(tail);
                 let mut ret_exprs = Vec::new();
                 for (suffix, sort) in leaf_spec(&m.ret) {
@@ -9939,6 +15749,7 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     );
                     ret_exprs.push((suffix.clone(), out_expr.clone()));
                     ts.outputs.push((format!("{base}_ret{suffix}"), out_expr));
+                    output_spans.push(lower.env.cur_span);
                 }
                 let post_snapshot: BTreeMap<String, Expr> = ts
                     .state
@@ -9957,10 +15768,54 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
                     pre: pre_snapshot,
                     post: post_snapshot,
                 });
+                if m.total {
+                    lower.total_context.pop();
+                }
+                lower.fault_action = String::new();
+                action_fault_records.push(ActionFaults {
+                    method: m.name.clone(),
+                    base: base.clone(),
+                    action: a.display.clone(),
+                    kind: "callee".to_string(),
+                    family_idx: a.family_idx,
+                    faults: lower
+                        .action_faults
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    call_constraints: lower
+                        .action_call_constraints
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loops: lower
+                        .action_loops
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                    loop_inv_cuts: lower
+                        .action_loop_inv_cuts
+                        .remove(&fault_key)
+                        .unwrap_or_default(),
+                });
             }
             _ => unreachable!(),
         }
         lower.prefix = String::new();
+        action_programs.push(ActionProgram {
+            action_index: Some(ai),
+            display: a.display.clone(),
+            kind: match m.kind {
+                MethodKind::Once => "once".to_string(),
+                _ => "callee".to_string(),
+            },
+            assign_start: prog_assign_start,
+            assign_end: lower.env.assigns.len(),
+            pre: prog_pre,
+            post: ts
+                .state
+                .iter()
+                .map(|v| (v.name.clone(), lower.env.read(&v.name)))
+                .collect(),
+            outputs: ts.outputs[prog_outputs_start..].to_vec(),
+        });
     }
 
     // ----- finalize -----
@@ -9972,6 +15827,18 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         .iter()
         .map(|v| (v.name.clone(), lower.env.read(&v.name)))
         .collect();
+    debug_assert_eq!(lower.env.assign_spans.len(), ts.step.len());
+    debug_assert_eq!(output_spans.len(), ts.outputs.len());
+    let source_map = SourceMap {
+        source_names,
+        step_spans: lower.env.assign_spans.clone(),
+        next_state_spans: ts
+            .state
+            .iter()
+            .map(|v| lower.env.cur_spans.get(&v.name).copied())
+            .collect(),
+        output_spans,
+    };
     ts.obligations = lower
         .obligations
         .iter()
@@ -9999,12 +15866,28 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
             FieldKind::Caller { .. } => "caller-env",
             FieldKind::Plain { .. } => "plain-config-field",
             FieldKind::Probe { rw: true, .. } => "probe-rw",
+            FieldKind::Probe { state: true, .. } => "probe-state",
             FieldKind::Probe { .. } => "probe-field",
+            FieldKind::Ghost { .. } => "ghost-field",
         };
         lower.shapes.insert(shape.to_string());
+        if let FieldKind::Probe { layer, .. } = &f.kind {
+            lower
+                .shapes
+                .insert(format!("probe-layer:{layer}"));
+        }
     }
     if !contracts.is_empty() {
         lower.shapes.insert("contract".to_string());
+    }
+    if contracts.iter().any(|c| c.never_panics) {
+        lower.shapes.insert("never-panics".to_string());
+    }
+    if contracts.iter().any(|c| c.total) {
+        lower.shapes.insert("total".to_string());
+    }
+    if contracts.iter().any(|c| c.axiom.is_some()) {
+        lower.shapes.insert("axiom".to_string());
     }
     if !comp.instances.is_empty() {
         lower.shapes.insert("hierarchy-flattened".to_string());
@@ -10033,21 +15916,139 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
     for (n, e) in &ts.outputs {
         ts.leaves.insert(n.clone(), e.clone());
     }
+    // Probe-in-assertion derived leaves: read probe expr
+    // over boundary state. Composite probe types refuse by
+    // name; rw probes get no leaf.
+    let mut probe_leaves: Vec<String> = Vec::new();
+    {
+        let census = match comp.methods.first() {
+            Some(m) => contract_census(&comp, cfg, m),
+            None => ContractCensus::default(),
+        };
+        for f in &comp.fields {
+            if let FieldKind::Probe { ty, rw, expr, state, .. } = &f.kind {
+                if *rw || *state {
+                    continue;
+                }
+                let leaves = leaf_spec_signed(ty);
+                if leaves.len() != 1 || !leaves[0].0.is_empty() {
+                    return err(format!(
+                        "probe {}: composite probe type has no scalar derived leaf (named refusal; assert on its fields)",
+                        f.name
+                    ));
+                }
+                let expr = expr.as_ref().ok_or_else(|| {
+                    format!("probe {}: read probe without expr", f.name)
+                })?;
+                                let rewritten = rewrite_probe_self(&comp, &f.name, expr);
+                let (val, _defs, _used, _guards, _dts) = lower_probe_expr(
+                    &rewritten,
+                    &census,
+                    "pre:",
+                    &format!("{}.probe {}", cfg.component, f.name),
+                )?;
+                // Probe-of-probe: substitute derived leaves
+                // already inserted (declaration order).
+                let mut val = val;
+                for other in &probe_leaves {
+                    let map: std::collections::BTreeMap<String, Expr> = [(
+                        format!("pre:{other}"),
+                        ts.leaves[other].clone(),
+                    )]
+                    .into_iter()
+                    .collect();
+                    val = val.subst(&map);
+                }
+                let val = val.rename(&|n| {
+                    n.strip_prefix("pre:").unwrap_or(n).to_string()
+                });
+                let val =
+                    coerce_probe_sort(val, leaves[0].1, leaves[0].2, &f.name)?;
+                ts.leaves.insert(f.name.clone(), val);
+                probe_leaves.push(f.name.clone());
+            }
+        }
+        if !probe_leaves.is_empty() {
+            ts.shapes.push("probe-leaf".to_string());
+            ts.shapes.sort();
+        }
+    }
 
     let mut caller_sites = lower.caller_site_records.clone();
+    scanner_derivation.body_sites = lower.body_sites.clone();
+    scanner_derivation.helper_sites = lower.helper_sites.clone();
+    {
+        let mut seqs: std::collections::BTreeSet<usize> =
+            std::collections::BTreeSet::new();
+        for site in &scanner_derivation.body_sites {
+            seqs.extend(site.locals_provenance.iter().copied());
+        }
+        for site in &scanner_derivation.helper_sites {
+            seqs.extend(site.locals_provenance.iter().copied());
+        }
+        scanner_derivation.local_events = seqs
+            .into_iter()
+            .map(|seq| lower.local_events[seq].clone())
+            .collect();
+    }
     drop(lower);
     let mut contracts = contracts;
     let mut schedule_dag = schedule_dag;
+    let mut action_fault_records = action_fault_records;
+    let mut action_programs = action_programs;
     if !comp.instances.is_empty() {
-        rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites);
+        rename_hierarchy(&comp.instances, &mut ts, &mut method_summaries, &mut contracts, &mut caller_sites, &mut action_fault_records, &mut action_programs);
         for a in &mut schedule_dag.actions {
             for inst in &comp.instances {
                 a.name = a.name.replace(&format!("{inst}__"), &format!("{inst}."));
             }
         }
     }
+    let mut ghost_leaves: Vec<String> = Vec::new();
+    for f in &comp.fields {
+        if let FieldKind::Ghost { ty } = &f.kind {
+            for (suffix, _) in leaf_spec(ty) {
+                ghost_leaves.push(format!("{}{suffix}", f.name));
+            }
+        }
+    }
+    if !comp.instances.is_empty() {
+        for leaf in &mut ghost_leaves {
+            for inst in &comp.instances {
+                *leaf = leaf.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
+    }
+    let mut probe_leaves = probe_leaves;
+    if !comp.instances.is_empty() {
+        for leaf in &mut probe_leaves {
+            for inst in &comp.instances {
+                *leaf = leaf.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
+    }
+    let mut probe_layers: Vec<ProbeLayer> = Vec::new();
+    for f in &comp.fields {
+        if let FieldKind::Probe { layer, rw, state, .. } = &f.kind {
+            probe_layers.push(ProbeLayer {
+                field: f.name.clone(),
+                layer: layer.clone(),
+                rw: *rw,
+                state: *state,
+            });
+        }
+    }
+    if !comp.instances.is_empty() {
+        for pl in &mut probe_layers {
+            for inst in &comp.instances {
+                pl.field =
+                    pl.field.replace(&format!("{inst}__"), &format!("{inst}."));
+            }
+        }
+    }
     Ok(Encoded {
         ts,
+        source_map,
         invariant: comp.invariant,
         props: comp.props,
         assumes: comp.assumes,
@@ -10056,6 +16057,247 @@ pub fn encode(sources: &[&str], cfg: &EncodeConfig) -> EncResult<Encoded> {
         caller_sites,
         methods: method_summaries,
         schedule_dag,
+        ghost_leaves,
+        probe_layers,
+        probe_leaves,
+        action_faults: action_fault_records,
+        action_programs,
+        scanner: scanner_derivation,
     })
 }
 
+/// Syn-transcription differential surface: for every
+/// expression / type / pattern node in a source file (syn
+/// visit order), the detail string of its raw transcription
+/// and value-derivation kind. The syn_parse module re-derives
+/// the same strings independently from the syn nodes; the
+/// suite compares them over the corpus sources, so a
+/// transcription change that alters a variant, name,
+/// operator, literal, or macro outcome without updating the
+/// independent derivation fails by name.
+pub fn transcription_details(src: &str) -> Result<Vec<String>, String> {
+    let file: syn::File =
+        syn::parse_str(src).map_err(|e| format!("syn parse: {e}"))?;
+    struct V {
+        out: Vec<String>,
+    }
+    impl syn::visit::Visit<'_> for V {
+        fn visit_expr(&mut self, e: &syn::Expr) {
+            self.out.push(format!(
+                "expr:{}|deriv:{}",
+                raw_expr_detail(&raw_expr(e)),
+                deriv_detail(&value_deriv(e))
+            ));
+            syn::visit::visit_expr(self, e);
+        }
+        fn visit_type(&mut self, t: &syn::Type) {
+            self.out
+                .push(format!("type:{}", raw_type_detail(&raw_type(t))));
+            syn::visit::visit_type(self, t);
+        }
+        fn visit_pat(&mut self, p: &syn::Pat) {
+            self.out.push(format!(
+                "pat:{}|detail:{}",
+                raw_expr_detail(&raw_pat(p)),
+                raw_pat_detail_str(&raw_pat_detail(p))
+            ));
+            syn::visit::visit_pat(self, p);
+        }
+    }
+    let mut v = V { out: Vec::new() };
+    syn::visit::Visit::visit_file(&mut v, &file);
+    Ok(v.out)
+}
+
+fn raw_expr_detail(r: &RawExpr) -> String {
+    use RawExpr as R;
+    match r {
+        R::MethodCall { method, args, .. } => {
+            format!("MethodCall:{method}:{}", args.len())
+        }
+        R::Call { args, .. } => format!("Call:{}", args.len()),
+        R::Field { member, named, .. } => {
+            format!("Field:{member}:{named}")
+        }
+        R::Index { .. } => "Index".into(),
+        R::Assign { .. } => "Assign".into(),
+        R::Binary { op, .. } => format!("Binary:{op}"),
+        R::If { else_branch, .. } => {
+            format!("If:{}", else_branch.is_some())
+        }
+        R::Match { arms, .. } => format!("Match:{}", arms.len()),
+        R::Arm { guard, .. } => format!("Arm:{}", guard.is_some()),
+        R::PatIdent(n) => format!("PatIdent:{n}"),
+        R::PatPath(s) => format!("PatPath:{}", s.join("::")),
+        R::PatTupleStruct(s) => {
+            format!("PatTupleStruct:{}", s.join("::"))
+        }
+        R::PatStruct(s) => format!("PatStruct:{}", s.join("::")),
+        R::PatWild => "PatWild".into(),
+        R::PatOr => "PatOr".into(),
+        R::PatOther(k) => format!("PatOther:{k}"),
+        R::While { .. } => "While".into(),
+        R::ForLoop { .. } => "ForLoop".into(),
+        R::Loop(_) => "Loop".into(),
+        R::Block(_) => "Block".into(),
+        R::Paren(_) => "Paren".into(),
+        R::Group(_) => "Group".into(),
+        R::Unary { op, .. } => format!("Unary:{op}"),
+        R::Cast(_) => "Cast".into(),
+        R::Reference(_) => "Reference".into(),
+        R::Return(e) => format!("Return:{}", e.is_some()),
+        R::Tuple(es) => format!("Tuple:{}", es.len()),
+        R::Array(es) => format!("Array:{}", es.len()),
+        R::Repeat { .. } => "Repeat".into(),
+        R::Struct { fields, rest } => {
+            format!("Struct:{}:{}", fields.len(), rest.is_some())
+        }
+        R::StructField { name, .. } => {
+            format!("StructField:{}", name.as_deref().unwrap_or("-"))
+        }
+        R::Range { start, end } => {
+            format!("Range:{}:{}", start.is_some(), end.is_some())
+        }
+        R::Let(_) => "Let".into(),
+        R::Macro { name, outcome } => {
+            format!("Macro:{name}:{}", raw_expr_detail(outcome))
+        }
+        R::MacroSingle(_) => "MacroSingle".into(),
+        R::MacroList(es) => format!("MacroList:{}", es.len()),
+        R::MacroNone => "MacroNone".into(),
+        R::Path { segments, qself } => {
+            format!("Path:{}:{qself}", segments.join("::"))
+        }
+        R::Lit { kind, text } => format!("Lit:{kind}:{text}"),
+        R::Other(k) => format!("Other:{k}"),
+        R::StmtLocal { init, diverge } => format!(
+            "StmtLocal:{}:{}",
+            init.is_some(),
+            diverge.is_some()
+        ),
+        R::StmtExpr(_) => "StmtExpr".into(),
+        R::StmtMacro { name, outcome } => {
+            format!("StmtMacro:{name}:{}", raw_expr_detail(outcome))
+        }
+        R::StmtOther(k) => format!("StmtOther:{k}"),
+    }
+}
+
+fn raw_type_detail(t: &RawType) -> String {
+    match t {
+        RawType::Path { segments, args } => format!(
+            "Path:{}:{}",
+            segments.join("::"),
+            args.iter()
+                .map(|a| match a {
+                    RawGenericArg::Type(_) => "type",
+                    RawGenericArg::Const(_) => "const",
+                    RawGenericArg::Other(_) => "other",
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        RawType::Array { .. } => "Array".into(),
+        RawType::Tuple(es) => format!("Tuple:{}", es.len()),
+        RawType::Reference(_) => "Reference".into(),
+        RawType::Paren(_) => "Paren".into(),
+        RawType::Group(_) => "Group".into(),
+        RawType::Other(k) => format!("Other:{k}"),
+    }
+}
+
+fn raw_pat_detail_str(p: &RawPat) -> String {
+    match p {
+        RawPat::Ident(n) => format!("Ident:{n}"),
+        RawPat::Wild => "Wild".into(),
+        RawPat::Tuple(es) => format!("Tuple:{}", es.len()),
+        RawPat::TupleStruct { segments, elems } => format!(
+            "TupleStruct:{}:{}",
+            segments.join("::"),
+            elems.len()
+        ),
+        RawPat::Struct { segments, fields } => format!(
+            "Struct:{}:{}",
+            segments.join("::"),
+            fields
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        RawPat::Or(cs) => format!("Or:{}", cs.len()),
+        RawPat::Paren(_) => "Paren".into(),
+        RawPat::Reference(_) => "Reference".into(),
+        RawPat::Type(_) => "Type".into(),
+        RawPat::Other(k) => format!("Other:{k}"),
+    }
+}
+
+fn deriv_detail(d: &ValueTyDeriv) -> String {
+    use ValueTyDeriv as D;
+    match d {
+        D::Lit { kind, text } => format!("Lit:{kind}:{text}"),
+        D::Path { segments, bits_width } => format!(
+            "Path:{}:{}",
+            segments.join("::"),
+            bits_width.is_some()
+        ),
+        D::Field { member, named, .. } => {
+            format!("Field:{member}:{named}")
+        }
+        D::MethodCall { method, turbo, .. } => {
+            format!("MethodCall:{method}:{}", turbo.len())
+        }
+        D::Call { turbo, .. } => format!("Call:{}", turbo.len()),
+        D::Index { .. } => "Index".into(),
+        D::Binary { op, .. } => format!("Binary:{op}"),
+        D::Unary { op, .. } => format!("Unary:{op}"),
+        D::Cast { ty, .. } => {
+            format!("Cast:{}", raw_type_detail(ty))
+        }
+        D::Reference(_) => "Reference".into(),
+        D::Paren(_) => "Paren".into(),
+        D::Group(_) => "Group".into(),
+        D::Tuple(_) => "Tuple".into(),
+        D::Array(_) => "Array".into(),
+        D::Repeat { .. } => "Repeat".into(),
+        D::Struct { ty, rest, .. } => format!(
+            "Struct:{}:{}",
+            raw_type_detail(ty),
+            rest.is_some()
+        ),
+        D::StructField { name, .. } => {
+            format!("StructField:{}", name.as_deref().unwrap_or("-"))
+        }
+        D::Range { start, end } => {
+            format!("Range:{}:{}", start.is_some(), end.is_some())
+        }
+        D::If { else_branch, .. } => {
+            format!("If:{}", else_branch.is_some())
+        }
+        D::Match { .. } => "Match".into(),
+        D::Arm { .. } => "Arm".into(),
+        D::Block(_) => "Block".into(),
+        D::StmtExpr(_) => "StmtExpr".into(),
+        D::StmtLocal => "StmtLocal".into(),
+        D::StmtMacro { name, outcome } => {
+            format!("StmtMacro:{name}:{}", deriv_detail(outcome))
+        }
+        D::StmtOther(k) => format!("StmtOther:{k}"),
+        D::Macro { name, outcome } => {
+            format!("Macro:{name}:{}", deriv_detail(outcome))
+        }
+        D::MacroSingle(_) => "MacroSingle".into(),
+        D::MacroList(_) => "MacroList".into(),
+        D::MacroNone => "MacroNone".into(),
+        D::Return => "Return".into(),
+        D::Let(_) => "Let".into(),
+        D::While => "While".into(),
+        D::ForLoop => "ForLoop".into(),
+        D::Loop => "Loop".into(),
+        D::Assign => "Assign".into(),
+        D::Other(k) => format!("Other:{k}"),
+        D::Cons(..) => "Cons".into(),
+        D::Nil => "Nil".into(),
+    }
+}

@@ -293,6 +293,85 @@ pub mod pure {
         }
     }
 
+
+    /// Sticky bit of the infinite posit pattern strictly
+    /// beyond the guard position: any `pattern_bit(p)` for
+    /// `p` in `[n + 1, n + 600)`, in closed form by pattern
+    /// region (regime / exponent / fraction). The literal
+    /// 600-iteration scan unrolls to a module Verilator
+    /// cannot lint (gate-optimization memory blowup on the
+    /// 4 MB QuireAccCL emission); this is the same predicate
+    /// evaluated by region. Fraction bits end by pattern
+    /// position `1 + regime + es + msb`; a longer regime is
+    /// all-ones/all-zeros there and saturation / minpos in
+    /// `encode_wide` decides, exactly as the scan bound did.
+    fn pattern_sticky(
+        n: i32,
+        k: i32,
+        e: i32,
+        es: u32,
+        sig: Bits<512>,
+        msb: i32,
+        sticky: bool,
+    ) -> bool {
+        if sticky {
+            return true;
+        }
+        let lo = n as i64 + 1;
+        let hi = n as i64 + 599;
+        let regime_len: i64 = if k >= 0 {
+            k as i64 + 2
+        } else {
+            (k as i64).wrapping_neg() + 1
+        };
+        // Regime region: p in [1, regime_len]. For k >= 0
+        // the ones run to p = k + 1; for k < 0 the single
+        // terminator one is at p = regime_len.
+        if k >= 0 {
+            if lo <= k as i64 + 1 {
+                return true;
+            }
+        } else if lo <= regime_len && regime_len <= hi {
+            return true;
+        }
+        // Exponent region: p in [1 + regime_len,
+        // regime_len + es], bit e[es - 1 - (p - 1 -
+        // regime_len)].
+        let exp_lo = 1 + regime_len;
+        let exp_hi = regime_len + es as i64;
+        let a = if lo > exp_lo { lo } else { exp_lo };
+        let b = if hi < exp_hi { hi } else { exp_hi };
+        if a <= b {
+            let bit_lo = es as i64 - 1 - (b - 1 - regime_len);
+            let bit_hi = es as i64 - 1 - (a - 1 - regime_len);
+            let mask = (1i64.wrapping_shl((bit_hi + 1) as u32) - 1)
+                ^ (1i64.wrapping_shl(bit_lo as u32) - 1);
+            if e as i64 & mask != 0 {
+                return true;
+            }
+        }
+        // Fraction region: p >= 1 + regime_len + es, bit
+        // sig[msb + regime_len + es - p] (sbit >= 0).
+        let frac_lo = 1 + regime_len + es as i64;
+        let a = if lo > frac_lo { lo } else { frac_lo };
+        let frac_hi = msb as i64 + regime_len + es as i64;
+        let b = if hi < frac_hi { hi } else { frac_hi };
+        if a <= b {
+            let sbit_hi = frac_hi - a;
+            let sbit_lo = frac_hi - b;
+            let s_lo = if sbit_lo > 0 { sbit_lo } else { 0 };
+            let s_hi = if sbit_hi < 511 { sbit_hi } else { 511 };
+            if s_lo <= s_hi {
+                let window =
+                    (sig << ((511 - s_hi) as usize)) >> ((511 - s_hi + s_lo) as usize);
+                if !window.is_zero() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Encode `(neg, sig, exp, sticky)` — value
     /// `(-1)^neg * (sig + eps) * 2^exp` with
     /// `0 <= eps < 1` present iff `sticky` — to a posit
@@ -340,18 +419,7 @@ pub mod pure {
             p = p.wrapping_add(1);
         }
         let guard = pattern_bit(n, k, e, es, sig, msb);
-        let mut sticky_out = sticky;
-        let mut q = n.wrapping_add(1);
-        // Fraction bits end by pattern position
-        // 1+regime+es+msb; 600 iterations bound every case
-        // (a longer regime is all-ones/all-zeros there and
-        // saturation / minpos below decides).
-        while q < n.wrapping_add(600) && !sticky_out {
-            if pattern_bit(q, k, e, es, sig, msb) {
-                sticky_out = true;
-            }
-            q = q.wrapping_add(1);
-        }
+        let sticky_out = pattern_sticky(n, k, e, es, sig, msb, sticky);
         if guard && (sticky_out || code & 1 != 0) {
             code = code.wrapping_add(1);
         }

@@ -179,6 +179,28 @@ pub enum Sort {
     /// Mathematical integers (QF_LIA): count projections where
     /// bit-blasting subtraction chains explodes solver time.
     Int,
+    /// Inductive datatype sort (spec datatypes), named by its
+    /// SMT-LIB sort name. The definition rides on the query
+    /// (`Query::define_datatype`, or a `FunDef` carrying it)
+    /// and emits as `declare-datatypes`. `&'static str` keeps
+    /// `Sort: Copy`; source-defined names are interned once
+    /// at registry parse (bounded by the source set).
+    Data(&'static str),
+}
+
+impl Sort {
+    /// SMT-LIB spelling of this sort.
+    pub fn smt(self) -> String {
+        match self {
+            Sort::Bool => "Bool".to_string(),
+            Sort::Bv(w) => format!("(_ BitVec {w})"),
+            Sort::Int => "Int".to_string(),
+            Sort::Data(name) => smt_name(name),
+        }
+    }
+    pub fn is_data(self) -> bool {
+        matches!(self, Sort::Data(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -206,6 +228,293 @@ pub enum Expr {
     /// Extract bits [hi:lo].
     Extract(Box<Expr>, u32, u32),
     Concat(Box<Expr>, Box<Expr>),
+    /// Tier 2 named spec application: `spec__name__hash(args)`,
+    /// carrying its return sort (Bool for predicate specs,
+    /// BV/Int for value specs), defined by a `FunDef` carried
+    /// on the query
+    /// and emitted as SMT-LIB `define-fun`. The definition is
+    /// closed (body free variables are exactly its parameters,
+    /// plus nested spec applications); call-site leaves ride
+    /// as arguments, so substitution/renaming/projection
+    /// classification see them through the argument list.
+    App(String, Vec<Expr>, Sort),
+    /// Unbounded quantification: `(forall ((x Sort) ..) body)`.
+    /// Body is Bool; bound variables shadow free variables of
+    /// the same name inside the body (rename/subst/free_vars
+    /// are binder-aware, subst is capture-avoiding).
+    Forall(Vec<(String, Sort)>, Box<Expr>),
+    /// Unbounded existential, same binder discipline.
+    Exists(Vec<(String, Sort)>, Box<Expr>),
+    /// Inductive-datatype application: constructor, selector,
+    /// or tester head (tester spelled `(_ is Ctor)`), with
+    /// its result sort. Distinct from `App` (spec definition
+    /// application): the head is declared by the datatype
+    /// definition on the query, never a `FunDef`.
+    DataApp(String, Vec<Expr>, Sort),
+}
+
+/// One inductive datatype definition (spec datatype):
+/// constructors with named selector fields, emitted as one
+/// `declare-datatypes` group member. Field sorts may be
+/// scalar/bool/Int or `Sort::Data` (self or a sibling in the
+/// same query group: mutual datatypes). Selector names must
+/// be unique across the whole query group (SMT-LIB rule);
+/// source lowering mangles them `Type_Ctor_<i>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataTypeDef {
+    pub name: &'static str,
+    /// (constructor name, [(selector name, field sort)])
+    pub ctors: Vec<(String, Vec<(String, Sort)>)>,
+}
+
+impl DataTypeDef {
+    pub fn new(
+        name: &'static str,
+        ctors: Vec<(String, Vec<(String, Sort)>)>,
+    ) -> Result<DataTypeDef, String> {
+        if ctors.is_empty() {
+            return Err(format!(
+                "datatype `{name}` has no constructors (named refusal)"
+            ));
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for (ctor, fields) in &ctors {
+            if seen.contains(&ctor.as_str()) {
+                return Err(format!(
+                    "datatype `{name}`: duplicate constructor `{ctor}` (named refusal)"
+                ));
+            }
+            seen.push(ctor.as_str());
+            for (sel, _) in fields {
+                if seen.contains(&sel.as_str()) {
+                    return Err(format!(
+                        "datatype `{name}`: duplicate constructor/selector `{sel}` (named refusal)"
+                    ));
+                }
+                seen.push(sel.as_str());
+            }
+        }
+        Ok(DataTypeDef { name, ctors })
+    }
+    pub fn sort(&self) -> Sort {
+        Sort::Data(self.name)
+    }
+    fn ctor(&self, ctor: &str) -> Result<&Vec<(String, Sort)>, String> {
+        self.ctors
+            .iter()
+            .find(|(c, _)| c == ctor)
+            .map(|(_, f)| f)
+            .ok_or_else(|| {
+                format!(
+                    "datatype `{}` has no constructor `{ctor}` (named refusal)",
+                    self.name
+                )
+            })
+    }
+    /// Constructor application, sort-checked against the
+    /// declared field sorts.
+    pub fn construct(&self, ctor: &str, args: Vec<Expr>) -> Result<Expr, String> {
+        let fields = self.ctor(ctor)?;
+        if args.len() != fields.len() {
+            return Err(format!(
+                "constructor `{ctor}` of datatype `{}` takes {} field(s), got {} (named refusal)",
+                self.name,
+                fields.len(),
+                args.len()
+            ));
+        }
+        for ((sel, sort), arg) in fields.iter().zip(args.iter()) {
+            if arg.sort() != *sort {
+                return Err(format!(
+                    "constructor `{ctor}` field `{sel}`: argument sort {:?} != field sort {sort:?} (named refusal)",
+                    arg.sort()
+                ));
+            }
+        }
+        Ok(Expr::DataApp(ctor.to_string(), args, self.sort()))
+    }
+    /// Constructor tester `((_ is Ctor) e)`, Bool-sorted.
+    pub fn is_ctor(&self, ctor: &str, e: Expr) -> Result<Expr, String> {
+        self.ctor(ctor)?;
+        if e.sort() != self.sort() {
+            return Err(format!(
+                "tester for `{ctor}`: operand sort {:?} != datatype `{}` (named refusal)",
+                e.sort(),
+                self.name
+            ));
+        }
+        Ok(Expr::DataApp(
+            format!("(_ is {})", smt_name(ctor)),
+            vec![e],
+            Sort::Bool,
+        ))
+    }
+    /// Selector application for field `idx` of `ctor`.
+    pub fn select(&self, ctor: &str, idx: usize, e: Expr) -> Result<Expr, String> {
+        let fields = self.ctor(ctor)?;
+        let (sel, sort) = fields.get(idx).ok_or_else(|| {
+            format!(
+                "constructor `{ctor}` of datatype `{}` has no field {idx} (named refusal)",
+                self.name
+            )
+        })?;
+        if e.sort() != self.sort() {
+            return Err(format!(
+                "selector `{sel}`: operand sort {:?} != datatype `{}` (named refusal)",
+                e.sort(),
+                self.name
+            ));
+        }
+        Ok(Expr::DataApp(sel.clone(), vec![e], *sort))
+    }
+}
+
+/// One named spec definition (Tier 2 formal object): a
+/// parameterized predicate/value function emitted as SMT-LIB
+/// `define-fun`. `name` is the mangled definition name
+/// (`spec__<source>__<body-hash>`), unique per body so two
+/// same-named specs with different bodies (different
+/// specializations) never collide in one query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FunDef {
+    pub name: String,
+    pub params: Vec<(String, Sort)>,
+    pub body: Expr,
+    /// Recursive definition: a self-recursive definition is
+    /// emitted `define-fun-rec`; a mutually recursive group
+    /// (a cycle of definitions, every member recursive) is
+    /// emitted as one `define-funs-rec`. A cycle containing a
+    /// non-recursive member refuses by name at emission.
+    pub recursive: bool,
+    /// Inductive datatypes this definition references
+    /// (parameter/return/body sorts). Registering the
+    /// definition on a query registers these too, so the
+    /// datatype declaration always precedes its uses.
+    pub datatypes: Vec<DataTypeDef>,
+}
+
+impl FunDef {
+    /// Mangled definition name for a source spec name + body.
+    pub fn mangled_name(source: &str, params: &[(String, Sort)], body: &Expr) -> String {
+        // FNV-1a over the Debug form: deterministic across runs
+        // and processes (unlike DefaultHasher), which verdict
+        // reproducibility requires.
+        let text = format!("{params:?}{body:?}");
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in text.bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("spec__{source}__{h:016x}")
+    }
+
+    /// Group identity hash for a mutually recursive spec
+    /// group: FNV-1a over every member's (source name,
+    /// params, placeholder-form body) in the given order
+    /// (callers pass a canonical order). Every member's
+    /// mangled name carries this hash, so the group is one
+    /// identity: changing any member renames all of them.
+    pub fn group_hash(members: &[(&str, &[(String, Sort)], &Expr)]) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for (source, params, body) in members {
+            let text = format!("{source}{params:?}{body:?}");
+            for b in text.bytes() {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        format!("{h:016x}")
+    }
+}
+
+/// Strongly connected components of the definition
+/// dependency graph (edges = applications in bodies),
+/// each component in definition order. Reachability-based;
+/// definition counts are small.
+pub fn def_sccs(defs: &[FunDef]) -> Vec<Vec<usize>> {
+    let n = defs.len();
+    let deps: Vec<Vec<usize>> = defs
+        .iter()
+        .map(|d| {
+            let mut names = Vec::new();
+            d.body.app_names(&mut names);
+            names
+                .iter()
+                .filter_map(|name| defs.iter().position(|o| &o.name == name))
+                .collect()
+        })
+        .collect();
+    let mut reach = vec![vec![false; n]; n];
+    for i in 0..n {
+        let mut stack = vec![i];
+        while let Some(u) = stack.pop() {
+            if reach[i][u] {
+                continue;
+            }
+            reach[i][u] = true;
+            stack.extend(deps[u].iter().copied());
+        }
+    }
+    let mut assigned = vec![false; n];
+    let mut sccs = Vec::new();
+    for i in 0..n {
+        if assigned[i] {
+            continue;
+        }
+        let comp: Vec<usize> = (0..n).filter(|&j| reach[i][j] && reach[j][i]).collect();
+        for &j in &comp {
+            assigned[j] = true;
+        }
+        sccs.push(comp);
+    }
+    sccs
+}
+
+/// Capture-avoiding substitution under a quantifier binder:
+/// bound names are removed from the map, and a binder whose
+/// name occurs free in a substituted value is alpha-renamed
+/// to a fresh `name__q<N>` first.
+fn subst_binder(
+    binders: &[(String, Sort)],
+    body: &Expr,
+    map: &BTreeMap<String, Expr>,
+) -> (Vec<(String, Sort)>, Expr) {
+    let mut inner: BTreeMap<String, Expr> = map
+        .iter()
+        .filter(|(k, _)| !binders.iter().any(|(n, _)| n == *k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut value_free: BTreeMap<String, Sort> = BTreeMap::new();
+    for v in inner.values() {
+        v.free_vars(&mut value_free);
+    }
+    let mut body = body.clone();
+    let mut out_binders = Vec::new();
+    for (name, sort) in binders {
+        if value_free.contains_key(name) {
+            let mut k = 0usize;
+            let fresh = loop {
+                let cand = format!("{name}__q{k}");
+                let mut bf = BTreeMap::new();
+                body.free_vars(&mut bf);
+                if !bf.contains_key(&cand)
+                    && !value_free.contains_key(&cand)
+                    && !binders.iter().any(|(n, _)| n == &cand)
+                {
+                    break cand;
+                }
+                k += 1;
+            };
+            let rename_map: BTreeMap<String, Expr> =
+                [(name.clone(), Expr::var(fresh.clone(), *sort))].into();
+            body = body.subst(&rename_map);
+            out_binders.push((fresh, *sort));
+        } else {
+            out_binders.push((name.clone(), *sort));
+        }
+    }
+    let _ = &mut inner;
+    (out_binders, body.subst(&inner))
 }
 
 impl Expr {
@@ -221,6 +530,8 @@ impl Expr {
             | Expr::Implies(..)
             | Expr::Eq(..)
             | Expr::BvCmp(..) => Sort::Bool,
+            Expr::App(_, _, s) | Expr::DataApp(_, _, s) => *s,
+            Expr::Forall(..) | Expr::Exists(..) => Sort::Bool,
             Expr::Ite(_, a, _) => a.sort(),
             Expr::BvBin(_, a, _) => a.sort(),
             Expr::BvNot(a) | Expr::BvNeg(a) => a.sort(),
@@ -250,6 +561,61 @@ impl Expr {
     }
     pub fn int_var(name: impl Into<String>) -> Expr {
         Expr::var(name, Sort::Int)
+    }
+    pub fn forall(binders: Vec<(String, Sort)>, body: Expr) -> Expr {
+        assert_eq!(body.sort(), Sort::Bool, "forall body must be bool");
+        assert!(!binders.is_empty(), "forall needs a binder");
+        Expr::Forall(binders, Box::new(body))
+    }
+    pub fn exists(binders: Vec<(String, Sort)>, body: Expr) -> Expr {
+        assert_eq!(body.sort(), Sort::Bool, "exists body must be bool");
+        assert!(!binders.is_empty(), "exists needs a binder");
+        Expr::Exists(binders, Box::new(body))
+    }
+    /// Does this expression contain an unbounded quantifier?
+    pub fn has_quantifier(&self) -> bool {
+        match self {
+            Expr::Forall(..) | Expr::Exists(..) => true,
+            Expr::Not(a)
+            | Expr::BvNot(a)
+            | Expr::BvNeg(a)
+            | Expr::ZExt(a, _)
+            | Expr::SExt(a, _)
+            | Expr::Extract(a, ..) => a.has_quantifier(),
+            Expr::And(v) | Expr::Or(v) => v.iter().any(|e| e.has_quantifier()),
+            Expr::Implies(a, b)
+            | Expr::Eq(a, b)
+            | Expr::BvBin(_, a, b)
+            | Expr::BvCmp(_, a, b)
+            | Expr::Concat(a, b) => a.has_quantifier() || b.has_quantifier(),
+            Expr::Ite(c, a, b) => c.has_quantifier() || a.has_quantifier() || b.has_quantifier(),
+            Expr::App(_, args, _) | Expr::DataApp(_, args, _) => {
+                args.iter().any(|e| e.has_quantifier())
+            }
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => false,
+        }
+    }
+    /// Does this expression contain a datatype application?
+    pub fn has_data_app(&self) -> bool {
+        match self {
+            Expr::DataApp(..) => true,
+            Expr::Not(a)
+            | Expr::BvNot(a)
+            | Expr::BvNeg(a)
+            | Expr::ZExt(a, _)
+            | Expr::SExt(a, _)
+            | Expr::Extract(a, ..) => a.has_data_app(),
+            Expr::And(v) | Expr::Or(v) => v.iter().any(|e| e.has_data_app()),
+            Expr::Implies(a, b)
+            | Expr::Eq(a, b)
+            | Expr::BvBin(_, a, b)
+            | Expr::BvCmp(_, a, b)
+            | Expr::Concat(a, b) => a.has_data_app() || b.has_data_app(),
+            Expr::Ite(c, a, b) => c.has_data_app() || a.has_data_app() || b.has_data_app(),
+            Expr::App(_, args, _) => args.iter().any(|e| e.has_data_app()),
+            Expr::Forall(_, body) | Expr::Exists(_, body) => body.has_data_app(),
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => false,
+        }
     }
     pub fn not(self) -> Expr {
         assert_eq!(self.sort(), Sort::Bool);
@@ -340,6 +706,12 @@ impl Expr {
                 "bvadd" => "+",
                 "bvsub" => "-",
                 "bvmul" => "*",
+                // SMT-LIB Int div/mod are Euclidean; Rust
+                // truncation is built on top of these by
+                // div_trunc/rem_trunc below, never spelled
+                // directly for a Rust `/` or `%`.
+                "bvudiv" | "bvsdiv" => "div",
+                "bvurem" | "bvsrem" => "mod",
                 other => panic!("Int op {other} not in fragment"),
             }
         } else {
@@ -367,6 +739,66 @@ impl Expr {
     }
     pub fn srem(a: Expr, b: Expr) -> Expr {
         Self::bin("bvsrem", a, b)
+    }
+    /// Rust integer division (truncation toward zero) for
+    /// contract/spec predicates. BV: `bvsdiv`/`bvudiv` already
+    /// truncate (signed overflow INT_MIN/-1 wraps in BV; the
+    /// contract layer raises a named obligation for that case
+    /// instead of relying on the wrap, and likewise for a
+    /// zero denominator). Int: SMT-LIB `div` is Euclidean, so
+    /// truncation is encoded explicitly over absolute values:
+    /// q = sign * (|a| div |b|) with Euclidean div on
+    /// nonnegatives, where the two agree.
+    pub fn div_trunc(a: Expr, b: Expr, signed: bool) -> Expr {
+        match a.sort() {
+            Sort::Int => {
+                let abs = |e: &Expr| {
+                    Expr::ite(
+                        Expr::slt(e.clone(), Expr::int(0)),
+                        Expr::sub(Expr::int(0), e.clone()),
+                        e.clone(),
+                    )
+                };
+                let q = Self::bin("bvudiv", abs(&a), abs(&b));
+                let neg = Expr::or(vec![
+                    Expr::and(vec![
+                        Expr::slt(a.clone(), Expr::int(0)),
+                        Expr::sge(b.clone(), Expr::int(0)),
+                    ]),
+                    Expr::and(vec![Expr::sge(a, Expr::int(0)), Expr::slt(b, Expr::int(0))]),
+                ]);
+                Expr::ite(neg, Expr::sub(Expr::int(0), q.clone()), q)
+            }
+            Sort::Bv(_) => {
+                if signed {
+                    Self::sdiv(a, b)
+                } else {
+                    Self::udiv(a, b)
+                }
+            }
+            s => panic!("div_trunc on {s:?}"),
+        }
+    }
+    /// Rust integer remainder (sign of the dividend):
+    /// r = a - (a / b) * b with truncating division, in both
+    /// sorts (BV `bvsrem`/`bvurem` already have this reading;
+    /// the Int form is built from div_trunc so the Euclidean
+    /// SMT `mod` never leaks into a Rust `%`).
+    pub fn rem_trunc(a: Expr, b: Expr, signed: bool) -> Expr {
+        match a.sort() {
+            Sort::Int => {
+                let q = Self::div_trunc(a.clone(), b.clone(), true);
+                Expr::sub(a, Expr::mul(q, b))
+            }
+            Sort::Bv(_) => {
+                if signed {
+                    Self::srem(a, b)
+                } else {
+                    Self::urem(a, b)
+                }
+            }
+            s => panic!("rem_trunc on {s:?}"),
+        }
     }
     pub fn bvand(a: Expr, b: Expr) -> Expr {
         Self::bin("bvand", a, b)
@@ -429,6 +861,31 @@ impl Expr {
     pub fn sext(self, w: u32) -> Expr {
         match self.sort() {
             Sort::Bv(x) if x == w => self,
+            // Constant-fold literal extension: the signed
+            // overflow lower bound is MIN sign-extended, and
+            // an unfolded SExt of a literal has no SV form in
+            // the refinement miter (refused by name there),
+            // which silently reclassified ExecuteCL/SerDivCL
+            // from solver-Unknown to miter-refused.
+            Sort::Bv(x) if x < w && w <= 128 => match self {
+                Expr::Bv(v, _) => {
+                    let mask = if x >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << x) - 1
+                    };
+                    let v = v & mask;
+                    let sign = x > 0 && (v >> (x - 1)) & 1 == 1;
+                    let ext = if sign { v | !mask } else { v };
+                    let wmask = if w >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << w) - 1
+                    };
+                    Expr::Bv(ext & wmask, w)
+                }
+                other => Expr::SExt(Box::new(other), w),
+            },
             Sort::Bv(x) if x < w => Expr::SExt(Box::new(self), w),
             s => panic!("sext from {s:?} to {w}"),
         }
@@ -436,40 +893,89 @@ impl Expr {
     pub fn zext(self, w: u32) -> Expr {
         match self.sort() {
             Sort::Bv(x) if x == w => self,
+            Sort::Bv(x) if x < w && w <= 128 => match self {
+                Expr::Bv(v, _) => {
+                    let mask = if x >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << x) - 1
+                    };
+                    Expr::Bv(v & mask, w)
+                }
+                other => Expr::ZExt(Box::new(other), w),
+            },
             Sort::Bv(x) if x < w => Expr::ZExt(Box::new(self), w),
             s => panic!("zext from {s:?} to {w}"),
         }
     }
     /// Rename variables through `f` (used for cycle unrolling).
     pub fn rename(&self, f: &dyn Fn(&str) -> String) -> Expr {
+        self.rename_bound(f, &[])
+    }
+    fn rename_bound(&self, f: &dyn Fn(&str) -> String, bound: &[String]) -> Expr {
         match self {
-            Expr::Var(n, s) => Expr::Var(f(n), *s),
+            Expr::Var(n, s) => {
+                if bound.iter().any(|b| b == n) {
+                    self.clone()
+                } else {
+                    Expr::Var(f(n), *s)
+                }
+            }
             Expr::Bool(_) | Expr::Bv(..) => self.clone(),
-            Expr::Not(a) => Expr::Not(Box::new(a.rename(f))),
-            Expr::And(v) => Expr::And(v.iter().map(|e| e.rename(f)).collect()),
-            Expr::Or(v) => Expr::Or(v.iter().map(|e| e.rename(f)).collect()),
-            Expr::Implies(a, b) => {
-                Expr::Implies(Box::new(a.rename(f)), Box::new(b.rename(f)))
-            }
-            Expr::Eq(a, b) => Expr::Eq(Box::new(a.rename(f)), Box::new(b.rename(f))),
-            Expr::Ite(c, a, b) => Expr::Ite(
-                Box::new(c.rename(f)),
-                Box::new(a.rename(f)),
-                Box::new(b.rename(f)),
+            Expr::Not(a) => Expr::Not(Box::new(a.rename_bound(f, bound))),
+            Expr::And(v) => Expr::And(v.iter().map(|e| e.rename_bound(f, bound)).collect()),
+            Expr::Or(v) => Expr::Or(v.iter().map(|e| e.rename_bound(f, bound)).collect()),
+            Expr::Implies(a, b) => Expr::Implies(
+                Box::new(a.rename_bound(f, bound)),
+                Box::new(b.rename_bound(f, bound)),
             ),
-            Expr::BvBin(op, a, b) => {
-                Expr::BvBin(op, Box::new(a.rename(f)), Box::new(b.rename(f)))
+            Expr::Eq(a, b) => Expr::Eq(
+                Box::new(a.rename_bound(f, bound)),
+                Box::new(b.rename_bound(f, bound)),
+            ),
+            Expr::Ite(c, a, b) => Expr::Ite(
+                Box::new(c.rename_bound(f, bound)),
+                Box::new(a.rename_bound(f, bound)),
+                Box::new(b.rename_bound(f, bound)),
+            ),
+            Expr::BvBin(op, a, b) => Expr::BvBin(
+                op,
+                Box::new(a.rename_bound(f, bound)),
+                Box::new(b.rename_bound(f, bound)),
+            ),
+            Expr::BvCmp(op, a, b) => Expr::BvCmp(
+                op,
+                Box::new(a.rename_bound(f, bound)),
+                Box::new(b.rename_bound(f, bound)),
+            ),
+            Expr::BvNot(a) => Expr::BvNot(Box::new(a.rename_bound(f, bound))),
+            Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.rename_bound(f, bound))),
+            Expr::ZExt(a, w) => Expr::ZExt(Box::new(a.rename_bound(f, bound)), *w),
+            Expr::SExt(a, w) => Expr::SExt(Box::new(a.rename_bound(f, bound)), *w),
+            Expr::Extract(a, hi, lo) => Expr::Extract(Box::new(a.rename_bound(f, bound)), *hi, *lo),
+            Expr::Concat(a, b) => Expr::Concat(
+                Box::new(a.rename_bound(f, bound)),
+                Box::new(b.rename_bound(f, bound)),
+            ),
+            Expr::App(name, args, s) => Expr::App(
+                name.clone(),
+                args.iter().map(|a| a.rename_bound(f, bound)).collect(),
+                *s,
+            ),
+            Expr::DataApp(name, args, s) => Expr::DataApp(
+                name.clone(),
+                args.iter().map(|a| a.rename_bound(f, bound)).collect(),
+                *s,
+            ),
+            Expr::Forall(binders, body) => {
+                let mut inner: Vec<String> = bound.to_vec();
+                inner.extend(binders.iter().map(|(n, _)| n.clone()));
+                Expr::Forall(binders.clone(), Box::new(body.rename_bound(f, &inner)))
             }
-            Expr::BvCmp(op, a, b) => {
-                Expr::BvCmp(op, Box::new(a.rename(f)), Box::new(b.rename(f)))
-            }
-            Expr::BvNot(a) => Expr::BvNot(Box::new(a.rename(f))),
-            Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.rename(f))),
-            Expr::ZExt(a, w) => Expr::ZExt(Box::new(a.rename(f)), *w),
-            Expr::SExt(a, w) => Expr::SExt(Box::new(a.rename(f)), *w),
-            Expr::Extract(a, hi, lo) => Expr::Extract(Box::new(a.rename(f)), *hi, *lo),
-            Expr::Concat(a, b) => {
-                Expr::Concat(Box::new(a.rename(f)), Box::new(b.rename(f)))
+            Expr::Exists(binders, body) => {
+                let mut inner: Vec<String> = bound.to_vec();
+                inner.extend(binders.iter().map(|(n, _)| n.clone()));
+                Expr::Exists(binders.clone(), Box::new(body.rename_bound(f, &inner)))
             }
         }
     }
@@ -494,12 +1000,295 @@ impl Expr {
             Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.subst(map))),
             Expr::ZExt(a, w) => a.subst(map).zext(*w),
             Expr::SExt(a, w) => a.subst(map).sext(*w),
+            Expr::Extract(a, hi, lo) => Expr::Extract(Box::new(a.subst(map)), *hi, *lo),
+            Expr::Concat(a, b) => Expr::Concat(Box::new(a.subst(map)), Box::new(b.subst(map))),
+            Expr::App(name, args, s) => Expr::App(
+                name.clone(),
+                args.iter().map(|a| a.subst(map)).collect(),
+                *s,
+            ),
+            Expr::DataApp(name, args, s) => Expr::DataApp(
+                name.clone(),
+                args.iter().map(|a| a.subst(map)).collect(),
+                *s,
+            ),
+            Expr::Forall(binders, body) => {
+                let (binders, body) = subst_binder(binders, body, map);
+                Expr::Forall(binders, Box::new(body))
+            }
+            Expr::Exists(binders, body) => {
+                let (binders, body) = subst_binder(binders, body, map);
+                Expr::Exists(binders, Box::new(body))
+            }
+        }
+    }
+    /// Substitute variables from `map` and constant-fold:
+    /// boolean/BV/Int literals propagate through operators,
+    /// `ite` with a constant condition or equal branches
+    /// collapses, equality/comparison of equal or constant
+    /// sides folds, and add/sub-by-zero identities apply.
+    /// Semantics-preserving by construction (every fold is a
+    /// literal evaluation or a syntactic identity); the
+    /// differential gate is `sliced_step_proof_differential`.
+    /// This is the constant-propagation half of sliced step
+    /// proofs: case constants (e.g. pending-batch occupancies)
+    /// substituted into a cone-of-influence slice collapse
+    /// loop unrolls and mux trees that otherwise dominate
+    /// solver cost on large encodings.
+    pub fn simplify(&self, map: &BTreeMap<String, Expr>) -> Expr {
+        fn const_val(e: &Expr) -> Option<u128> {
+            match e {
+                Expr::Bool(b) => Some(*b as u128),
+                Expr::Bv(v, _) => Some(*v),
+                _ => None,
+            }
+        }
+        fn literal_like(e: &Expr, v: u128) -> Expr {
+            match e.sort() {
+                Sort::Bool => Expr::Bool(v != 0),
+                Sort::Int => Expr::int(v as i128),
+                Sort::Bv(w) => Expr::bv(v, w),
+                Sort::Data(name) => {
+                    panic!("simplify: literal of datatype sort `{name}` (encoder bug)")
+                }
+            }
+        }
+        match self {
+            Expr::Var(n, _) => map.get(n).cloned().unwrap_or_else(|| self.clone()),
+            Expr::Bool(_) | Expr::Bv(..) => self.clone(),
+            Expr::Not(a) => a.simplify(map).not(),
+            Expr::And(v) => Expr::and(v.iter().map(|e| e.simplify(map)).collect()),
+            Expr::Or(v) => Expr::or(v.iter().map(|e| e.simplify(map)).collect()),
+            Expr::Implies(a, b) => Expr::implies(a.simplify(map), b.simplify(map)),
+            Expr::Eq(a, b) => {
+                let (a, b) = (a.simplify(map), b.simplify(map));
+                if a == b {
+                    return Expr::Bool(true);
+                }
+                match (const_val(&a), const_val(&b)) {
+                    (Some(x), Some(y)) => Expr::Bool(x == y),
+                    _ => Expr::eq(a, b),
+                }
+            }
+            Expr::Ite(c, a, b) => {
+                let c = c.simplify(map);
+                match c {
+                    Expr::Bool(true) => a.simplify(map),
+                    Expr::Bool(false) => b.simplify(map),
+                    c => {
+                        let (a, b) = (a.simplify(map), b.simplify(map));
+                        if a == b {
+                            a
+                        } else {
+                            Expr::ite(c, a, b)
+                        }
+                    }
+                }
+            }
+            Expr::BvBin(op, a, b) => {
+                let (a, b) = (a.simplify(map), b.simplify(map));
+                if const_val(&a).is_some() && const_val(&b).is_some() {
+                    let e = Expr::BvBin(op, Box::new(a), Box::new(b));
+                    let v = e.eval(&BTreeMap::new());
+                    return literal_like(&e, v);
+                }
+                match (*op, const_val(&a), const_val(&b)) {
+                    ("bvadd" | "+", Some(0), _) => return b,
+                    ("bvadd" | "+", _, Some(0)) => return a,
+                    ("bvsub" | "-", _, Some(0)) => return a,
+                    _ => {}
+                }
+                Expr::BvBin(op, Box::new(a), Box::new(b))
+            }
+            Expr::BvCmp(op, a, b) => {
+                let (a, b) = (a.simplify(map), b.simplify(map));
+                if a == b {
+                    return Expr::Bool(matches!(
+                        *op,
+                        "bvule" | "bvuge" | "bvsle" | "bvsge" | "<=" | ">="
+                    ));
+                }
+                if const_val(&a).is_some() && const_val(&b).is_some() {
+                    let e = Expr::BvCmp(op, Box::new(a), Box::new(b));
+                    return Expr::Bool(e.eval(&BTreeMap::new()) != 0);
+                }
+                Expr::BvCmp(op, Box::new(a), Box::new(b))
+            }
+            Expr::BvNot(a) => {
+                let a = a.simplify(map);
+                if const_val(&a).is_some() {
+                    let e = Expr::BvNot(Box::new(a));
+                    let v = e.eval(&BTreeMap::new());
+                    return literal_like(&e, v);
+                }
+                Expr::BvNot(Box::new(a))
+            }
+            Expr::BvNeg(a) => {
+                let a = a.simplify(map);
+                if const_val(&a).is_some() {
+                    let e = Expr::BvNeg(Box::new(a));
+                    let v = e.eval(&BTreeMap::new());
+                    return literal_like(&e, v);
+                }
+                Expr::BvNeg(Box::new(a))
+            }
+            Expr::ZExt(a, w) => {
+                let a = a.simplify(map);
+                match const_val(&a) {
+                    Some(v) => Expr::bv(v, *w),
+                    None => a.zext(*w),
+                }
+            }
+            Expr::SExt(a, w) => {
+                let a = a.simplify(map);
+                if const_val(&a).is_some() {
+                    let e = a.sext(*w);
+                    return Expr::bv(e.eval(&BTreeMap::new()), *w);
+                }
+                a.sext(*w)
+            }
             Expr::Extract(a, hi, lo) => {
-                Expr::Extract(Box::new(a.subst(map)), *hi, *lo)
+                let a = a.simplify(map);
+                match const_val(&a) {
+                    Some(v) => Expr::bv((v >> lo) & ((1u128 << (hi - lo + 1)) - 1), hi - lo + 1),
+                    None => Expr::Extract(Box::new(a), *hi, *lo),
+                }
             }
             Expr::Concat(a, b) => {
-                Expr::Concat(Box::new(a.subst(map)), Box::new(b.subst(map)))
+                Expr::Concat(Box::new(a.simplify(map)), Box::new(b.simplify(map)))
             }
+            Expr::App(name, args, s) => Expr::App(
+                name.clone(),
+                args.iter().map(|e| e.simplify(map)).collect(),
+                *s,
+            ),
+            Expr::DataApp(name, args, s) => Expr::DataApp(
+                name.clone(),
+                args.iter().map(|e| e.simplify(map)).collect(),
+                *s,
+            ),
+            Expr::Forall(binders, body) => {
+                let inner: BTreeMap<String, Expr> = map
+                    .iter()
+                    .filter(|(k, _)| !binders.iter().any(|(n, _)| n == *k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                Expr::Forall(binders.clone(), Box::new(body.simplify(&inner)))
+            }
+            Expr::Exists(binders, body) => {
+                let inner: BTreeMap<String, Expr> = map
+                    .iter()
+                    .filter(|(k, _)| !binders.iter().any(|(n, _)| n == *k))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                Expr::Exists(binders.clone(), Box::new(body.simplify(&inner)))
+            }
+        }
+    }
+    /// Spec application names referenced by this expression.
+    pub fn app_names(&self, out: &mut Vec<String>) {
+        match self {
+            Expr::App(name, args, _) => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+                for a in args {
+                    a.app_names(out);
+                }
+            }
+            Expr::Not(a)
+            | Expr::BvNot(a)
+            | Expr::BvNeg(a)
+            | Expr::ZExt(a, _)
+            | Expr::SExt(a, _)
+            | Expr::Extract(a, ..) => a.app_names(out),
+            Expr::And(v) | Expr::Or(v) => v.iter().for_each(|e| e.app_names(out)),
+            Expr::Implies(a, b)
+            | Expr::Eq(a, b)
+            | Expr::BvBin(_, a, b)
+            | Expr::BvCmp(_, a, b)
+            | Expr::Concat(a, b) => {
+                a.app_names(out);
+                b.app_names(out);
+            }
+            Expr::Ite(c, a, b) => {
+                c.app_names(out);
+                a.app_names(out);
+                b.app_names(out);
+            }
+            Expr::Forall(_, body) | Expr::Exists(_, body) => body.app_names(out),
+            Expr::DataApp(_, args, _) => args.iter().for_each(|e| e.app_names(out)),
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
+        }
+    }
+    /// Expand spec applications by substitution of their
+    /// definitions (the Tier 1 form). Differential gate
+    /// against the define-fun form; also the concrete-eval
+    /// path. Definitions must be acyclic (validated at
+    /// lowering); a missing definition is an encoder bug.
+    pub fn expand_apps(&self, defs: &BTreeMap<String, FunDef>) -> Expr {
+        match self {
+            Expr::App(name, args, _) => {
+                let def = defs
+                    .get(name)
+                    .unwrap_or_else(|| panic!("expand_apps: no definition for `{name}`"));
+                assert!(
+                    !def.recursive,
+                    "expand_apps: recursive spec `{name}` has no finite expansion (named refusal; discharge via define-fun-rec/define-funs-rec)"
+                );
+                assert_eq!(
+                    def.params.len(),
+                    args.len(),
+                    "expand_apps: arity mismatch for `{name}`"
+                );
+                let subst: BTreeMap<String, Expr> = def
+                    .params
+                    .iter()
+                    .map(|(p, _)| p.clone())
+                    .zip(args.iter().map(|a| a.expand_apps(defs)))
+                    .collect();
+                def.body.expand_apps(defs).subst(&subst)
+            }
+            Expr::Not(a) => a.expand_apps(defs).not(),
+            Expr::And(v) => Expr::and(v.iter().map(|e| e.expand_apps(defs)).collect()),
+            Expr::Or(v) => Expr::or(v.iter().map(|e| e.expand_apps(defs)).collect()),
+            Expr::Implies(a, b) => Expr::implies(a.expand_apps(defs), b.expand_apps(defs)),
+            Expr::Eq(a, b) => Expr::eq(a.expand_apps(defs), b.expand_apps(defs)),
+            Expr::Ite(c, a, b) => Expr::ite(
+                c.expand_apps(defs),
+                a.expand_apps(defs),
+                b.expand_apps(defs),
+            ),
+            Expr::BvBin(op, a, b) => Expr::BvBin(
+                op,
+                Box::new(a.expand_apps(defs)),
+                Box::new(b.expand_apps(defs)),
+            ),
+            Expr::BvCmp(op, a, b) => Expr::BvCmp(
+                op,
+                Box::new(a.expand_apps(defs)),
+                Box::new(b.expand_apps(defs)),
+            ),
+            Expr::BvNot(a) => Expr::BvNot(Box::new(a.expand_apps(defs))),
+            Expr::BvNeg(a) => Expr::BvNeg(Box::new(a.expand_apps(defs))),
+            Expr::ZExt(a, w) => a.expand_apps(defs).zext(*w),
+            Expr::SExt(a, w) => a.expand_apps(defs).sext(*w),
+            Expr::Extract(a, hi, lo) => Expr::Extract(Box::new(a.expand_apps(defs)), *hi, *lo),
+            Expr::Concat(a, b) => {
+                Expr::Concat(Box::new(a.expand_apps(defs)), Box::new(b.expand_apps(defs)))
+            }
+            Expr::DataApp(name, args, s) => Expr::DataApp(
+                name.clone(),
+                args.iter().map(|a| a.expand_apps(defs)).collect(),
+                *s,
+            ),
+            Expr::Forall(binders, body) => {
+                Expr::Forall(binders.clone(), Box::new(body.expand_apps(defs)))
+            }
+            Expr::Exists(binders, body) => {
+                Expr::Exists(binders.clone(), Box::new(body.expand_apps(defs)))
+            }
+            Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => self.clone(),
         }
     }
     pub fn free_vars(&self, out: &mut BTreeMap<String, Sort>) {
@@ -508,9 +1297,11 @@ impl Expr {
                 out.insert(n.clone(), *s);
             }
             Expr::Bool(_) | Expr::Bv(..) => {}
-            Expr::Not(a) | Expr::BvNot(a) | Expr::BvNeg(a) | Expr::ZExt(a, _) | Expr::SExt(a, _) => {
-                a.free_vars(out)
-            }
+            Expr::Not(a)
+            | Expr::BvNot(a)
+            | Expr::BvNeg(a)
+            | Expr::ZExt(a, _)
+            | Expr::SExt(a, _) => a.free_vars(out),
             Expr::Extract(a, ..) => a.free_vars(out),
             Expr::And(v) | Expr::Or(v) => v.iter().for_each(|e| e.free_vars(out)),
             Expr::Implies(a, b)
@@ -525,6 +1316,19 @@ impl Expr {
                 c.free_vars(out);
                 a.free_vars(out);
                 b.free_vars(out);
+            }
+            Expr::App(_, args, _) | Expr::DataApp(_, args, _) => {
+                for a in args {
+                    a.free_vars(out);
+                }
+            }
+            Expr::Forall(binders, body) | Expr::Exists(binders, body) => {
+                let mut inner = BTreeMap::new();
+                body.free_vars(&mut inner);
+                for (n, _) in binders {
+                    inner.remove(n);
+                }
+                out.extend(inner);
             }
         }
     }
@@ -564,6 +1368,27 @@ impl Expr {
                         "+" => x + y,
                         "-" => x - y,
                         "*" => x * y,
+                        // Euclidean, matching SMT-LIB div/mod.
+                        // Division by zero is totalized by the
+                        // solvers; the guard obligation (see
+                        // contract lowering) excludes it, and
+                        // concrete eval mirrors the common
+                        // totalization (div x 0 = 0, mod x 0 = x
+                        // for the Euclidean reading used here).
+                        "div" => {
+                            if y == 0 {
+                                0
+                            } else {
+                                x.div_euclid(y)
+                            }
+                        }
+                        "mod" => {
+                            if y == 0 {
+                                x
+                            } else {
+                                x.rem_euclid(y)
+                            }
+                        }
                         other => panic!("eval Int op {other}"),
                     }) as u128;
                 }
@@ -714,6 +1539,15 @@ impl Expr {
                 }
             }
             Expr::Extract(a, hi, lo) => (a.eval(env) >> lo) & mask(hi - lo + 1),
+            Expr::App(name, _, _) => {
+                panic!("eval: spec application `{name}` has no definition in concrete evaluation (expand_apps first)")
+            }
+            Expr::DataApp(name, _, _) => {
+                panic!("eval: datatype application `{name}` is not concretely evaluable as a scalar (named refusal; SMT/Lean discharge only)")
+            }
+            Expr::Forall(..) | Expr::Exists(..) => {
+                panic!("eval: unbounded quantifier is not concretely evaluable (named refusal; SMT/Lean discharge only)")
+            }
             Expr::Concat(a, b) => {
                 let bw = match b.sort() {
                     Sort::Bv(w) => w,
@@ -727,10 +1561,21 @@ impl Expr {
         match self {
             Expr::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Expr::Bv(v, 0) => {
-                out.push_str(&format!("{}", *v as i128));
+                // Negative Int literals are not SMT-LIB
+                // numerals (cvc5 rejects `-7`); spell `(- 7)`.
+                let v = *v as i128;
+                if v < 0 {
+                    out.push_str(&format!("(- {})", -v));
+                } else {
+                    out.push_str(&format!("{v}"));
+                }
             }
             Expr::Bv(v, w) => {
-                let masked = if *w >= 128 { *v } else { v & ((1u128 << w) - 1) };
+                let masked = if *w >= 128 {
+                    *v
+                } else {
+                    v & ((1u128 << w) - 1)
+                };
                 out.push_str(&format!("(_ bv{masked} {w})"));
             }
             Expr::Var(n, _) => out.push_str(&smt_name(n)),
@@ -820,6 +1665,51 @@ impl Expr {
                 a.write_smt(out);
                 out.push(')');
             }
+            Expr::App(name, args, _) => {
+                if args.is_empty() {
+                    out.push_str(&smt_name(name));
+                } else {
+                    out.push('(');
+                    out.push_str(&smt_name(name));
+                    for a in args {
+                        out.push(' ');
+                        a.write_smt(out);
+                    }
+                    out.push(')');
+                }
+            }
+            Expr::DataApp(name, args, _) => {
+                // Head is already SMT-spelled (constructor /
+                // selector symbol, or `(_ is Ctor)` tester).
+                if args.is_empty() {
+                    out.push_str(name);
+                } else {
+                    out.push('(');
+                    out.push_str(name);
+                    for a in args {
+                        out.push(' ');
+                        a.write_smt(out);
+                    }
+                    out.push(')');
+                }
+            }
+            Expr::Forall(binders, body) | Expr::Exists(binders, body) => {
+                out.push_str(if matches!(self, Expr::Forall(..)) {
+                    "(forall ("
+                } else {
+                    "(exists ("
+                });
+                for (i, (name, sort)) in binders.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    let sort_s = sort.smt();
+                    out.push_str(&format!("({} {sort_s})", smt_name(name)));
+                }
+                out.push_str(") ");
+                body.write_smt(out);
+                out.push(')');
+            }
             Expr::Concat(a, b) => {
                 out.push_str("(concat ");
                 a.write_smt(out);
@@ -848,7 +1738,11 @@ impl fmt::Display for Expr {
 pub fn smt_name(n: &str) -> String {
     if n.chars()
         .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
-        && !n.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+        && !n
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_digit())
+            .unwrap_or(false)
     {
         n.to_string()
     } else {
@@ -857,10 +1751,16 @@ pub fn smt_name(n: &str) -> String {
 }
 
 /// One solver query: declarations are derived from the free
-/// variables of the assertions.
+/// variables of the assertions. Tier 2 spec definitions ride
+/// on the query and emit as `define-fun` before the asserts.
 #[derive(Clone, Debug, Default)]
 pub struct Query {
     pub asserts: Vec<Expr>,
+    pub defs: Vec<FunDef>,
+    /// Inductive datatype definitions, emitted as one
+    /// `declare-datatypes` group (mutual datatypes in one
+    /// group) before variables and definitions.
+    pub datatypes: Vec<DataTypeDef>,
 }
 
 impl Query {
@@ -871,20 +1771,108 @@ impl Query {
         assert_eq!(e.sort(), Sort::Bool);
         self.asserts.push(e);
     }
+    /// Register a spec definition. Re-registering the identical
+    /// definition is a no-op; the same mangled name with a
+    /// different body is an encoder bug (the name carries a
+    /// body hash, so this cannot arise from lowering).
+    /// Register an inductive datatype definition.
+    /// Re-registering the identical definition is a no-op;
+    /// the same sort name with a different definition is a
+    /// named assertion (source lowering hashes the
+    /// definition into the sort name, so this is an encoder
+    /// bug or a hand-built clash).
+    pub fn define_datatype(&mut self, dt: DataTypeDef) {
+        if let Some(existing) = self.datatypes.iter().find(|d| d.name == dt.name) {
+            assert_eq!(
+                existing, &dt,
+                "define_datatype: conflicting definitions for datatype `{}` (named refusal)",
+                dt.name
+            );
+            return;
+        }
+        self.datatypes.push(dt);
+    }
+    pub fn define_datatypes(&mut self, dts: &[DataTypeDef]) {
+        for dt in dts {
+            self.define_datatype(dt.clone());
+        }
+    }
+    pub fn define(&mut self, def: FunDef) {
+        self.define_datatypes(&def.datatypes.clone());
+        if let Some(existing) = self.defs.iter().find(|d| d.name == def.name) {
+            assert_eq!(
+                existing, &def,
+                "define: conflicting definitions for `{}`",
+                def.name
+            );
+            return;
+        }
+        self.defs.push(def);
+    }
+    /// True when the definitions contain a mutually
+    /// recursive group (an SCC of size > 1), emitted as
+    /// `define-funs-rec`; capability-probed per engine
+    /// (some engines accept define-fun-rec but not the
+    /// mutual form).
+    pub fn has_mutual_recursion(&self) -> bool {
+        def_sccs(&self.defs).iter().any(|c| c.len() > 1)
+    }
+    pub fn define_all(&mut self, defs: &[FunDef]) {
+        for d in defs {
+            self.define(d.clone());
+        }
+    }
     pub fn to_smtlib(&self) -> String {
+        // Every spec application must have its definition on
+        // the query; a missing one is an encoder bug, named.
+        let mut used = Vec::new();
+        for a in &self.asserts {
+            a.app_names(&mut used);
+        }
+        for d in &self.defs {
+            d.body.app_names(&mut used);
+        }
+        for name in &used {
+            assert!(
+                self.defs.iter().any(|d| &d.name == name),
+                "query: spec application `{name}` has no definition on the query (encoder bug)"
+            );
+        }
         let mut vars = BTreeMap::new();
         for a in &self.asserts {
             a.free_vars(&mut vars);
+        }
+        for d in &self.defs {
+            let mut body_vars = BTreeMap::new();
+            d.body.free_vars(&mut body_vars);
+            for (pname, _) in &d.params {
+                body_vars.remove(pname);
+            }
+            vars.extend(body_vars);
         }
         // Logic from every subterm sort, not only free
         // variables: a sliced query can carry BV literals
         // (e.g. (= (_ bv0 64) (_ bv0 64))) with no BV free
         // variable, and QF_LIA then rejects the query.
-        fn scan(e: &Expr, has_int: &mut bool, has_bv: &mut bool) {
+        fn scan(e: &Expr, has_int: &mut bool, has_bv: &mut bool, nonlin: &mut bool) {
             match e.sort() {
                 Sort::Int => *has_int = true,
                 Sort::Bv(_) => *has_bv = true,
-                Sort::Bool => {}
+                Sort::Bool | Sort::Data(_) => {}
+            }
+            // Int division/remainder (the Euclidean substrate
+            // of div_trunc/rem_trunc) and variable-variable
+            // multiplication are nonlinear: QF_LIA rejects
+            // them outright, so the logic must upgrade.
+            if let Expr::BvBin(op, x, y) = e {
+                if e.sort() == Sort::Int {
+                    let is_const = |e: &Expr| matches!(e, Expr::Bv(..));
+                    match *op {
+                        "div" | "mod" if !is_const(y) => *nonlin = true,
+                        "*" if !is_const(x) && !is_const(y) => *nonlin = true,
+                        _ => {}
+                    }
+                }
             }
             match e {
                 Expr::Not(x)
@@ -892,10 +1880,10 @@ impl Query {
                 | Expr::BvNeg(x)
                 | Expr::ZExt(x, _)
                 | Expr::SExt(x, _)
-                | Expr::Extract(x, _, _) => scan(x, has_int, has_bv),
+                | Expr::Extract(x, _, _) => scan(x, has_int, has_bv, nonlin),
                 Expr::And(xs) | Expr::Or(xs) => {
                     for x in xs {
-                        scan(x, has_int, has_bv);
+                        scan(x, has_int, has_bv, nonlin);
                     }
                 }
                 Expr::Implies(x, y)
@@ -903,45 +1891,263 @@ impl Query {
                 | Expr::BvBin(_, x, y)
                 | Expr::BvCmp(_, x, y)
                 | Expr::Concat(x, y) => {
-                    scan(x, has_int, has_bv);
-                    scan(y, has_int, has_bv);
+                    scan(x, has_int, has_bv, nonlin);
+                    scan(y, has_int, has_bv, nonlin);
                 }
                 Expr::Ite(c, x, y) => {
-                    scan(c, has_int, has_bv);
-                    scan(x, has_int, has_bv);
-                    scan(y, has_int, has_bv);
+                    scan(c, has_int, has_bv, nonlin);
+                    scan(x, has_int, has_bv, nonlin);
+                    scan(y, has_int, has_bv, nonlin);
+                }
+                Expr::App(_, args, _) | Expr::DataApp(_, args, _) => {
+                    for a in args {
+                        scan(a, has_int, has_bv, nonlin);
+                    }
+                }
+                Expr::Forall(binders, body) | Expr::Exists(binders, body) => {
+                    for (_, sort) in binders {
+                        match sort {
+                            Sort::Int => *has_int = true,
+                            Sort::Bv(_) => *has_bv = true,
+                            Sort::Bool | Sort::Data(_) => {}
+                        }
+                    }
+                    scan(body, has_int, has_bv, nonlin);
                 }
                 Expr::Bool(_) | Expr::Bv(..) | Expr::Var(..) => {}
             }
         }
-        let (mut has_int, mut has_bv) = (false, false);
+        let (mut has_int, mut has_bv, mut nonlin) = (false, false, false);
         for a in &self.asserts {
-            scan(a, &mut has_int, &mut has_bv);
+            scan(a, &mut has_int, &mut has_bv, &mut nonlin);
+        }
+        for d in &self.defs {
+            for (_, sort) in &d.params {
+                match sort {
+                    Sort::Int => has_int = true,
+                    Sort::Bv(_) => has_bv = true,
+                    Sort::Bool | Sort::Data(_) => {}
+                }
+            }
+            scan(&d.body, &mut has_int, &mut has_bv, &mut nonlin);
         }
         // Batch occupancy is Int-sorted (count-like state) while
         // payload/width state stays BV; mixed queries need the
         // combined logic (both solvers accept it).
-        let logic = match (has_int, has_bv) {
-            (true, true) => "QF_AUFBVLIA",
-            (true, false) => "QF_LIA",
-            _ => "QF_BV",
+        let quantified = !self.datatypes.is_empty()
+            || self.asserts.iter().any(|a| a.has_quantifier())
+            || self
+                .defs
+                .iter()
+                .any(|d| d.recursive || d.body.has_quantifier());
+        // Unbounded quantification / recursive definitions
+        // leave the QF logics; ALL is the honest name (both
+        // pair engines accept it; capability probe gates
+        // engines that do not).
+        let logic = if quantified {
+            "ALL"
+        } else {
+            match (has_int, has_bv, nonlin) {
+                (true, true, true) => "QF_AUFBVNIA",
+                (true, true, false) => "QF_AUFBVLIA",
+                (true, false, true) => "QF_NIA",
+                (true, false, false) => "QF_LIA",
+                _ => "QF_BV",
+            }
         };
-        let mut s = format!("(set-logic {logic})\n");
-        for (name, sort) in &vars {
-            match sort {
-                Sort::Bool => {
-                    s.push_str(&format!("(declare-const {} Bool)\n", smt_name(name)))
+        // Every datatype sort referenced by a variable,
+        // definition parameter/body, or datatype field must
+        // be declared on the query; a missing one is an
+        // encoder bug, named (never a solver parse error).
+        {
+            let mut referenced: Vec<&str> = Vec::new();
+            let note = |sort: Sort, referenced: &mut Vec<&str>| {
+                if let Sort::Data(name) = sort {
+                    if !referenced.contains(&name) {
+                        referenced.push(name);
+                    }
                 }
-                Sort::Bv(w) => {
-                    s.push_str(&format!(
-                        "(declare-const {} (_ BitVec {w}))\n",
-                        smt_name(name)
-                    ))
+            };
+            for sort in vars.values() {
+                note(*sort, &mut referenced);
+            }
+            for d in &self.defs {
+                for (_, sort) in &d.params {
+                    note(*sort, &mut referenced);
                 }
-                Sort::Int => {
-                    s.push_str(&format!("(declare-const {} Int)\n", smt_name(name)))
+                note(d.body.sort(), &mut referenced);
+            }
+            for dt in &self.datatypes {
+                for (_, fields) in &dt.ctors {
+                    for (_, sort) in fields {
+                        note(*sort, &mut referenced);
+                    }
                 }
             }
+            for name in referenced {
+                assert!(
+                    self.datatypes.iter().any(|d| d.name == name),
+                    "query: datatype sort `{name}` has no definition on the query (encoder bug; register it with define_datatype)"
+                );
+            }
+            // Constructor/selector uniqueness across the
+            // group (SMT-LIB): a clash is named here.
+            let mut symbols: Vec<&str> = Vec::new();
+            for dt in &self.datatypes {
+                for (ctor, fields) in &dt.ctors {
+                    for sym in std::iter::once(ctor.as_str())
+                        .chain(fields.iter().map(|(sel, _)| sel.as_str()))
+                    {
+                        assert!(
+                            !symbols.contains(&sym),
+                            "query: datatype symbol `{sym}` declared twice in the group (named refusal; mangle constructor/selector names per datatype)"
+                        );
+                        symbols.push(sym);
+                    }
+                }
+            }
+        }
+        let mut s = format!("(set-logic {logic})\n");
+        if !self.datatypes.is_empty() {
+            let sorts: Vec<String> = self
+                .datatypes
+                .iter()
+                .map(|d| format!("({} 0)", smt_name(d.name)))
+                .collect();
+            let bodies: Vec<String> = self
+                .datatypes
+                .iter()
+                .map(|d| {
+                    let ctors: Vec<String> = d
+                        .ctors
+                        .iter()
+                        .map(|(ctor, fields)| {
+                            if fields.is_empty() {
+                                format!("({})", smt_name(ctor))
+                            } else {
+                                let fs: Vec<String> = fields
+                                    .iter()
+                                    .map(|(sel, sort)| {
+                                        format!("({} {})", smt_name(sel), sort.smt())
+                                    })
+                                    .collect();
+                                format!("({} {})", smt_name(ctor), fs.join(" "))
+                            }
+                        })
+                        .collect();
+                    format!("({})", ctors.join(" "))
+                })
+                .collect();
+            s.push_str(&format!(
+                "(declare-datatypes ({}) ({}))\n",
+                sorts.join(" "),
+                bodies.join(" ")
+            ));
+        }
+        for (name, sort) in &vars {
+            s.push_str(&format!(
+                "(declare-const {} {})\n",
+                smt_name(name),
+                sort.smt()
+            ));
+        }
+        // Definitions in dependency order over SCCs: an
+        // acyclic definition is `define-fun` (or
+        // `define-fun-rec` when recursive), a mutually
+        // recursive SCC is one `define-funs-rec` (signatures
+        // first, then bodies). A cycle containing a
+        // non-recursive member refuses by name: mutual
+        // recursion needs every member marked recursive.
+        let sccs = def_sccs(&self.defs);
+        let comp_of = |idx: usize| sccs.iter().position(|c| c.contains(&idx)).unwrap();
+        let mut emitted = vec![false; sccs.len()];
+        let mut remaining = sccs.len();
+        while remaining > 0 {
+            let mut progressed = false;
+            for (ci, comp) in sccs.iter().enumerate() {
+                if emitted[ci] {
+                    continue;
+                }
+                let ready = comp.iter().all(|&idx| {
+                    let mut names = Vec::new();
+                    self.defs[idx].body.app_names(&mut names);
+                    names.iter().all(|name| {
+                        let dep = self
+                            .defs
+                            .iter()
+                            .position(|o| &o.name == name)
+                            .expect("missing definition asserted above");
+                        comp_of(dep) == ci || emitted[comp_of(dep)]
+                    })
+                });
+                if !ready {
+                    continue;
+                }
+                let cyclic = comp.len() > 1
+                    || comp.iter().any(|&idx| {
+                        let mut names = Vec::new();
+                        self.defs[idx].body.app_names(&mut names);
+                        names.iter().any(|n| n == &self.defs[idx].name)
+                    });
+                if cyclic {
+                    for &idx in comp {
+                        assert!(
+                            self.defs[idx].recursive,
+                            "query: cyclic spec definitions {:?} include non-recursive `{}` (mutual recursion requires #[spec(recursive)] on every cycle member; named refusal)",
+                            comp.iter().map(|&i| &self.defs[i].name).collect::<Vec<_>>(),
+                            self.defs[idx].name
+                        );
+                    }
+                }
+                let sig = |d: &FunDef| -> (String, String) {
+                    let params: Vec<String> = d
+                        .params
+                        .iter()
+                        .map(|(pname, sort)| format!("({} {})", smt_name(pname), sort.smt()))
+                        .collect();
+                    let ret_s = d.body.sort().smt();
+                    (params.join(" "), ret_s)
+                };
+                if comp.len() > 1 {
+                    let sigs: Vec<String> = comp
+                        .iter()
+                        .map(|&idx| {
+                            let d = &self.defs[idx];
+                            let (params, ret_s) = sig(d);
+                            format!("({} ({params}) {ret_s})", smt_name(&d.name))
+                        })
+                        .collect();
+                    let bodies: Vec<String> = comp
+                        .iter()
+                        .map(|&idx| self.defs[idx].body.to_smt())
+                        .collect();
+                    s.push_str(&format!(
+                        "(define-funs-rec ({}) ({}))\n",
+                        sigs.join(" "),
+                        bodies.join(" ")
+                    ));
+                } else {
+                    let d = &self.defs[comp[0]];
+                    let (params, ret_s) = sig(d);
+                    s.push_str(&format!(
+                        "({} {} ({params}) {ret_s} {})\n",
+                        if d.recursive {
+                            "define-fun-rec"
+                        } else {
+                            "define-fun"
+                        },
+                        smt_name(&d.name),
+                        d.body.to_smt()
+                    ));
+                }
+                emitted[ci] = true;
+                remaining -= 1;
+                progressed = true;
+            }
+            assert!(
+                progressed,
+                "query: cyclic spec definitions cannot be ordered (encoder bug)"
+            );
         }
         for a in &self.asserts {
             s.push_str("(assert ");
@@ -965,6 +2171,11 @@ pub struct SolverResult {
     pub solver: String,
     pub verdict: Verdict,
     pub elapsed: Duration,
+    /// True when this leg was answered by the proof cache
+    /// (see crate::proof_cache) rather than a fresh solver
+    /// subprocess. The verdict counts exactly as a fresh
+    /// leg; the flag names its provenance.
+    pub cached: bool,
 }
 
 impl SolverResult {
@@ -1016,6 +2227,11 @@ impl Solver {
             .solver(Duration::from_secs(120))
             .with_env_timeout()
     }
+    pub fn yices() -> Solver {
+        crate::solver::EngineConfig::new(crate::solver::EngineKind::Yices)
+            .solver(Duration::from_secs(120))
+            .with_env_timeout()
+    }
     fn with_env_timeout(mut self) -> Solver {
         // Legacy constructors keep the env timeout discipline;
         // SolverConfig-built solvers carry an explicit one.
@@ -1031,6 +2247,15 @@ impl Solver {
         self.name == "z3" && cfg!(target_arch = "wasm32")
     }
     pub fn check(&self, q: &Query) -> Result<SolverResult, String> {
+        self.check_smtlib(&q.to_smtlib())
+    }
+
+    /// Discharge a pre-emitted SMT-LIB query text through the
+    /// host bridge (vendored-seed patch; upstream spawns the
+    /// engine subprocess). The text must carry its own
+    /// `(set-logic ...)`, declarations, `(check-sat)` and
+    /// `(get-model)`, exactly as upstream.
+    pub fn check_smtlib(&self, input: &str) -> Result<SolverResult, String> {
         if self.name != "z3" {
             return Err(format!(
                 "{}: not available in the WHAT browser seed \
@@ -1039,7 +2264,7 @@ impl Solver {
                 self.name, self.name
             ));
         }
-        let input = q.to_smtlib();
+        let input = input.to_string();
         if let Ok(path) = std::env::var("RATCHET_FORMAL_DUMP_QUERY") {
             let _ = std::fs::write(&path, &input);
         }
@@ -1055,13 +2280,21 @@ impl Solver {
                 .unwrap_or(120),
         };
         // (reset) first: the host z3 context is shared by every
-        // smt_eval user in this guest (see host_smt_eval).
+        // smt_eval user in this guest (see host_smt_eval). The
+        // timeout option goes after the text's own (set-logic)
+        // line when it leads with one (Query::to_smtlib does),
+        // else right after (reset), before the text.
         let script = match input.split_once('\n') {
-            Some((logic, rest)) => format!(
-                "(reset)\n{logic}\n(set-option :timeout {})\n{rest}",
+            Some((logic, rest)) if logic.trim_start().starts_with("(set-logic") => {
+                format!(
+                    "(reset)\n{logic}\n(set-option :timeout {})\n{rest}",
+                    timeout_secs * 1000
+                )
+            }
+            _ => format!(
+                "(reset)\n(set-option :timeout {})\n{input}",
                 timeout_secs * 1000
             ),
-            None => format!("(reset)\n{input}"),
         };
         let t0 = Instant::now();
         let stdout =
@@ -1073,6 +2306,7 @@ impl Solver {
             solver: self.name.clone(),
             verdict,
             elapsed,
+            cached: false,
         })
     }
 }
@@ -1121,6 +2355,7 @@ fn absent_result(solver: &Solver) -> SolverResult {
             solver.program
         )),
         elapsed: Duration::ZERO,
+        cached: false,
     }
 }
 
@@ -1132,9 +2367,7 @@ fn absent_result(solver: &Solver) -> SolverResult {
 pub fn check_both(q: &Query) -> (SolverResult, SolverResult) {
     let cfg = crate::solver::SolverConfig::from_env()
         .unwrap_or_else(|e| panic!("solver configuration: {e}"));
-    let results = cfg
-        .check(q)
-        .unwrap_or_else(|e| panic!("{e}"));
+    let results = cfg.check(q).unwrap_or_else(|e| panic!("{e}"));
     let mut it = results.into_iter();
     let first = it.next().expect("at least one configured engine");
     let second = it.next().unwrap_or_else(|| SolverResult {
@@ -1144,6 +2377,7 @@ pub fn check_both(q: &Query) -> (SolverResult, SolverResult) {
                 .into(),
         ),
         elapsed: Duration::ZERO,
+        cached: false,
     });
     (first, second)
 }
@@ -1165,6 +2399,7 @@ fn check_both_strict(q: &Query) -> (SolverResult, SolverResult) {
                 .into(),
         ),
         elapsed: Duration::ZERO,
+        cached: false,
     };
     (z, none)
 }
@@ -1216,22 +2451,81 @@ fn parse_model(s: &str) -> BTreeMap<String, u128> {
                 }
                 j += 1;
             }
-            // value is toks[..j] tail: either single atom or
-            // ( _ bvN W )
-            if j >= 5 && toks[j - 4] == "(" && toks[j - 3] == "_" {
-                if let Some(v) = toks[j - 2].strip_prefix("bv") {
+            // value is toks[..j] tail: single atom,
+            // ( _ bvN W ), an FP literal ( fp #bS #bE #bF ),
+            // or an FP special ( _ NaN/+oo/-oo/+zero/-zero
+            // eb sb ) -- FP values enter the model map as
+            // their bit pattern (crate::float replay).
+            if j >= 7 && toks[j - 6] == "(" && toks[j - 5] == "fp" {
+                // Solvers spell FP literal fields in binary
+                // (cvc5) or hex (z3 exponent field): accept
+                // both, width from the digit count.
+                let part = |t: &str| {
+                    if let Some(b) = t.strip_prefix("#b") {
+                        u128::from_str_radix(b, 2)
+                            .ok()
+                            .map(|v| (v, b.len() as u32))
+                    } else if let Some(h) = t.strip_prefix("#x") {
+                        u128::from_str_radix(h, 16)
+                            .ok()
+                            .map(|v| (v, (h.len() * 4) as u32))
+                    } else {
+                        None
+                    }
+                };
+                if let (Some((sign, _)), Some((exp, eb)), Some((frac, fb))) = (
+                    part(&toks[j - 4]),
+                    part(&toks[j - 3]),
+                    part(&toks[j - 2]),
+                ) {
+                    let bits = (sign << (eb + fb)) | (exp << fb) | frac;
+                    out.insert(name, bits);
+                }
+            } else if j >= 7
+                && toks[j - 6] == "("
+                && toks[j - 5] == "_"
+                && matches!(
+                    toks[j - 4].as_str(),
+                    "NaN" | "+oo" | "-oo" | "+zero" | "-zero"
+                )
+            {
+                if let (Ok(eb), Ok(sb)) =
+                    (toks[j - 3].parse::<u32>(), toks[j - 2].parse::<u32>())
+                {
+                    if eb >= 2 && sb >= 2 && eb + sb <= 128 {
+                        let sign = 1u128 << (eb + sb - 1);
+                        let exp = ((1u128 << eb) - 1) << (sb - 1);
+                        let bits = match toks[j - 4].as_str() {
+                            "NaN" => exp | (1u128 << (sb - 2)),
+                            "+oo" => exp,
+                            "-oo" => sign | exp,
+                            "-zero" => sign,
+                            _ => 0,
+                        };
+                        out.insert(name, bits);
+                    }
+                }
+            } else if j >= 5 && toks[j - 5] == "(" && toks[j - 4] == "_" {
+                if let Some(v) = toks[j - 3].strip_prefix("bv") {
                     if let Ok(n) = v.parse::<u128>() {
                         out.insert(name, n);
                     }
+                }
+            } else if j >= 4
+                && toks[j - 4] == "("
+                && toks[j - 3] == "-"
+                && toks[j - 1] == ")"
+            {
+                // Negative Int value: (- n)
+                if let Ok(n) = toks[j - 2].parse::<i128>() {
+                    out.insert(name, (-n) as u128);
                 }
             } else if j >= 1 {
                 let v = &toks[j - 1];
                 let parsed = match v.as_str() {
                     "true" => Some(1),
                     "false" => Some(0),
-                    _ => parse_bv_atom(v).or_else(|| {
-                        v.parse::<i128>().ok().map(|n| n as u128)
-                    }),
+                    _ => parse_bv_atom(v).or_else(|| v.parse::<i128>().ok().map(|n| n as u128)),
                 };
                 if let Some(n) = parsed {
                     out.insert(name, n);

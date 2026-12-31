@@ -33,7 +33,7 @@ starting point for a new design.
 
 ## Architecture
 
-Three shell commands do the work, all lazy-loaded on first use and
+Shell commands do the work, all lazy-loaded on first use and
 cached after (nothing downloads on page load or project import):
 
 - `ratchet-expand --out-dir <dir> <files...>` — rewrites the
@@ -49,6 +49,31 @@ cached after (nothing downloads on page load or project import):
 - `wasirun` — runs the model WASM under the WASI host; project
   files are the filesystem, so `build/design.kdb`/`build/dump.fst`
   land in the project and are adopted by WHAT.
+- `ratchet-frontend <args...>` — the Variant B frontend
+  (`ratchet-frontend.wasm`, ~6.4 MB, lazy-fetched like
+  ratchet-expand): `emit-tb-wasm <model.rs> <out.wasm>` compiles a
+  CL model straight to a host-driven wasm plus its
+  `<out.wasm>.json` sidecar descriptor table, no rustc, no rlibs.
+  The shipped wasm is built from a patched copy of the frontend
+  tree (`tools/ratchet-frontend/patch-frontend.py`): upstream
+  `emit_wasm` computes its parse-cache dir via
+  `std::env::temp_dir()`, which panics on wasm32-wasip1, so the
+  unpatched wasm traps under a WASI host; the patch caches in
+  `.ratchet-frontend-cache/` inside the preopen (filtered out of
+  project writeback), native behaviour unchanged.
+- `ratchet-run <model.wasm> <firmware.hex> [dump.fst]` — executes a
+  frontend-emitted model under the vendored JS host
+  (`ratchet/host/{ratchet-host,elab,fst}.mjs`): construct,
+  elaborate, tick loop, UART streamed to stdout, FST returned as
+  bytes and written back to the project. It drives the SocCL
+  construct contract (`SocCL::construct(&mut Sim, Vec<u32>)`
+  registering `cpu` Picorv32CL + `tb` SocTbCL with
+  code/uart/uart_len/done fields) and refuses by name when the
+  plain method, components, or fields are missing (construct
+  deposits the firmware Vec into `tb.code` itself; the canonical
+  Vec header is {len, ptr, cap}). The browser host's FST
+  stores its time table raw (no zlib), so dumps are valid but
+  somewhat larger than the rustc path's.
 
 The ratchet sources are **seeded** into the project as
 `what-ratchet/` on first use (like `what-verilator/`):
@@ -56,6 +81,8 @@ The ratchet sources are **seeded** into the project as
 ```
 what-ratchet/
   src/ratchet/*.rs          ratchet crate
+  src/ratchet_derive/*.rs   ratchet-derive (elab core; runtime
+                            dependency of the ratchet crate)
   src/ratchet_stdlib/*.rs   ratchet-stdlib crate
   src/ratchet_kdb/*.rs      ratchet-kdb crate (KDB writer)
   src/ratchet_sv/*.rs       ratchet-sv (formal's dependency)
@@ -71,8 +98,9 @@ what-ratchet/
 ```
 
 The seed is pinned in `web-client/public/ratchet/PIN.json`
-(ratchet @140f569, dependency versions/checksums, every patch,
-the solver-bridge protocol, the ratchet-expand.wasm hash, and the
+(ratchet @f9eed09, dependency versions/checksums, every patch,
+the solver-bridge protocol, the ratchet-expand.wasm /
+ratchet-frontend.wasm / host-JS hashes, and the
 update procedure via `web-client/scripts/vendor-ratchet.py`);
 updating WHAT reseeds it. Because the make planner only
 tracks project files, seed paths appear only in Makefile recipes,
@@ -85,19 +113,22 @@ adler2 → miniz_oxide, twox_hash → lz4_flex, then fst_writer
 (edition 2024; the rest edition 2021), unicode_ident →
 proc_macro2 → quote → syn, then the ratchet crates, then the
 model binary. ratchet/ratchet-stdlib/ratchet-kdb/ratchet-verify
-pass through `ratchet-expand` first; ratchet-sv and
-ratchet-formal contain no ratchet macros and compile straight
-from the seed. Feature cfgs match the upstream dependency graph
+pass through `ratchet-expand` first; ratchet-derive, ratchet-sv
+and ratchet-formal contain no ratchet macros and compile straight
+from the seed. Since the elaboration core moved into
+ratchet-derive, the ratchet crate depends on it at runtime, so
+the syn chain is part of every build now, not only crg/formal. Feature cfgs match the upstream dependency graph
 (e.g. miniz_oxide `with-alloc`, lz4_flex `std`/`frame`/…, syn
 `full`/`parsing`/`printing`/`derive`/`clone-impls`) with one
 deliberate divergence: the `proc-macro` feature of
 proc-macro2/quote/syn is off (no libproc_macro in
 wasm32-wasip1; proc-macro2's fallback implementation runs).
 The demo Makefile is the reference recipe, with
-`-O -C overflow-checks=on` throughout. The syn/formal/sv/verify
-rlibs are large and slow to compile first time; they are only
-built for targets that depend on them (`make crg`/`make formal`
-in the demo), never for Simulate/Debug.
+`-O -C overflow-checks=on` throughout. The syn/derive/formal/sv/verify
+rlibs are large and slow to compile first time; formal/sv/verify
+are only built for targets that depend on them (`make crg`/
+`make formal` in the demo), while syn + ratchet-derive are
+needed by Simulate/Debug too (OPFS-cached after the first build).
 
 ## Driver check: not run in the browser
 
@@ -165,6 +196,14 @@ check, single-solver z3 as above. Both build the
 verify/formal/sv/syn rlib chain on first use (minutes, OPFS-cached
 after) and run under `wasirun` with the `env.smt_eval` bridge.
 
+`make frontend` runs the same demo through the Variant B path
+(`ratchet-frontend emit-tb-wasm src/model.rs build/model.wasm`,
+0 fallbacks, then `ratchet-run`): same UART, same 29906 cycles /
+pc=0x000000b8 / count_instr=5458 summary, `build/dump.fst`
+written for the waveform tab. It writes no KDB — hierarchy
+browsing still comes from the rustc `make sim` path — and
+`make sim`/`debug`/`crg`/`formal` are unchanged.
+
 Debug works on the demo: the Makefile `debug` target builds
 `build/sim-debug.wasm` (the same model plus a debug harness
 implementing the ring-v2 contract) and `build/hello.elf`, and the
@@ -190,6 +229,10 @@ WHAT.
   between ticks at an instruction boundary, 32 breakpoints, one
   write watchpoint, no PC/CSR writes (docs/debug-contract.md
   "Ratchet backend").
+- **Frontend path scope.** `ratchet-run` drives the SocCL
+  construct contract only (above); other testbench shapes refuse
+  by name until the host contract grows. It produces no KDB and
+  no debug artifact; Simulate/Debug still run the rustc path.
 - **Compile time.** First build downloads the rustc toolchain
   (split lazy-tools assets, cached in OPFS after) and compiles
   the dependency crates — minutes. The OPFS rlib cache makes

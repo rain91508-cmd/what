@@ -6,9 +6,12 @@ use crate::design::{
     ScheduleStep,
 };
 use crate::summary::{
-    ActionKind, CallForm, CallerState, Elem, EmbeddedRef, FieldClass, Registrar, SlotRef,
-    Summary, Vis,
+    ActionKind, ActionRecord, CallForm, CallSite, CallerFieldRecord, CallerState,
+    CompRecord, Elem, EmbeddedRef, FieldClass, FieldInfo, LatencyRecord, MethodRecord,
+    Registrar, Shape,
+    SlotRef, Summary, Vis,
 };
+use crate::trace::FieldTrace;
 use crate::trace::{
     leaf_bool, leaf_x, trace_excluded, CallCapture, MethodTraceMeta, SharedCapture,
     TraceGate, TraceKind, TraceLeaf, TraceSignalDef,
@@ -16,7 +19,7 @@ use crate::trace::{
 use crate::sv::{ComponentLayout, CostReport, FieldLayout, SynthClass};
 use crate::tap::{TapEvent, TapQueue, TapRecorder};
 use crate::{Caller, ClActions, ClComponent, Const, ProbeHandle, TapReceiver, Target};
-use crate::interface::{check_contract, ContractInfo};
+use crate::interface::ContractInfo;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -109,39 +112,74 @@ impl<T, A, R> MethodRef<T, A, R> {
     }
 }
 
+/// Arena instance-storage entry behind a `CompHandle`
+/// (batch 9d): raw prefix at fixed offsets (instance,
+/// sim token, comp id, registration descriptor, epoch),
+/// typed tail after. The entry value sits at
+/// allocation+16 (RcInner counters; no RefCell
+/// wrapper), so compiled borrow is
+/// `load(load(handle) + 16)` for the instance pointer,
+/// independent of the component's alignment.
+#[repr(C)]
+#[doc(hidden)]
+pub struct CompEntry<T> {
+    pub instance: u64,
+    pub sim: u64,
+    pub id: u64,
+    pub descriptor: Cell<u64>,
+    pub epoch: u64,
+    pub rc: Rc<RefCell<T>>,
+}
+
 /// Handle to a registered component instance. Carries the identity
 /// of the `Sim` that registered it: binding a caller to a handle
 /// from another `Sim` is an elaboration error, not a silent
-/// absence from tick.
+/// absence from tick. 16/8 `{entry, epoch}` (batch 9d),
+/// the same handle shape as `Caller`.
+#[repr(C)]
 pub struct CompHandle<T> {
-    sim: u64,
-    id: usize,
-    rc: Rc<RefCell<T>>,
+    entry: Rc<CompEntry<T>>,
+    epoch: u64,
 }
 
 impl<T> Clone for CompHandle<T> {
     fn clone(&self) -> Self {
-        CompHandle { sim: self.sim, id: self.id, rc: self.rc.clone() }
+        CompHandle { entry: self.entry.clone(), epoch: self.epoch }
     }
 }
 
 impl<T> CompHandle<T> {
     pub fn id(&self) -> usize {
-        self.id
+        self.entry.id as usize
     }
     #[doc(hidden)]
     pub fn __cl_sim_token(&self) -> u64 {
-        self.sim
+        self.entry.sim
+    }
+    #[doc(hidden)]
+    pub fn __cl_raw_ptr(&self) -> *mut u8 {
+        self.entry.instance as *mut u8
+    }
+    /// Stamp the table-driven registration descriptor
+    /// address into the arena entry (stub add_named
+    /// shim, batch 9c/9d).
+    #[doc(hidden)]
+    pub fn __cl_set_descriptor(&self, descriptor: u64) {
+        self.entry.descriptor.set(descriptor);
+    }
+    #[doc(hidden)]
+    pub fn __cl_descriptor(&self) -> u64 {
+        self.entry.descriptor.get()
     }
     pub fn borrow(&self) -> Ref<'_, T> {
-        self.rc.borrow()
+        self.entry.rc.borrow()
     }
     pub fn borrow_mut(&self) -> RefMut<'_, T> {
-        self.rc.borrow_mut()
+        self.entry.rc.borrow_mut()
     }
     #[doc(hidden)]
     pub fn rc(&self) -> Rc<RefCell<T>> {
-        self.rc.clone()
+        self.entry.rc.clone()
     }
 }
 
@@ -229,6 +267,14 @@ thread_local! {
         const { RefCell::new((0, Vec::new())) };
 }
 
+thread_local! {
+    /// Raw latency ring states by (instance, method)
+    /// (batch 11c): created at descriptor-only
+    /// registration, looked up by raw bind_latency.
+    static RAW_LATENCY_STATES: RefCell<std::collections::HashMap<(u64, String), u64>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
 fn register_bound_caller(cell: &Rc<dyn CallerState>) {
     BOUND_CALLERS.with(|reg| {
         let mut reg = reg.borrow_mut();
@@ -238,6 +284,110 @@ fn register_bound_caller(cell: &Rc<dyn CallerState>) {
             reg.1.push(weak);
         }
     });
+}
+
+fn read_u64(addr: u64) -> u64 {
+    // SAFETY: descriptor offsets into a live instance /
+    // caller handle, per __cl_add_raw_named contract.
+    unsafe { *(addr as *const u64) }
+}
+
+fn parse_field_class(s: &str) -> Result<FieldClass, String> {
+    Ok(match s {
+        "state" => FieldClass::State,
+        "pending" => FieldClass::Pending,
+        "next" => FieldClass::Next,
+        "caller" => FieldClass::Caller,
+        "plain" => FieldClass::Plain,
+        "probe" => FieldClass::Probe,
+        "ghost" => FieldClass::Ghost,
+        "latency" => FieldClass::Latency,
+        other => return Err(format!("unknown field class {other}")),
+    })
+}
+
+fn parse_vis(v: Option<&str>) -> Result<Option<Vis>, String> {
+    Ok(match v {
+        None => None,
+        Some("bypass") => Some(Vis::Bypass),
+        Some("pipe") => Some(Vis::Pipe),
+        Some(other) => return Err(format!("unknown vis {other}")),
+    })
+}
+
+/// Decode descriptor summary refs (batch 9c encoding)
+/// back into a `Summary` (batch 10d). `batch_check`
+/// refs have no typed-Summary field and are dropped,
+/// as typed registration drops them; `helper_call`
+/// refs are unresolved by construction and are an
+/// error — the frontend must charge helper ops into
+/// the refs before raw registration can replace the
+/// derive summary code.
+fn decode_summary(refs: &[&str]) -> Result<Summary, String> {
+    fn slot(s: &str) -> SlotRef {
+        match s.rsplit_once('@') {
+            Some((field, "family")) => SlotRef::new(field, Elem::Family),
+            Some((field, idx)) => match idx.parse::<usize>() {
+                Ok(i) => SlotRef::new(field, Elem::Index(i)),
+                Err(_) => SlotRef::new(s, Elem::Whole),
+            },
+            None => SlotRef::new(s, Elem::Whole),
+        }
+    }
+    let mut sm = Summary::default();
+    for r in refs {
+        let (kind, rest) = r
+            .split_once(':')
+            .ok_or_else(|| format!("bad summary ref {r}"))?;
+        match kind {
+            "valid_tests" => sm.valid_tests.push(slot(rest)),
+            "peeks" => sm.peeks.push(slot(rest)),
+            "consumed_tests" => sm.consumed_tests.push(slot(rest)),
+            "control_tests" => sm.control_tests.push(slot(rest)),
+            "batch_pushes" => sm.batch_pushes.push(slot(rest)),
+            "set_writes" => sm.set_writes.push(slot(rest)),
+            "consume_writes" => sm.consume_writes.push(slot(rest)),
+            "payload_writes" => sm.payload_writes.push(slot(rest)),
+            "takes" => sm.takes.push(slot(rest)),
+            "gets" => sm.gets.push(slot(rest)),
+            "consume_before_set" => sm.consume_before_set.push(slot(rest)),
+            "helper_mut_fields" => sm.helper_mut_fields.push(slot(rest)),
+            "helper_writes" => sm.helper_writes.push(slot(rest)),
+            "field_reads" => sm.field_reads.push(rest.to_string()),
+            "const_reads" => sm.const_reads.push(rest.to_string()),
+            "field_writes" => sm.field_writes.push(rest.to_string()),
+            "helper_mut" => sm.helper_mut.push(rest.to_string()),
+            "helper_ref" => sm.helper_ref.push(rest.to_string()),
+            "batch_check" => {}
+            "helper_call" => {
+                return Err(format!(
+                    "unresolved helper_call summary ref {r}: frontend must charge helpers into descriptor refs"
+                ))
+            }
+            "call" => {
+                let (field, form) = rest
+                    .rsplit_once(':')
+                    .ok_or_else(|| format!("bad call summary ref {r}"))?;
+                let sr = slot(field);
+                sm.calls.push(CallSite {
+                    caller_field: sr.field,
+                    elem: sr.elem,
+                    form: match form {
+                        "Call" => CallForm::Call,
+                        "TryCall" => CallForm::TryCall,
+                        "Rdy" => CallForm::Rdy,
+                        "RespValid" => CallForm::RespValid,
+                        "Resp" => CallForm::Resp,
+                        other => {
+                            return Err(format!("unknown call form {other}"))
+                        }
+                    },
+                });
+            }
+            other => return Err(format!("unknown summary ref kind {other}")),
+        }
+    }
+    Ok(sm)
 }
 
 fn bound_caller_generation() -> u64 {
@@ -254,8 +404,8 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     register_bound_caller(
         &(caller.inner.clone() as Rc<dyn CallerState>),
     );
-    let rc1 = comp.rc.clone();
-    let rc2 = comp.rc.clone();
+    let rc1 = comp.rc();
+    let rc2 = comp.rc();
     let rdy_fn = m.rdy_fn.clone();
     let call_fn = m.call_fn.clone();
     let mut inner = caller.inner.borrow_mut();
@@ -264,9 +414,15 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
         "bind: rebinding a tapped caller interface; drop the TapReceiver first \
          (a tap's event stream must never be silently retargeted)"
     );
+    // Raw entry (batch 9a): bound flag, target ids,
+    // generation, typed adapter trampolines. The stub
+    // bind shim replaces the adapters with frontend
+    // trampolines via `__cl_install_raw`.
+    inner.__cl_raw_bind(comp.__cl_sim_token(), comp.id(), m.index);
+    inner.raw.instance = comp.__cl_raw_ptr() as u64;
     inner.target = Some(Target {
-        sim: comp.sim,
-        comp: comp.id,
+        sim: comp.__cl_sim_token(),
+        comp: comp.id(),
         method: m.name.clone(),
         index: m.index,
     });
@@ -275,729 +431,7 @@ fn bind_inner<T: 'static, A: 'static, R: 'static>(
     inner.declared = declared;
     inner.contract = contract;
     inner.trace_meta = Some(m.trace_meta);
-}
-
-// ---------- resolved summaries ----------
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SlotKey {
-    comp: usize,
-    field: String,
-    elem: Option<usize>, // None = whole field / widened
-}
-
-impl SlotKey {
-    fn overlaps(&self, o: &SlotKey) -> bool {
-        self.comp == o.comp
-            && self.field == o.field
-            && (self.elem.is_none() || o.elem.is_none() || self.elem == o.elem)
-    }
-    fn display(&self, reg: &Registrar) -> String {
-        match self.elem {
-            Some(i) => format!("{}.{}[{}]", reg.comps[self.comp].name, self.field, i),
-            None => format!("{}.{}", reg.comps[self.comp].name, self.field),
-        }
-    }
-}
-
-#[derive(Clone, Default)]
-struct RSum {
-    valid_tests: Vec<SlotKey>,
-    peeks: Vec<SlotKey>,
-    consumed_tests: Vec<SlotKey>,
-    control_tests: Vec<SlotKey>,
-    set_writes: Vec<SlotKey>,
-    consume_writes: Vec<SlotKey>,
-    payload_writes: Vec<SlotKey>,
-    next_writes: Vec<SlotKey>,
-    next_reads: Vec<SlotKey>,
-    next_takes: Vec<SlotKey>,
-    state_reads: Vec<(usize, String)>,
-    state_writes: Vec<(usize, String)>,
-    plain_writes: Vec<(usize, String)>,
-    consume_before_set: Vec<SlotKey>,
-    /// Fields named by a `&mut self.field` checked-helper call (§2):
-    /// phase writability is checked even if the helper's ops are empty.
-    helper_mut: Vec<SlotKey>,
-}
-
-impl RSum {
-    fn extend(&mut self, o: &RSum) {
-        self.valid_tests.extend(o.valid_tests.iter().cloned());
-        self.peeks.extend(o.peeks.iter().cloned());
-        self.consumed_tests.extend(o.consumed_tests.iter().cloned());
-        self.control_tests.extend(o.control_tests.iter().cloned());
-        self.set_writes.extend(o.set_writes.iter().cloned());
-        self.consume_writes.extend(o.consume_writes.iter().cloned());
-        self.payload_writes.extend(o.payload_writes.iter().cloned());
-        self.next_writes.extend(o.next_writes.iter().cloned());
-        self.next_reads.extend(o.next_reads.iter().cloned());
-        self.next_takes.extend(o.next_takes.iter().cloned());
-        self.state_reads.extend(o.state_reads.iter().cloned());
-        self.state_writes.extend(o.state_writes.iter().cloned());
-        self.plain_writes.extend(o.plain_writes.iter().cloned());
-        self.consume_before_set
-            .extend(o.consume_before_set.iter().cloned());
-        self.helper_mut.extend(o.helper_mut.iter().cloned());
-    }
-
-    /// All (slot, op-kind) touches on pending slots, for §5 pair checks.
-    fn slot_touches(&self) -> Vec<(SlotKey, OpKind)> {
-        let mut v = Vec::new();
-        for s in &self.set_writes {
-            v.push((s.clone(), OpKind::Set));
-        }
-        for s in &self.consume_writes {
-            v.push((s.clone(), OpKind::Consume));
-        }
-        for s in &self.payload_writes {
-            v.push((s.clone(), OpKind::Payload));
-        }
-        for s in &self.valid_tests {
-            v.push((s.clone(), OpKind::ValidTest));
-        }
-        for s in &self.peeks {
-            v.push((s.clone(), OpKind::Peek));
-        }
-        for s in &self.consumed_tests {
-            v.push((s.clone(), OpKind::ConsumedTest));
-        }
-        for s in &self.control_tests {
-            v.push((s.clone(), OpKind::ControlTest));
-        }
-        v
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OpKind {
-    Set,
-    Consume,
-    Payload,
-    ValidTest,
-    Peek,
-    ConsumedTest,
-    /// Batch occupancy read (`len()` etc., §1 ruling A).
-    ControlTest,
-}
-
-impl OpKind {
-    fn name(&self) -> &'static str {
-        match self {
-            OpKind::Set => "set",
-            OpKind::Consume => "consume",
-            OpKind::Payload => "payload-write",
-            OpKind::ValidTest => "valid-test",
-            OpKind::Peek => "peek",
-            OpKind::ConsumedTest => "consumed-test",
-            OpKind::ControlTest => "len-test",
-        }
-    }
-}
-
-/// §5 observable pairs, stated over read kinds. On a slot,
-/// valid-tests and peeks are unobservable against consume and
-/// against each other: consume leaves valid+payload readable. A
-/// batch differs in two pairs, because drain/clear (the
-/// consume-write analogue) empties it: len-test vs consume is
-/// observable (occupancy changes, as push vs len-test already is
-/// via the set rule), and entry peek vs consume is observable (an
-/// entry reader sees the entries or nothing).
-fn observable(a: OpKind, b: OpKind, is_batch: bool) -> bool {
-    use OpKind::*;
-    match (a, b) {
-        (Set, _) | (_, Set) => true,
-        (Payload, Peek) | (Peek, Payload) => true,
-        (Payload, Payload) => true,
-        (Payload, Consume) | (Consume, Payload) => true,
-        (Consume, ConsumedTest) | (ConsumedTest, Consume) => true,
-        (Consume, ControlTest) | (ControlTest, Consume) => true,
-        (Consume, Peek) | (Peek, Consume) if is_batch => true,
-        _ => false,
-    }
-}
-
-/// Is this field `PendingBatch` storage (§1 ruling A)?
-fn field_is_batch(reg: &Registrar, comp: usize, field: &str) -> bool {
-    reg.comps[comp]
-        .fields
-        .iter()
-        .any(|f| f.name == field && f.batch)
-}
-
-fn field_class(reg: &Registrar, comp: usize, field: &str) -> Option<FieldClass> {
-    reg.comps[comp]
-        .fields
-        .iter()
-        .find(|f| f.name == field)
-        .map(|f| f.class)
-}
-
-fn resolve_ref(
-    reg: &Registrar,
-    comp: usize,
-    r: &SlotRef,
-    family_index: Option<usize>,
-) -> SlotKey {
-    let _ = reg;
-    let elem = match r.elem {
-        Elem::Whole => None,
-        Elem::Index(i) => Some(i),
-        Elem::Family => family_index,
-    };
-    SlotKey { comp, field: r.field.clone(), elem }
-}
-
-/// Resolve a syntactic summary against the component's field table.
-fn resolve(
-    reg: &Registrar,
-    comp: usize,
-    s: &Summary,
-    family_index: Option<usize>,
-    ctx: &str,
-) -> Result<RSum, ElabError> {
-    let mut out = RSum::default();
-    let class_of = |field: &str| -> Result<FieldClass, ElabError> {
-        field_class(reg, comp, field).ok_or_else(|| {
-            ElabError(format!(
-                "{ctx}: access to unknown field `{field}` of {}",
-                reg.comps[comp].name
-            ))
-        })
-    };
-    let key = |r: &SlotRef| resolve_ref(reg, comp, r, family_index);
-
-    // Interface-only access (§3), elaboration backstop: an action,
-    // callee, or guard summary may not touch a handle-containing
-    // field at all (read, write, slot op, helper reference, shape
-    // read), and may touch a #[caller] field only through the call
-    // forms resolved separately — plus occupancy/shape reads of a
-    // caller array, which are elaboration-time shape. The macro
-    // layer asserts the spelled forms at compile time; this catches
-    // alias-hidden handle fields (the registration probe sees the
-    // handle value whatever its type spelling) and any summary that
-    // reaches elaboration without the assertion evaluating (generic
-    // component never instantiated). Nested-in-plain-struct handles
-    // are the driver's resolved-type walk.
-    {
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-        enum Form {
-            Touch,
-            Control,
-        }
-        let mut touches: Vec<(String, Form)> = Vec::new();
-        macro_rules! push {
-            ($field:expr, $form:expr) => {
-                if !touches.iter().any(|(f, k)| f == $field && *k == $form) {
-                    touches.push(($field.to_string(), $form));
-                }
-            };
-        }
-        for r in s
-            .valid_tests
-            .iter()
-            .chain(&s.peeks)
-            .chain(&s.consumed_tests)
-            .chain(&s.batch_pushes)
-            .chain(&s.set_writes)
-            .chain(&s.consume_writes)
-            .chain(&s.payload_writes)
-            .chain(&s.takes)
-            .chain(&s.gets)
-            .chain(&s.helper_writes)
-            .chain(&s.helper_mut_fields)
-            .chain(&s.consume_before_set)
-        {
-            push!(&r.field, Form::Touch);
-        }
-        for r in &s.control_tests {
-            push!(&r.field, Form::Control);
-        }
-        for f in s
-            .field_reads
-            .iter()
-            .chain(&s.field_writes)
-            .chain(&s.helper_mut)
-            .chain(&s.helper_ref)
-            .chain(&s.const_reads)
-        {
-            push!(f, Form::Touch);
-        }
-        for (field, form) in &touches {
-            let Some(info) = reg.comps[comp].fields.iter().find(|f| &f.name == field)
-            else {
-                continue; // unknown field: class_of below names it
-            };
-            if info.handle {
-                return err(format!(
-                    "{ctx}: interface-only access (§3): action touches subcomponent \
-                     handle field `{field}` of {} directly; a component reaches \
-                     subcomponents only through a #[caller] interface \
-                     (call/try_call/rdy) — for observability add a query #[callee] \
-                     on the child and call it through a caller field, or read the \
-                     child from testbench code via borrow()",
-                    reg.comps[comp].name
-                ));
-            }
-            if info.class == FieldClass::Probe {
-                return err(format!(
-                    "{ctx}: probe layers (§1): checked code touches #[probe] \
-                     field `{field}` of {}; probes are observation only and \
-                     never feed design logic — read the sampled value from \
-                     testbench code via Sim::probe::<T>(...) \
-                     ProbeHandle::sample()",
-                    reg.comps[comp].name
-                ));
-            }
-            if info.class == FieldClass::Caller && *form == Form::Touch {
-                return err(format!(
-                    "{ctx}: interface-only access (§3): action touches #[caller] \
-                     field `{field}` of {} other than through call/try_call/rdy \
-                     (or a caller-array shape read); the caller interface itself \
-                     is construct-time wiring, not action data",
-                    reg.comps[comp].name
-                ));
-            }
-        }
-    }
-
-    for r in &s.set_writes {
-        match class_of(&r.field)? {
-            FieldClass::Pending => out.set_writes.push(key(r)),
-            FieldClass::Next => out.next_writes.push(key(r)),
-            FieldClass::State => out.state_writes.push((comp, r.field.clone())),
-            c => {
-                return err(format!(
-                    "{ctx}: set() on {} field `{}`",
-                    c.name(),
-                    r.field
-                ))
-            }
-        }
-    }
-    for r in &s.consume_writes {
-        match class_of(&r.field)? {
-            FieldClass::Pending => out.consume_writes.push(key(r)),
-            c => {
-                return err(format!(
-                    "{ctx}: consume() on {} field `{}` (only #[pending] slots are consumed)",
-                    c.name(),
-                    r.field
-                ))
-            }
-        }
-    }
-    for r in &s.payload_writes {
-        match class_of(&r.field)? {
-            FieldClass::Pending => out.payload_writes.push(key(r)),
-            c => {
-                return err(format!(
-                    "{ctx}: peek_mut() on {} field `{}`",
-                    c.name(),
-                    r.field
-                ))
-            }
-        }
-    }
-    for r in &s.valid_tests {
-        match class_of(&r.field)? {
-            FieldClass::Pending => out.valid_tests.push(key(r)),
-            FieldClass::Next => out.next_reads.push(key(r)),
-            c => {
-                return err(format!(
-                    "{ctx}: valid() on {} field `{}`",
-                    c.name(),
-                    r.field
-                ))
-            }
-        }
-    }
-    for r in &s.peeks {
-        match class_of(&r.field)? {
-            FieldClass::Pending => out.peeks.push(key(r)),
-            FieldClass::Next => out.next_reads.push(key(r)),
-            c => {
-                return err(format!(
-                    "{ctx}: peek() on {} field `{}`",
-                    c.name(),
-                    r.field
-                ))
-            }
-        }
-    }
-    for r in &s.consumed_tests {
-        match class_of(&r.field)? {
-            FieldClass::Pending => out.consumed_tests.push(key(r)),
-            c => {
-                return err(format!(
-                    "{ctx}: consumed() on {} field `{}`",
-                    c.name(),
-                    r.field
-                ))
-            }
-        }
-    }
-    for r in &s.control_tests {
-        match class_of(&r.field)? {
-            FieldClass::Pending => out.control_tests.push(key(r)),
-            FieldClass::Next => out.next_reads.push(key(r)),
-            // len()/is_empty() on a #[state] array is a state read;
-            // on plain/caller arrays it is elaboration-time shape.
-            FieldClass::State => out.state_reads.push((comp, r.field.clone())),
-            FieldClass::Caller | FieldClass::Plain => {}
-            FieldClass::Probe => {
-                return err(format!(
-                    "{ctx}: probe layers (§1): control read of #[probe] field `{}`; probes are observation only",
-                    r.field
-                ))
-            }
-        }
-    }
-    for r in &s.takes {
-        match class_of(&r.field)? {
-            FieldClass::Next => out.next_takes.push(key(r)),
-            c => {
-                return err(format!(
-                    "{ctx}: take() on {} field `{}` (only #[next] fields are taken)",
-                    c.name(),
-                    r.field
-                ))
-            }
-        }
-    }
-    for r in &s.gets {
-        match class_of(&r.field)? {
-            FieldClass::State => out.state_reads.push((comp, r.field.clone())),
-            // `get()` on a plain (config) field — a `Const<T>`
-            // config value extracted with `.get()` (§1), or a
-            // frozen config container lookup — is a const read:
-            // non-touching, like every plain-field read. (A
-            // handle-containing plain field is already rejected
-            // by the interface-only touch check above.)
-            FieldClass::Plain => {}
-            c => {
-                return err(format!(
-                    "{ctx}: get() on {} field `{}`",
-                    c.name(),
-                    r.field
-                ))
-            }
-        }
-    }
-    // Const reads (§1 `Const<T>`): `self.cfg_<field>()` mints a
-    // `Const<T>` from a plain (config) field. Non-touching by
-    // construction — nothing is charged to the resolved summary,
-    // so no schedule edge, no parallel touch-set entry, and no
-    // field-read charge can arise from a const read. Naming a
-    // non-plain field is a named elaboration error (the macro
-    // layer asserts the same at compile time from the field-class
-    // constants; this is the backstop for alias-hidden forms).
-    for f in &s.const_reads {
-        match class_of(f)? {
-            FieldClass::Plain => {}
-            c => {
-                return err(format!(
-                    "{ctx}: const read `self.cfg_{f}()` names {} field `{f}`; \
-                     Const<T> is minted only from plain (config) fields, \
-                     const generics, and literals (spec §1) — a {} field \
-                     holds simulation-time data and cannot be an \
-                     elaboration constant",
-                    c.name(),
-                    c.name()
-                ))
-            }
-        }
-    }
-    for f in &s.field_reads {
-        match class_of(f)? {
-            FieldClass::State => out.state_reads.push((comp, f.clone())),
-            FieldClass::Pending => {
-                // Whole-slot read (e.g. shared-ref helper): charge all
-                // read kinds conservatively.
-                let k = SlotKey { comp, field: f.clone(), elem: None };
-                out.valid_tests.push(k.clone());
-                out.peeks.push(k.clone());
-                out.consumed_tests.push(k);
-            }
-            FieldClass::Next => out.next_reads.push(SlotKey {
-                comp,
-                field: f.clone(),
-                elem: None,
-            }),
-            FieldClass::Caller | FieldClass::Plain => {}
-            FieldClass::Probe => {
-                return err(format!(
-                    "{ctx}: probe layers (§1): read of #[probe] field `{f}` in checked code; probes are observation only and never feed design logic",
-                ))
-            }
-        }
-    }
-    for f in &s.field_writes {
-        match class_of(f)? {
-            FieldClass::State => out.state_writes.push((comp, f.clone())),
-            FieldClass::Next => out.next_writes.push(SlotKey {
-                comp,
-                field: f.clone(),
-                elem: None,
-            }),
-            FieldClass::Pending => {
-                return err(format!(
-                    "{ctx}: direct assignment to #[pending] field `{f}`; use set()"
-                ))
-            }
-            FieldClass::Caller => {
-                return err(format!(
-                    "{ctx}: assignment to #[caller] field `{f}` outside construct"
-                ))
-            }
-            FieldClass::Plain => out.plain_writes.push((comp, f.clone())),
-            FieldClass::Probe => {
-                return err(format!(
-                    "{ctx}: probe layers (§1): assignment to #[probe] field `{f}`; probe values are computed by the declared expr, sampled end-of-tick"
-                ))
-            }
-        }
-    }
-    for f in &s.helper_ref {
-        match class_of(f)? {
-            FieldClass::State => out.state_reads.push((comp, f.clone())),
-            FieldClass::Pending => {
-                let k = SlotKey { comp, field: f.clone(), elem: None };
-                out.valid_tests.push(k.clone());
-                out.peeks.push(k.clone());
-                out.consumed_tests.push(k);
-            }
-            FieldClass::Next => out.next_reads.push(SlotKey {
-                comp,
-                field: f.clone(),
-                elem: None,
-            }),
-            FieldClass::Caller | FieldClass::Plain => {}
-            FieldClass::Probe => {
-                return err(format!(
-                    "{ctx}: probe layers (§1): read of #[probe] field `{f}` in checked code; probes are observation only and never feed design logic",
-                ))
-            }
-        }
-    }
-    for f in &s.helper_mut {
-        // Single-field &mut helper (§2): charged conservatively with all
-        // parts for that field.
-        match class_of(f)? {
-            FieldClass::State => {
-                out.state_reads.push((comp, f.clone()));
-                out.state_writes.push((comp, f.clone()));
-            }
-            FieldClass::Pending => {
-                let k = SlotKey { comp, field: f.clone(), elem: None };
-                out.valid_tests.push(k.clone());
-                out.peeks.push(k.clone());
-                out.consumed_tests.push(k.clone());
-                out.set_writes.push(k.clone());
-                out.consume_writes.push(k.clone());
-                out.payload_writes.push(k);
-            }
-            FieldClass::Next => {
-                let k = SlotKey { comp, field: f.clone(), elem: None };
-                out.next_reads.push(k.clone());
-                out.next_writes.push(k.clone());
-                out.next_takes.push(k);
-            }
-            FieldClass::Caller | FieldClass::Plain => {
-                out.plain_writes.push((comp, f.clone()))
-            }
-            FieldClass::Probe => {
-                return err(format!(
-                    "{ctx}: probe layers (§1): &mut helper reference to #[probe] field `{f}` in checked code; probes are observation only"
-                ))
-            }
-        }
-    }
-    for r in &s.helper_writes {
-        // Whole-value write through a helper's &mut parameter (§2).
-        match class_of(&r.field)? {
-            FieldClass::State => {
-                out.state_reads.push((comp, r.field.clone()));
-                out.state_writes.push((comp, r.field.clone()));
-            }
-            FieldClass::Pending => {
-                // Replacing the whole slot: a new lifecycle.
-                out.set_writes.push(key(r));
-                out.consume_writes.push(key(r));
-            }
-            FieldClass::Next => out.next_writes.push(key(r)),
-            FieldClass::Caller => {
-                return err(format!(
-                    "{ctx}: &mut helper write to #[caller] field `{}`",
-                    r.field
-                ))
-            }
-            FieldClass::Plain => out.plain_writes.push((comp, r.field.clone())),
-            FieldClass::Probe => {
-                return err(format!(
-                    "{ctx}: probe layers (§1): &mut helper write to #[probe] field `{}` in checked code; probes are observation only",
-                    r.field
-                ))
-            }
-        }
-    }
-    for r in &s.helper_mut_fields {
-        class_of(&r.field)?;
-        out.helper_mut.push(key(r));
-    }
-    for f in &s.helper_mut {
-        out.helper_mut.push(SlotKey { comp, field: f.clone(), elem: None });
-    }
-    for r in &s.consume_before_set {
-        out.consume_before_set.push(key(r));
-    }
-    Ok(out)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
-    Callee,
-    Once,
-    Commit,
-}
-
-fn phase_check(
-    reg: &Registrar,
-    phase: Phase,
-    s: &Summary,
-    r: &RSum,
-    ctx: &str,
-) -> Result<(), ElabError> {
-    let bad = |what: &str, field: &str| -> ElabError {
-        ElabError(format!("{ctx}: phase violation (§2): {what} `{field}`"))
-    };
-    // §2 single-field form: the field named by `&mut self.field` must
-    // be writable in the caller's phase, exactly as a direct write is
-    // — even if the helper's derived ops happen to be read-only.
-    for k in &r.helper_mut {
-        let class = field_class(reg, k.comp, &k.field);
-        let writable = match phase {
-            Phase::Callee => class == Some(FieldClass::Pending),
-            Phase::Once => matches!(class, Some(FieldClass::Pending | FieldClass::Next)),
-            Phase::Commit => matches!(class, Some(FieldClass::State | FieldClass::Pending)),
-        };
-        if !writable {
-            let phase_name = match phase {
-                Phase::Callee => "#[callee]",
-                Phase::Once => "#[once]",
-                Phase::Commit => "#[commit]",
-            };
-            return Err(bad(
-                &format!(
-                    "&mut helper argument names a field not writable in the {phase_name} phase:"
-                ),
-                &k.field,
-            ));
-        }
-    }
-    match phase {
-        Phase::Callee => {
-            if !s.calls.is_empty() {
-                return err(format!(
-                    "{ctx}: phase violation (§2): #[callee] bodies make no interface calls"
-                ));
-            }
-            if let Some((_, f)) = r.state_writes.first() {
-                return Err(bad("#[callee] may not write #[state] field", f));
-            }
-            if let Some(k) = r.next_writes.first() {
-                return Err(bad("#[callee] may not write #[next] field", &k.field));
-            }
-            if let Some(k) = r.next_takes.first() {
-                return Err(bad("#[callee] may not take #[next] field", &k.field));
-            }
-            if let Some((_, f)) = r.plain_writes.first() {
-                return Err(bad("#[callee] may not write plain field", f));
-            }
-        }
-        Phase::Once => {
-            if let Some((_, f)) = r.state_writes.first() {
-                return Err(bad(
-                    "#[once] may not write #[state] field (state changes in #[commit] / via #[next])",
-                    f,
-                ));
-            }
-            if let Some((_, f)) = r.plain_writes.first() {
-                return Err(bad("#[once] may not write plain field", f));
-            }
-        }
-        Phase::Commit => {
-            if !s.calls.is_empty() {
-                return err(format!(
-                    "{ctx}: phase violation (§2): #[commit] has no caller interfaces to call"
-                ));
-            }
-            if let Some(k) = r.set_writes.first() {
-                return Err(bad(
-                    "#[commit] may only consume #[pending] slots / drain batches, not set/push",
-                    &k.field,
-                ));
-            }
-            if let Some(k) = r.payload_writes.first() {
-                return Err(bad(
-                    "#[commit] may only consume #[pending] slots, not payload-write",
-                    &k.field,
-                ));
-            }
-            if let Some(k) = r.next_writes.first() {
-                return Err(bad("#[commit] may not write #[next] field", &k.field));
-            }
-            if let Some(k) = r.next_takes.first() {
-                return Err(bad("#[commit] may not take #[next] field", &k.field));
-            }
-            if let Some((_, f)) = r.plain_writes.first() {
-                return Err(bad("#[commit] may not write plain field", f));
-            }
-        }
-    }
-    let _ = reg;
-    Ok(())
-}
-
-struct MethodInst {
-    target: Target,
-    rsum: RSum,
-    guard_rsum: RSum,
-    vis: Option<Vis>,
-    display: String,
-}
-
-impl MethodInst {
-    /// §4 rdy read set: guard reads ∪ validity+consumed state of every
-    /// set-write slot not freed on every path before its set. For a
-    /// batch the derived conjunct reads occupancy instead (§3 ruling
-    /// A): a control test, ordered against pushes and drains (§5).
-    fn rdy_reads(&self, reg: &Registrar) -> RSum {
-        let mut out = RSum::default();
-        out.valid_tests.extend(self.guard_rsum.valid_tests.iter().cloned());
-        out.consumed_tests
-            .extend(self.guard_rsum.consumed_tests.iter().cloned());
-        out.control_tests
-            .extend(self.guard_rsum.control_tests.iter().cloned());
-        out.state_reads.extend(self.guard_rsum.state_reads.iter().cloned());
-        for s in &self.rsum.set_writes {
-            if self
-                .rsum
-                .consume_before_set
-                .iter()
-                .any(|c| c.overlaps(s))
-            {
-                continue;
-            }
-            if field_is_batch(reg, s.comp, &s.field) {
-                out.control_tests.push(s.clone());
-            } else {
-                out.valid_tests.push(s.clone());
-                out.consumed_tests.push(s.clone());
-            }
-        }
-        out
-    }
+    caller.epoch = inner.raw.epoch;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1272,6 +706,17 @@ pub struct ExternalId {
     idx: usize,
 }
 
+/// One dual-registered raw descriptor (batch 9c).
+struct RawCompRecord {
+    comp: usize,
+    /// Instance pointer for tick-over-tables (9f).
+    instance: u64,
+    /// Layout descriptor pointer exec trampolines
+    /// receive as `desc`.
+    layouts: u64,
+    desc: &'static crate::RawCompDesc,
+}
+
 pub struct Sim {
     /// Process-unique identity token; handles and bound targets
     /// carry it so cross-`Sim` wiring is an elaboration error.
@@ -1280,12 +725,31 @@ pub struct Sim {
     /// elaboration/tick.
     bound_gen_checked: u64,
     reg: Registrar,
+    /// Dual-registered table-driven descriptors (batch
+    /// 9c); empty for purely typed registration.
+    raw_comps: Vec<RawCompRecord>,
+    /// Once/commit actions whose exec closure was
+    /// replaced by a raw exec trampoline at elaborate.
+    raw_exec_count: usize,
+    /// Reset/auto-commit/clear hooks whose typed closure
+    /// was replaced by a raw hook trampoline (batch 10a).
+    raw_hook_count: usize,
+    /// Probe/latency closures replaced by raw
+    /// trampolines at elaborate (batch 10b).
+    raw_probe_count: usize,
+    raw_latency_count: usize,
+    /// Trace sections differentially verified and
+    /// substituted for typed sample closures (10c).
+    raw_trace_count: usize,
     externals: Vec<Target>,
     external_states: Vec<Rc<dyn crate::CallerState>>,
     witnesses: Vec<(usize, String, usize, String)>,
     schedule: Option<Vec<SchedNode>>,
     node_names: Vec<String>,
     binding_snapshot: Vec<(usize, String, Option<usize>, Option<Target>)>,
+    /// Settled composition edges recorded by ratchet-compose
+    /// elaboration (§14); exported in the design snapshot.
+    compose_edges: Vec<crate::design::ComposeEdgeSnapshot>,
     /// Rendered SV P0 report (layout + div/mod cost + notes), built
     /// at elaboration when any component is synth/blackbox.
     sv_report: Option<String>,
@@ -1310,6 +774,9 @@ pub struct Sim {
     /// Gate applied to a trace started later / mirrored into the
     /// active trace's call-capture gate.
     trace_gate: bool,
+    /// Declarative ROI windows `[start, stop)`; empty = unrestricted.
+    /// Normalized (sorted, overlapping/adjacent merged) on set.
+    trace_ranges: Vec<(u64, u64)>,
     /// Probe layer toggles (§1 probe layers, Q9 flat registry):
     /// layer name -> sampling enabled. Absent = enabled (default);
     /// `set_layer` validates against the declared registry.
@@ -1327,6 +794,9 @@ struct IfaceTrace {
     rdy_fn: Option<Rc<dyn Fn() -> bool>>,
     arg_widths: Vec<u32>,
     ret_widths: Vec<u32>,
+    resp_valid: bool,
+    resp_valid_sample: Option<Rc<dyn Fn() -> bool>>,
+    resp_sample: Option<Rc<dyn Fn(&mut Vec<TraceLeaf>)>>,
 }
 
 /// Output of the shared naming/layout pass (`Sim::trace_layout`):
@@ -1352,6 +822,7 @@ struct IfaceLayout {
     signals: Vec<InterfaceSignal>,
     arg_widths: Vec<u32>,
     ret_widths: Vec<u32>,
+    resp_valid: bool,
 }
 
 struct TraceState {
@@ -1426,6 +897,368 @@ impl Drop for TickingGuard {
     }
 }
 
+/// Options for [`Sim::trace_fst_with_options`].
+///
+/// By default, all non-enum signals are dumped as 2-state FST variables
+/// (`two_state_non_enum = true`), while `TraceKind::Enum` remains
+/// `FstVarType::Enum`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FstTraceOptions {
+    pub two_state_non_enum: bool,
+}
+
+impl Default for FstTraceOptions {
+    fn default() -> Self {
+        Self {
+            two_state_non_enum: true,
+        }
+    }
+}
+
+
+/// Generic host `bind` entry (batch 11a): install a
+/// descriptor method into the caller cell at `caller`
+/// without a `Sim` handle (compiled `bind` has none);
+/// identity comes from the target handle's arena entry
+/// (instance/sim/comp/descriptor words) plus the host
+/// layout descriptor. Same installation as
+/// `Sim::__cl_bind_raw`.
+#[doc(hidden)]
+pub fn __cl_bind_raw_entry(
+    caller: u64,
+    instance: u64,
+    layouts: u64,
+    desc: &'static crate::RawCompDesc,
+    sim_id: u64,
+    comp: usize,
+    method: &str,
+    index: Option<usize>,
+    arg_size: u64,
+    ret_size: u64,
+) -> Result<(), String> {
+    let md = desc
+        .methods
+        .iter()
+        .find(|m| m.name == method)
+        .ok_or_else(|| {
+            format!("bind_raw: {}.{method} not in descriptor", desc.mangled)
+        })?;
+    let (call, rdy) = match (md.call, md.rdy) {
+        (Some(c), Some(r)) => (c, r),
+        _ => {
+            return Err(format!(
+                "bind_raw: {}.{method} trampolines missing",
+                desc.mangled
+            ))
+        }
+    };
+    let cell_word = read_u64(caller);
+    if cell_word == 0 {
+        return Err("bind_raw: caller cell not constructed".to_string());
+    }
+    // SAFETY: see __cl_add_raw_named caller cells.
+    let cell = unsafe {
+        Rc::increment_strong_count(
+            (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+        );
+        Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+    };
+    register_bound_caller(&(cell.clone() as Rc<dyn CallerState>));
+    {
+        let mut inner = cell.borrow_mut();
+        assert!(
+            inner.taps.is_empty(),
+            "bind: rebinding a tapped caller interface; drop the TapReceiver first"
+        );
+        let epoch = inner.raw.epoch + 1;
+        inner.raw = crate::RawBinding {
+            bound: 1,
+            epoch,
+            instance,
+            call_trampoline: call as *const () as usize as u64,
+            rdy_trampoline: rdy as *const () as usize as u64,
+            desc: layouts,
+            sim: sim_id,
+            comp: comp as u64,
+            index: index.map(|i| i as i64).unwrap_or(-1),
+            arg_size,
+            ret_size,
+            descriptor: desc as *const crate::RawCompDesc as u64,
+            flags: crate::RAW_FLAG_FRONTEND_TRAMPOLINE,
+            ..crate::RawBinding::default()
+        };
+        inner.target = Some(Target {
+            sim: sim_id,
+            comp,
+            method: method.to_string(),
+            index,
+        });
+        // Trace rdy sampling reads rdy_fn (typed bind
+        // installed the guard closure); raw bind backs
+        // it with the rdy trampoline so interface rdy
+        // leaves sample identically.
+        let entry_addr = cell_word + 24;
+        let index_word = index.map(|i| i as u64).unwrap_or(u64::MAX);
+        inner.rdy_fn = Some(Rc::new(move || {
+            let code = unsafe { rdy(instance, index_word, layouts, entry_addr) };
+            if code < 0 {
+                panic!("CL fault {} in raw rdy trampoline", -code);
+            }
+            code == 1
+        }));
+        inner.call_fn = None;
+        inner.declared = None;
+        inner.contract = None;
+        // Trace metadata from the leaf tables
+        // (batch 10c/10d): describe expands, sample
+        // interprets over the value bytes.
+        let arg_leaves = md.arg_leaves;
+        let ret_leaves = md.ret_leaves;
+        inner.trace_meta = Some(MethodTraceMeta {
+            arg_describe: Rc::new(move |path, out| {
+                crate::trace::raw_leaves_describe(arg_leaves, path, &[], out)
+            }),
+            ret_describe: Rc::new(move |path, out| {
+                crate::trace::raw_leaves_describe(ret_leaves, path, &[], out)
+            }),
+            arg_sample: Rc::new(move |a: &(), out| {
+                for leaf in arg_leaves {
+                    crate::trace::raw_leaf_sample(
+                        leaf,
+                        a as *const () as u64,
+                        out,
+                    );
+                }
+            }),
+            ret_sample: Rc::new(move |r: &(), out| {
+                for leaf in ret_leaves {
+                    crate::trace::raw_leaf_sample(
+                        leaf,
+                        r as *const () as u64,
+                        out,
+                    );
+                }
+            }),
+        });
+        inner.trace_hook_ctx = None;
+        // Caller handle epoch word.
+        unsafe {
+            *((caller + 8) as *mut u64) = epoch;
+        }
+    }
+    Ok(())
+}
+
+
+
+/// Batch 13d: record a declared summary on a raw-bound
+/// caller cell from the frontend encoding
+/// `set=a,b;consume=c;payload=d;reads=e` (the table
+/// form of `bind_declared`; elaboration checks
+/// declared \u{2287} derived exactly as typed).
+#[doc(hidden)]
+pub fn __cl_set_caller_declared(caller: u64, info: &str) {
+    let mut declared = DeclaredSummary::default();
+    for part in info.split(';') {
+        let Some((key, list)) = part.split_once('=') else { continue };
+        let names: Vec<String> = if list.is_empty() {
+            Vec::new()
+        } else {
+            list.split(',').map(|n| n.to_string()).collect()
+        };
+        match key {
+            "set" => declared.set_writes = names,
+            "consume" => declared.consume_writes = names,
+            "payload" => declared.payload_writes = names,
+            "reads" => declared.reads = names,
+            _ => {}
+        }
+    }
+    let cell_word = read_u64(caller);
+    assert!(cell_word != 0, "bind_declared: caller cell not constructed");
+    // SAFETY: see __cl_bind_raw_entry caller cells.
+    let cell = unsafe {
+        Rc::increment_strong_count(
+            (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+        );
+        Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+    };
+    cell.borrow_mut().declared = Some(declared);
+}
+
+/// Batch 13d: record an interface contract on a
+/// raw-bound caller cell from the frontend encoding
+/// `Interface|method|k=v,k=v` (the table form of
+/// `bind_contract`). The method-name check runs here
+/// (bind time, as typed); the summary-bound check
+/// runs at elaboration against the registered
+/// summary, as typed elaboration re-checks it.
+#[doc(hidden)]
+pub fn __cl_set_caller_contract(caller: u64, info: &str, method: &str) {
+    let mut parts = info.splitn(3, '|');
+    let interface = parts.next().unwrap_or("").to_string();
+    let contract_method = parts.next().unwrap_or("").to_string();
+    let bound_str = parts.next().unwrap_or("");
+    assert_eq!(
+        contract_method, method,
+        "bind: contract caller for {interface}.{contract_method} bound to method `{method}` (contract method name must match) (\u{a7}3 API/impl)"
+    );
+    let mut bound = crate::MethodBound::default();
+    for pair in bound_str.split(',') {
+        let Some((key, value)) = pair.split_once('=') else { continue };
+        let num = value.trim().parse::<usize>().ok();
+        match key {
+            "vis" => {
+                bound.vis = match value.trim() {
+                    "pipe" => Some(crate::summary::Vis::Pipe),
+                    "bypass" => Some(crate::summary::Vis::Bypass),
+                    _ => None,
+                }
+            }
+            "sets" => bound.max_sets = num,
+            "consumes" => bound.max_consumes = num,
+            "payload" => bound.max_payload_writes = num,
+            "valid" => bound.max_valid_tests = num,
+            "peeks" => bound.max_peeks = num,
+            "consumed" => bound.max_consumed_tests = num,
+            "control" => bound.max_control_tests = num,
+            "pushes" => bound.max_batch_pushes = num,
+            "gets" => bound.max_gets = num,
+            "takes" => bound.max_takes = num,
+            "field_reads" => bound.max_field_reads = num,
+            "field_writes" => bound.max_field_writes = num,
+            "calls" => bound.max_calls = num,
+            "reads" => bound.max_reads = num,
+            "writes" => bound.max_writes = num,
+            _ => {}
+        }
+    }
+    let cell_word = read_u64(caller);
+    assert!(cell_word != 0, "bind_contract: caller cell not constructed");
+    // SAFETY: see __cl_bind_raw_entry caller cells.
+    let cell = unsafe {
+        Rc::increment_strong_count(
+            (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+        );
+        Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+    };
+    cell.borrow_mut().contract = Some(ContractInfo {
+        interface,
+        method: contract_method,
+        bound,
+    });
+}
+
+/// Generic host `bind_latency` entry (batch 11c):
+/// raw bind plus latency ring words in the entry
+/// (latency_ctx = state; pre/post stay null hook
+/// words) and resp trace
+/// metadata from the leaf table + ring. Compiled
+/// LatencyCaller dispatch reads these words; typed
+/// `resp()` on a raw-bound caller is unsupported
+/// (its resp state cell stays uninstalled).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn __cl_bind_latency_raw_entry(
+    caller: u64,
+    instance: u64,
+    layouts: u64,
+    desc: &'static crate::RawCompDesc,
+    sim_id: u64,
+    comp: usize,
+    method: &str,
+    arg_size: u64,
+    ret_size: u64,
+) -> Result<(), String> {
+    let md = desc
+        .methods
+        .iter()
+        .find(|m| m.name == method)
+        .ok_or_else(|| {
+            format!("bind_latency_raw: {}.{method} not in descriptor", desc.mangled)
+        })?;
+    if md.latency_kind.is_none() {
+        return Err(format!(
+            "bind_latency_raw: {}.{method} is not a latency method",
+            desc.mangled
+        ));
+    }
+    let state = RAW_LATENCY_STATES.with(|reg| {
+        reg.borrow().get(&(instance, method.to_string())).copied()
+    });
+    let Some(state) = state else {
+        return Err(format!(
+            "bind_latency_raw: {}.{method} has no raw latency state (component not raw-registered)",
+            desc.mangled
+        ));
+    };
+    __cl_bind_raw_entry(
+        caller, instance, layouts, desc, sim_id, comp, method, None,
+        arg_size, ret_size,
+    )?;
+    let cell_word = read_u64(caller);
+    // SAFETY: see __cl_add_raw_named caller cells.
+    let cell = unsafe {
+        Rc::increment_strong_count(
+            (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+        );
+        Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+    };
+    let resp_leaves = md.resp_leaves;
+    let stride = md.entry_stride;
+    let payload_off = md.payload_off;
+    let mut inner = cell.borrow_mut();
+    // latency_pre/post stay null: compiled dispatch
+    // treats them as hook function words. Stride and
+    // payload offset are derived from the resp type
+    // layout in compiled code / captured here.
+    inner.raw.latency_ctx = state;
+    inner.latency_trace = Some(crate::LatencyTraceMeta {
+        resp_valid_describe: Rc::new(|path, out| {
+            let mut p = path.clone();
+            p.push("resp_valid".to_string());
+            out.push(crate::TraceSignalDef {
+                path: p,
+                width: 1,
+                kind: crate::TraceKind::Bit,
+                enum_names: None,
+            });
+        }),
+        resp_describe: Rc::new(move |path, out| {
+            crate::trace::raw_leaves_describe(resp_leaves, path, &[], out)
+        }),
+        resp_valid_sample: Rc::new(move || {
+            let len = read_u64(state + 16);
+            if len == 0 {
+                return false;
+            }
+            let head = read_u64(state + 8);
+            let entries = read_u64(state + 32);
+            let countdown =
+                unsafe { *((entries + head * stride) as *const u32) };
+            countdown == 0
+        }),
+        resp_sample: Rc::new(move |out| {
+            let len = read_u64(state + 16);
+            let head = read_u64(state + 8);
+            let entries = read_u64(state + 32);
+            let valid = len > 0
+                && unsafe { *((entries + head * stride) as *const u32) } == 0;
+            if valid {
+                let base = entries + head * stride + payload_off;
+                for leaf in resp_leaves {
+                    crate::trace::raw_leaf_sample(leaf, base, out);
+                }
+            } else {
+                for leaf in resp_leaves {
+                    out.push(crate::trace::leaf_x(leaf.width));
+                }
+            }
+        }),
+    });
+    Ok(())
+}
+
 impl Sim {
     pub fn new() -> Self {
         static NEXT_SIM_ID: AtomicU64 = AtomicU64::new(1);
@@ -1433,12 +1266,19 @@ impl Sim {
             id: NEXT_SIM_ID.fetch_add(1, Ordering::Relaxed),
             bound_gen_checked: 0,
             reg: Registrar::new(),
+            raw_comps: Vec::new(),
+            raw_exec_count: 0,
+            raw_hook_count: 0,
+            raw_probe_count: 0,
+            raw_latency_count: 0,
+            raw_trace_count: 0,
             externals: Vec::new(),
             external_states: Vec::new(),
             witnesses: Vec::new(),
             schedule: None,
             node_names: Vec::new(),
             binding_snapshot: Vec::new(),
+            compose_edges: Vec::new(),
             sv_report: None,
             seed: None,
             parallel_threads: 0,
@@ -1449,6 +1289,7 @@ impl Sim {
             cycle_cell: Rc::new(Cell::new(0)),
             trace: None,
             trace_gate: true,
+            trace_ranges: Vec::new(),
             layers: HashMap::new(),
             ticking: Rc::new(Cell::new(false)),
         }
@@ -1465,7 +1306,18 @@ impl Sim {
         let rc = Rc::new(RefCell::new(comp));
         let id = T::cl_register(rc.clone(), &mut self.reg);
         T::cl_register_actions(rc.clone(), &mut self.reg, id);
-        CompHandle { sim: self.id, id, rc }
+        let instance = unsafe { (*Rc::as_ptr(&rc)).as_ptr() as u64 };
+        CompHandle {
+            entry: Rc::new(CompEntry {
+                instance,
+                sim: self.id,
+                id: id as u64,
+                descriptor: Cell::new(0),
+                epoch: 0,
+                rc,
+            }),
+            epoch: 0,
+        }
     }
 
     /// Register a component instance under an instance name. The
@@ -1619,7 +1471,17 @@ impl Sim {
                 }) as Box<dyn FnOnce(&R)>
             })
         };
-        caller.inner.borrow_mut().taps.push(recorder.clone());
+        {
+            let mut inner = caller.inner.borrow_mut();
+            inner.taps.push(recorder.clone());
+            // Raw tap hook (batch 9a): compiled dispatch
+            // records taps through the entry hook; the
+            // typed path records through `begin_taps`.
+            // Exactly one of the two runs per call.
+            inner.raw.tap_pre = crate::raw_tap_pre::<A, R> as *const () as usize as u64;
+            inner.raw.tap_post = crate::raw_tap_post::<A, R> as *const () as usize as u64;
+            inner.raw.tap_ctx = 0;
+        }
         TapReceiver::new(
             name.to_string(),
             queue,
@@ -1807,9 +1669,1126 @@ impl Sim {
         &self.reg.comps[comp].name
     }
 
-    fn action_display(&self, action_idx: usize) -> String {
-        let a = &self.reg.actions[action_idx];
-        format!("{}.{}", self.comp_name(a.comp), a.name)
+    /// Dual-register a table-driven descriptor beside the
+    /// typed registrar (batch 9c, stub add_named shim).
+    /// Elaborate differentially checks it against the
+    /// typed record for `comp`.
+    #[doc(hidden)]
+    pub fn __cl_register_raw(
+        &mut self,
+        comp: usize,
+        instance: u64,
+        layouts: u64,
+        desc: &'static crate::RawCompDesc,
+    ) {
+        self.raw_comps.push(RawCompRecord { comp, instance, layouts, desc });
+    }
+
+    /// Sim identity token (arena entry stamp).
+    #[doc(hidden)]
+    pub fn __cl_id(&self) -> u64 {
+        self.id
+    }
+
+    /// Register a component purely from its descriptor
+    /// table (batch 10d): the table form of derive
+    /// `cl_register` + `cl_register_actions`. Fields,
+    /// actions (exec trampolines + decoded summaries),
+    /// methods, caller fields (cells read from the
+    /// instance handles), hooks (trampolines), and
+    /// trace fields (leaf tables) all come from the
+    /// descriptor; no derive registration closure
+    /// runs. Returns the component id. Unsupported
+    /// descriptor content is a named error, never a
+    /// partial registration: probes (no type/cell
+    /// table yet), unresolved helper-call summary
+    /// refs (frontend must charge helpers into the
+    /// refs before the wiring flip), missing exec/hook
+    /// trampolines.
+    #[doc(hidden)]
+    pub fn __cl_add_raw_named(
+        &mut self,
+        name: &str,
+        instance: u64,
+        layouts: u64,
+        desc: &'static crate::RawCompDesc,
+    ) -> Result<usize, String> {
+        if self.schedule.is_some() {
+            return Err("add_raw_named after elaborate()".to_string());
+        }
+        if !desc.probes.is_empty() {
+            return Err(format!(
+                "{}: probe registration has no descriptor table form yet",
+                desc.mangled
+            ));
+        }
+        for m in desc.methods {
+            if m.latency_kind.is_some()
+                && (m.advance_fn.is_none()
+                    || m.clear_fn.is_none()
+                    || m.call.is_none()
+                    || m.rdy.is_none()
+                    || m.entry_stride == 0)
+            {
+                return Err(format!(
+                    "{}.{}: latency trampolines/geometry missing",
+                    desc.mangled, m.name
+                ));
+            }
+        }
+        let comp_id = self.reg.comps.len();
+        let wrap_exec = |f: crate::RawExecFn| {
+            let fault_panic = desc.fault_panic;
+            Rc::new(move || {
+                let fault = unsafe { f(instance, layouts) };
+                if fault != 0 {
+                    match fault_panic {
+                        Some(fp) => unsafe { fp(fault) },
+                        None => panic!("CL fault {fault} in raw trampoline"),
+                    }
+                }
+            }) as Rc<dyn Fn()>
+        };
+        let hook = |ops: &[crate::RawHookDesc],
+                    f: Option<crate::RawExecFn>,
+                    kind: &str|
+         -> Result<Rc<dyn Fn()>, String> {
+            match f {
+                Some(f) => Ok(wrap_exec(f)),
+                None if ops.is_empty() => Ok(Rc::new(|| {})),
+                None => Err(format!(
+                    "{}: {kind} hook trampoline missing",
+                    desc.mangled
+                )),
+            }
+        };
+        let fields: Vec<FieldInfo> = desc
+            .fields
+            .iter()
+            .map(|f| {
+                Ok(FieldInfo {
+                    name: f.name.to_string(),
+                    class: parse_field_class(f.class)?,
+                    vis: parse_vis(f.vis)?,
+                    shape: match f.shape {
+                        "single" => Shape::Single,
+                        "array" => Shape::Array(f.shape_len as usize),
+                        "vec" => Shape::Vec(f.shape_len as usize),
+                        other => {
+                            return Err(format!(
+                                "{}: unknown field shape {other}",
+                                desc.mangled
+                            ))
+                        }
+                    },
+                    paired_state: f.paired_state.map(|s| s.to_string()),
+                    batch: f.batch,
+                    embedded: Vec::new(),
+                    handle: false,
+                    layout: None,
+                    probe_layer: None,
+                    probe_target: None,
+                    probe_state: false,
+                })
+            })
+            .collect::<Result<_, String>>()?;
+        // Trace fields from leaf sections, grouped by
+        // field in descriptor order. Describe freezes
+        // vec counts into the shared cell sample reads.
+        let mut trace_fields: Vec<FieldTrace> = Vec::new();
+        for f in desc.fields {
+            let sections: Vec<&'static crate::RawTraceField> = desc
+                .trace_fields
+                .iter()
+                .filter(|sec| sec.name == f.name)
+                .collect();
+            if sections.is_empty() {
+                continue;
+            }
+            let frozen: Rc<RefCell<Vec<Vec<u64>>>> =
+                Rc::new(RefCell::new(Vec::new()));
+            let frozen_d = frozen.clone();
+            let sections_d = sections.clone();
+            let describe = Rc::new(
+                move |path: &mut Vec<String>, out: &mut Vec<TraceSignalDef>| {
+                    let mut counts = Vec::new();
+                    for sec in &sections_d {
+                        let c =
+                            crate::trace::raw_section_counts(sec, instance);
+                        crate::trace::raw_section_describe(sec, path, &c, out);
+                        counts.push(c);
+                    }
+                    *frozen_d.borrow_mut() = counts;
+                },
+            );
+            let sample = Rc::new(move |out: &mut Vec<TraceLeaf>| {
+                let counts = frozen.borrow();
+                for (sec, c) in sections.iter().zip(counts.iter()) {
+                    crate::trace::raw_section_sample(sec, instance, c, out);
+                }
+            });
+            trace_fields.push(FieldTrace {
+                name: f.name.to_string(),
+                class: parse_field_class(f.class)?,
+                describe,
+                sample,
+            });
+        }
+        self.reg.comps.push(CompRecord {
+            name: desc.name.to_string(),
+            synth: match desc.synth {
+                "synth" => SynthClass::Synth,
+                "blackbox" => SynthClass::Blackbox,
+                _ => SynthClass::None,
+            },
+            instance_name: Some(name.to_string()),
+            interfaces: Vec::new(),
+            fields,
+            trace_fields,
+            reset: hook(desc.reset, desc.reset_fn, "reset")?,
+            auto_commit: hook(desc.auto_commit, desc.auto_commit_fn, "auto_commit")?,
+            clear: hook(desc.clear, desc.clear_fn, "clear")?,
+        });
+        for a in desc.actions {
+            let exec = a.exec.ok_or_else(|| {
+                format!("{}.{}: exec trampoline missing", desc.mangled, a.name)
+            })?;
+            self.reg.actions.push(ActionRecord {
+                comp: comp_id,
+                name: a.name.to_string(),
+                kind: match a.kind {
+                    "once" => ActionKind::Once,
+                    "commit" => ActionKind::Commit,
+                    other => {
+                        return Err(format!(
+                            "{}.{}: unknown action kind {other}",
+                            desc.mangled, a.name
+                        ))
+                    }
+                },
+                summary: decode_summary(a.summary)?,
+                divmod: Vec::new(),
+                sv_notes: Vec::new(),
+                exec: wrap_exec(exec),
+            });
+        }
+        for m in desc.methods {
+            let latency = match m.latency_kind {
+                Some(kind) => Some(crate::LatencyInfo {
+                    cycles: m.latency_cycles as u32,
+                    kind: if kind == "pipelined" {
+                        crate::LatencyKind::Pipelined
+                    } else {
+                        crate::LatencyKind::Multicycle
+                    },
+                }),
+                None => None,
+            };
+            self.reg.methods.push(MethodRecord {
+                comp: comp_id,
+                name: m.name.to_string(),
+                latency,
+                summary: decode_summary(m.summary)?,
+                guard: decode_summary(m.guard_summary)?,
+                vis: parse_vis(m.vis)?,
+                family: m.family,
+                divmod: Vec::new(),
+                sv_notes: Vec::new(),
+            });
+            if let Some(info) = latency {
+                // Synthetic queue-state field, mirroring
+                // Registrar::latency_raw: method summaries
+                // write/read `__latency_<method>`, and the
+                // elaborator rejects summaries touching a
+                // field the component does not declare.
+                let field = crate::latency::LatencyInfo::state_field(m.name);
+                if !self.reg.comps[comp_id]
+                    .fields
+                    .iter()
+                    .any(|f| f.name == field)
+                {
+                    self.reg.comps[comp_id].fields.push(FieldInfo {
+                        name: field,
+                        class: FieldClass::Latency,
+                        vis: None,
+                        shape: Shape::Single,
+                        paired_state: None,
+                        batch: false,
+                        embedded: Vec::new(),
+                        handle: false,
+                        layout: None,
+                        probe_layer: None,
+                        probe_target: None,
+                        probe_state: false,
+                    });
+                }
+                // Raw ring state (batch 11c): header
+                // words info/head/len/cap/entries +
+                // cap entries at the descriptor stride,
+                // leaked arena storage like instances.
+                let cap = info.capacity();
+                let entries: &'static mut [u64] = Box::leak(
+                    vec![0u64; (cap as u64 * m.entry_stride).div_ceil(8) as usize]
+                        .into_boxed_slice(),
+                );
+                let header: &'static mut [u64; 5] =
+                    Box::leak(Box::new([0u64; 5]));
+                header[0] = (info.cycles as u64)
+                    | ((info.kind as u32 as u64) << 32);
+                header[3] = cap as u64;
+                header[4] = entries.as_mut_ptr() as u64;
+                let state = header.as_mut_ptr() as u64;
+                RAW_LATENCY_STATES.with(|reg| {
+                    reg.borrow_mut()
+                        .insert((instance, m.name.to_string()), state);
+                });
+                let wrap_state = |f: crate::RawExecFn| {
+                    let fault_panic = desc.fault_panic;
+                    Rc::new(move || {
+                        let fault = unsafe { f(state, layouts) };
+                        if fault != 0 {
+                            match fault_panic {
+                                Some(fp) => unsafe { fp(fault) },
+                                None => panic!(
+                                    "CL fault {fault} in raw latency trampoline"
+                                ),
+                            }
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                self.reg.latencies.push(LatencyRecord {
+                    comp: comp_id,
+                    name: m.name.to_string(),
+                    info,
+                    advance: wrap_state(m.advance_fn.unwrap()),
+                    clear: wrap_state(m.clear_fn.unwrap()),
+                    state_ptr: state,
+                });
+            }
+        }
+        // Caller fields: cells already allocated by
+        // construction (cl_new); read the handle words
+        // from the instance and take a strong ref.
+        for cf in desc.caller_fields {
+            let (ptr, count) = if cf.elems == 0 {
+                // Vec header {cap, ptr, len}.
+                let data = read_u64(instance + cf.offset + 8);
+                let len = read_u64(instance + cf.offset + 16);
+                (data, len)
+            } else {
+                (instance + cf.offset, cf.elems)
+            };
+            for i in 0..count {
+                let cell_word = read_u64(ptr + i * cf.stride);
+                if cell_word == 0 {
+                    return Err(format!(
+                        "{}.{}: caller cell {i} not constructed",
+                        desc.mangled, cf.name
+                    ));
+                }
+                // SAFETY: cell_word is the Rc allocation
+                // pointer construction wrote into the
+                // handle; bump the strong count and
+                // reconstruct one Rc. The entry type is
+                // erased to ((), ()): raw bind/dispatch
+                // and elaboration only touch the raw
+                // prefix + target/declared/contract,
+                // whose layout is A/R-independent.
+                // Handle cell word is the Rc allocation
+                // base; the RefCell data sits at +16
+                // (strong/weak counters), entry at +24.
+                let cell = unsafe {
+                    Rc::increment_strong_count(
+                        (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+                    );
+                    Rc::from_raw(
+                        (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+                    )
+                };
+                self.reg.caller_fields.push(CallerFieldRecord {
+                    comp: comp_id,
+                    name: cf.name.to_string(),
+                    elem: if count == 1 && cf.elems == 1 {
+                        None
+                    } else {
+                        Some(i as usize)
+                    },
+                    state: cell as Rc<dyn CallerState>,
+                });
+            }
+        }
+        self.raw_comps.push(RawCompRecord {
+            comp: comp_id,
+            instance,
+            layouts,
+            desc,
+        });
+        Ok(comp_id)
+    }
+
+    /// Bind a caller cell to a descriptor method
+    /// (batch 10d): the table form of typed `bind`.
+    /// `caller` points at the 16-byte caller handle;
+    /// the target component must have been registered
+    /// with `__cl_add_raw_named` (or dual-registered).
+    /// Installs target, trampolines, descriptor, and
+    /// arg/ret sizes into the binding entry and
+    /// registers the cell for elaboration checks.
+    /// Declared/contract binds have no table form yet.
+    #[doc(hidden)]
+    pub fn __cl_bind_raw(
+        &mut self,
+        caller: u64,
+        comp: usize,
+        method: &str,
+        index: Option<usize>,
+        arg_size: u64,
+        ret_size: u64,
+    ) -> Result<(), String> {
+        let raw = self
+            .raw_comps
+            .iter()
+            .find(|r| r.comp == comp)
+            .ok_or_else(|| format!("bind_raw: comp {comp} has no descriptor"))?;
+        let (instance, layouts, desc) = (raw.instance, raw.layouts, raw.desc);
+        __cl_bind_raw_entry(
+            caller, instance, layouts, desc, self.id, comp, method, index,
+            arg_size, ret_size,
+        )
+    }
+
+    /// Generic host `add_named` (batch 11a): copy the
+    /// constructed canonical instance bytes at `comp`
+    /// into arena storage of `desc.instance_size`,
+    /// register descriptor-only, and write the 16-byte
+    /// `{entry, epoch}` handle at `out`. The arena
+    /// instance sits behind a fake `Rc<RefCell<T>>`
+    /// header with a pinned strong count, so typed
+    /// borrow returns the instance and typed drop
+    /// never drops it as `T`; compiled borrow/clone
+    /// touch only the raw prefix.
+    #[doc(hidden)]
+    pub fn __cl_add_raw_handle(
+        &mut self,
+        name: &str,
+        comp: u64,
+        layouts: u64,
+        desc: &'static crate::RawCompDesc,
+        out: u64,
+    ) -> Result<(), String> {
+        if desc.instance_size == 0 {
+            return Err(format!(
+                "{}: descriptor instance size uncovered",
+                desc.mangled
+            ));
+        }
+        // Arena layout: a fake Rc<RefCell<T>> header
+        // (strong/weak counters + borrow flag) in front
+        // of the instance bytes, so the entry's typed
+        // tail `rc` can point at it: typed
+        // `CompHandle<T>::borrow` then returns the arena
+        // instance itself, and typed drop decrements a
+        // pinned strong count that never reaches zero
+        // (the instance is arena-owned, never dropped
+        // as T). A plain dummy Rc<RefCell<()>> tail
+        // segfaults on typed drop, which interprets it
+        // as Rc<RefCell<T>> and drops a phantom T.
+        let words = 3 + (desc.instance_size as usize).div_ceil(8);
+        let arena: &'static mut [u64] =
+            Box::leak(vec![0u64; words].into_boxed_slice());
+        arena[0] = (usize::MAX / 4) as u64; // pinned strong
+        arena[1] = 1; // weak
+        arena[2] = 0; // RefCell borrow flag
+        let instance = arena.as_mut_ptr() as u64 + 24;
+        // SAFETY: comp points at the constructed
+        // canonical instance value (compiled wiring);
+        // arena tail is instance_size bytes, 8-aligned.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                comp as *const u8,
+                instance as *mut u8,
+                desc.instance_size as usize,
+            );
+        }
+        let id = self.__cl_add_raw_named(name, instance, layouts, desc)?;
+        // SAFETY: rc data pointer is arena+16 (the
+        // RefCell word); counters at arena+0/+8 per Rc
+        // layout. Strong count is pinned, so this Rc
+        // (and typed reinterpretations of it) never
+        // drops the instance.
+        let rc = unsafe {
+            Rc::from_raw((arena.as_mut_ptr() as u64 + 16) as *const RefCell<()>)
+        };
+        let handle = CompHandle::<()> {
+            entry: Rc::new(CompEntry {
+                instance,
+                sim: self.id,
+                id: id as u64,
+                descriptor: Cell::new(
+                    desc as *const crate::RawCompDesc as u64,
+                ),
+                epoch: 0,
+                rc,
+            }),
+            epoch: 0,
+        };
+        // SAFETY: out is the compiled handle slot.
+        unsafe {
+            std::ptr::write(out as *mut CompHandle<()>, handle);
+        }
+        Ok(())
+    }
+
+    /// Generic host `declare_external` (batch 11a):
+    /// table form over the caller handle address; the
+    /// binding entry's typed target is the authority,
+    /// exactly as typed `declare_external`.
+    #[doc(hidden)]
+    pub fn __cl_declare_external_raw(&mut self, caller: u64) {
+        let cell_word = read_u64(caller);
+        assert!(cell_word != 0, "declare_external: caller cell not constructed");
+        // SAFETY: see __cl_add_raw_named caller cells.
+        let cell = unsafe {
+            Rc::increment_strong_count(
+                (cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>,
+            );
+            Rc::from_raw((cell_word + 16) as *const RefCell<crate::CallerInner<(), ()>>)
+        };
+        let target = cell
+            .borrow()
+            .target
+            .clone()
+            .expect("declare_external on an unbound Caller; bind first");
+        assert!(
+            self.schedule.is_none(),
+            "declare_external after elaborate()"
+        );
+        assert!(
+            target.sim == self.id,
+            "declare_external: caller bound in a different Sim"
+        );
+        if self.externals.iter().any(|t| t == &target) {
+            return;
+        }
+        self.externals.push(target);
+        self.external_states
+            .push(cell as Rc<dyn crate::CallerState>);
+    }
+
+    /// Once/commit actions executing through raw exec
+    /// trampolines after elaborate (batch 9f).
+    #[doc(hidden)]
+    pub fn __cl_raw_exec_count(&self) -> usize {
+        self.raw_exec_count
+    }
+
+    /// Tick-over-tables, action half (batch 9f): for
+    /// every dual-registered component, replace the
+    /// typed exec closure of each once/commit action
+    /// that has a frontend exec trampoline with a call
+    /// through the descriptor table. Schedule, commit
+    /// phase, and parallel batches consume the same
+    /// closure slot, so ordering semantics are
+    /// unchanged; the RefCell borrow check the typed
+    /// closure performed is skipped, as compiled
+    /// dispatch already skips it for callees. Faults
+    /// report through the descriptor's fault_panic.
+    fn install_raw_exec(&mut self) {
+        let mut count = 0usize;
+        for raw in &self.raw_comps {
+            for action in raw.desc.actions {
+                let Some(exec) = action.exec else { continue };
+                let Some(rec) = self
+                    .reg
+                    .actions
+                    .iter_mut()
+                    .find(|a| a.comp == raw.comp && a.name == action.name)
+                else {
+                    continue;
+                };
+                let instance = raw.instance;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                rec.exec = Rc::new(move || {
+                    let fault = unsafe { exec(instance, layouts) };
+                    if fault != 0 {
+                        match fault_panic {
+                            Some(f) => unsafe { f(fault) },
+                            None => panic!("CL fault {fault} in raw exec trampoline"),
+                        }
+                    }
+                });
+                count += 1;
+            }
+        }
+        self.raw_exec_count = count;
+    }
+
+    /// Hooks executing through raw hook trampolines
+    /// after elaborate (batch 10a).
+    #[doc(hidden)]
+    pub fn __cl_raw_hook_count(&self) -> usize {
+        self.raw_hook_count
+    }
+
+    /// Tick-over-tables, hook half (batch 10a): for
+    /// every dual-registered component, replace the
+    /// typed reset/auto-commit/clear closure with the
+    /// descriptor's frontend-synthesized hook
+    /// trampoline when present. Tick/reset consume the
+    /// same closure slots, so phase ordering is
+    /// unchanged; the RefCell borrow check the typed
+    /// closure performed is skipped, as for raw exec.
+    fn install_raw_hooks(&mut self) {
+        let mut count = 0usize;
+        for raw in &self.raw_comps {
+            let Some(comp) = self.reg.comps.get_mut(raw.comp) else {
+                continue;
+            };
+            for (slot, f) in [
+                (&mut comp.reset, raw.desc.reset_fn),
+                (&mut comp.auto_commit, raw.desc.auto_commit_fn),
+                (&mut comp.clear, raw.desc.clear_fn),
+            ] {
+                let Some(f) = f else { continue };
+                let instance = raw.instance;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                *slot = Rc::new(move || {
+                    let fault = unsafe { f(instance, layouts) };
+                    if fault != 0 {
+                        match fault_panic {
+                            Some(fp) => unsafe { fp(fault) },
+                            None => {
+                                panic!("CL fault {fault} in raw hook trampoline")
+                            }
+                        }
+                    }
+                });
+                count += 1;
+            }
+        }
+        self.raw_hook_count = count;
+    }
+
+    /// Probe/latency closures executing through raw
+    /// trampolines after elaborate (batch 10b).
+    #[doc(hidden)]
+    pub fn __cl_raw_probe_count(&self) -> usize {
+        self.raw_probe_count
+    }
+    #[doc(hidden)]
+    pub fn __cl_raw_latency_count(&self) -> usize {
+        self.raw_latency_count
+    }
+
+    /// Tick-over-tables, probe/latency half (batch
+    /// 10b): replace typed probe sample/apply/
+    /// clear-force and latency advance/clear closures
+    /// with descriptor trampolines. Probe trampolines
+    /// run on the component instance (raw probe cells
+    /// in the field); latency trampolines run on the
+    /// raw `LatencyState` pointer the registrar
+    /// captured. Phase points and layer gating are
+    /// unchanged (the same closure slots).
+    fn install_raw_probe_latency(&mut self) {
+        let mut probes = 0usize;
+        let mut latencies = 0usize;
+        for raw in &self.raw_comps {
+            for pd in raw.desc.probes {
+                let Some(rec) = self
+                    .reg
+                    .probes
+                    .iter_mut()
+                    .find(|r| r.comp == raw.comp && r.name == pd.name)
+                else {
+                    continue;
+                };
+                let instance = raw.instance;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                let wrap = |f: crate::RawExecFn| {
+                    Rc::new(move || {
+                        let fault = unsafe { f(instance, layouts) };
+                        if fault != 0 {
+                            match fault_panic {
+                                Some(fp) => unsafe { fp(fault) },
+                                None => panic!(
+                                    "CL fault {fault} in raw probe trampoline"
+                                ),
+                            }
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                if let Some(f) = pd.sample_fn {
+                    rec.sample = wrap(f);
+                    probes += 1;
+                }
+                if let (Some(f), Some(_)) = (pd.apply_fn, &rec.apply) {
+                    rec.apply = Some(wrap(f));
+                    probes += 1;
+                }
+                if let Some(f) = pd.clear_force_fn {
+                    rec.clear_force = wrap(f);
+                    probes += 1;
+                }
+            }
+            for md in raw.desc.methods {
+                if md.advance_fn.is_none() && md.clear_fn.is_none() {
+                    continue;
+                }
+                let Some(rec) = self
+                    .reg
+                    .latencies
+                    .iter_mut()
+                    .find(|r| r.comp == raw.comp && r.name == md.name)
+                else {
+                    continue;
+                };
+                if rec.state_ptr == 0 {
+                    continue;
+                }
+                let state = rec.state_ptr;
+                let layouts = raw.layouts;
+                let fault_panic = raw.desc.fault_panic;
+                let wrap = |f: crate::RawExecFn| {
+                    Rc::new(move || {
+                        let fault = unsafe { f(state, layouts) };
+                        if fault != 0 {
+                            match fault_panic {
+                                Some(fp) => unsafe { fp(fault) },
+                                None => panic!(
+                                    "CL fault {fault} in raw latency trampoline"
+                                ),
+                            }
+                        }
+                    }) as Rc<dyn Fn()>
+                };
+                if let Some(f) = md.advance_fn {
+                    rec.advance = wrap(f);
+                    latencies += 1;
+                }
+                if let Some(f) = md.clear_fn {
+                    rec.clear = wrap(f);
+                    latencies += 1;
+                }
+            }
+        }
+        self.raw_probe_count = probes;
+        self.raw_latency_count = latencies;
+    }
+
+    /// Trace sections substituted from descriptor
+    /// tables after elaborate (batch 10c).
+    #[doc(hidden)]
+    pub fn __cl_raw_trace_count(&self) -> usize {
+        self.raw_trace_count
+    }
+
+    /// Descriptor trace tables (batch 10c):
+    /// differentially check each dual-registered
+    /// component's field sections and each bound
+    /// method's arg/ret/resp leaf tables against the
+    /// typed describe closures (path, width, kind,
+    /// enum names). `trace_layout` then describes and
+    /// samples fields from the tables (vec counts
+    /// frozen at trace start), and the raw trace hook
+    /// captures arg/ret leaves from the tables. A
+    /// mismatch is an elaboration error naming the
+    /// first differing leaf.
+    fn install_raw_trace(&mut self) -> Result<(), ElabError> {
+        fn defs_eq(
+            what: &str,
+            typed: &[TraceSignalDef],
+            table: &[TraceSignalDef],
+        ) -> Result<(), ElabError> {
+            if typed.len() != table.len() {
+                eprintln!(
+                    "raw trace differential: {what} typed {} leaves != table {} leaves",
+                    typed.len(),
+                    table.len()
+                );
+                return err(format!(
+                    "raw trace differential: {what} typed {} leaves != table {} leaves",
+                    typed.len(),
+                    table.len()
+                ));
+            }
+            for (t, r) in typed.iter().zip(table.iter()) {
+                if t.path != r.path
+                    || t.width != r.width
+                    || t.kind != r.kind
+                    || t.enum_names != r.enum_names
+                {
+                    eprintln!(
+                        "raw trace differential: {what} typed {:?} w{} {:?} {:?} != table {:?} w{} {:?} {:?}",
+                        t.path, t.width, t.kind, t.enum_names,
+                        r.path, r.width, r.kind, r.enum_names
+                    );
+                    return err(format!(
+                        "raw trace differential: {what} typed {:?} w{} {:?} {:?} != table {:?} w{} {:?} {:?}",
+                        t.path, t.width, t.kind, t.enum_names,
+                        r.path, r.width, r.kind, r.enum_names
+                    ));
+                }
+            }
+            Ok(())
+        }
+        let mut count = 0usize;
+        for raw in &self.raw_comps {
+            if raw.desc.trace_fields.is_empty() {
+                continue;
+            }
+            let Some(comp) = self.reg.comps.get(raw.comp) else {
+                continue;
+            };
+            // Typed field describe at empty scope.
+            let mut typed: Vec<TraceSignalDef> = Vec::new();
+            for f in &comp.trace_fields {
+                (f.describe)(&mut Vec::new(), &mut typed);
+            }
+            let mut table: Vec<TraceSignalDef> = Vec::new();
+            for sec in raw.desc.trace_fields {
+                let counts =
+                    crate::trace::raw_section_counts(sec, raw.instance);
+                if counts.iter().any(|&c| c > 1_000_000) {
+                    return err(format!(
+                        "raw trace differential: {}.{} repeat counts {counts:?} implausible (vec header offset/layout divergence)",
+                        raw.desc.mangled, sec.name
+                    ));
+                }
+                crate::trace::raw_section_describe(sec, &[], &counts, &mut table);
+            }
+            defs_eq(
+                &format!("{}.fields", raw.desc.mangled),
+                &typed,
+                &table,
+            )?;
+            count += raw.desc.trace_fields.len();
+        }
+        // Bound method arg/ret/resp tables.
+        let mut cells: Vec<Rc<dyn CallerState>> = Vec::new();
+        let mut seen: std::collections::HashSet<usize> = Default::default();
+        for cf in &self.reg.caller_fields {
+            if seen.insert(cf.state.cell_id()) {
+                cells.push(cf.state.clone());
+            }
+        }
+        for st in &self.external_states {
+            if seen.insert(st.cell_id()) {
+                cells.push(st.clone());
+            }
+        }
+        for cell in &cells {
+            let Some(target) = cell.target() else { continue };
+            let Some(raw) = self.raw_comps.iter().find(|r| r.comp == target.comp)
+            else {
+                continue;
+            };
+            let Some(md) = raw.desc.methods.iter().find(|m| m.name == target.method)
+            else {
+                continue;
+            };
+            if let Some((arg_d, ret_d)) = cell.trace_describe() {
+                if !md.arg_leaves.is_empty() {
+                    let mut typed = Vec::new();
+                    arg_d(&mut Vec::new(), &mut typed);
+                    let mut table = Vec::new();
+                    crate::trace::raw_leaves_describe(md.arg_leaves, &[], &[], &mut table);
+                    defs_eq(
+                        &format!("{}.{} arg", raw.desc.mangled, md.name),
+                        &typed,
+                        &table,
+                    )?;
+                }
+                if !md.ret_leaves.is_empty() {
+                    let mut typed = Vec::new();
+                    ret_d(&mut Vec::new(), &mut typed);
+                    let mut table = Vec::new();
+                    crate::trace::raw_leaves_describe(md.ret_leaves, &[], &[], &mut table);
+                    defs_eq(
+                        &format!("{}.{} ret", raw.desc.mangled, md.name),
+                        &typed,
+                        &table,
+                    )?;
+                }
+            }
+            if !md.resp_leaves.is_empty() {
+                if let Some(lt) = cell.latency_trace() {
+                    let mut typed = Vec::new();
+                    (lt.resp_describe)(&mut Vec::new(), &mut typed);
+                    let mut table = Vec::new();
+                    crate::trace::raw_leaves_describe(md.resp_leaves, &[], &[], &mut table);
+                    defs_eq(
+                        &format!("{}.{} resp", raw.desc.mangled, md.name),
+                        &typed,
+                        &table,
+                    )?;
+                }
+            }
+        }
+        self.raw_trace_count = count;
+        Ok(())
+    }
+
+    /// Number of dual-registered raw descriptors.
+    #[doc(hidden)]
+    pub fn __cl_raw_comp_count(&self) -> usize {
+        self.raw_comps.len()
+    }
+
+    /// Differential check of dual-registered descriptors
+    /// against the typed registrar (batch 9c). Structural
+    /// fields compare exactly (descriptor fields/actions/
+    /// methods are a subset of typed where the typed side
+    /// adds synthetic latency fields); summary refs
+    /// compare as subsets because the typed summary has
+    /// helper charges merged in (full equality is the
+    /// frontend summary differential's job).
+    fn check_raw_registration(&self) -> Result<(), ElabError> {
+        fn elem(e: &Elem) -> String {
+            match e {
+                Elem::Whole => String::new(),
+                Elem::Index(i) => format!("@{i}"),
+                Elem::Family => "@family".to_string(),
+            }
+        }
+        fn summary_set(s: &Summary) -> HashSet<String> {
+            let mut out = HashSet::new();
+            for (kind, v) in [
+                ("valid_tests", &s.valid_tests),
+                ("peeks", &s.peeks),
+                ("consumed_tests", &s.consumed_tests),
+                ("control_tests", &s.control_tests),
+                ("batch_pushes", &s.batch_pushes),
+                ("set_writes", &s.set_writes),
+                ("consume_writes", &s.consume_writes),
+                ("payload_writes", &s.payload_writes),
+                ("takes", &s.takes),
+                ("gets", &s.gets),
+                ("consume_before_set", &s.consume_before_set),
+                ("helper_mut_fields", &s.helper_mut_fields),
+                ("helper_writes", &s.helper_writes),
+            ] {
+                for r in v {
+                    out.insert(format!("{kind}:{}{}", r.field, elem(&r.elem)));
+                }
+            }
+            for (kind, v) in [
+                ("field_reads", &s.field_reads),
+                ("const_reads", &s.const_reads),
+                ("field_writes", &s.field_writes),
+                ("helper_mut", &s.helper_mut),
+                ("helper_ref", &s.helper_ref),
+            ] {
+                for f in v {
+                    out.insert(format!("{kind}:{f}"));
+                }
+            }
+            for c in &s.calls {
+                out.insert(format!(
+                    "call:{}{}:{:?}",
+                    c.caller_field,
+                    elem(&c.elem),
+                    c.form
+                ));
+            }
+            out
+        }
+        fn check_summary(
+            ctx: &str,
+            desc_refs: &[&str],
+            typed: &Summary,
+        ) -> Result<(), ElabError> {
+            let set = summary_set(typed);
+            for r in desc_refs {
+                if r.starts_with("batch_check:") {
+                    continue;
+                }
+                if let Some(rest) = r.strip_prefix("helper_call:") {
+                    // rest = field[@elem]:descriptor-path;
+                    // typed side charged it into
+                    // helper_mut_fields.
+                    let field_elem = rest.split(':').next().unwrap_or("");
+                    if !set.contains(&format!("helper_mut_fields:{field_elem}")) {
+                        return err(format!(
+                            "raw registrar differential: {ctx} helper call {field_elem} not charged in typed summary"
+                        ));
+                    }
+                    continue;
+                }
+                if !set.contains(*r) {
+                    return err(format!(
+                        "raw registrar differential: {ctx} summary ref {r} absent from typed summary"
+                    ));
+                }
+            }
+            Ok(())
+        }
+        for raw in &self.raw_comps {
+            let desc = raw.desc;
+            let Some(comp) = self.reg.comps.get(raw.comp) else {
+                return err(format!(
+                    "raw registrar differential: descriptor {} for unknown comp {}",
+                    desc.mangled, raw.comp
+                ));
+            };
+            if comp.name != desc.name {
+                return err(format!(
+                    "raw registrar differential: comp {} typed name {} != descriptor {} ({})",
+                    raw.comp, comp.name, desc.name, desc.mangled
+                ));
+            }
+            let synth = match comp.synth {
+                SynthClass::None => "none",
+                SynthClass::Synth => "synth",
+                SynthClass::Blackbox => "blackbox",
+            };
+            if synth != desc.synth {
+                return err(format!(
+                    "raw registrar differential: {} synth {synth} != descriptor {}",
+                    desc.mangled, desc.synth
+                ));
+            }
+            for f in desc.fields {
+                let Some(tf) = comp.fields.iter().find(|x| x.name == f.name) else {
+                    return err(format!(
+                        "raw registrar differential: {} field {} absent from typed registrar",
+                        desc.mangled, f.name
+                    ));
+                };
+                let class = match tf.class {
+                    FieldClass::State => "state",
+                    FieldClass::Pending => "pending",
+                    FieldClass::Next => "next",
+                    FieldClass::Caller => "caller",
+                    FieldClass::Plain => "plain",
+                    FieldClass::Probe => "probe",
+                    FieldClass::Latency => "latency",
+                    FieldClass::Ghost => "ghost",
+                };
+                let (shape, shape_len) = match tf.shape {
+                    crate::summary::Shape::Single => ("single", 1u64),
+                    crate::summary::Shape::Array(n) => ("array", n as u64),
+                    crate::summary::Shape::Vec(n) => ("vec", n as u64),
+                };
+                if class != f.class
+                    || shape != f.shape
+                    || (f.shape_len != 0 && f.shape_len != shape_len)
+                    || tf.batch != f.batch
+                    || tf.vis.map(|v| v.name()) != f.vis
+                    || tf.paired_state.as_deref() != f.paired_state
+                {
+                    return err(format!(
+                        "raw registrar differential: {}.{} typed {class}/{shape}[{shape_len}] batch={} vis={:?} paired={:?} != descriptor {}/{}[{}] batch={} vis={:?} paired={:?}",
+                        desc.mangled, f.name, tf.batch, tf.vis.map(|v| v.name()),
+                        tf.paired_state, f.class, f.shape, f.shape_len, f.batch,
+                        f.vis, f.paired_state
+                    ));
+                }
+            }
+            for a in desc.actions {
+                let Some(ta) = self
+                    .reg
+                    .actions
+                    .iter()
+                    .find(|x| x.comp == raw.comp && x.name == a.name)
+                else {
+                    return err(format!(
+                        "raw registrar differential: {} action {} absent from typed registrar",
+                        desc.mangled, a.name
+                    ));
+                };
+                let kind = match ta.kind {
+                    ActionKind::Once => "once",
+                    ActionKind::Commit => "commit",
+                };
+                if kind != a.kind {
+                    return err(format!(
+                        "raw registrar differential: {}.{} kind {kind} != descriptor {}",
+                        desc.mangled, a.name, a.kind
+                    ));
+                }
+                check_summary(
+                    &format!("{}.{}", desc.mangled, a.name),
+                    a.summary,
+                    &ta.summary,
+                )?;
+            }
+            for m in desc.methods {
+                let Some(tm) = self
+                    .reg
+                    .methods
+                    .iter()
+                    .find(|x| x.comp == raw.comp && x.name == m.name)
+                else {
+                    return err(format!(
+                        "raw registrar differential: {} method {} absent from typed registrar",
+                        desc.mangled, m.name
+                    ));
+                };
+                if tm.family != m.family || tm.vis.map(|v| v.name()) != m.vis {
+                    return err(format!(
+                        "raw registrar differential: {}.{} family/vis mismatch",
+                        desc.mangled, m.name
+                    ));
+                }
+                match (&tm.latency, m.latency_kind) {
+                    (None, None) => {}
+                    (Some(info), Some(kind))
+                        if info.cycles as u64 == m.latency_cycles
+                            && info.kind.name() == kind => {}
+                    _ => {
+                        return err(format!(
+                            "raw registrar differential: {}.{} latency mismatch",
+                            desc.mangled, m.name
+                        ));
+                    }
+                }
+                check_summary(
+                    &format!("{}.{}", desc.mangled, m.name),
+                    m.summary,
+                    &tm.summary,
+                )?;
+                check_summary(
+                    &format!("{}.{} guard", desc.mangled, m.name),
+                    m.guard_summary,
+                    &tm.guard,
+                )?;
+            }
+            for cf in desc.caller_fields {
+                let count = self
+                    .reg
+                    .caller_fields
+                    .iter()
+                    .filter(|x| x.comp == raw.comp && x.name == cf.name)
+                    .count() as u64;
+                if count == 0 || (cf.elems != 0 && cf.elems != count) {
+                    return err(format!(
+                        "raw registrar differential: {}.{} caller elems typed {count} != descriptor {}",
+                        desc.mangled, cf.name, cf.elems
+                    ));
+                }
+            }
+            let typed_probes: Vec<&str> = self
+                .reg
+                .probes
+                .iter()
+                .filter(|x| x.comp == raw.comp)
+                .map(|x| x.name.as_str())
+                .collect();
+            let desc_probes: Vec<&str> =
+                desc.probes.iter().map(|p| p.name).collect();
+            if typed_probes.len() != desc_probes.len()
+                || !desc_probes.iter().all(|p| typed_probes.contains(p))
+            {
+                return err(format!(
+                    "raw registrar differential: {} probes typed {typed_probes:?} != descriptor {desc_probes:?}",
+                    desc.mangled
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn elaborate(&mut self) -> Result<(), ElabError> {
@@ -1818,1102 +2797,262 @@ impl Sim {
                 "elaborate() while an FST trace is active; trace_finish() first".to_string(),
             );
         }
-        // ---- registration identity ----
-        // A component absent from this Sim must be an elaboration
-        // error, never a silent absence from tick: embedded-by-value
-        // subcomponents, handle fields pointing at another Sim, and
-        // bindings whose target was registered in another Sim.
-        for (ci, comp) in self.reg.comps.iter().enumerate() {
-            for f in &comp.fields {
-                for e in &f.embedded {
-                    match e {
-                        EmbeddedRef::Component(ty) => {
-                            return err(format!(
-                                "{}.{} embeds component `{ty}` by value: registration is \
-                                 explicit, so the embedded instance would never tick; \
-                                 add it with sim.add(...) and reach it through interfaces",
-                                comp.name, f.name
-                            ));
-                        }
-                        EmbeddedRef::Handle { sim, comp: hc } => {
-                            if *sim != self.id || *hc >= self.reg.comps.len() {
-                                return err(format!(
-                                    "{}.{} holds a handle to a component registered in a \
-                                     different Sim (not registered in this Sim); add the \
-                                     component to this Sim and store that handle",
-                                    comp.name, f.name
-                                ));
-                            }
-                            let _ = ci;
-                        }
-                    }
-                }
-            }
-        }
-        for cf in &self.reg.caller_fields {
-            if let Some(t) = cf.state.target() {
-                if t.sim != self.id {
-                    return err(format!(
-                        "#[caller] field {}.{} is bound to method `{}` on a component \
-                         registered in a different Sim (not registered in this Sim); \
-                         add the target component to this Sim and bind to its handle",
-                        self.comp_name(cf.comp),
-                        cf.name,
-                        t.method
-                    ));
-                }
-                if t.comp >= self.reg.comps.len() {
-                    return err(format!(
-                        "#[caller] field {}.{} is bound to method `{}` on unregistered \
-                         component id {}",
-                        self.comp_name(cf.comp),
-                        cf.name,
-                        t.method,
-                        t.comp
-                    ));
-                }
-            }
-        }
+        self.check_raw_registration()?;
+        self.install_raw_exec();
+        self.install_raw_hooks();
+        self.install_raw_probe_latency();
+        self.install_raw_trace()?;
         self.check_bound_callers()?;
         self.bound_gen_checked = bound_caller_generation();
-
-        // ---- synth closure (D1) ----
-        // A synth component's handle-held children must themselves
-        // be synth or blackbox; a non-synth child is an elaboration
-        // error naming the path. Caller interfaces bound to
-        // non-synth components are external interfaces, not
-        // children, and do not break closure (a synth stage may
-        // retire into a testbench sink). Blackbox children are
-        // leaves: their own children are external SV's business.
-        {
-            let child_of_synth: HashSet<usize> = self
-                .reg
-                .comps
-                .iter()
-                .filter(|c| c.synth == SynthClass::Synth)
-                .flat_map(|c| c.fields.iter())
-                .flat_map(|f| f.embedded.iter())
-                .filter_map(|e| match e {
-                    EmbeddedRef::Handle { comp, .. } => Some(*comp),
-                    EmbeddedRef::Component(_) => None,
-                })
-                .collect();
-            fn walk(
-                sim: &Sim,
-                comp: usize,
-                path: &str,
-                visited: &mut HashSet<usize>,
-            ) -> Result<(), ElabError> {
-                if !visited.insert(comp) {
-                    return Ok(());
-                }
-                for f in &sim.reg.comps[comp].fields {
-                    for e in &f.embedded {
-                        if let EmbeddedRef::Handle { comp: child, .. } = e {
-                            let child_rec = &sim.reg.comps[*child];
-                            let child_path =
-                                format!("{path}.{} -> {}", f.name, child_rec.name);
-                            match child_rec.synth {
-                                SynthClass::Synth => {
-                                    walk(sim, *child, &child_path, visited)?
-                                }
-                                SynthClass::Blackbox => {}
-                                SynthClass::None => {
-                                    return err(format!(
-                                        "synth closure (D1): {child_path} is not marked                                          #[cl_component(synth)] or #[cl_component(blackbox)];                                          a synth component's children must be in the                                          synthesizable subset or declared blackbox — mark                                          {} synth, declare it blackbox, or move it outside                                          the synth hierarchy (a caller interface bound to                                          it would be an external interface, not a child)",
-                                        child_rec.name
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
-            let mut visited: HashSet<usize> = HashSet::new();
-            for (ci, comp) in self.reg.comps.iter().enumerate() {
-                if comp.synth == SynthClass::Synth && !child_of_synth.contains(&ci) {
-                    walk(self, ci, &comp.name.clone(), &mut visited)?;
-                }
-            }
-            // Synth components reachable only through a handle cycle
-            // have no root above; check them too.
-            for (ci, comp) in self.reg.comps.iter().enumerate() {
-                if comp.synth == SynthClass::Synth && !visited.contains(&ci) {
-                    walk(self, ci, &comp.name.clone(), &mut visited)?;
-                }
-            }
-        }
         self.sv_report = self.build_sv_report();
-
-        let reg = &self.reg;
-
-        // ---- bindings ----
-        // (comp, field, elem) -> target ; also collect declared summaries.
-        let mut bindings: HashMap<(usize, String, Option<usize>), Target> = HashMap::new();
-        let mut declared_map: HashMap<(usize, String, Option<usize>), DeclaredSummary> =
-            HashMap::new();
-        let mut contract_map: HashMap<(usize, String, Option<usize>), ContractInfo> =
-            HashMap::new();
-        for cf in &reg.caller_fields {
-            match cf.state.target() {
-                Some(t) => {
-                    bindings.insert((cf.comp, cf.name.clone(), cf.elem), t);
-                    if let Some(d) = cf.state.declared() {
-                        declared_map.insert((cf.comp, cf.name.clone(), cf.elem), d);
-                    }
-                    if let Some(c) = cf.state.contract() {
-                        contract_map.insert((cf.comp, cf.name.clone(), cf.elem), c);
-                    }
-                }
-                None => {
-                    return err(format!(
-                        "unbound #[caller] field {}.{}{}: every caller interface must be bound before elaboration",
-                        self.comp_name(cf.comp),
-                        cf.name,
-                        cf.elem.map(|i| format!("[{i}]")).unwrap_or_default()
-                    ));
-                }
-            }
-        }
-        self.binding_snapshot = reg
+        self.binding_snapshot = self
+            .reg
             .caller_fields
             .iter()
             .map(|cf| (cf.comp, cf.name.clone(), cf.elem, cf.state.target()))
             .collect();
-
-        // ---- method instances ----
-        let method_def = |t: &Target| -> Result<usize, ElabError> {
-            reg.methods
-                .iter()
-                .position(|m| m.comp == t.comp && m.name == t.method)
-                .ok_or_else(|| {
-                    ElabError(format!(
-                        "bound target {}.{} is not a #[callee] method of that component",
-                        self.comp_name(t.comp),
-                        t.method
-                    ))
+        // Schedule ordering + elaboration checks are the
+        // pure core in ratchet-derive::elab over summaries +
+        // registration metadata (batch 5b/5c); this converts
+        // the registrar/bindings into its input. The same
+        // function runs in the frontend over model metadata,
+        // so both schedules agree by construction.
+        let input = self.elab_input();
+        let out = ratchet_derive::elab::elaborate(&input).map_err(ElabError)?;
+        self.node_names = out.node_names;
+        self.parallel_plan = Some(Rc::new(
+            out.parallel_plan
+                .into_iter()
+                .map(|s| match s {
+                    ratchet_derive::elab::ElabPlanStep::Batch(b) => PlanStep::Batch(b),
+                    ratchet_derive::elab::ElabPlanStep::External(i) => PlanStep::External(i),
                 })
-        };
-        let mut inst_targets: Vec<Target> = Vec::new();
-        for t in bindings.values().chain(self.externals.iter()) {
-            if !inst_targets.contains(t) {
-                inst_targets.push(t.clone());
-            }
-        }
-        // Unbound non-family methods still count for phase/unique-consumer.
-        for m in &reg.methods {
-            if !m.family {
-                let t = Target { sim: self.id, comp: m.comp, method: m.name.clone(), index: None };
-                if !inst_targets.contains(&t) {
-                    inst_targets.push(t);
-                }
-            }
-        }
-        let mut insts: Vec<MethodInst> = Vec::new();
-        for t in &inst_targets {
-            let def = &reg.methods[method_def(t)?];
-            if def.family && t.index.is_none() {
-                return err(format!(
-                    "indexed callee family {}.{} bound without a bind-time index",
-                    self.comp_name(t.comp),
-                    t.method
-                ));
-            }
-            if !def.family && t.index.is_some() {
-                return err(format!(
-                    "{}.{} is not an indexed family but was bound with an index",
-                    self.comp_name(t.comp),
-                    t.method
-                ));
-            }
-            let display = match t.index {
-                Some(i) => format!("{}.{}[{}]", self.comp_name(t.comp), t.method, i),
-                None => format!("{}.{}", self.comp_name(t.comp), t.method),
-            };
-            let rsum = resolve(reg, t.comp, &def.summary, t.index, &display)?;
-            phase_check(reg, Phase::Callee, &def.summary, &rsum, &display)?;
-            let guard_rsum = resolve(reg, t.comp, &def.guard, t.index, &display)?;
-            if let Some(k) = guard_rsum.peeks.first() {
-                return err(format!(
-                    "{display}: explicit guard may test pending validity/consumed and batch occupancy (len()/is_empty()/is_full()) but never payload values or batch entries (§3); guard peeks {}",
-                    k.display(reg)
-                ));
-            }
-            if !def.guard.calls.is_empty() {
-                return err(format!(
-                    "{display}: explicit guard must be a pure test over #[state], pending validity/consumed, and batch occupancy (§3); guards make no interface calls, not even rdy() through a #[caller] field"
-                ));
-            }
-            if !guard_rsum.set_writes.is_empty()
-                || !guard_rsum.consume_writes.is_empty()
-                || !guard_rsum.payload_writes.is_empty()
-                || !guard_rsum.next_writes.is_empty()
-                || !guard_rsum.helper_mut.is_empty()
-            {
-                return err(format!(
-                    "{display}: explicit guard must be a pure test over #[state], pending validity/consumed, and batch occupancy (§3)"
-                ));
-            }
-            insts.push(MethodInst {
-                target: t.clone(),
-                rsum,
-                guard_rsum,
-                vis: def.vis,
-                display,
-            });
-        }
-        let inst_of = |t: &Target| -> &MethodInst {
-            insts.iter().find(|i| &i.target == t).expect("instance exists")
-        };
-
-        // ---- declared ⊇ derived (§3) ----
-        for (key, declared) in &declared_map {
-            let t = &bindings[key];
-            let inst = inst_of(t);
-            let check = |what: &str,
-                         derived: &[SlotKey],
-                         declared: &[String]|
-             -> Result<(), ElabError> {
-                for k in derived {
-                    if !declared.contains(&k.field) {
-                        return err(format!(
-                            "bind check failed: declared interface summary for {} does not cover derived {what} of field `{}` (declared must be a superset of derived, §3)",
-                            inst.display, k.field
-                        ));
-                    }
-                }
-                Ok(())
-            };
-            check("set-write", &inst.rsum.set_writes, &declared.set_writes)?;
-            check("consume-write", &inst.rsum.consume_writes, &declared.consume_writes)?;
-            check("payload-write", &inst.rsum.payload_writes, &declared.payload_writes)?;
-            let mut reads: Vec<SlotKey> = Vec::new();
-            reads.extend(inst.rsum.valid_tests.iter().cloned());
-            reads.extend(inst.rsum.peeks.iter().cloned());
-            reads.extend(inst.rsum.consumed_tests.iter().cloned());
-            reads.extend(inst.rsum.control_tests.iter().cloned());
-            check("read", &reads, &declared.reads)?;
-        }
-
-        // ---- interface contracts (§3 API/impl, ruled Q2) ----
-        // Caller side: bound method summary refines the per-method
-        // bound. Impl side: every declared interface method exists
-        // on the component and refines its bound, bound or not.
-        for (key, contract) in &contract_map {
-            let t = &bindings[key];
-            let def = &reg.methods[method_def(t)?];
-            if def.name != contract.method {
-                return err(format!(
-                    "bind: contract caller {}.{} for {}.{} bound to method `{}` (contract method name must match) (§3 API/impl)",
-                    self.comp_name(key.0), key.1, contract.interface, contract.method, def.name
-                ));
-            }
-            let display = format!("{}.{}", self.comp_name(t.comp), def.name);
-            if let Err(e) = check_contract(contract, &display, &def.summary, def.vis) {
-                return err(e);
-            }
-        }
-        for (ci, comp) in reg.comps.iter().enumerate() {
-            for contract in &comp.interfaces {
-                let Some(def) = reg
-                    .methods
-                    .iter()
-                    .find(|m| m.comp == ci && m.name == contract.method)
-                else {
-                    return err(format!(
-                        "implements: {}.{} declares interface {} but has no #[callee] method `{}` (§3 API/impl)",
-                        comp.name, contract.method, contract.interface, contract.method
-                    ));
-                };
-                let display = format!("{}.{}", comp.name, def.name);
-                if let Err(e) = check_contract(contract, &display, &def.summary, def.vis) {
-                    return err(e);
-                }
-            }
-        }
-
-        for state in &self.external_states {
-            if let (Some(t), Some(declared)) = (state.target(), state.declared()) {
-                let inst = inst_of(&t);
-                for k in &inst.rsum.set_writes {
-                    if !declared.set_writes.contains(&k.field) {
-                        return err(format!(
-                            "bind check failed: declared interface summary for {} does not cover derived set-write of field `{}` (declared must be a superset of derived, §3)",
-                            inst.display, k.field
-                        ));
-                    }
-                }
-                for k in &inst.rsum.consume_writes {
-                    if !declared.consume_writes.contains(&k.field) {
-                        return err(format!(
-                            "bind check failed: declared interface summary for {} does not cover derived consume-write of field `{}` (declared must be a superset of derived, §3)",
-                            inst.display, k.field
-                        ));
-                    }
-                }
-                for k in &inst.rsum.payload_writes {
-                    if !declared.payload_writes.contains(&k.field) {
-                        return err(format!(
-                            "bind check failed: declared interface summary for {} does not cover derived payload-write of field `{}` (declared must be a superset of derived, §3)",
-                            inst.display, k.field
-                        ));
-                    }
-                }
-            }
-        }
-
-        // ---- resolve actions; unique call site ----
-        // calling action identity: Some(action_idx) or None = testbench.
-        let mut calling: HashMap<Target, Vec<Option<usize>>> = HashMap::new();
-        for t in &self.externals {
-            calling.entry(t.clone()).or_default().push(None);
-        }
-        let mut own_rsum: Vec<RSum> = Vec::new();
-        let mut merged_rsum: Vec<RSum> = Vec::new();
-        // Physical touch set per action (TODO 3): own component
-        // plus every callee target component named by a call site
-        // (rdy included — the guard evaluation borrows the target).
-        // Callee bodies make no interface calls (§2), so this does
-        // not grow transitively.
-        let mut action_touch: Vec<Vec<usize>> = Vec::new();
-        for (ai, a) in reg.actions.iter().enumerate() {
-            let display = self.action_display(ai);
-            let own = resolve(reg, a.comp, &a.summary, None, &display)?;
-            let phase = match a.kind {
-                ActionKind::Once => Phase::Once,
-                ActionKind::Commit => Phase::Commit,
-            };
-            phase_check(reg, phase, &a.summary, &own, &display)?;
-            let mut merged = own.clone();
-            let mut touch: Vec<usize> = vec![a.comp];
-            if a.kind == ActionKind::Once {
-                for site in &a.summary.calls {
-                    // Resolve call-site targets through bindings.
-                    let field_info = reg.comps[a.comp]
-                        .fields
-                        .iter()
-                        .find(|f| f.name == site.caller_field)
-                        .ok_or_else(|| {
-                            ElabError(format!(
-                                "{display}: call through unknown field `{}`",
-                                site.caller_field
-                            ))
-                        })?;
-                    if field_info.class != FieldClass::Caller {
-                        return err(format!(
-                            "{display}: call/try_call/rdy through {} field `{}` (only #[caller] fields are interfaces)",
-                            field_info.class.name(),
-                            site.caller_field
-                        ));
-                    }
-                    let targets: Vec<Target> = match site.elem {
-                        Elem::Index(i) => {
-                            vec![bindings
-                                .get(&(a.comp, site.caller_field.clone(), Some(i)))
-                                .cloned()
-                                .ok_or_else(|| {
-                                    ElabError(format!(
-                                        "{display}: unbound caller element {}.{}[{}]",
-                                        self.comp_name(a.comp),
-                                        site.caller_field,
-                                        i
-                                    ))
-                                })?]
-                        }
-                        _ => {
-                            if field_info.shape.is_single() {
-                                vec![bindings
-                                    .get(&(a.comp, site.caller_field.clone(), None))
-                                    .cloned()
-                                    .ok_or_else(|| {
-                                        ElabError(format!(
-                                            "{display}: unbound #[caller] field {}.{}",
-                                            self.comp_name(a.comp),
-                                            site.caller_field
-                                        ))
-                                    })?]
-                            } else {
-                                (0..field_info.shape.len())
-                                    .filter_map(|i| {
-                                        bindings
-                                            .get(&(a.comp, site.caller_field.clone(), Some(i)))
-                                            .cloned()
-                                    })
-                                    .collect()
-                            }
-                        }
-                    };
-                    for t in targets {
-                        if !touch.contains(&t.comp) {
-                            touch.push(t.comp);
-                        }
-                        let inst = inst_of(&t);
-                        merged.extend(&inst.rdy_reads(reg));
-                        if site.form != CallForm::Rdy {
-                            merged.extend(&inst.rsum);
-                            let entry = calling.entry(t.clone()).or_default();
-                            if !entry.contains(&Some(ai)) {
-                                entry.push(Some(ai));
-                            }
-                        }
-                    }
-                }
-            }
-            own_rsum.push(own);
-            merged_rsum.push(merged);
-            action_touch.push(touch);
-        }
-        for (t, callers) in &calling {
-            if callers.len() > 1 {
-                let names: Vec<String> = callers
-                    .iter()
-                    .map(|c| match c {
-                        Some(ai) => self.action_display(*ai),
-                        None => "testbench".to_string(),
-                    })
-                    .collect();
-                return err(format!(
-                    "unique call site violated (§3): callee method {} has {} calling actions ({}); each method has exactly one calling action — insert an explicit arbiter component",
-                    inst_of(t).display,
-                    callers.len(),
-                    names.join(", ")
-                ));
-            }
-        }
-
-        // ---- unique consumer (§1) ----
-        // Consumer identity: display name; node mapping for schedule checks.
-        struct ConsumerEntry {
-            display: String,
-            slot: SlotKey,
-            node: Option<usize>, // schedule node index, filled later
-            action: Option<usize>,
-            target: Option<Target>,
-        }
-        let mut consumers: Vec<ConsumerEntry> = Vec::new();
-        for (ai, a) in reg.actions.iter().enumerate() {
-            for s in &own_rsum[ai].consume_writes {
-                consumers.push(ConsumerEntry {
-                    display: self.action_display(ai),
-                    slot: s.clone(),
-                    node: None,
-                    action: Some(ai),
-                    target: None,
-                });
-                let _ = a;
-            }
-        }
-        for inst in &insts {
-            for s in &inst.rsum.consume_writes {
-                consumers.push(ConsumerEntry {
-                    display: inst.display.clone(),
-                    slot: s.clone(),
-                    node: None,
-                    action: None,
-                    target: Some(inst.target.clone()),
-                });
-            }
-        }
-        for i in 0..consumers.len() {
-            for j in (i + 1)..consumers.len() {
-                let (x, y) = (&consumers[i], &consumers[j]);
-                if x.display != y.display && x.slot.overlaps(&y.slot) {
-                    return err(format!(
-                        "unique consumer violated (§1): slot {} is consumed by both {} and {}; at most one consume (or batch drain/clear) action per slot/batch per component — everyone else reads with peek()/as_slice()",
-                        x.slot.display(reg),
-                        x.display,
-                        y.display
-                    ));
-                }
-            }
-        }
-
-        // ---- single #[next] writer / take (§1, §5) ----
-        let mut next_writers: HashMap<SlotKey, Vec<usize>> = HashMap::new();
-        let mut next_takes: HashMap<SlotKey, Vec<usize>> = HashMap::new();
-        for (ai, a) in reg.actions.iter().enumerate() {
-            if a.kind != ActionKind::Once {
-                continue;
-            }
-            for k in &merged_rsum[ai].next_writes {
-                let e = next_writers.entry(k.clone()).or_default();
-                if !e.contains(&ai) {
-                    e.push(ai);
-                }
-            }
-            for k in &merged_rsum[ai].next_takes {
-                let e = next_takes.entry(k.clone()).or_default();
-                if !e.contains(&ai) {
-                    e.push(ai);
-                }
-            }
-        }
-        for (k, writers) in &next_writers {
-            if writers.len() > 1 {
-                let names: Vec<String> =
-                    writers.iter().map(|ai| self.action_display(*ai)).collect();
-                return err(format!(
-                    "single-writer #[next] violated (§1): {} is written by {} #[once] blocks ({}); write the override as if/else inside one writer block",
-                    k.display(reg),
-                    writers.len(),
-                    names.join(", ")
-                ));
-            }
-        }
-        for (k, takes) in &next_takes {
-            if takes.len() > 1 {
-                let names: Vec<String> =
-                    takes.iter().map(|ai| self.action_display(*ai)).collect();
-                return err(format!(
-                    "at most one take() per #[next] field per cycle (§5): {} is taken by {}",
-                    k.display(reg),
-                    names.join(", ")
-                ));
-            }
-        }
-
-        // ---- commit discipline (§6) ----
-        for comp in 0..reg.comps.len() {
-            let commits: Vec<usize> = reg
-                .actions
-                .iter()
-                .enumerate()
-                .filter(|(_, a)| a.comp == comp && a.kind == ActionKind::Commit)
-                .map(|(i, _)| i)
-                .collect();
-            for &x in &commits {
-                for &y in &commits {
-                    if x == y {
-                        continue;
-                    }
-                    for (_, f) in &own_rsum[x].state_writes {
-                        if own_rsum[y].state_writes.iter().any(|(_, g)| g == f) {
-                            return err(format!(
-                                "commit discipline violated (§6): #[state] field {}.{} is written by both {} and {}; commit blocks write disjoint state",
-                                self.comp_name(comp),
-                                f,
-                                self.action_display(x),
-                                self.action_display(y)
-                            ));
-                        }
-                        if own_rsum[y].state_reads.iter().any(|(_, g)| g == f) {
-                            return err(format!(
-                                "commit discipline violated (§6): {} reads #[state] field {}.{} written by {}; declaration order must not decide old-vs-new",
-                                self.action_display(y),
-                                self.comp_name(comp),
-                                f,
-                                self.action_display(x)
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---- vis resolution (§1, §3) ----
-        let mut slot_vis: HashMap<(usize, String), Vis> = HashMap::new();
-        for (ci, comp) in reg.comps.iter().enumerate() {
-            for f in &comp.fields {
-                if let Some(v) = f.vis {
-                    slot_vis.insert((ci, f.name.clone()), v);
-                }
-            }
-        }
-        for inst in &insts {
-            if let Some(v) = inst.vis {
-                for s in &inst.rsum.set_writes {
-                    match slot_vis.get(&(s.comp, s.field.clone())) {
-                        Some(existing) if *existing != v => {
-                            return err(format!(
-                                "conflicting vis classes for slot {}: {} vs {} (declared on field / setting method {})",
-                                s.display(reg),
-                                existing.name(),
-                                v.name(),
-                                inst.display
-                            ));
-                        }
-                        _ => {
-                            slot_vis.insert((s.comp, s.field.clone()), v);
-                        }
-                    }
-                }
-            }
-        }
-
-        // ---- schedule graph (§5) ----
-        let once_actions: Vec<usize> = reg
-            .actions
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.kind == ActionKind::Once)
-            .map(|(i, _)| i)
-            .collect();
-        // One pseudo-action per external interface (§9): a hierarchy
-        // driven at both ends (send in + deq out) no longer cycles the
-        // DAG through a single union testbench node.
-        let n_nodes = once_actions.len() + self.externals.len();
-        let external_node_of = |t: &Target| -> Option<usize> {
-            self.externals
-                .iter()
-                .position(|x| x == t)
-                .map(|i| once_actions.len() + i)
-        };
-        let node_of_action: HashMap<usize, usize> = once_actions
-            .iter()
-            .enumerate()
-            .map(|(n, ai)| (*ai, n))
-            .collect();
-        let mut node_rsum: Vec<RSum> = once_actions
-            .iter()
-            .map(|ai| merged_rsum[*ai].clone())
-            .collect();
-        let mut node_display: Vec<String> = once_actions
-            .iter()
-            .map(|ai| self.action_display(*ai))
-            .collect();
-        for t in &self.externals {
-            let inst = inst_of(t);
-            let mut r = RSum::default();
-            r.extend(&inst.rsum);
-            r.extend(&inst.rdy_reads(reg));
-            node_rsum.push(r);
-            node_display.push(format!("testbench({})", inst.display));
-        }
-        // Consumer node mapping (for two-sets lifecycle check).
-        for c in &mut consumers {
-            c.node = if let Some(ai) = c.action {
-                node_of_action.get(&ai).copied()
-            } else if let Some(t) = &c.target {
-                match calling.get(t).and_then(|v| v.first()) {
-                    Some(Some(ai)) => node_of_action.get(ai).copied(),
-                    Some(None) => external_node_of(t),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-        }
-
-        let mut edges: HashSet<(usize, usize)> = HashSet::new();
-        let add_edge = |edges: &mut HashSet<(usize, usize)>, a: usize, b: usize| {
-            if a != b {
-                edges.insert((a, b));
-            }
-        };
-
-        // Next RAW edges: writer -> readers -> take.
-        for (k, writers) in &next_writers {
-            let w = node_of_action[&writers[0]];
-            for (n, r) in node_rsum.iter().enumerate() {
-                if r.next_reads.iter().any(|x| x.overlaps(k)) {
-                    add_edge(&mut edges, w, n);
-                }
-                if r.next_takes.iter().any(|x| x.overlaps(k)) {
-                    add_edge(&mut edges, w, n);
-                }
-            }
-        }
-        for (k, takes) in &next_takes {
-            let t = node_of_action[&takes[0]];
-            for (n, r) in node_rsum.iter().enumerate() {
-                if r.next_reads.iter().any(|x| x.overlaps(k)) {
-                    add_edge(&mut edges, n, t);
-                }
-            }
-        }
-
-        // vis-generated edges: setter vs every other touching action.
-        let node_touches: Vec<Vec<(SlotKey, OpKind)>> =
-            node_rsum.iter().map(|r| r.slot_touches()).collect();
-        for ((comp, field), vis) in &slot_vis {
-            for s_node in 0..n_nodes {
-                let setter_refs: Vec<&SlotKey> = node_rsum[s_node]
-                    .set_writes
-                    .iter()
-                    .filter(|k| k.comp == *comp && &k.field == field)
-                    .collect();
-                if setter_refs.is_empty() {
-                    continue;
-                }
-                for o_node in 0..n_nodes {
-                    if o_node == s_node {
-                        continue;
-                    }
-                    let touches = node_touches[o_node].iter().any(|(k, _)| {
-                        k.comp == *comp
-                            && &k.field == field
-                            && setter_refs.iter().any(|s| s.overlaps(k))
-                    });
-                    if touches {
-                        match vis {
-                            Vis::Bypass => add_edge(&mut edges, s_node, o_node),
-                            Vis::Pipe => add_edge(&mut edges, o_node, s_node),
-                        }
-                    }
-                }
-            }
-        }
-
-        // Witness assertions.
-        let resolve_witness = |comp: usize, name: &str| -> Result<usize, ElabError> {
-            for (ai, a) in reg.actions.iter().enumerate() {
-                if a.comp == comp && a.name == name && a.kind == ActionKind::Once {
-                    return Ok(node_of_action[&ai]);
-                }
-            }
-            // M(x): x's unique calling action.
-            let targets: Vec<&Target> = inst_targets
-                .iter()
-                .filter(|t| t.comp == comp && t.method == name)
-                .collect();
-            if targets.len() == 1 {
-                match calling.get(targets[0]).and_then(|v| v.first()) {
-                    Some(Some(ai)) => return Ok(node_of_action[ai]),
-                    Some(None) => {
-                        if let Some(n) = external_node_of(targets[0]) {
-                            return Ok(n);
-                        }
-                    }
-                    _ => {}
-                }
-                return err(format!(
-                    "order witness: method {}.{} has no calling action to sequence",
-                    self.comp_name(comp),
-                    name
-                ));
-            }
-            err(format!(
-                "order witness: no #[once] block or uniquely-called #[callee] method named `{}` in {}",
-                name,
-                self.comp_name(comp)
-            ))
-        };
-        for (ac, an, bc, bn) in &self.witnesses {
-            let a = resolve_witness(*ac, an)?;
-            let b = resolve_witness(*bc, bn)?;
-            add_edge(&mut edges, a, b);
-        }
-
-        // Cycle detection with path.
-        let adj: Vec<Vec<usize>> = {
-            let mut adj = vec![Vec::new(); n_nodes];
-            for (a, b) in &edges {
-                adj[*a].push(*b);
-            }
-            for v in &mut adj {
-                v.sort_unstable();
-            }
-            adj
-        };
-        {
-            #[derive(Clone, Copy, PartialEq)]
-            enum Mark {
-                White,
-                Gray,
-                Black,
-            }
-            fn dfs(
-                u: usize,
-                adj: &[Vec<usize>],
-                mark: &mut [Mark],
-                stack: &mut Vec<usize>,
-            ) -> Option<Vec<usize>> {
-                mark[u] = Mark::Gray;
-                stack.push(u);
-                for &v in &adj[u] {
-                    match mark[v] {
-                        Mark::Gray => {
-                            let pos = stack.iter().position(|x| *x == v).unwrap();
-                            let mut cyc = stack[pos..].to_vec();
-                            cyc.push(v);
-                            return Some(cyc);
-                        }
-                        Mark::White => {
-                            if let Some(c) = dfs(v, adj, mark, stack) {
-                                return Some(c);
-                            }
-                        }
-                        Mark::Black => {}
-                    }
-                }
-                stack.pop();
-                mark[u] = Mark::Black;
-                None
-            }
-            let mut mark = vec![Mark::White; n_nodes];
-            let mut stack = Vec::new();
-            for u in 0..n_nodes {
-                if mark[u] == Mark::White {
-                    if let Some(cyc) = dfs(u, &adj, &mut mark, &mut stack) {
-                        let names: Vec<String> =
-                            cyc.iter().map(|n| node_display[*n].clone()).collect();
-                        return err(format!(
-                            "schedule cycle (§5): {} — a combinational loop through #[once] blocks; break it with a Pending/COMMIT boundary (a register)",
-                            names.join(" -> ")
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Reachability (transitive closure).
-        let mut reach = vec![vec![false; n_nodes]; n_nodes];
-        for (a, b) in &edges {
-            reach[*a][*b] = true;
-        }
-        for k in 0..n_nodes {
-            for i in 0..n_nodes {
-                if reach[i][k] {
-                    for j in 0..n_nodes {
-                        if reach[k][j] {
-                            reach[i][j] = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        // Observable-pair ambiguity rejection (§5).
-        for i in 0..n_nodes {
-            for j in (i + 1)..n_nodes {
-                if reach[i][j] || reach[j][i] {
-                    continue;
-                }
-                for (ka, opa) in &node_touches[i] {
-                    for (kb, opb) in &node_touches[j] {
-                        if ka.overlaps(kb)
-                            && observable(
-                                *opa,
-                                *opb,
-                                field_is_batch(reg, ka.comp, &ka.field),
-                            )
-                        {
-                            return err(format!(
-                                "ambiguous ordering (§5): slot {} — {} performs {} and {} performs {}, and nothing sequences them (no vis class on the slot/setting method, no derived edge, no order witness). Declare vis = bypass|pipe or add an order witness; ambiguity is rejected, not scheduled",
-                                ka.display(reg),
-                                node_display[i],
-                                opa.name(),
-                                node_display[j],
-                                opb.name()
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Two sets with no consume sequenced between them (§5).
-        {
-            // Group setter nodes per (comp, field).
-            let mut setters: HashMap<(usize, String), Vec<(usize, SlotKey)>> = HashMap::new();
-            for (n, r) in node_rsum.iter().enumerate() {
-                for k in &r.set_writes {
-                    setters
-                        .entry((k.comp, k.field.clone()))
-                        .or_default()
-                        .push((n, k.clone()));
-                }
-            }
-            for ((comp, field), entries) in &setters {
-                // Batches (§1 ruling A): push -> push is a valid
-                // lifecycle (occupancy accumulates); the observable-
-                // pair check above already requires the pushers to be
-                // sequenced (vis/witness), which is what entry order
-                // and len() readers need. No consume-between rule.
-                if field_is_batch(reg, *comp, field) {
-                    continue;
-                }
-                // Distinct setter nodes with overlapping elements.
-                let mut nodes: Vec<usize> = Vec::new();
-                for (n, _) in entries {
-                    if !nodes.contains(n) {
-                        nodes.push(*n);
-                    }
-                }
-                if nodes.len() < 2 {
-                    continue;
-                }
-                // Only consider node pairs whose set refs overlap.
-                let overlapping_pairs: Vec<(usize, usize)> = {
-                    let mut v = Vec::new();
-                    for &a in &nodes {
-                        for &b in &nodes {
-                            if a < b {
-                                let ov = entries
-                                    .iter()
-                                    .filter(|(n, _)| *n == a)
-                                    .any(|(_, ka)| {
-                                        entries
-                                            .iter()
-                                            .filter(|(n, _)| *n == b)
-                                            .any(|(_, kb)| ka.overlaps(kb))
-                                    });
-                                if ov {
-                                    v.push((a, b));
-                                }
-                            }
-                        }
-                    }
-                    v
-                };
-                if overlapping_pairs.is_empty() {
-                    continue;
-                }
-                // Order setter nodes by reachability (pair check already
-                // ensured observable pairs are ordered).
-                let mut ordered = nodes.clone();
-                ordered.sort_by(|a, b| {
-                    if reach[*a][*b] {
-                        std::cmp::Ordering::Less
-                    } else if reach[*b][*a] {
-                        std::cmp::Ordering::Greater
-                    } else {
-                        a.cmp(b)
-                    }
-                });
-                let consumer_node = consumers
-                    .iter()
-                    .find(|c| c.slot.comp == *comp && &c.slot.field == field)
-                    .and_then(|c| c.node);
-                for w in ordered.windows(2) {
-                    let (s1, s2) = (w[0], w[1]);
-                    if !overlapping_pairs
-                        .iter()
-                        .any(|(a, b)| (*a == s1 && *b == s2) || (*a == s2 && *b == s1))
-                    {
-                        continue;
-                    }
-                    let ok = match consumer_node {
-                        Some(c) if c == s2 => node_rsum[s2]
-                            .consume_writes
-                            .iter()
-                            .any(|k| k.comp == *comp && &k.field == field),
-                        Some(c) => {
-                            (c == s1 || reach[s1][c]) && (c == s2 || reach[c][s2]) && c != s1
-                        }
-                        None => false,
-                    };
-                    if !ok {
-                        return err(format!(
-                            "ambiguous slot lifecycle (§5): slot {}.{} is set by both {} and {} with no consume sequenced between them; the lifecycle machine has no set->set path",
-                            self.comp_name(*comp),
-                            field,
-                            node_display[s1],
-                            node_display[s2]
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Topological order: deterministic tie-break (hierarchy path =
-        // component registration order, then block name), or seeded
-        // permutation of ready nodes (§5.4 hook).
-        let order = {
-            let mut indeg = vec![0usize; n_nodes];
-            for (_, b) in &edges {
-                indeg[*b] += 1;
-            }
-            let mut ready: Vec<usize> = (0..n_nodes).filter(|n| indeg[*n] == 0).collect();
-            let mut out: Vec<usize> = Vec::new();
-            let mut rng_state = self.seed.unwrap_or(0).wrapping_add(0x9E3779B97F4A7C15);
-            let mut next_rand = move || {
-                // xorshift64*
-                let mut x = rng_state;
-                x ^= x >> 12;
-                x ^= x << 25;
-                x ^= x >> 27;
-                rng_state = x;
-                x.wrapping_mul(0x2545F4914F6CDD1D)
-            };
-            while !ready.is_empty() {
-                let pick = if self.seed.is_some() {
-                    (next_rand() % ready.len() as u64) as usize
-                } else {
-                    // Deterministic: smallest (node_display) — component
-                    // name then block name; testbench sorts by name too.
-                    let mut best = 0;
-                    for i in 1..ready.len() {
-                        if node_display[ready[i]] < node_display[ready[best]] {
-                            best = i;
-                        }
-                    }
-                    best
-                };
-                let n = ready.remove(pick);
-                out.push(n);
-                for &m in &adj[n] {
-                    indeg[m] -= 1;
-                    if indeg[m] == 0 {
-                        ready.push(m);
-                    }
-                }
-            }
-            out
-        };
-
-        self.node_names = order.iter().map(|n| node_display[*n].clone()).collect();
-
-        // Parallel plan (TODO 3): longest-path DAG levels; within
-        // a level, schedule order, interval batches with pairwise
-        // disjoint touch sets; externals are serial steps. Same
-        // level => incomparable in the DAG => effects commute by
-        // ambiguity rejection (§5); disjoint touch sets => no two
-        // concurrent actions borrow the same component.
-        {
-            let mut depth = vec![0usize; n_nodes];
-            for &n in &order {
-                for &m in &adj[n] {
-                    depth[m] = depth[m].max(depth[n] + 1);
-                }
-            }
-            let max_depth = depth.iter().max().copied().unwrap_or(0);
-            let mut plan: Vec<PlanStep> = Vec::new();
-            for d in 0..=max_depth {
-                let mut batch: Vec<usize> = Vec::new();
-                let mut batch_touch: Vec<usize> = Vec::new();
-                for &n in &order {
-                    if depth[n] != d {
-                        continue;
-                    }
-                    if n >= once_actions.len() {
-                        if !batch.is_empty() {
-                            plan.push(PlanStep::Batch(std::mem::take(&mut batch)));
-                            batch_touch.clear();
-                        }
-                        plan.push(PlanStep::External(n - once_actions.len()));
-                        continue;
-                    }
-                    let ai = once_actions[n];
-                    let touch = &action_touch[ai];
-                    if touch.iter().any(|c| batch_touch.contains(c)) {
-                        plan.push(PlanStep::Batch(std::mem::take(&mut batch)));
-                        batch_touch.clear();
-                    }
-                    batch_touch.extend(touch.iter().copied());
-                    batch.push(ai);
-                }
-                if !batch.is_empty() {
-                    plan.push(PlanStep::Batch(batch));
-                }
-            }
-            self.parallel_plan = Some(Rc::new(plan));
-        }
-
+                .collect(),
+        ));
         self.schedule = Some(
-            order
-                .iter()
-                .map(|n| {
-                    if *n >= once_actions.len() {
-                        SchedNode::External(n - once_actions.len())
-                    } else {
-                        SchedNode::Action(once_actions[*n])
-                    }
+            out.order
+                .into_iter()
+                .map(|n| match n {
+                    ratchet_derive::elab::ElabNode::Action(ai) => SchedNode::Action(ai),
+                    ratchet_derive::elab::ElabNode::External(i) => SchedNode::External(i),
                 })
                 .collect(),
         );
         Ok(())
+    }
+
+    /// Convert registrar + bindings into the pure
+    /// elaboration core's input.
+    fn elab_input(&self) -> ratchet_derive::elab::ElabInput {
+        use ratchet_derive::elab::*;
+        fn summary(s: &Summary) -> ratchet_derive::DerivedSummary {
+            let slot = |v: &[SlotRef]| -> Vec<ratchet_derive::SummarySlotRef> {
+                v.iter()
+                    .map(|r| ratchet_derive::SummarySlotRef {
+                        field: r.field.clone(),
+                        elem: match r.elem {
+                            Elem::Whole => ratchet_derive::SummaryElem::Whole,
+                            Elem::Index(i) => ratchet_derive::SummaryElem::Index(i),
+                            Elem::Family => ratchet_derive::SummaryElem::Family,
+                        },
+                    })
+                    .collect()
+            };
+            ratchet_derive::DerivedSummary {
+                valid_tests: slot(&s.valid_tests),
+                peeks: slot(&s.peeks),
+                consumed_tests: slot(&s.consumed_tests),
+                control_tests: slot(&s.control_tests),
+                batch_pushes: slot(&s.batch_pushes),
+                batch_checks: Vec::new(),
+                set_writes: slot(&s.set_writes),
+                consume_writes: slot(&s.consume_writes),
+                payload_writes: slot(&s.payload_writes),
+                takes: slot(&s.takes),
+                gets: slot(&s.gets),
+                field_reads: s.field_reads.clone(),
+                const_reads: s.const_reads.clone(),
+                field_writes: s.field_writes.clone(),
+                helper_mut: s.helper_mut.clone(),
+                helper_ref: s.helper_ref.clone(),
+                helper_mut_fields: slot(&s.helper_mut_fields),
+                helper_writes: slot(&s.helper_writes),
+                helper_calls: Vec::new(),
+                calls: s
+                    .calls
+                    .iter()
+                    .map(|c| ratchet_derive::SummaryCallSite {
+                        caller_field: c.caller_field.clone(),
+                        elem: match c.elem {
+                            Elem::Whole => ratchet_derive::SummaryElem::Whole,
+                            Elem::Index(i) => ratchet_derive::SummaryElem::Index(i),
+                            Elem::Family => ratchet_derive::SummaryElem::Family,
+                        },
+                        form: match c.form {
+                            CallForm::Call => "Call".to_string(),
+                            CallForm::TryCall => "TryCall".to_string(),
+                            CallForm::Rdy => "Rdy".to_string(),
+                            CallForm::RespValid => "RespValid".to_string(),
+                            CallForm::Resp => "Resp".to_string(),
+                        },
+                    })
+                    .collect(),
+                consume_before_set: slot(&s.consume_before_set),
+                ghost_updates: Vec::new(),
+                probe_updates: Vec::new(),
+            }
+        }
+        fn contract(c: &ContractInfo) -> ratchet_derive::ContractRegistration {
+            let b = &c.bound;
+            let mut bound: Vec<(String, String)> = Vec::new();
+            if let Some(v) = b.vis {
+                bound.push(("vis".to_string(), v.name().to_string()));
+            }
+            for (key, val) in [
+                ("sets", b.max_sets),
+                ("consumes", b.max_consumes),
+                ("payload", b.max_payload_writes),
+                ("valid", b.max_valid_tests),
+                ("peeks", b.max_peeks),
+                ("consumed", b.max_consumed_tests),
+                ("control", b.max_control_tests),
+                ("pushes", b.max_batch_pushes),
+                ("gets", b.max_gets),
+                ("takes", b.max_takes),
+                ("field_reads", b.max_field_reads),
+                ("field_writes", b.max_field_writes),
+                ("calls", b.max_calls),
+                ("reads", b.max_reads),
+                ("writes", b.max_writes),
+            ] {
+                if let Some(v) = val {
+                    bound.push((key.to_string(), v.to_string()));
+                }
+            }
+            ratchet_derive::ContractRegistration {
+                interface: c.interface.clone(),
+                method: c.method.clone(),
+                bound,
+            }
+        }
+        fn declared(d: &DeclaredSummary) -> ElabDeclared {
+            ElabDeclared {
+                set_writes: d.set_writes.clone(),
+                consume_writes: d.consume_writes.clone(),
+                payload_writes: d.payload_writes.clone(),
+                reads: d.reads.clone(),
+            }
+        }
+        fn target(t: &Target) -> ElabTarget {
+            ElabTarget {
+                sim: t.sim,
+                comp: t.comp,
+                method: t.method.clone(),
+                index: t.index,
+            }
+        }
+        ElabInput {
+            sim_id: self.id,
+            comps: self
+                .reg
+                .comps
+                .iter()
+                .map(|c| ElabComp {
+                    name: c.name.clone(),
+                    synth: match c.synth {
+                        SynthClass::None => "none".to_string(),
+                        SynthClass::Synth => "synth".to_string(),
+                        SynthClass::Blackbox => "blackbox".to_string(),
+                    },
+                    fields: c
+                        .fields
+                        .iter()
+                        .map(|f| ElabField {
+                            name: f.name.clone(),
+                            class: match f.class {
+                                FieldClass::State => "state",
+                                FieldClass::Pending => "pending",
+                                FieldClass::Next => "next",
+                                FieldClass::Caller => "caller",
+                                FieldClass::Plain => "plain",
+                                FieldClass::Probe => "probe",
+                                FieldClass::Ghost => "ghost",
+                                FieldClass::Latency => "latency",
+                            }
+                            .to_string(),
+                            vis: f.vis.map(|v| v.name().to_string()),
+                            shape_len: f.shape.len(),
+                            single: f.shape.is_single(),
+                            batch: f.batch,
+                            handle: f.handle,
+                            embedded: f
+                                .embedded
+                                .iter()
+                                .map(|e| match e {
+                                    EmbeddedRef::Component(ty) => {
+                                        ElabEmbedded::Component(ty.clone())
+                                    }
+                                    EmbeddedRef::Handle { sim, comp } => ElabEmbedded::Handle {
+                                        sim: *sim,
+                                        comp: *comp,
+                                    },
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                    interfaces: c.interfaces.iter().map(contract).collect(),
+                })
+                .collect(),
+            actions: self
+                .reg
+                .actions
+                .iter()
+                .map(|a| ElabAction {
+                    comp: a.comp,
+                    name: a.name.clone(),
+                    kind: match a.kind {
+                        ActionKind::Once => "once".to_string(),
+                        ActionKind::Commit => "commit".to_string(),
+                    },
+                    summary: summary(&a.summary),
+                })
+                .collect(),
+            methods: self
+                .reg
+                .methods
+                .iter()
+                .map(|m| ElabMethod {
+                    comp: m.comp,
+                    name: m.name.clone(),
+                    summary: summary(&m.summary),
+                    guard: summary(&m.guard),
+                    vis: m.vis.map(|v| v.name().to_string()),
+                    family: m.family,
+                    latency: m.latency.map(|l| (l.cycles, l.kind.name().to_string())),
+                })
+                .collect(),
+            caller_fields: self
+                .reg
+                .caller_fields
+                .iter()
+                .map(|cf| ElabCallerField {
+                    comp: cf.comp,
+                    name: cf.name.clone(),
+                    elem: cf.elem,
+                    target: cf.state.target().as_ref().map(target),
+                    declared: cf.state.declared().as_ref().map(declared),
+                    contract: cf.state.contract().as_ref().map(contract),
+                })
+                .collect(),
+            externals: self.externals.iter().map(target).collect(),
+            external_declared: self
+                .external_states
+                .iter()
+                .map(|s| s.declared().as_ref().map(declared))
+                .collect(),
+            witnesses: self.witnesses.clone(),
+            seed: self.seed,
+        }
     }
 
     /// Every live bound caller targeting this `Sim` must be a
@@ -3059,6 +3198,7 @@ impl Sim {
         }
         self.check_bindings_unchanged();
         self.cycle_cell.set(self.cycle);
+        self.trace_refresh_gate();
         // COMMIT
         for comp in &self.reg.comps {
             (comp.auto_commit)();
@@ -3116,6 +3256,12 @@ impl Sim {
         // end of ONCE, overriding the design's next write, so
         // the forced value is what auto-commits next tick.
         self.apply_probe_forces(true);
+        // Latency units advance at the tick boundary (end of
+        // ONCE, serial, outside the DAG): an accept in cycle t
+        // is resp_valid during cycle t + N.
+        for rec in &self.reg.latencies {
+            (rec.advance)();
+        }
         // End-of-tick probe sampling (§1): computed exprs against
         // the settled component, enabled layers only. Probes are
         // sinks — no schedule edge, no touch-set entry.
@@ -3149,11 +3295,15 @@ impl Sim {
         let _ticking = TickingGuard::new(&self.ticking);
         self.check_bindings_unchanged();
         self.cycle_cell.set(self.cycle);
+        self.trace_refresh_gate();
         // Reset clears every held probe force (Q7): error
         // injection does not persist across reinitialization;
         // re-force after reset if wanted.
         for rec in &self.reg.probes {
             (rec.clear_force)();
+        }
+        for rec in &self.reg.latencies {
+            (rec.clear)();
         }
         for comp in &self.reg.comps {
             (comp.reset)();
@@ -3218,17 +3368,59 @@ impl Sim {
         let mut field_defs: Vec<Vec<(String, FieldClass, Vec<TraceSignalDef>)>> =
             Vec::new();
         for (ci, comp) in self.reg.comps.iter().enumerate() {
+            // Descriptor trace sections (batch 10c):
+            // describe + sample from the table, vec
+            // counts frozen here at trace start.
+            let raw = self
+                .raw_comps
+                .iter()
+                .find(|r| r.comp == ci && !r.desc.trace_fields.is_empty());
             let mut comp_field_defs = Vec::new();
             for f in &comp.trace_fields {
-                let mut p = comp_paths[ci].clone();
                 let start = defs.len();
-                (f.describe)(&mut p, &mut defs);
+                match raw {
+                    Some(raw) => {
+                        let sections: Vec<&'static crate::RawTraceField> = raw
+                            .desc
+                            .trace_fields
+                            .iter()
+                            .filter(|sec| sec.name == f.name)
+                            .collect();
+                        let mut frozen: Vec<(&'static crate::RawTraceField, Vec<u64>)> =
+                            Vec::new();
+                        for sec in sections {
+                            let counts = crate::trace::raw_section_counts(
+                                sec,
+                                raw.instance,
+                            );
+                            crate::trace::raw_section_describe(
+                                sec,
+                                &comp_paths[ci],
+                                &counts,
+                                &mut defs,
+                            );
+                            frozen.push((sec, counts));
+                        }
+                        let instance = raw.instance;
+                        field_samples.push(Rc::new(move |out: &mut Vec<TraceLeaf>| {
+                            for (sec, counts) in &frozen {
+                                crate::trace::raw_section_sample(
+                                    sec, instance, counts, out,
+                                );
+                            }
+                        }));
+                    }
+                    None => {
+                        let mut p = comp_paths[ci].clone();
+                        (f.describe)(&mut p, &mut defs);
+                        field_samples.push(f.sample.clone());
+                    }
+                }
                 comp_field_defs.push((
                     f.name.clone(),
                     f.class,
                     defs[start..].to_vec(),
                 ));
-                field_samples.push(f.sample.clone());
             }
             field_defs.push(comp_field_defs);
         }
@@ -3280,11 +3472,28 @@ impl Sim {
             call_def.kind = TraceKind::Bit;
             signals.push(InterfaceSignal { part: InterfacePart::Call, def: call_def });
             let cell = cells.iter().find(|c| c.target().as_ref() == Some(t));
+            // Descriptor method leaf tables (batch 10c)
+            // describe arg/ret/resp when present.
+            let md = self
+                .raw_comps
+                .iter()
+                .find(|r| r.comp == t.comp)
+                .and_then(|r| r.desc.methods.iter().find(|m| m.name == t.method));
             let (arg_widths, ret_widths) = match cell.and_then(|c| c.trace_describe()) {
                 Some((arg_describe, ret_describe)) => {
                     let mut arg_defs = Vec::new();
-                    let mut ap = p.clone();
-                    arg_describe(&mut ap, &mut arg_defs);
+                    match md.filter(|m| !m.arg_leaves.is_empty()) {
+                        Some(m) => crate::trace::raw_leaves_describe(
+                            m.arg_leaves,
+                            &p,
+                            &[],
+                            &mut arg_defs,
+                        ),
+                        None => {
+                            let mut ap = p.clone();
+                            arg_describe(&mut ap, &mut arg_defs);
+                        }
+                    }
                     let arg_widths: Vec<u32> =
                         arg_defs.iter().map(|d| d.width).collect();
                     signals.extend(arg_defs.into_iter().map(|def| InterfaceSignal {
@@ -3292,8 +3501,18 @@ impl Sim {
                         def,
                     }));
                     let mut ret_defs = Vec::new();
-                    let mut rp = p.clone();
-                    ret_describe(&mut rp, &mut ret_defs);
+                    match md.filter(|m| !m.ret_leaves.is_empty()) {
+                        Some(m) => crate::trace::raw_leaves_describe(
+                            m.ret_leaves,
+                            &p,
+                            &[],
+                            &mut ret_defs,
+                        ),
+                        None => {
+                            let mut rp = p.clone();
+                            ret_describe(&mut rp, &mut ret_defs);
+                        }
+                    }
                     let ret_widths: Vec<u32> =
                         ret_defs.iter().map(|d| d.width).collect();
                     signals.extend(ret_defs.into_iter().map(|def| InterfaceSignal {
@@ -3304,12 +3523,41 @@ impl Sim {
                 }
                 None => (Vec::new(), Vec::new()),
             };
+            let mut resp_valid = false;
+            if let Some(lt) = cell.and_then(|c| c.latency_trace()) {
+                let mut rv_defs = Vec::new();
+                let mut rp = p.clone();
+                (lt.resp_valid_describe)(&mut rp, &mut rv_defs);
+                resp_valid = true;
+                signals.extend(rv_defs.into_iter().map(|def| InterfaceSignal {
+                    part: InterfacePart::RespValid,
+                    def,
+                }));
+                let mut resp_defs = Vec::new();
+                match md.filter(|m| !m.resp_leaves.is_empty()) {
+                    Some(m) => crate::trace::raw_leaves_describe(
+                        m.resp_leaves,
+                        &p,
+                        &[],
+                        &mut resp_defs,
+                    ),
+                    None => {
+                        let mut rp = p.clone();
+                        (lt.resp_describe)(&mut rp, &mut resp_defs);
+                    }
+                }
+                signals.extend(resp_defs.into_iter().map(|def| InterfaceSignal {
+                    part: InterfacePart::Resp,
+                    def,
+                }));
+            }
             defs.extend(signals.iter().map(|sig| sig.def.clone()));
             interfaces.push(IfaceLayout {
                 target: t.clone(),
                 signals,
                 arg_widths,
                 ret_widths,
+                resp_valid,
             });
         }
 
@@ -3333,11 +3581,14 @@ impl Sim {
         out
     }
 
-    /// Enable/disable end-of-tick sampling for one probe layer
-    /// (§1). Layers are enabled by default; disabling stops the
-    /// computed-expr evaluation cost and leaves handle values
-    /// stale. An undeclared layer name is a named error listing
-    /// the registry — a typo must not silently disable nothing.
+    /// Enable/disable one probe layer (§1). Layers are enabled
+    /// by default; disabling stops end-of-tick sampling (the
+    /// computed-expr evaluation cost; handle values stay stale)
+    /// and skips stateful-probe `probe!(..)` updates whole
+    /// (right-hand side not evaluated; the accumulator keeps
+    /// its value). An undeclared layer name is a named error
+    /// listing the registry — a typo must not silently disable
+    /// nothing.
     pub fn set_layer(&mut self, layer: &str, on: bool) {
         let known = self.layers();
         assert!(
@@ -3391,7 +3642,7 @@ impl Sim {
                 let cell = rec
                     .cell
                     .clone()
-                    .downcast::<Cell<Option<T>>>()
+                    .downcast::<crate::probe::ProbeCell<T>>()
                     .unwrap_or_else(|_| {
                         panic!(
                             "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
@@ -3402,7 +3653,7 @@ impl Sim {
                 let forced = rec
                     .forced_cell
                     .clone()
-                    .downcast::<Cell<Option<T>>>()
+                    .downcast::<crate::probe::ProbeCell<T>>()
                     .unwrap_or_else(|_| {
                         panic!(
                             "CL hard error: probe `{path}` has type {}, not {} (probe layers, spec §1)",
@@ -3422,6 +3673,7 @@ impl Sim {
                     rec.apply.clone(),
                     rec.layer_on.clone(),
                     self.ticking.clone(),
+                    rec.state,
                 );
             }
             declared.push(full);
@@ -3434,7 +3686,11 @@ impl Sim {
 
     fn sample_probes(&self) {
         for rec in &self.reg.probes {
-            if *self.layers.get(&rec.layer).unwrap_or(&true) {
+            // Stateful probes are not sampled: the accumulator
+            // value is maintained by `probe!(..)` updates at
+            // their program points (and reset to the default on
+            // a reset tick), never overwritten end-of-tick.
+            if !rec.state && *self.layers.get(&rec.layer).unwrap_or(&true) {
                 (rec.sample)();
             }
         }
@@ -3500,6 +3756,7 @@ impl Sim {
                     guard: m.guard.clone(),
                     vis: m.vis,
                     family: m.family,
+                    latency: m.latency,
                 })
                 .collect(),
             caller_fields: self
@@ -3560,11 +3817,21 @@ impl Sim {
                                 t
                             )
                         }),
+                        state: rec.state,
                     }
                 })
                 .collect(),
             layers: self.layers(),
+            compose_edges: self.compose_edges.clone(),
         }
+    }
+
+    /// Record one settled composition edge (§14) for the design
+    /// snapshot / KDB listing. Called by ratchet-compose at
+    /// elaborate time, once per settled bind/boundary; designs
+    /// elaborated without composition record none.
+    pub fn record_compose_edge(&mut self, edge: crate::design::ComposeEdgeSnapshot) {
+        self.compose_edges.push(edge);
     }
 
     // ---------- FST waveform tracing (§9.1) ----------
@@ -3579,6 +3846,16 @@ impl Sim {
     /// is off until this is called and costs nothing while off; the
     /// file is written incrementally and flushed periodically, and
     /// closed cleanly by [`Sim::trace_finish`] or on drop.
+    /// Start dumping an FST waveform to `path` with explicit trace options.
+    pub fn trace_fst_with_options(
+        &mut self,
+        path: impl AsRef<Path>,
+        exclude: &[&str],
+        options: FstTraceOptions,
+    ) -> std::io::Result<()> {
+        self.trace_fst_filtered_inner(path, exclude, options.two_state_non_enum)
+    }
+
     pub fn trace_fst(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
         self.trace_fst_filtered(path, &[])
     }
@@ -3591,6 +3868,15 @@ impl Sim {
         &mut self,
         path: impl AsRef<Path>,
         exclude: &[&str],
+    ) -> std::io::Result<()> {
+        self.trace_fst_filtered_inner(path, exclude, true)
+    }
+
+    fn trace_fst_filtered_inner(
+        &mut self,
+        path: impl AsRef<Path>,
+        exclude: &[&str],
+        two_state_non_enum: bool,
     ) -> std::io::Result<()> {
         use fst_writer::{
             FstFileType, FstInfo, FstScopeType, FstSignalType, FstVarDirection, FstVarType,
@@ -3615,7 +3901,7 @@ impl Sim {
         let TraceLayout { scope_component, defs, field_samples, cells, interfaces: iface_layouts, .. } =
             layout;
 
-        let gate: TraceGate = Rc::new(Cell::new(self.trace_gate));
+        let gate: TraceGate = Rc::new(Cell::new(self.trace_effective(self.cycle)));
         let mut interfaces: Vec<IfaceTrace> = Vec::new();
         let mut installed: Vec<Rc<dyn CallerState>> = Vec::new();
         for iface in &iface_layouts {
@@ -3630,11 +3916,15 @@ impl Sim {
                 cell.install_trace(capture.clone(), gate.clone());
                 installed.push(cell.clone());
             }
+            let lt = cell.and_then(|c| c.latency_trace());
             interfaces.push(IfaceTrace {
                 capture,
                 rdy_fn: cell.and_then(|c| c.rdy_fn()),
                 arg_widths: iface.arg_widths.clone(),
                 ret_widths: iface.ret_widths.clone(),
+                resp_valid: iface.resp_valid,
+                resp_valid_sample: lt.as_ref().map(|l| l.resp_valid_sample.clone()),
+                resp_sample: lt.as_ref().map(|l| l.resp_sample.clone()),
             });
         }
 
@@ -3690,10 +3980,22 @@ impl Sim {
                 header.scope(&seg, &component, scope_type).map_err(to_io)?;
             }
             let var_type = match def.kind {
-                TraceKind::Bit => FstVarType::Bit,
-                TraceKind::Signed => FstVarType::LongInt,
                 TraceKind::Enum => FstVarType::Enum,
-                TraceKind::Logic => FstVarType::Logic,
+                TraceKind::Bit => FstVarType::Bit,
+                TraceKind::Signed => {
+                    if two_state_non_enum {
+                        FstVarType::Bit
+                    } else {
+                        FstVarType::LongInt
+                    }
+                }
+                TraceKind::Logic => {
+                    if two_state_non_enum {
+                        FstVarType::Bit
+                    } else {
+                        FstVarType::Logic
+                    }
+                }
             };
             // WHAT/KDB waveform-name contract: the constructed name
             // is path + "[msb:lsb]" iff msb != lsb, so a width>1
@@ -3742,8 +4044,136 @@ impl Sim {
     /// gated off.
     pub fn trace_enable(&mut self, on: bool) {
         self.trace_gate = on;
+        self.trace_refresh_gate();
+    }
+
+    /// Declarative ROI: dump only cycles in `[start_cycle, stop_cycle)`
+    /// (stop is the first cycle NOT dumped), composing with
+    /// [`Sim::trace_enable`] as AND. May be set before `trace_fst` or
+    /// changed mid-run (applies to cycles not yet ticked; timestamps
+    /// jump across excluded spans, signals hold across the gap).
+    /// Replaces any windows set earlier; [`Sim::trace_range_clear`]
+    /// restores unrestricted dumping. Outside the window no samples
+    /// are taken and no call strobes captured, so ROI dumping saves
+    /// both file size and per-cycle sampling cost. (FST artifact: an
+    /// initial all-x frame at the trace-start timestamp precedes the
+    /// first ROI sample; no sampled values appear outside the ROI.)
+    pub fn trace_range(&mut self, start_cycle: u64, stop_cycle: u64) {
+        self.trace_set_ranges(&[(start_cycle, stop_cycle)]);
+    }
+
+    /// Multiple ROI windows, each `[start, stop)`; overlapping or
+    /// adjacent windows merge. Empty slice = unrestricted.
+    pub fn trace_set_ranges(&mut self, ranges: &[(u64, u64)]) {
+        let mut rs: Vec<(u64, u64)> = ranges.to_vec();
+        for &(start, stop) in &rs {
+            assert!(
+                start < stop,
+                "trace_range: start_cycle {start} must be < stop_cycle {stop} \
+                 (window is [start, stop); use trace_range_clear() for unrestricted)"
+            );
+        }
+        rs.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(rs.len());
+        for (start, stop) in rs {
+            match merged.last_mut() {
+                Some((_, last_stop)) if start <= *last_stop => {
+                    *last_stop = (*last_stop).max(stop);
+                }
+                _ => merged.push((start, stop)),
+            }
+        }
+        self.trace_ranges = merged;
+        self.trace_refresh_gate();
+    }
+
+    /// Remove all ROI windows: dump every cycle (subject to
+    /// [`Sim::trace_enable`]).
+    pub fn trace_range_clear(&mut self) {
+        self.trace_ranges.clear();
+        self.trace_refresh_gate();
+    }
+
+    /// Current normalized ROI windows; empty = unrestricted.
+    pub fn trace_ranges(&self) -> &[(u64, u64)] {
+        &self.trace_ranges
+    }
+
+    /// Apply an ROI spec string: `start:stop[,start:stop...]`, each
+    /// window `[start, stop)`; either bound may be omitted (`100:`
+    /// to end of run, `:200` from cycle 0). Whitespace tolerated;
+    /// overlapping windows merge. Empty spec clears the ROI.
+    /// Returns a named error on malformed input, leaving the
+    /// previous windows untouched.
+    pub fn trace_ranges_from_spec(&mut self, spec: &str) -> Result<(), String> {
+        let ranges = parse_trace_range_spec(spec)?;
+        self.trace_set_ranges(&ranges);
+        Ok(())
+    }
+
+    /// Apply `$RATCHET_TRACE_RANGE` (same syntax as
+    /// [`Sim::trace_ranges_from_spec`]) if set. `Ok(true)` = applied,
+    /// `Ok(false)` = variable unset. Call before or after `trace_fst`.
+    pub fn trace_range_from_env(&mut self) -> Result<bool, String> {
+        match std::env::var("RATCHET_TRACE_RANGE") {
+            Ok(spec) => {
+                self.trace_ranges_from_spec(&spec)
+                    .map_err(|e| format!("RATCHET_TRACE_RANGE: {e}"))?;
+                Ok(true)
+            }
+            Err(std::env::VarError::NotPresent) => Ok(false),
+            Err(e) => Err(format!("RATCHET_TRACE_RANGE: {e}")),
+        }
+    }
+
+    /// CLI helper: apply `--trace-range=SPEC` or `--trace-range SPEC`
+    /// from `args` if present, else fall back to
+    /// `$RATCHET_TRACE_RANGE`. `Ok(true)` = a range was applied.
+    pub fn trace_range_from_env_or_args<I, S>(&mut self, args: I) -> Result<bool, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut it = args.into_iter();
+        while let Some(arg) = it.next() {
+            let arg = arg.as_ref();
+            if let Some(spec) = arg.strip_prefix("--trace-range=") {
+                self.trace_ranges_from_spec(spec)?;
+                return Ok(true);
+            }
+            if arg == "--trace-range" {
+                let spec = it
+                    .next()
+                    .ok_or_else(|| "--trace-range needs a SPEC argument".to_string())?;
+                self.trace_ranges_from_spec(spec.as_ref())?;
+                return Ok(true);
+            }
+        }
+        self.trace_range_from_env()
+    }
+
+    /// Is `cycle` inside the ROI (or unrestricted)?
+    fn trace_in_range(&self, cycle: u64) -> bool {
+        self.trace_ranges.is_empty()
+            || self
+                .trace_ranges
+                .iter()
+                .any(|&(start, stop)| start <= cycle && cycle < stop)
+    }
+
+    /// Effective capture/sample gate for `cycle`: enable AND ROI.
+    fn trace_effective(&self, cycle: u64) -> bool {
+        self.trace_gate && self.trace_in_range(cycle)
+    }
+
+    /// Mirror the effective gate for the upcoming cycle into the
+    /// active trace's call-capture gate. Refreshed at tick/reset
+    /// start and whenever enable/range changes between ticks, so
+    /// call strobes are captured exactly in dumped cycles.
+    fn trace_refresh_gate(&self) {
         if let Some(ts) = &self.trace {
-            ts.gate.set(on);
+            ts.gate
+                .set(ts.error.is_none() && self.trace_effective(self.cycle));
         }
     }
 
@@ -3788,10 +4218,11 @@ impl Sim {
     /// (call strobes are still cleared so they cannot leak into a
     /// later enabled sample).
     fn trace_sample(&mut self, cycle: u64) {
+        let effective = self.trace_effective(cycle);
         let Some(ts) = &mut self.trace else {
             return;
         };
-        if ts.error.is_some() || !ts.gate.get() {
+        if ts.error.is_some() || !effective {
             for iface in &ts.interfaces {
                 iface.capture.borrow_mut().fired = false;
             }
@@ -3838,6 +4269,13 @@ impl Sim {
                         .unwrap_or_else(|| leaf_x(*w)),
                 );
             }
+            if iface.resp_valid {
+                let v = iface.resp_valid_sample.as_ref().map(|f| f()).unwrap_or(false);
+                leaves.push(leaf_bool(v));
+            }
+            if let Some(sample) = &iface.resp_sample {
+                sample(&mut leaves);
+            }
         }
         if leaves.len() != ts.defs.len() {
             ts.error = Some(format!(
@@ -3880,6 +4318,40 @@ impl Sim {
     }
 }
 
+/// Parse an ROI spec: `start:stop[,start:stop...]`, windows
+/// `[start, stop)`, either bound omittable (`100:`, `:200`).
+/// Empty spec parses to no windows (unrestricted).
+pub fn parse_trace_range_spec(spec: &str) -> Result<Vec<(u64, u64)>, String> {
+    let mut ranges = Vec::new();
+    for part in spec.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (start_s, stop_s) = part
+            .split_once(':')
+            .ok_or_else(|| format!("trace range {part:?}: expected start:stop"))?;
+        let parse_bound = |s: &str, default: u64| -> Result<u64, String> {
+            let s = s.trim();
+            if s.is_empty() {
+                Ok(default)
+            } else {
+                s.parse::<u64>()
+                    .map_err(|_| format!("trace range {part:?}: bad cycle number {s:?}"))
+            }
+        };
+        let start = parse_bound(start_s, 0)?;
+        let stop = parse_bound(stop_s, u64::MAX)?;
+        if start >= stop {
+            return Err(format!(
+                "trace range {part:?}: start {start} must be < stop {stop} ([start, stop))"
+            ));
+        }
+        ranges.push((start, stop));
+    }
+    Ok(ranges)
+}
+
 impl Drop for Sim {
     fn drop(&mut self) {
         let _ = self.trace_finish();
@@ -3889,5 +4361,28 @@ impl Drop for Sim {
 impl Default for Sim {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod sim_size_tests {
+    #[test]
+    fn comp_handle_16_8_arena_entry() {
+        assert_eq!(std::mem::size_of::<super::CompHandle<u64>>(), 16);
+        assert_eq!(std::mem::align_of::<super::CompHandle<u64>>(), 8);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, instance), 0);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, sim), 8);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, id), 16);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, descriptor), 24);
+        assert_eq!(std::mem::offset_of!(super::CompEntry<u64>, epoch), 32);
+    }
+
+    #[test]
+    fn sim_size_within_frontend_approx() {
+        assert!(
+            std::mem::size_of::<super::Sim>() <= 2048,
+            "Sim size {} exceeds frontend approx_size 2048",
+            std::mem::size_of::<super::Sim>()
+        );
     }
 }

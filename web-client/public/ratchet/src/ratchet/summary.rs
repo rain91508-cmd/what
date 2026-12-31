@@ -5,11 +5,15 @@
 //! table (field classes are known there, not in the impl macro).
 
 use crate::trace::{
-    FieldTrace, SharedCapture, TraceGate, TraceLeaf, TraceSignalDef,
+    FieldTrace, LatencyTraceMeta, SharedCapture, TraceGate, TraceSignalDef,
 };
 use crate::sv::{DivModSite, SynthClass, TypeLayout};
 use crate::interface::ContractInfo;
-use crate::{CallerInner, ClActions, ClComponent, CompHandle, DeclaredSummary, Target};
+use crate::trace::TraceLeaf;
+use crate::{
+    CallerInner, ClActions, ClComponent, CompHandle, DeclaredSummary, Target,
+    RAW_FLAG_FRONTEND_TRAMPOLINE,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -62,6 +66,10 @@ pub enum CallForm {
     Call,
     TryCall,
     Rdy,
+    /// `resp_valid()` on a `LatencyCaller` (latency unit).
+    RespValid,
+    /// `resp()` / `try_resp()` on a `LatencyCaller`.
+    Resp,
 }
 
 /// A call site inside an action body, through a `#[caller]` field.
@@ -226,6 +234,16 @@ pub enum FieldClass {
     /// expression sampled end-of-tick when its layer is enabled.
     /// Never read by checked code, never schedule state.
     Probe,
+    /// Synthetic queue-state field of a `#[latency(..)]` unit
+    /// (`__latency_<method>`): summary touches order accept /
+    /// resp actions; advance is tick-boundary, outside the DAG.
+    Latency,
+    /// Tier 2 ghost state: formal-only history field. Stored
+    /// and updated concretely in the simulator (through
+    /// `ghost!(..)` only) so the test harness can read it;
+    /// never read by model code, never schedule state, and
+    /// excluded from SV emission, FST signals, and KDB.
+    Ghost,
 }
 
 impl FieldClass {
@@ -237,6 +255,8 @@ impl FieldClass {
             FieldClass::Caller => "#[caller]",
             FieldClass::Plain => "plain",
             FieldClass::Probe => "#[probe]",
+            FieldClass::Ghost => "#[ghost]",
+            FieldClass::Latency => "#[latency]",
         }
     }
 }
@@ -359,6 +379,11 @@ pub struct FieldInfo {
     /// written (`pc`, `regs[3]`); `None` for read probes and
     /// every other class (probe force/release, spec probe Q7).
     pub probe_target: Option<String>,
+    /// This `#[probe]` field is a stateful accumulator
+    /// (`#[probe(state, layer = "...", default = ..)]`
+    /// `ProbeState<T>`, written only through `probe!(..)`);
+    /// false for computed/`rw` probes and every other class.
+    pub probe_state: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,6 +409,11 @@ pub trait CallerState {
         Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
         Rc<dyn Fn(&mut Vec<String>, &mut Vec<TraceSignalDef>)>,
     )>;
+    /// Latency response trace metadata (`resp_valid`/`resp`), if
+    /// this caller is bound to a `#[latency(..)]` unit.
+    fn latency_trace(&self) -> Option<LatencyTraceMeta> {
+        None
+    }
     /// The bound callee's derived-`rdy` function, if bound.
     fn rdy_fn(&self) -> Option<Rc<dyn Fn() -> bool>>;
     /// Install the trace call wrapper: captures argument/return
@@ -418,6 +448,9 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
             .as_ref()
             .map(|m| (m.arg_describe.clone(), m.ret_describe.clone()))
     }
+    fn latency_trace(&self) -> Option<LatencyTraceMeta> {
+        self.borrow().latency_trace.clone()
+    }
     fn rdy_fn(&self) -> Option<Rc<dyn Fn() -> bool>> {
         self.borrow().rdy_fn.clone()
     }
@@ -425,6 +458,51 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
         let mut inner = self.borrow_mut();
         if inner.trace_orig_call_fn.is_some() {
             return; // already installed (alias reached twice)
+        }
+        // Raw trace hook (batch 9a): when dispatch goes
+        // through a frontend trampoline it bypasses the
+        // `call_fn` wrapper below, so capture through
+        // the entry hook instead. Adapter-trampoline
+        // dispatch invokes the wrapper, so installing
+        // both would double-capture; the flag decides.
+        if inner.raw.flags & RAW_FLAG_FRONTEND_TRAMPOLINE != 0 {
+            if let Some(meta) = inner.trace_meta.as_ref() {
+                // Descriptor leaf tables (batch 10c):
+                // capture arg/ret from the tables when
+                // the bound method carries them.
+                let (arg_leaves, ret_leaves): (
+                    &'static [crate::RawTraceLeaf],
+                    &'static [crate::RawTraceLeaf],
+                ) = if inner.raw.descriptor != 0 {
+                    let desc = unsafe {
+                        &*(inner.raw.descriptor as *const crate::RawCompDesc)
+                    };
+                    match inner
+                        .target
+                        .as_ref()
+                        .and_then(|t| desc.methods.iter().find(|m| m.name == t.method))
+                    {
+                        Some(md) => (md.arg_leaves, md.ret_leaves),
+                        None => (&[], &[]),
+                    }
+                } else {
+                    (&[], &[])
+                };
+                let ctx = std::rc::Rc::new(RawTraceCtx::<A, R> {
+                    capture: capture.clone(),
+                    gate: gate.clone(),
+                    arg_sample: meta.arg_sample.clone(),
+                    ret_sample: meta.ret_sample.clone(),
+                    arg_leaves,
+                    ret_leaves,
+                });
+                inner.raw.trace_ctx =
+                    std::rc::Rc::as_ptr(&ctx) as *const RawTraceCtx<A, R> as u64;
+                inner.raw.trace_pre = raw_trace_pre::<A, R> as *const () as usize as u64;
+                inner.raw.trace_post = raw_trace_post::<A, R> as *const () as usize as u64;
+                inner.trace_hook_ctx =
+                    Some(ctx as std::rc::Rc<dyn std::any::Any>);
+            }
         }
         let Some(orig) = inner.call_fn.clone() else {
             return;
@@ -456,12 +534,68 @@ impl<A: 'static, R: 'static> CallerState for RefCell<CallerInner<A, R>> {
     }
     fn uninstall_trace(&self) {
         let mut inner = self.borrow_mut();
+        inner.raw.trace_ctx = 0;
+        inner.raw.trace_pre = 0;
+        inner.raw.trace_post = 0;
+        inner.trace_hook_ctx = None;
         if let Some(orig) = inner.trace_orig_call_fn.take() {
             inner.call_fn = Some(orig);
         }
     }
     fn cell_id(&self) -> usize {
         self as *const Self as usize
+    }
+}
+
+
+/// Boxed context for the raw trace hook (batch 9a).
+struct RawTraceCtx<A, R> {
+    capture: SharedCapture,
+    gate: TraceGate,
+    arg_sample: Rc<dyn Fn(&A, &mut Vec<TraceLeaf>)>,
+    ret_sample: Rc<dyn Fn(&R, &mut Vec<TraceLeaf>)>,
+    /// Descriptor leaf tables (batch 10c); empty =
+    /// typed sample closures serve that side.
+    arg_leaves: &'static [crate::RawTraceLeaf],
+    ret_leaves: &'static [crate::RawTraceLeaf],
+}
+
+unsafe extern "C" fn raw_trace_pre<A, R>(ctx: u64, _entry: u64, args: u64) -> u64 {
+    // SAFETY: ctx is the RawTraceCtx kept alive by the
+    // entry's trace_hook_ctx; args is the canonical A.
+    let ctx = unsafe { &*(ctx as *const RawTraceCtx<A, R>) };
+    if ctx.gate.get() {
+        let mut leaves: Vec<TraceLeaf> = Vec::new();
+        if ctx.arg_leaves.is_empty() {
+            let a = unsafe { &*(args as *const A) };
+            (ctx.arg_sample)(a, &mut leaves);
+        } else {
+            for leaf in ctx.arg_leaves {
+                crate::trace::raw_leaf_sample(leaf, args, &mut leaves);
+            }
+        }
+        ctx.capture.borrow_mut().arg = leaves;
+    }
+    0
+}
+
+unsafe extern "C" fn raw_trace_post<A, R>(ctx: u64, _entry: u64, _state: u64, ret: u64) {
+    // SAFETY: see raw_trace_pre; ret is the canonical R
+    // (dispatch passes a dummy pointer for unit).
+    let ctx = unsafe { &*(ctx as *const RawTraceCtx<A, R>) };
+    if ctx.gate.get() {
+        let mut leaves: Vec<TraceLeaf> = Vec::new();
+        if ctx.ret_leaves.is_empty() {
+            let r = unsafe { &*(ret as *const R) };
+            (ctx.ret_sample)(r, &mut leaves);
+        } else {
+            for leaf in ctx.ret_leaves {
+                crate::trace::raw_leaf_sample(leaf, ret, &mut leaves);
+            }
+        }
+        let mut c = ctx.capture.borrow_mut();
+        c.ret = leaves;
+        c.fired = true;
     }
 }
 
@@ -504,6 +638,9 @@ pub struct ActionRecord {
 pub struct MethodRecord {
     pub comp: usize,
     pub name: String,
+    /// Latency contract when this method is a `#[latency(..)]`
+    /// unit accept interface.
+    pub latency: Option<crate::latency::LatencyInfo>,
     pub summary: Summary,
     pub guard: Summary,
     pub vis: Option<Vis>,
@@ -543,7 +680,29 @@ pub struct ProbeRecord {
     pub is_forced: Rc<dyn Fn() -> bool>,
     pub clear_force: Rc<dyn Fn()>,
     /// Shared sampling toggle driven by `Sim::set_layer`.
+    /// For a stateful probe this is the field's own layer
+    /// cell, so disabling the layer also skips `probe!(..)`
+    /// updates in design code.
     pub layer_on: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Stateful accumulator probe (`#[probe(state, ..)]`):
+    /// no end-of-tick sampling (the value is maintained by
+    /// `probe!(..)` updates at their program points), no
+    /// force target.
+    pub state: bool,
+}
+
+/// One registered latency unit: tick-boundary advance and
+/// reset clear closures over its queue state.
+pub struct LatencyRecord {
+    pub comp: usize,
+    pub name: String,
+    pub info: crate::latency::LatencyInfo,
+    pub advance: Rc<dyn Fn()>,
+    pub clear: Rc<dyn Fn()>,
+    /// Raw `LatencyState` pointer for the descriptor
+    /// advance/clear trampolines (batch 10b); 0 when
+    /// the registrar caller did not supply one.
+    pub state_ptr: u64,
 }
 
 pub struct CallerFieldRecord {
@@ -561,6 +720,7 @@ pub struct Registrar {
     pub methods: Vec<MethodRecord>,
     pub caller_fields: Vec<CallerFieldRecord>,
     pub probes: Vec<ProbeRecord>,
+    pub latencies: Vec<LatencyRecord>,
 }
 
 impl Registrar {
@@ -571,6 +731,7 @@ impl Registrar {
             methods: Vec::new(),
             caller_fields: Vec::new(),
             probes: Vec::new(),
+            latencies: Vec::new(),
         }
     }
 
@@ -627,6 +788,7 @@ impl Registrar {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn method(
         &mut self,
         comp: usize,
@@ -641,12 +803,73 @@ impl Registrar {
         self.methods.push(MethodRecord {
             comp,
             name: name.to_string(),
+            latency: None,
             summary,
             guard,
             vis,
             family,
             divmod,
             sv_notes,
+        });
+    }
+
+    /// Register a latency unit: synthetic queue-state field
+    /// (summary ordering), method latency contract, and
+    /// tick-boundary advance / reset clear.
+    pub fn latency(
+        &mut self,
+        comp: usize,
+        name: &str,
+        info: crate::latency::LatencyInfo,
+        advance: Rc<dyn Fn()>,
+        clear: Rc<dyn Fn()>,
+    ) {
+        self.latency_raw(comp, name, info, advance, clear, 0)
+    }
+
+    /// `latency` plus the raw state pointer (batch 10b,
+    /// derive-generated registration).
+    #[allow(clippy::too_many_arguments)]
+    pub fn latency_raw(
+        &mut self,
+        comp: usize,
+        name: &str,
+        info: crate::latency::LatencyInfo,
+        advance: Rc<dyn Fn()>,
+        clear: Rc<dyn Fn()>,
+        state_ptr: u64,
+    ) {
+        let field = crate::latency::LatencyInfo::state_field(name);
+        if !self.comps[comp].fields.iter().any(|f| f.name == field) {
+            self.comps[comp].fields.push(FieldInfo {
+                name: field,
+                class: FieldClass::Latency,
+                vis: None,
+                shape: Shape::Single,
+                paired_state: None,
+                batch: false,
+                embedded: Vec::new(),
+                handle: false,
+                layout: None,
+                probe_layer: None,
+                probe_target: None,
+                probe_state: false,
+            });
+        }
+        if let Some(m) = self
+            .methods
+            .iter_mut()
+            .find(|m| m.comp == comp && m.name == name)
+        {
+            m.latency = Some(info);
+        }
+        self.latencies.push(LatencyRecord {
+            comp,
+            name: name.to_string(),
+            info,
+            advance,
+            clear,
+            state_ptr,
         });
     }
 
@@ -680,6 +903,8 @@ impl Registrar {
         forced_cell: Rc<dyn std::any::Any>,
         is_forced: Rc<dyn Fn() -> bool>,
         clear_force: Rc<dyn Fn()>,
+        state: bool,
+        layer_on: Option<std::rc::Rc<std::cell::Cell<bool>>>,
     ) {
         self.probes.push(ProbeRecord {
             comp,
@@ -695,7 +920,12 @@ impl Registrar {
             forced_cell,
             is_forced,
             clear_force,
-            layer_on: std::rc::Rc::new(std::cell::Cell::new(true)),
+            // A stateful probe passes its field's layer cell
+            // so `Sim::set_layer` gates `probe!(..)` updates;
+            // computed/`rw` probes get a fresh sampling toggle.
+            layer_on: layer_on
+                .unwrap_or_else(|| std::rc::Rc::new(std::cell::Cell::new(true))),
+            state,
         });
     }
 }

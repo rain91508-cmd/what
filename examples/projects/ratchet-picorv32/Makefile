@@ -24,7 +24,16 @@
 #      adds --allow-undefined so those imports stay imports, and
 #      wasirun/Simulate refuse the debug artifact by name. Batch
 #      Simulate never contains debug code.
-#   4. `make crg` / `make formal` additionally build the
+#   4. `make frontend` takes the Variant B frontend path instead:
+#      ratchet-frontend emit-tb-wasm compiles src/model.rs straight
+#      to build/model.wasm (+ .json sidecar, 0 fallbacks) and
+#      ratchet-run executes it under the vendored JS host — no
+#      ratchet-expand, no rustc, no rlibs — writing build/dump.fst
+#      and printing the same UART + summary as `make sim`. It does
+#      not write build/design.kdb (KDB still comes from the rustc
+#      `make sim` path), so run `make sim` once for hierarchy
+#      browsing; the waveform tab adopts either dump.fst.
+#   5. `make crg` / `make formal` additionally build the
 #      ratchet-verify (crg feature) + ratchet-formal (+ ratchet-sv
 #      and the syn/quote/proc-macro2/unicode-ident chain) rlibs
 #      and run src/crg_main.rs (constrained-random OP-IMM
@@ -35,8 +44,10 @@
 #      --allow-undefined; wasirun provides the bridge, Simulate
 #      does not. There is no cvc5 in the browser and no
 #      two-solver agreement claim. These rlibs are large
-#      (syn/formal/sv): the first crg/formal build compiles
-#      minutes of extra crates; sim/debug never depend on them.
+#      (formal/sv/verify): the first crg/formal build compiles
+#      minutes of extra crates. The syn chain + ratchet-derive
+#      are needed by sim/debug too (the ratchet crate calls the
+#      elaboration core in ratchet-derive at runtime).
 #
 # Seed files (what-ratchet/...) appear only in recipes, never as
 # prerequisites: the make planner only tracks project files, so the
@@ -56,11 +67,19 @@
 # the warnings are not actionable in the browser and flood the log.
 RFLAGS = --target wasm32-wasip1 -O -C overflow-checks=on --cap-lints allow -L dependency=build
 
-.PHONY: all compile sim debug crg formal clean
+.PHONY: all compile sim frontend debug crg formal clean
 all: compile
 compile: build/sim.wasm
 sim: compile build/firmware.hex
 	wasirun build/sim.wasm
+# Variant B frontend path: emit-tb-wasm + ratchet-run (JS host),
+# no rustc. Writes build/dump.fst; build/design.kdb still comes
+# from `make sim` (see header note 4).
+frontend: build/model.wasm build/firmware.hex
+	ratchet-run build/model.wasm build/firmware.hex build/dump.fst
+build/model.wasm: src/model.rs Makefile
+	mkdir -p build
+	ratchet-frontend emit-tb-wasm src/model.rs $@
 # Constrained-random OP-IMM stimulus (ratchet-verify CRG over
 # ratchet-formal, single-solver z3 via env.smt_eval).
 crg: build/crg.wasm
@@ -99,7 +118,10 @@ build/liblz4_flex.rlib: build/libtwox_hash.rlib Makefile
 	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name lz4_flex --cfg 'feature="std"' --cfg 'feature="alloc"' --cfg 'feature="safe-encode"' --cfg 'feature="safe-decode"' --cfg 'feature="frame"' --cfg 'feature="checked-decode"' --extern twox_hash=build/libtwox_hash.rlib what-ratchet/deps/lz4_flex/src/lib.rs -o $@
 build/libfst_writer.rlib: build/liblz4_flex.rlib build/libminiz_oxide.rlib Makefile
 	rustc $(RFLAGS) --edition 2024 --crate-type rlib --crate-name fst_writer --extern lz4_flex=build/liblz4_flex.rlib --extern miniz_oxide=build/libminiz_oxide.rlib what-ratchet/deps/fst-writer/src/lib.rs -o $@
-# --- ratchet-sv / ratchet-formal dependency chain (crg/formal only) ---
+# --- syn/quote/proc-macro2 chain ---
+# ratchet-derive (below) needs it, and the ratchet crate depends
+# on ratchet-derive at runtime (elab core), so sim/debug build
+# this chain too now; ratchet-sv/formal share it for crg/formal.
 # The proc-macro feature of proc-macro2/quote/syn is off: there is
 # no libproc_macro in wasm32-wasip1, so proc-macro2's fallback
 # implementation runs. span_locations is the cfg proc-macro2's
@@ -116,12 +138,17 @@ build/libsyn.rlib: build/libproc_macro2.rlib build/libquote.rlib build/libunicod
 	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name syn --cfg 'feature="clone-impls"' --cfg 'feature="derive"' --cfg 'feature="full"' --cfg 'feature="parsing"' --cfg 'feature="printing"' --extern proc_macro2=build/libproc_macro2.rlib --extern quote=build/libquote.rlib --extern unicode_ident=build/libunicode_ident.rlib what-ratchet/deps/syn/src/lib.rs -o $@
 
 # --- ratchet crates: expand the derives, then compile the rlib ---
+# ratchet-derive contains no ratchet macros (it is the expansion
+# library plus the elaboration core the ratchet crate calls at
+# runtime), so it compiles straight from the seed.
+build/libratchet_derive.rlib: build/libsyn.rlib build/libproc_macro2.rlib build/libquote.rlib Makefile
+	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet_derive --extern syn=build/libsyn.rlib --extern proc_macro2=build/libproc_macro2.rlib --extern quote=build/libquote.rlib what-ratchet/src/ratchet_derive/lib.rs -o $@
 # The lib.rs target stands for the whole expanded crate directory.
 build/expanded/ratchet/lib.rs: Makefile
 	mkdir -p build/expanded/ratchet
 	ratchet-expand --out-dir build/expanded/ratchet what-ratchet/src/ratchet/*.rs
-build/libratchet.rlib: build/expanded/ratchet/lib.rs build/libfst_writer.rlib Makefile
-	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet --extern fst_writer=build/libfst_writer.rlib build/expanded/ratchet/lib.rs -o $@
+build/libratchet.rlib: build/expanded/ratchet/lib.rs build/libfst_writer.rlib build/libratchet_derive.rlib Makefile
+	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet --extern fst_writer=build/libfst_writer.rlib --extern ratchet_derive=build/libratchet_derive.rlib build/expanded/ratchet/lib.rs -o $@
 # This model does not use ratchet-stdlib, so its rlib is not a
 # prerequisite of either binary; the rule is here for models
 # copied from this Makefile that do (`make
@@ -139,7 +166,8 @@ build/libratchet_kdb.rlib: build/expanded/ratchet_kdb/lib.rs build/libratchet.rl
 	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet_kdb --extern ratchet=build/libratchet.rlib build/expanded/ratchet_kdb/lib.rs -o $@
 # ratchet-sv + ratchet-formal contain no ratchet macros (only
 # source text they parse), so they compile straight from the seed
-# without ratchet-expand. formal's corpus.rs include_str!s
+# without ratchet-expand, like ratchet-derive above. formal's
+# corpus.rs include_str!s
 # ../../ratchet-stdlib/src/*.rs, seeded as duplicates under
 # what-ratchet/ratchet-stdlib/src/ for exactly that path.
 build/libratchet_sv.rlib: build/libratchet.rlib build/libsyn.rlib build/libproc_macro2.rlib build/libquote.rlib Makefile

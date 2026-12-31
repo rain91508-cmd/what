@@ -17,6 +17,9 @@ pub enum FieldClass {
     Caller,
     Plain,
     Probe,
+    /// Tier 2 ghost state: formal-only history, excluded
+    /// from SV emission entirely.
+    Ghost,
 }
 
 #[derive(Clone)]
@@ -28,10 +31,13 @@ pub struct FieldDef {
     pub default: Option<Expr>,
     pub uninit: bool,
     /// `#[probe(layer = "...", expr = ...)]` (spec probe
-    /// layers) or `#[probe(rw, layer = "...", target = ...)]`
-    /// (force/release Q7). Emission policy per layer is an
-    /// `EmitConfig` argument (strip default, ports/bind per
-    /// layer, ruled Q8); force itself is CL-sim only.
+    /// layers), `#[probe(rw, layer = "...", target = ...)]`
+    /// (force/release Q7), or `#[probe(state, layer = "...",
+    /// default = ..)]` (stateful accumulator). Emission policy
+    /// per layer is an `EmitConfig` argument (strip default,
+    /// ports/bind per layer, ruled Q8); force and stateful
+    /// accumulation are CL-sim only — a stateful probe always
+    /// strips, whatever the layer policy.
     pub probe: Option<ProbeDef>,
 }
 
@@ -41,6 +47,8 @@ pub struct ProbeDef {
     pub expr: Option<Expr>,
     pub rw: bool,
     pub target: Option<Expr>,
+    pub state: bool,
+    pub default: Option<Expr>,
 }
 
 #[derive(Clone)]
@@ -70,6 +78,10 @@ pub enum MethodKind {
     Commit,
     /// Plain method: component pure method / associated helper.
     Plain,
+    /// `#[latency(N, pipelined|multicycle)]` compute method;
+    /// rewritten by `World::expand_latency` into accept/resp
+    /// callees + advance once + queue state fields.
+    Latency { cycles: u32, pipelined: bool },
 }
 
 #[derive(Clone)]
@@ -103,6 +115,74 @@ pub struct InterfaceDef {
     pub methods: Vec<(String, Vec<Type>, Type)>,
 }
 
+/// One `#[latency(N, pipelined|multicycle)]` method as
+/// declared, recorded before `World::expand_latency` rewrites
+/// it into accept/resp callees + queue state. The emitter
+/// consults this for the float-latency simulation-model
+/// opt-in (plain-component allowance, exact-contract
+/// registry redirect).
+#[derive(Clone)]
+pub struct LatencyUnit {
+    pub component: String,
+    pub name: String,
+    pub cycles: u32,
+    pub pipelined: bool,
+    pub sig: Signature,
+    pub block: syn::Block,
+}
+
+impl LatencyUnit {
+    /// Argument types (excluding `&self`) and return type.
+    pub fn arg_ret_types(&self) -> (Vec<Type>, Option<Type>) {
+        let args = self
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|a| match a {
+                syn::FnArg::Typed(pt) => Some((*pt.ty).clone()),
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
+        let ret = match &self.sig.output {
+            syn::ReturnType::Default => None,
+            syn::ReturnType::Type(_, t) => Some((**t).clone()),
+        };
+        (args, ret)
+    }
+
+    pub fn is_float(&self) -> bool {
+        let (args, ret) = self.arg_ret_types();
+        args.iter().any(type_contains_float)
+            || ret.as_ref().is_some_and(type_contains_float)
+    }
+}
+
+/// Syntactic float-type test (`f32`/`f64` anywhere in the
+/// type, containers included).
+pub fn type_contains_float(ty: &Type) -> bool {
+    match ty {
+        Type::Path(p) => {
+            p.path
+                .segments
+                .iter()
+                .any(|s| s.ident == "f32" || s.ident == "f64")
+                || p.path.segments.iter().any(|s| match &s.arguments {
+                    syn::PathArguments::AngleBracketed(ab) => ab.args.iter().any(|a| {
+                        matches!(a, syn::GenericArgument::Type(t) if type_contains_float(t))
+                    }),
+                    _ => false,
+                })
+        }
+        Type::Array(a) => type_contains_float(&a.elem),
+        Type::Tuple(t) => t.elems.iter().any(type_contains_float),
+        Type::Paren(p) => type_contains_float(&p.elem),
+        Type::Group(g) => type_contains_float(&g.elem),
+        Type::Reference(r) => type_contains_float(&r.elem),
+        Type::Slice(s) => type_contains_float(&s.elem),
+        _ => false,
+    }
+}
+
 #[derive(Default)]
 pub struct World {
     pub interfaces: BTreeMap<String, InterfaceDef>,
@@ -114,6 +194,25 @@ pub struct World {
     // Associated consts live in `consts` under `Type::NAME`
     // keys (`FpDivSqrtState::IDLE`); see collect_items.
     pub aliases: BTreeMap<String, Type>,
+    /// Declared `#[latency]` methods, pre-expansion.
+    pub latency_units: Vec<LatencyUnit>,
+}
+
+impl World {
+    pub fn latency_units_of(&self, component: &str) -> Vec<&LatencyUnit> {
+        self.latency_units
+            .iter()
+            .filter(|u| u.component == component)
+            .collect()
+    }
+
+    /// Component declares a float `#[latency]` method (the
+    /// plain-component simulation-model allowance).
+    pub fn has_float_latency(&self, component: &str) -> bool {
+        self.latency_units
+            .iter()
+            .any(|u| u.component == component && u.is_float())
+    }
 }
 
 fn attr_name(attr: &Attribute) -> String {
@@ -205,6 +304,27 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                 class = FieldClass::Pending;
                 vis = parse_vis(&attr_tokens(attr));
             }
+            "ghost" => {
+                class = FieldClass::Ghost;
+                for part in split_top_level_pub(attr_tokens(attr)) {
+                    let s = part.to_string();
+                    if let Some(rest) = s.split_once('=') {
+                        if rest.0.trim() == "default" {
+                            let toks: Vec<_> = part.into_iter().collect();
+                            let pos = toks.iter().position(|t| {
+                                matches!(t, proc_macro2::TokenTree::Punct(p) if p.as_char() == '=')
+                            });
+                            if let Some(pos) = pos {
+                                let rhs: proc_macro2::TokenStream =
+                                    toks[pos + 1..].iter().cloned().collect();
+                                default = Some(syn::parse2::<Expr>(rhs).map_err(|e| {
+                                    EmitError(format!("field {name}: bad ghost default: {e}"))
+                                })?);
+                            }
+                        }
+                    }
+                }
+            }
             "next" => class = FieldClass::Next,
             "caller" => class = FieldClass::Caller,
             "probe" => {
@@ -213,6 +333,8 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                 let mut expr: Option<Expr> = None;
                 let mut rw = false;
                 let mut target: Option<Expr> = None;
+                let mut state = false;
+                let mut probe_default: Option<Expr> = None;
                 for part in split_top_level_pub(attr_tokens(attr)) {
                     let part_text = part.to_string();
                     let toks: Vec<_> = part.into_iter().collect();
@@ -224,8 +346,12 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                             rw = true;
                             continue;
                         }
+                        if part_text.trim() == "state" {
+                            state = true;
+                            continue;
+                        }
                         return Err(EmitError(format!(
-                            "field {name}: unknown #[probe] argument `{}` (expected layer/expr or rw/target)",
+                            "field {name}: unknown #[probe] argument `{}` (expected layer/expr, rw/target, or state/default)",
                             part_text.trim()
                         )));
                     };
@@ -264,9 +390,17 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                                 EmitError(format!("field {name}: bad probe target: {e}"))
                             })?);
                         }
+                        "default" => {
+                            probe_default =
+                                Some(syn::parse2::<Expr>(rhs).map_err(|e| {
+                                    EmitError(format!(
+                                        "field {name}: bad probe default: {e}"
+                                    ))
+                                })?);
+                        }
                         other => {
                             return Err(EmitError(format!(
-                                "field {name}: unknown #[probe] argument `{other}` (expected layer/expr or rw/target)"
+                                "field {name}: unknown #[probe] argument `{other}` (expected layer/expr, rw/target, or state/default)"
                             )))
                         }
                     }
@@ -289,12 +423,34 @@ fn field_def(f: &syn::Field, idx: usize) -> Result<FieldDef, EmitError> {
                         "field {name}: #[probe(rw, ...)] requires target = self.<field> (probe force/release Q7)"
                     )));
                 }
-                if !rw && expr.is_none() {
+                if state && (rw || expr.is_some() || target.is_some()) {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe(state, ...)] takes default = expr only, not rw/expr/target (stateful probe)"
+                    )));
+                }
+                if state && probe_default.is_none() {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe(state, ...)] requires default = expr (stateful probe)"
+                    )));
+                }
+                if !state && probe_default.is_some() {
+                    return Err(EmitError(format!(
+                        "field {name}: #[probe] default = ... requires the state flag (stateful probe)"
+                    )));
+                }
+                if !rw && !state && expr.is_none() {
                     return Err(EmitError(format!(
                         "field {name}: #[probe] requires expr = ..."
                     )));
                 }
-                probe = Some(ProbeDef { layer, expr, rw, target });
+                probe = Some(ProbeDef {
+                    layer,
+                    expr,
+                    rw,
+                    target,
+                    state,
+                    default: probe_default,
+                });
             }
             _ => {}
         }
@@ -343,6 +499,31 @@ fn method_def(m: &syn::ImplItemFn) -> Result<MethodDef, EmitError> {
             }
             "once" => kind = MethodKind::Once,
             "commit" => kind = MethodKind::Commit,
+            "latency" => {
+                let text = attr_tokens(attr).to_string();
+                let parts: Vec<&str> = text.split(',').map(|p| p.trim()).collect();
+                let cycles: u32 = parts
+                    .first()
+                    .and_then(|p| p.parse().ok())
+                    .filter(|c| *c >= 1)
+                    .ok_or_else(|| {
+                        EmitError(format!(
+                            "method {}: latency cycle count must be an integer literal >= 1 (named refusal)",
+                            m.sig.ident
+                        ))
+                    })?;
+                let pipelined = match parts.get(1).copied() {
+                    Some("pipelined") => true,
+                    Some("multicycle") => false,
+                    _ => {
+                        return Err(EmitError(format!(
+                            "method {}: latency variant must be pipelined or multicycle (named refusal)",
+                            m.sig.ident
+                        )))
+                    }
+                };
+                kind = MethodKind::Latency { cycles, pipelined };
+            }
             _ => {}
         }
     }
@@ -394,6 +575,7 @@ impl World {
             }
             world.collect_items(&items, "")?;
         }
+        world.expand_latency()?;
         Ok(world)
     }
 
@@ -841,4 +1023,222 @@ pub fn parse_expr_list(tokens: proc_macro2::TokenStream) -> Result<Vec<Expr>, Em
         .parse2(tokens)
         .map_err(|e| EmitError(format!("bad expr list: {e}")))?;
     Ok(parsed.into_iter().collect())
+}
+
+impl World {
+    /// Rewrite every `#[latency(N, pipelined|multicycle)]`
+    /// compute method into ordinary CL the lowerer already
+    /// handles: queue state fields (data Option array,
+    /// countdown array, head/tail/count), resp_valid/resp
+    /// callees, accept callee computing at accept, and an
+    /// advance `#[once]` declared last so schedule order
+    /// decrements countdowns after accept/resp in the same
+    /// combinational pass — accept cycle t, resp_valid t+N.
+    /// Resp is declared before accept so a same-cycle collect
+    /// frees queue capacity for accept (ready/valid convention).
+    /// A non-synth compute body (e.g. f64 div) fails lowering
+    /// by name unless a stdlib substitution is supplied as
+    /// source (exact contract: autosynth registry) or the
+    /// caller opts into the NON-SYNTHESIZABLE simulation
+    /// model (`EmitConfig::latency_sim_model`, same cycle
+    /// contract/function, real-arithmetic compute at accept);
+    /// the latency contract itself is emitted exactly either
+    /// way.
+    fn expand_latency(&mut self) -> Result<(), EmitError> {
+        use quote::ToTokens;
+        let mut jobs: Vec<(String, String, u32, bool, Signature, syn::Block)> = Vec::new();
+        for imp in &self.impls {
+            for m in &imp.methods {
+                if let MethodKind::Latency { cycles, pipelined } = m.kind {
+                    jobs.push((
+                        imp.self_name.clone(),
+                        m.name.clone(),
+                        cycles,
+                        pipelined,
+                        m.sig.clone(),
+                        m.block.clone(),
+                    ));
+                }
+            }
+        }
+        for (self_name, name, cycles, pipelined, sig, block) in jobs {
+            self.latency_units.push(LatencyUnit {
+                component: self_name.clone(),
+                name: name.clone(),
+                cycles,
+                pipelined,
+                sig: sig.clone(),
+                block: block.clone(),
+            });
+            let cap = if pipelined { cycles as usize + 1 } else { 1 };
+            let ret: Type = match &sig.output {
+                syn::ReturnType::Default => {
+                    return Err(EmitError(format!(
+                        "latency method {name}: must return the response value (named refusal)"
+                    )))
+                }
+                syn::ReturnType::Type(_, t) => (**t).clone(),
+            };
+            let args: Vec<(String, Type)> = sig
+                .inputs
+                .iter()
+                .filter_map(|a| match a {
+                    syn::FnArg::Typed(pt) => match &*pt.pat {
+                        syn::Pat::Ident(p) => {
+                            Some((p.ident.to_string(), (*pt.ty).clone()))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            let ret_s = ret.to_token_stream().to_string();
+            let arg_decls = args
+                .iter()
+                .map(|(n, t)| format!("{n}: {}", t.to_token_stream()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let arg_names = args
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let p = format!("__lat_{name}");
+            // Inject queue state fields + accept/resp pending
+            // slots. State is written only by the injected
+            // #[commit] (phase rule); accept/resp callees set
+            // pending slots, commit applies pop/push/decrement
+            // at the edge. Push loads countdown N-1 (commit is
+            // the edge ending the accept cycle), so resp_valid
+            // is high during cycle t+N.
+            let st = self.structs.get_mut(&self_name).ok_or_else(|| {
+                EmitError(format!(
+                    "latency method {name}: component {self_name} not found in sources"
+                ))
+            })?;
+            let field = |fname: &str,
+                         ty: &str,
+                         class: FieldClass,
+                         vis: Option<Vis>,
+                         default: Option<&str>|
+             -> Result<FieldDef, EmitError> {
+                Ok(FieldDef {
+                    name: fname.to_string(),
+                    ty: syn::parse_str(ty).map_err(|e| EmitError(e.to_string()))?,
+                    class,
+                    vis,
+                    default: match default {
+                        Some(d) => Some(
+                            syn::parse_str(d).map_err(|e| EmitError(e.to_string()))?,
+                        ),
+                        None => None,
+                    },
+                    uninit: false,
+                    probe: None,
+                })
+            };
+            st.fields.push(field(
+                &format!("{p}_data"),
+                &format!("[Option<{ret_s}>; {cap}]"),
+                FieldClass::State,
+                None,
+                Some(&format!("[None; {cap}]")),
+            )?);
+            st.fields.push(field(
+                &format!("{p}_cd"),
+                &format!("[u64; {cap}]"),
+                FieldClass::State,
+                None,
+                Some(&format!("[0; {cap}]")),
+            )?);
+            for suffix in ["head", "tail", "count"] {
+                st.fields.push(field(
+                    &format!("{p}_{suffix}"),
+                    "u64",
+                    FieldClass::State,
+                    None,
+                    Some("0"),
+                )?);
+            }
+            st.fields.push(field(
+                &format!("{p}_req"),
+                &format!("Pending<{ret_s}>"),
+                FieldClass::Pending,
+                Some(Vis::Pipe),
+                None,
+            )?);
+            st.fields.push(field(
+                &format!("{p}_taken"),
+                "Pending<()>",
+                FieldClass::Pending,
+                Some(Vis::Bypass),
+                None,
+            )?);
+            let guard_accept = if pipelined {
+                format!("self.{p}_count < {cap} || self.{p}_taken.valid()")
+            } else {
+                format!("self.{p}_count == 0 || self.{p}_taken.valid()")
+            };
+            let cd_load = cycles - 1;
+            let src = format!(
+                r#"
+                impl Placeholder {{
+                    pub fn __cl_latency_{name}_compute(&self, {arg_decls}) -> {ret_s} {block}
+                    #[callee]
+                    pub fn {name}_resp_valid(&self) -> bool {{
+                        self.{p}_count > 0 && self.{p}_cd[self.{p}_head as usize] == 0
+                    }}
+                    #[callee(rdy = self.{p}_count > 0 && self.{p}_cd[self.{p}_head as usize] == 0 && !self.{p}_taken.valid())]
+                    pub fn {name}_resp(&mut self) -> {ret_s} {{
+                        self.{p}_taken.set(());
+                        self.{p}_data[self.{p}_head as usize].unwrap()
+                    }}
+                    #[callee(rdy = {guard_accept})]
+                    pub fn {name}(&mut self, {arg_decls}) {{
+                        self.{p}_req.set(self.__cl_latency_{name}_compute({arg_names}));
+                    }}
+                    #[commit]
+                    pub fn {p}_advance(&mut self) {{
+                        let mut i: usize = 0;
+                        while i < {cap} {{
+                            if self.{p}_cd[i] > 0 {{
+                                self.{p}_cd[i] -= 1;
+                            }}
+                            i += 1;
+                        }}
+                        if self.{p}_taken.valid() {{
+                            self.{p}_taken.consume();
+                            self.{p}_data[self.{p}_head as usize] = None;
+                            self.{p}_head = (self.{p}_head + 1) % {cap};
+                            self.{p}_count -= 1;
+                        }}
+                        if self.{p}_req.valid() {{
+                            let v = self.{p}_req.consume();
+                            self.{p}_data[self.{p}_tail as usize] = Some(v);
+                            self.{p}_cd[self.{p}_tail as usize] = {cd_load};
+                            self.{p}_tail = (self.{p}_tail + 1) % {cap};
+                            self.{p}_count += 1;
+                        }}
+                    }}
+                }}
+                "#,
+                block = block.to_token_stream(),
+            );
+            let parsed: syn::ItemImpl =
+                syn::parse_str(&src).map_err(|e| EmitError(format!("latency {name}: {e}")))?;
+            let mut new_methods = Vec::new();
+            for it in &parsed.items {
+                if let ImplItem::Fn(m) = it {
+                    new_methods.push(method_def(m)?);
+                }
+            }
+            for imp in self.impls.iter_mut().filter(|i| i.self_name == self_name) {
+                if let Some(pos) = imp.methods.iter().position(|m| m.name == name) {
+                    imp.methods.splice(pos..=pos, new_methods.clone());
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
 }

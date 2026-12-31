@@ -5,44 +5,76 @@
 use ratchet::{bind, Caller, ClTrace, CompHandle, Next, Pending, Poison, Sim, TraceValue};
 
 pub mod arbiters;
+pub mod bcd_complex;
 pub mod bitmanip;
+pub mod booth;
+pub mod chunked_mul;
+pub mod const_arith;
+pub mod cshake_kmac;
+pub mod cordic;
 pub mod counters;
 pub mod crc_ecc;
 pub mod crypto_rounds;
+pub mod crypto_cores;
+pub mod csa_prefix;
+pub mod dotprod;
 pub mod elastic;
 pub mod fifo_flagship;
+pub mod fir;
 pub mod fp_addmul;
 pub mod fp_divsqrt;
 pub mod fp_foundation;
 pub mod gearbox;
+pub mod gf;
 pub mod helpers;
+pub mod keccak;
 pub mod lfsr;
+pub mod lowprec_fp;
 pub mod m_unit;
+pub mod ntt;
 pub mod packet;
 pub mod pipeline;
-pub mod replacement;
+pub mod posit;
 pub mod ram;
 pub mod ram_banked;
 pub mod ram_rom_ecc;
-pub mod booth;
-pub mod chunked_mul;
-pub mod csa_prefix;
+pub mod replacement;
 pub mod rocket_alu;
-pub mod cordic;
-pub mod fir;
-pub mod keccak;
-pub mod const_arith;
-pub mod bcd_complex;
-pub mod dotprod;
-pub mod gf;
-pub mod lowprec_fp;
-pub mod ntt;
-pub mod posit;
 pub mod rs;
-pub mod systolic;
 pub mod saturating;
 pub mod sync_fifo;
-use ratchet::{cl_component, cl_impl, cl_interface};
+pub mod systolic;
+pub mod latency_fpu;
+use ratchet::{cl_component, cl_impl, cl_interface, ghost, spec};
+
+// Tier 1 spec helpers (formal contract reuse): pure predicate
+// definitions expanded at census time into contract predicates.
+#[spec]
+pub fn queue_has_room(count: u32, cap: u32) -> bool {
+    count < cap
+}
+
+#[spec]
+pub fn queue_nonempty(count: u32) -> bool {
+    count > 0
+}
+
+// Tier 2 value spec: remaining capacity as an integer value,
+// callable in contract/invariant/property arithmetic.
+#[spec]
+pub fn queue_room(count: u32, cap: u32) -> u32 {
+    cap - count
+}
+
+#[spec]
+pub fn index_in_range(idx: usize, n: usize) -> bool {
+    idx < n
+}
+
+#[spec]
+pub fn slot_free(valid: bool, consumed: bool) -> bool {
+    !valid || consumed
+}
 
 // ============================ queue interface (§3 API/impl) ============================
 //
@@ -61,6 +93,48 @@ pub trait QueueIfc<T> {
     fn deq(&mut self) -> T;
     #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
     fn peek(&self) -> T;
+}
+
+// ============================ bus + address-map interfaces (§14) ============================
+//
+// Contracts for the ratchet-compose stdlib protocols (P3): the
+// protocol (Down/Up/Edge negotiation) lives in ratchet-compose,
+// the boundary definition lives here with the components, as
+// QueueIfc does. Bounds: access stages exactly one claim and
+// makes no calls (callee rule, §2); resp/resp_valid are pure. AddressMapIfc is the decode side of address-map
+// allocation: pure queries over the assigned region (a device that
+// does not decode its own base simply does not implement it; the
+// interconnect decodes).
+
+/// One bus access claim: byte address, write data, direction.
+/// Callee bodies make no interface calls (§2), so a bus responder
+/// (leaf or forwarding interconnect) stages the claim in a pending
+/// slot and completes it in `#[commit]` / `#[once]`; the response
+/// is polled via `resp_valid` / `resp` (SyncRam shape). A write
+/// access also raises `resp_valid` as an ack (resp data unused).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ClTrace)]
+pub struct BusAccess<T> {
+    pub addr: u64,
+    pub data: T,
+    pub write: bool,
+}
+
+#[cl_interface]
+pub trait BusIfc<T> {
+    #[callee(sets = 1, consumes = 0, calls = 0, writes = 1)]
+    fn access(&mut self, req: BusAccess<T>);
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn resp(&self) -> T;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn resp_valid(&self) -> bool;
+}
+
+#[cl_interface]
+pub trait AddressMapIfc {
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn base(&self) -> u64;
+    #[callee(sets = 0, consumes = 0, calls = 0, writes = 0)]
+    fn contains(&self, addr: u64) -> bool;
 }
 
 /// Backend selection is elaboration-time cfg (ruled Q1): construct
@@ -99,6 +173,13 @@ pub struct BypassQueueCL<T: Copy + TraceValue + 'static, const N: usize> {
     pub pop_req: Pending<()>,
     #[pending(vis = bypass)]
     pub bypassed: Pending<()>,
+    /// Tier 2 ghost history: accepted enq minus accepted
+    /// deq. Formal-only: not in SV/FST/KDB, never read by
+    /// model code; the boundary invariant is
+    /// hist == count + pending-enq - pending-deq (accepted
+    /// but uncommitted operations adjust occupancy).
+    #[ghost(default = 0)]
+    pub hist: i64,
 }
 
 impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
@@ -110,16 +191,20 @@ impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
 #[cl_impl(implements = QueueIfc<T>)]
 impl<T: Copy + TraceValue + 'static, const N: usize> BypassQueueCL<T, N> {
     #[callee(rdy = self.count < N as u32, vis = bypass)]
-    #[requires(self.count < N as u32)]
-    #[ensures(ok && post(self.push_req.valid()))]
+    #[total]
+    #[requires(queue_has_room(self.count, N as u32))]
+    #[ensures(ok && post(self.push_req.valid()) && post(self.hist) == self.hist + 1 && queue_room(self.count, N as u32) >= 1)]
     pub fn enq(&mut self, msg: T) {
         self.push_req.set(msg);
+        ghost!(self.hist += 1);
     }
 
     #[callee(rdy = self.count > 0 || (self.push_req.valid() && !self.bypassed.valid()))]
-    #[requires(self.count > 0)]
-    #[ensures(ok && post(self.pop_req.valid()))]
+    #[total]
+    #[requires(queue_nonempty(self.count))]
+    #[ensures(ok && post(self.pop_req.valid()) && post(self.hist) == self.hist - 1)]
     pub fn deq(&mut self) -> T {
+        ghost!(self.hist -= 1);
         if self.count == 0 {
             self.bypassed.set(());
             self.push_req.peek()
@@ -372,7 +457,10 @@ pub struct DelayPipeDeqCL<T: Copy + TraceValue + 'static, const D: usize> {
 
 impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeDeqCL<T, D> {
     pub fn construct() -> Self {
-        assert!(D >= 1, "DelayPipeDeqCL requires D >= 1; use DelayPipeDeq0CL for D = 0");
+        assert!(
+            D >= 1,
+            "DelayPipeDeqCL requires D >= 1; use DelayPipeDeq0CL for D = 0"
+        );
         let mut s = Self::cl_new();
         s.slots = (0..D).map(|_| Pending::new()).collect();
         s
@@ -476,7 +564,10 @@ pub struct DelayPipeSendCL<T: Copy + TraceValue + 'static, const D: usize> {
 
 impl<T: Copy + TraceValue + 'static, const D: usize> DelayPipeSendCL<T, D> {
     pub fn construct() -> Self {
-        assert!(D >= 1, "DelayPipeSendCL requires D >= 1; use DelayPipeSend0CL for D = 0");
+        assert!(
+            D >= 1,
+            "DelayPipeSendCL requires D >= 1; use DelayPipeSend0CL for D = 0"
+        );
         let mut s = Self::cl_new();
         s.slots = (0..D).map(|_| Pending::new()).collect();
         s
@@ -599,8 +690,10 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 #[cl_impl]
 impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
     #[callee(family, vis = bypass)]
-    #[requires(idx < N as usize && (!self.req[idx].valid() || self.req[idx].consumed()))]
-    #[ensures(ok && post(self.req[idx].valid()))]
+    #[requires(index_in_range(idx, N as usize) && slot_free(self.req[idx].valid(), self.req[idx].consumed()))]
+    // Tier 2 quantified frame: every other request slot is
+    // unchanged by recv (valid/consumed), for all i in 0..N.
+    #[ensures(ok && post(self.req[idx].valid()) && forall(i, 0..N, i == idx || (post(self.req[i].valid()) == self.req[i].valid() && post(self.req[i].consumed()) == self.req[i].consumed())))]
     pub fn recv(&mut self, idx: usize, msg: T) {
         self.req[idx].set(msg);
     }
@@ -632,8 +725,12 @@ impl<T: Copy + TraceValue + 'static, const N: usize> ArbiterCL<T, N> {
 
 /// Sink recording received values in order. `ready` is a state field the
 /// testbench may poke to model downstream backpressure.
-/// Testbench-shaped: deliberately unmarked (not synth, D1).
-#[cl_component]
+/// Synth-marked (D1 decision 2026-12-25): the capture log is a
+/// fixed 64-entry register file and capacity is readiness-enforced
+/// (`count < 64`), so overflow is backpressure, never an
+/// out-of-bounds log write. In SV `ready` is a reset-true register
+/// (the CL poke is a testbench affordance, as with SourceCL config).
+#[cl_component(synth)]
 pub struct SinkCL {
     #[pending]
     pub req: Pending<u64>,
@@ -660,7 +757,7 @@ impl SinkCL {
 
 #[cl_impl]
 impl SinkCL {
-    #[callee(rdy = self.ready)]
+    #[callee(rdy = self.ready && self.count < 64)]
     #[requires(self.count < 64)]
     #[ensures(ok)]
     pub fn recv(&mut self, msg: u64) {
@@ -731,8 +828,16 @@ impl TopCL {
         let source = sim.add_named("source", SourceCL::construct(base, limit));
         let stage = sim.add_named("stage", IncrStage::construct());
         let queue = sim.add_named("queue", BypassQueueCL::<u64, 4>::construct());
-        bind(&mut source.borrow_mut().out, &stage, IncrStage::recv_req_ref());
-        bind(&mut stage.borrow_mut().send, &queue, BypassQueueCL::enq_ref());
+        bind(
+            &mut source.borrow_mut().out,
+            &stage,
+            IncrStage::recv_req_ref(),
+        );
+        bind(
+            &mut stage.borrow_mut().send,
+            &queue,
+            BypassQueueCL::enq_ref(),
+        );
         let top = sim.add_named(
             "top",
             TopCL::cl_new(source.clone(), stage.clone(), queue.clone()),
@@ -744,3 +849,5 @@ impl TopCL {
 
 #[cl_impl]
 impl TopCL {}
+
+pub mod param_regfile;

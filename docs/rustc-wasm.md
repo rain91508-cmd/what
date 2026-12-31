@@ -51,7 +51,9 @@ by name. Every run states: driver check not run in browser
 
 Shipped on top of this toolchain: `ratchet-expand` (ratchet
 proc-macros rewritten to plain Rust, since the browser has no
-cargo/proc-macro support), the OPFS rlib cache for `rustc`
+cargo/proc-macro support), `ratchet-frontend` + `ratchet-run`
+(the Variant B frontend path, which needs no rustc at all; seed
+pinned at ratchet @f9eed09), the OPFS rlib cache for `rustc`
 outputs, the seeded `what-ratchet/` sources, backend `ratchet` in
 project settings (Makefile-based; without a Makefile it refuses by
 name), and the ratchet-picorv32 demo. See

@@ -40,11 +40,14 @@
 //! (unique-calling-action rule) all fail naming the site and
 //! the fix spelling.
 
-use crate::lower::{caller_sites_in, emit_component, port_slices, type_head, Resolver, Subst};
+use crate::lower::{
+    caller_sites_in, emit_component, group_items, port_slices, render_module_header, type_head,
+    vpp_defsl, ExtraPort, Resolver, Subst,
+};
 use crate::parse::{generic_params, FieldClass, MethodKind, StructDef, World};
 use crate::{
-    err, DesignConfig, EmitConfig, EmitError, Emitted, EmittedDesign, InstanceInfo, PortGroup,
-    PortKind, PortSlice, VersionSignal,
+    err, DesignConfig, Dialect, EmitConfig, EmitError, Emitted, EmittedDesign, InstanceInfo,
+    PortGroup, PortKind, PortSlice, VersionSignal,
 };
 use quote::ToTokens;
 use ratchet::sv::{CostReport, SynthClass};
@@ -2657,6 +2660,8 @@ impl<'w> Elab<'w> {
         }
         cfg.mutations = self.cfg.top.mutations;
         cfg.probe_policy = self.cfg.probe_policy.clone();
+        cfg.dialect = self.cfg.top.dialect;
+        cfg.latency_sim_model = self.cfg.top.latency_sim_model;
         self.insts[id].cfg = cfg;
         self.apply_instance_override(id);
         Ok(())
@@ -2813,7 +2818,9 @@ impl<'w> Elab<'w> {
             return Ok(0);
         }
         let comp = self.insts[ep.inst].component.clone();
-        if self.def(&comp)?.component != Some(SynthClass::Synth) {
+        let plain_float_latency = self.insts[ep.inst].cfg.latency_sim_model
+            && self.world.has_float_latency(&comp);
+        if self.def(&comp)?.component != Some(SynthClass::Synth) && !plain_float_latency {
             return Ok(textual);
         }
         let sites_key: Vec<(String, usize)> = self.insts[ep.inst]
@@ -2877,6 +2884,9 @@ fn merge_cfg(dst: &mut EmitConfig, over: &EmitConfig) {
     }
     for (k, v) in &over.probe_policy {
         dst.probe_policy.insert(k.clone(), *v);
+    }
+    if over.latency_sim_model {
+        dst.latency_sim_model = true;
     }
 }
 
@@ -3072,6 +3082,15 @@ impl<'w> Elab<'w> {
                 Some(SynthClass::Synth) | Some(SynthClass::Blackbox) => {
                     has_module[id] = true;
                 }
+                _ if self.insts[id].cfg.latency_sim_model
+                    && self.world.has_float_latency(&comp) =>
+                {
+                    // Plain float-latency component under the
+                    // simulation-model opt-in: emits its core
+                    // (NON-SYNTHESIZABLE real arithmetic,
+                    // exact queue/countdown contract).
+                    has_module[id] = true;
+                }
                 _ => {
                     // D1 opt-in is not weakened: an unmarked
                     // component with own logic is refused whether
@@ -3100,8 +3119,13 @@ impl<'w> Elab<'w> {
                     } else {
                         String::new()
                     };
+                    let sim_hint = if self.world.has_float_latency(&comp) {
+                        "; or (4) opt into DesignConfig::latency_sim_model(true) for a NON-SYNTHESIZABLE simulation model of its float #[latency] methods (same cycle contract/function), or substitute an exact-contract stdlib unit through the autosynth registry"
+                    } else {
+                        ""
+                    };
                     return err(format!(
-                        "hierarchy: instance {path} ({comp}) {what} but {comp} is not marked #[cl_component(synth)] or #[cl_component(blackbox)] (D1 opt-in); fix one of: (1) mark it #[cl_component(synth)] if the logic is in the synthesizable subset (#[cl_component(blackbox)] if the body is external); (2) {externalize}{split}"
+                        "hierarchy: instance {path} ({comp}) {what} but {comp} is not marked #[cl_component(synth)] or #[cl_component(blackbox)] (D1 opt-in); fix one of: (1) mark it #[cl_component(synth)] if the logic is in the synthesizable subset (#[cl_component(blackbox)] if the body is external); (2) {externalize}{split}{sim_hint}"
                     ));
                 }
             }
@@ -3307,6 +3331,15 @@ impl<'w> Elab<'w> {
                 w.shapes.insert("expose-versions".to_string());
             }
         }
+        // A simulation-model module inside a design flags
+        // the whole design header, not just its own module.
+        for m in &modules {
+            for n in &m.notes {
+                if n.starts_with("NON-SYNTHESIZABLE") && !self.notes.contains(n) {
+                    self.notes.push(n.clone());
+                }
+            }
+        }
         let wrapper =
             self.assemble_wrapper(&top_module, &modules, &w, &design_signals);
         let mut sv = String::new();
@@ -3317,6 +3350,11 @@ impl<'w> Elab<'w> {
         sv.push_str(
             "// Hierarchy is elaborated into the flattened top wrapper (bind is\n// elaboration wiring, not module encapsulation); leaf/core modules\n// precede it. Async active-high rst (D9b) throughout.\n",
         );
+        if self.cfg.top.dialect == Dialect::Vpp {
+            sv.push_str(
+                "// VPP dialect (.vpp): DO NOT EDIT -- re-emit from the Ratchet\n// source to reconfigure (widths/topology are baked per\n// specialization). Run through VPP (leaf modules first, as\n// emitted) to obtain Verilog.\n// UNOPTFLAT suppression spans the whole design: the wrapper\n// waiver alone comes after the leaf modules, but ready/valid\n// block-level cycles (logically acyclic, see leaf headers)\n// are attributed to leaf shadow regs.\n/*verilator lint_off UNOPTFLAT*/\n",
+            );
+        }
         for note in &self.notes {
             sv.push_str(&format!("// note: {note}\n"));
         }
@@ -3326,6 +3364,9 @@ impl<'w> Elab<'w> {
         }
         sv.push('\n');
         sv.push_str(&wrapper);
+        if self.cfg.top.dialect == Dialect::Vpp {
+            sv.push_str("/*verilator lint_on UNOPTFLAT*/\n");
+        }
 
         let mut cost = CostReport { sites: Vec::new() };
         for m in &modules {
@@ -3346,6 +3387,7 @@ impl<'w> Elab<'w> {
             .collect();
         Ok(EmittedDesign {
             sv,
+            dialect: self.cfg.top.dialect,
             top_module,
             component: self.insts[0].component.clone(),
             ports: w.top_ports,
@@ -3403,6 +3445,7 @@ impl<'w> Elab<'w> {
             consts: self.world.consts.clone(),
             aliases: self.world.aliases.clone(),
             interfaces: self.world.interfaces.clone(),
+            latency_units: self.world.latency_units.clone(),
         })
     }
 
@@ -4043,6 +4086,8 @@ impl<'w> Elab<'w> {
         w: &Wiring,
         design_signals: &[(usize, VersionSignal)],
     ) -> String {
+        let dialect = self.cfg.top.dialect;
+        let vpp = dialect == Dialect::Vpp;
         let mut out = String::new();
         out.push_str(&format!(
             "// Flattened hierarchy wrapper for {} ({} instance(s), {} top port group(s)).\n",
@@ -4050,55 +4095,30 @@ impl<'w> Elab<'w> {
             self.insts.iter().filter(|i| i.module.is_some()).count(),
             w.top_ports.len()
         ));
-        out.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
-        out.push_str(&format!("module {top_module} (\n"));
-        let mut ports = vec![
-            "    input logic clk".to_string(),
-            "    input logic rst".to_string(),
-        ];
-        for g in &w.top_ports {
-            let p = &g.prefix;
-            match g.kind {
-                PortKind::Callee => {
-                    ports.push(format!("    input logic {p}_valid"));
-                    ports.push(format!("    output logic {p}_ready"));
-                    if g.arg_width > 0 {
-                        ports.push(format!("    input {} {p}_arg", logic_decl(g.arg_width)));
-                    }
-                    if g.ret_width > 0 {
-                        ports.push(format!("    output {} {p}_ret", logic_decl(g.ret_width)));
-                    }
-                }
-                PortKind::Caller => {
-                    if g.rdy_only {
-                        ports.push(format!("    input logic {p}_ready"));
-                    } else {
-                        ports.push(format!("    output logic {p}_valid"));
-                        ports.push(format!("    input logic {p}_ready"));
-                        if g.arg_width > 0 {
-                            ports.push(format!("    output {} {p}_arg", logic_decl(g.arg_width)));
-                        }
-                        if g.ret_width > 0 {
-                            ports.push(format!("    input {} {p}_ret", logic_decl(g.ret_width)));
-                        }
-                    }
-                }
-            }
+        if vpp {
+            out.push_str(
+                "// VPP dialect (.vpp): DO NOT EDIT -- re-emit from the Ratchet\n// source to reconfigure. Instances are PPINST with explicit\n// sig_map; wires are PPWIRE signal lists.\n\n",
+            );
+        } else {
+            out.push_str("`timescale 1ns/1ps\n`default_nettype none\n\n");
         }
+        let mut extras: Vec<ExtraPort> = Vec::new();
         for (_, sig) in design_signals {
             for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
                 if let Some(ps) = slot {
                     if let Some(obs) = &ps.obs {
-                        ports.push(format!(
-                            "    output {} {obs}",
-                            logic_decl(ps.width)
-                        ));
+                        extras.push((obs.clone(), ps.width, None));
                     }
                 }
             }
         }
-        out.push_str(&ports.join(",\n"));
-        out.push_str("\n);\n\n");
+        out.push_str(&render_module_header(
+            top_module,
+            &w.top_ports,
+            &extras,
+            dialect,
+        ));
+        out.push('\n');
         // Tie-off / feedthrough nets may be legitimately unused.
         // Ready/valid paths between component always_comb blocks
         // form block-level combinational cycles that are logically
@@ -4108,10 +4128,52 @@ impl<'w> Elab<'w> {
         // it settles by iteration.
         out.push_str("    /* verilator lint_off UNUSEDSIGNAL */\n");
         out.push_str("    /* verilator lint_off UNOPTFLAT */\n");
-        for (name, width) in &w.wires {
-            out.push_str(&format!("    {} {};\n", logic_decl(*width), name));
+        if vpp {
+            // One PPWIRE signal list per instance port group;
+            // probe outputs (unconnected in the SV wrapper) get
+            // a dedicated wire -- PPINST sig_map cannot stub an
+            // output (verified against VPP: ""/0 still connect
+            // the same-named net).
+            for id in 0..self.insts.len() {
+                if let Some(midx) = self.insts[id].module {
+                    let m = &modules[midx];
+                    let inst = self.insts[id].instance_name();
+                    for group in &m.ports {
+                        let sl_name = format!("{top_module}__w_{inst}_{}_if", group.prefix);
+                        let items: Vec<(String, u32, bool)> = group_items(group)
+                            .into_iter()
+                            .map(|(suffix, width, is_input)| {
+                                (suffix.to_string(), width, is_input)
+                            })
+                            .collect();
+                        out.push_str(&vpp_defsl(&sl_name, &items));
+                        out.push_str(&format!(
+                            "`PPWIRE({sl_name}._clone(pfx=\"w_{inst}_{}_\"))\n",
+                            group.prefix
+                        ));
+                    }
+                    for pp in &m.probe_ports {
+                        if pp.policy == crate::ProbePolicy::Ports {
+                            let wire = format!("w_{inst}_{}", pp.name);
+                            let sl_name = format!("{top_module}__{wire}_xif");
+                            out.push_str(&vpp_defsl(
+                                &sl_name,
+                                &[(wire.clone(), pp.width, false)],
+                            ));
+                            out.push_str(&format!(
+                                "`PPWIRE({sl_name}._clone(pfx=\"\"))\n"
+                            ));
+                        }
+                    }
+                }
+            }
+            out.push('\n');
+        } else {
+            for (name, width) in &w.wires {
+                out.push_str(&format!("    {} {};\n", logic_decl(*width), name));
+            }
+            out.push('\n');
         }
-        out.push('\n');
         for id in 0..self.insts.len() {
             if let Some(midx) = self.insts[id].module {
                 let m = &modules[midx];
@@ -4121,37 +4183,83 @@ impl<'w> Elab<'w> {
                     self.insts[id].component,
                     m.module_name
                 ));
-                out.push_str(&format!(
-                    "    {} {} (\n        .clk(clk),\n        .rst(rst)",
-                    m.module_name,
-                    self.insts[id].instance_name()
-                ));
-                for group in &m.ports {
-                    for (suffix, _) in group_suffixes(group) {
-                        out.push_str(&format!(
-                            ",\n        .{}_{}({})",
-                            group.prefix,
-                            suffix,
-                            net_name(&self.insts[id], group, suffix)
-                        ));
+                if vpp {
+                    // Explicit sig_map for every port: unmapped
+                    // ports would connect same-named nets.
+                    let inst = self.insts[id].instance_name();
+                    let mut sig_map: Vec<(String, String)> = vec![
+                        ("clk".to_string(), "clk".to_string()),
+                        ("rst".to_string(), "rst".to_string()),
+                    ];
+                    for group in &m.ports {
+                        for (suffix, _) in group_suffixes(group) {
+                            sig_map.push((
+                                format!("{}_{suffix}", group.prefix),
+                                net_name(&self.insts[id], group, suffix),
+                            ));
+                        }
                     }
-                }
-                for (sid, sig) in design_signals {
-                    if *sid != id {
-                        continue;
-                    }
-                    for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
-                        if let Some(ps) = slot {
-                            if let Some(obs) = &ps.obs {
-                                out.push_str(&format!(
-                                    ",\n        .{}({obs})",
-                                    ps.expr
-                                ));
+                    for (sid, sig) in design_signals {
+                        if *sid != id {
+                            continue;
+                        }
+                        for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+                            if let Some(ps) = slot {
+                                if let Some(obs) = &ps.obs {
+                                    sig_map.push((ps.expr.clone(), obs.clone()));
+                                }
                             }
                         }
                     }
+                    for pp in &m.probe_ports {
+                        if pp.policy == crate::ProbePolicy::Ports {
+                            sig_map.push((
+                                pp.name.clone(),
+                                format!("w_{inst}_{}", pp.name),
+                            ));
+                        }
+                    }
+                    out.push_str(&format!(
+                        "`PPINST({}, inst_name=\"{inst}\", sig_map=[\n",
+                        m.module_name
+                    ));
+                    for (port, net) in &sig_map {
+                        out.push_str(&format!("    (\"{port}\", \"{net}\"),\n"));
+                    }
+                    out.push_str("])\n\n");
+                } else {
+                    out.push_str(&format!(
+                        "    {} {} (\n        .clk(clk),\n        .rst(rst)",
+                        m.module_name,
+                        self.insts[id].instance_name()
+                    ));
+                    for group in &m.ports {
+                        for (suffix, _) in group_suffixes(group) {
+                            out.push_str(&format!(
+                                ",\n        .{}_{}({})",
+                                group.prefix,
+                                suffix,
+                                net_name(&self.insts[id], group, suffix)
+                            ));
+                        }
+                    }
+                    for (sid, sig) in design_signals {
+                        if *sid != id {
+                            continue;
+                        }
+                        for slot in [&sig.q, &sig.v, &sig.c, &sig.d] {
+                            if let Some(ps) = slot {
+                                if let Some(obs) = &ps.obs {
+                                    out.push_str(&format!(
+                                        ",\n        .{}({obs})",
+                                        ps.expr
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    out.push_str("\n    );\n\n");
                 }
-                out.push_str("\n    );\n\n");
             }
         }
         for assign in &w.assigns {
@@ -4159,7 +4267,11 @@ impl<'w> Elab<'w> {
         }
         out.push_str("    /* verilator lint_on UNOPTFLAT */\n");
         out.push_str("    /* verilator lint_on UNUSEDSIGNAL */\n");
-        out.push_str("\nendmodule\n`default_nettype wire\n");
+        if vpp {
+            out.push_str("\nendmodule\n");
+        } else {
+            out.push_str("\nendmodule\n`default_nettype wire\n");
+        }
         out
     }
 }
@@ -4186,5 +4298,5 @@ fn specialization_key(cfg: &EmitConfig, desired_name: &str) -> String {
         cfg.mutations,
         cfg.expose_versions,
         cfg.probe_policy
-    )
+    ) + &format!("|{:?}|{}", cfg.dialect, cfg.latency_sim_model)
 }
