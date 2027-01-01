@@ -4,7 +4,7 @@
 Usage: patch-host.py <host-dir> <ratchet-commit>
 
 The upstream JS host (ratchet frontend/host/{ratchet-host,elab,
-fst}.mjs) targets Node: fst.mjs writes the FST through node:fs,
+fst,kdb}.mjs) targets Node: fst.mjs writes the FST through node:fs,
 compresses the time table with node:zlib, and builds bytes with
 Buffer. The browser has none of those, so the vendored copies in
 web-client/public/ratchet/host/ differ by exactly:
@@ -17,6 +17,8 @@ web-client/public/ratchet/host/ differ by exactly:
     raw table when compression does not shrink it, and fst-writer
     readers accept the raw form; the FST is valid but larger than
     the Node host's); Buffer replaced by Uint8Array/TextEncoder;
+  - kdb.mjs: header only (already browser-safe: no node: imports,
+    Buffer, or unguarded process; emitKdb returns the KDB bytes);
   - ratchet-host.mjs: finishTrace() returns the FST bytes from
     writer.finish() (startTrace's path argument is now just a
     label; nothing is written to a filesystem).
@@ -56,6 +58,7 @@ def main():
     commit = sys.argv[2]
 
     patch(host_dir / "elab.mjs", commit, [])
+    patch(host_dir / "kdb.mjs", commit, [])
 
     patch(host_dir / "ratchet-host.mjs", commit, [
         ("""  finishTrace(sim) {

@@ -235,8 +235,15 @@ async function noteArtifacts(
       (rel.endsWith('.kdb') ? changedKdb : changedFst).push(rel);
     }
   }
+  // A deleted build/design.kdb (e.g. the ratchet frontend compile
+  // invalidating a KDB from the rustc path when the model changed)
+  // must clear the loaded KDB, or the UI pairs a stale hierarchy
+  // with the new waveform instead of browsing the FST itself.
+  const kdbCleared = !suppressKdbAdoption
+    && artifactBaseline.has('build/design.kdb')
+    && !found.has('build/design.kdb');
   artifactBaseline = new Map([...found].map(([k, v]) => [k, v.sig]));
-  if (!changedKdb.length && !changedFst.length) return;
+  if (!changedKdb.length && !changedFst.length && !kdbCleared) return;
   const read = async (rel: string) =>
     new Uint8Array(await (await found.get(rel)!.handle.getFile()).arrayBuffer());
   let kdb: Uint8Array | undefined;
@@ -256,9 +263,11 @@ async function noteArtifacts(
     fst = { name: fstRel.split('/').pop()!, bytes: await read(fstRel) };
   }
   if (kdb && kdbRel) adoptedArtifacts.set(kdbRel, found.get(kdbRel)!.sig);
+  if (kdbCleared) adoptedArtifacts.delete('build/design.kdb');
   if (fst && fstRel) adoptedArtifacts.set(fstRel, found.get(fstRel)!.sig);
   await projectService.noteShellArtifacts({
     kdb,
+    kdbCleared: kdbCleared && !kdb,
     simVvpPresent: pathCache.includes('build/sim.vvp'),
     fst,
   });
@@ -298,7 +307,12 @@ async function adoptChangedArtifacts(before: ArtifactScan): Promise<void> {
   const changed = [...found].filter(
     ([rel, v]) => !sigEq(before.get(rel)?.sig, v.sig) && !sigEq(adoptedArtifacts.get(rel), v.sig),
   );
-  if (!changed.length) return;
+  // Same KDB-deletion clear as noteArtifacts, for a baseline scan
+  // that landed after the build and swallowed the deletion.
+  const kdbCleared = !suppressKdbAdoption
+    && before.has('build/design.kdb')
+    && !found.has('build/design.kdb');
+  if (!changed.length && !kdbCleared) return;
   const read = async (rel: string) =>
     new Uint8Array(await (await found.get(rel)!.handle.getFile()).arrayBuffer());
   const kdbEntry = changed.find(([rel]) => rel === 'build/design.kdb')
@@ -310,14 +324,17 @@ async function adoptChangedArtifacts(before: ArtifactScan): Promise<void> {
   const fst = fstEntry
     ? { name: fstEntry[0].split('/').pop()!, bytes: await read(fstEntry[0]) }
     : undefined;
-  if (!kdb && !fst) return;
+  if (!kdb && !fst && !kdbCleared) return;
   if (kdb && kdbEntry) adoptedArtifacts.set(kdbEntry[0], kdbEntry[1].sig);
+  if (kdbCleared) adoptedArtifacts.delete('build/design.kdb');
   if (fst && fstEntry) adoptedArtifacts.set(fstEntry[0], fstEntry[1].sig);
   if (artifactBaseline) {
     for (const [rel, v] of found) artifactBaseline.set(rel, v.sig);
+    if (kdbCleared) artifactBaseline.delete('build/design.kdb');
   }
   await projectService.noteShellArtifacts({
     kdb,
+    kdbCleared: kdbCleared && !kdb,
     simVvpPresent: pathCache.includes('build/sim.vvp'),
     fst,
   });
@@ -981,13 +998,14 @@ const RATCHET_FRONTEND_SHELL_HELP = `[ratchet-frontend] usage: ratchet-frontend 
   files it writes are written back to the project. The browser
   flow is: ratchet-frontend emit-tb-wasm <model.rs> <out.wasm>
   (writes <out.wasm> plus its <out.wasm>.json sidecar), then
-  ratchet-run <out.wasm> <firmware.hex> [dump.fst]. Referencing
+  ratchet-run <out.wasm> <firmware.hex> [dump.fst] [design.kdb].
+  Referencing
   what-ratchet/ in the arguments seeds the vendored Ratchet
   sources there (inputs only, not written back). Driver check is
   not run in the browser (syntactic checks only).
 `;
 
-const RATCHET_RUN_SHELL_HELP = `[ratchet-run] usage: ratchet-run <model.wasm> <firmware.hex> [dump.fst]
+const RATCHET_RUN_SHELL_HELP = `[ratchet-run] usage: ratchet-run <model.wasm> <firmware.hex> [dump.fst] [design.kdb]
   Runs a frontend-emitted model wasm (ratchet-frontend
   emit-tb-wasm; the <model.wasm>.json sidecar must sit beside it)
   under the vendored JS host (ratchet/host/*.mjs, lazy-loaded on
@@ -997,8 +1015,11 @@ const RATCHET_RUN_SHELL_HELP = `[ratchet-run] usage: ratchet-run <model.wasm> <f
   Vec into tb.code,
   UART streams to stdout, the run ends on tb.done / trap /
   200000-cycle watchdog and prints the picorv32 summary line.
-  With [dump.fst], writes the FST waveform there. Models missing
-  the plain method, components, or fields refuse by name.
+  With [dump.fst], writes the FST waveform there; with
+  [design.kdb], writes the KDB design database there (host
+  emitKdb after elaboration, for hierarchy/driver tracing).
+  Models missing the plain method, components, or fields refuse
+  by name.
 `;
 
 /** Resolve a path argument against the shell cwd when it exists there. */
@@ -1451,7 +1472,7 @@ async function runToolchainCommand(
       });
       if (result.error) report(`[ratchet-frontend] trap: ${result.error}\n`, capture);
     } else if (command === 'ratchet-run') {
-      if (argv.length < 2 || argv.length > 3) {
+      if (argv.length < 2 || argv.length > 4) {
         report(RATCHET_RUN_SHELL_HELP, capture);
         return 1;
       }
@@ -1468,11 +1489,13 @@ async function runToolchainCommand(
       const firmware = files[firmwarePath];
       if (!firmware) return fail(`no such file: ${argv[1]}`);
       const rel = cwd.replace(/^\//, '');
-      const fstPath = argv[2]
-        ? (rel && !argv[2].startsWith('/')
-            ? `${rel}/${argv[2].replace(/^\.\//, '')}`
-            : argv[2].replace(/^\//, ''))
+      const outPath = (a: string | undefined) => a
+        ? (rel && !a.startsWith('/')
+            ? `${rel}/${a.replace(/^\.\//, '')}`
+            : a.replace(/^\//, ''))
         : undefined;
+      const fstPath = outPath(argv[2]);
+      const kdbPath = outPath(argv[3]);
       result = await runRatchetRun(
         modelWasm,
         new TextDecoder().decode(sidecar),
@@ -1482,6 +1505,7 @@ async function runToolchainCommand(
           modelPath,
           firmwarePath,
           fstPath,
+          kdbPath,
           onLog: (text) => report(text, capture),
           signal,
         },

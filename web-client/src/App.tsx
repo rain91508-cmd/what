@@ -455,7 +455,7 @@ function App() {
   const projectImportInputRef = useRef<HTMLInputElement>(null)
   const pendingRestoreNameRef = useRef<string | null>(null)
   const projectWaveBypassRef = useRef(false)
-  const projectHandlersRef = useRef<{ registerKdb: (kdb: Uint8Array) => Promise<boolean>; registerWave: (fst: Uint8Array, fstName: string) => Promise<void> } | null>(null)
+  const projectHandlersRef = useRef<{ registerKdb: (kdb: Uint8Array) => Promise<boolean>; clearKdb: () => Promise<void>; registerWave: (fst: Uint8Array, fstName: string) => Promise<void> } | null>(null)
   const projectKdbRegistrationRef = useRef<Promise<boolean> | null>(null)
   // Serializes registerProjectKdb: overlapping registrations hit
   // the loader's in-flight guard (spurious failure message) and a
@@ -497,6 +497,10 @@ function App() {
       if (projectGateCompileActiveRef.current) return
       const registration = projectHandlersRef.current?.registerKdb(e.kdb)
       if (registration) projectKdbRegistrationRef.current = registration
+    }
+    if (e.type === 'kdbCleared') {
+      if (projectGateCompileActiveRef.current) return
+      void projectHandlersRef.current?.clearKdb()
     }
     if (e.type === 'waveReady') void projectHandlersRef.current?.registerWave(e.fst, e.fstName)
   }), [])
@@ -2882,12 +2886,34 @@ function App() {
     return run
   }, [registerProjectKdbInner])
 
+  // build/design.kdb was deleted by a build (stale-KDB
+  // invalidation, e.g. ratchet frontend compile after a model
+  // edit): light-close like registerProjectKdbInner's replace
+  // path — tabs survive, hierarchy falls back to FST browsing.
+  const clearProjectKdb = useCallback((): Promise<void> => {
+    const run = projectKdbChainRef.current.then(async () => {
+      if (!kdbLoaded && !currentKdbName) return
+      setTabs(prev => prev.map(tab => tab.projectSourceContext
+        ? { ...tab, projectSourceContext: undefined }
+        : tab))
+      await kdbManager.clear()
+      setKdbLoaded(false)
+      setCurrentKdbName(null)
+      setCurrentKdbChecksum(null)
+      setSelectedModuleIndex(null)
+      localStorage.removeItem('currentKdbId')
+      addMessage('Design KDB cleared (build/design.kdb removed); hierarchy now from the waveform')
+    })
+    projectKdbChainRef.current = run.catch(() => undefined)
+    return run
+  }, [kdbLoaded, currentKdbName, setMessages])
+
   const registerProjectWave = useCallback(async (fst: Uint8Array, fstName: string) => {
     const file = new File([fst as unknown as BlobPart], fstName, { type: 'application/octet-stream' })
     await handleOpenLocalWaveFile(file, true)
   }, [])
 
-  projectHandlersRef.current = { registerKdb: registerProjectKdb, registerWave: registerProjectWave }
+  projectHandlersRef.current = { registerKdb: registerProjectKdb, clearKdb: clearProjectKdb, registerWave: registerProjectWave }
 
   const captureProjectState = useCallback((): unknown => {
     const proj = projectService.getCurrent()

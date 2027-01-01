@@ -1,22 +1,38 @@
 # ratchet-picorv32 — PicoRV32 as ratchet CL components (cycle-level
-# Rust model), built with the WHAT shell toolchain: ratchet-expand +
-# rustc + wasirun, running the same hello.c firmware as the
-# picorv32-hello RTL demo. See docs/ratchet-backend.md.
+# Rust model), built with the WHAT shell toolchain, running the
+# same hello.c firmware as the picorv32-hello RTL demo. See
+# docs/ratchet-backend.md.
 #
-# Flow: what-ratchet/ is seeded by the shell on first use (the
-# ratchet / ratchet_stdlib / ratchet_kdb sources plus their small
-# dependency crates). There is no cargo and no proc-macro support in
-# the browser, so each crate is built by hand, in dependency order:
+# Function simulation defaults to the Variant B frontend: the
+# Compile button (`make compile`) runs ratchet-frontend
+# emit-tb-wasm on src/model.rs -> build/model.wasm (+ .json
+# sidecar, 0 fallbacks) and builds the firmware hex; the Simulate
+# button (`make sim`, alias `make frontend`) executes it with
+# ratchet-run under the vendored JS host — no ratchet-expand, no
+# rustc, no rlibs — writing build/dump.fst + build/design.kdb
+# (host emitKdb after elaboration) and printing the UART +
+# summary, adopted for hierarchy browsing, driver tracing and
+# the waveform tab. Rebuilding build/model.wasm removes any
+# build/design.kdb, so a stale KDB is never paired with a
+# changed model (WHAT clears the loaded KDB until the next
+# Simulate rewrites it). `make rustc-sim` is the old rustc batch
+# path and writes the same build/design.kdb + build/dump.fst.
+#
+# The rustc path (rustc-sim / debug / crg / formal): what-ratchet/
+# is seeded by the shell on first use (the ratchet /
+# ratchet_stdlib / ratchet_kdb sources plus their small dependency
+# crates). There is no cargo and no proc-macro support in the
+# browser, so each crate is built by hand, in dependency order:
 #   1. ratchet-expand rewrites the #[cl_component]/#[cl_impl] derives
 #      (and friends) into plain Rust under build/expanded/<crate>/;
 #   2. rustc compiles each crate to an rlib in build/ (the shell
 #      caches rlibs in OPFS, so repeat builds are fast);
 #   3. the model (src/model.rs, also expanded, so you can define your
 #      own components in it) links against the ratchet rlibs with a
-#      harness: src/main.rs as build/sim.wasm for batch Simulate
-#      (`make sim` runs it with wasirun; it writes build/design.kdb
-#      + build/dump.fst, adopted automatically for hierarchy
-#      browsing and the waveform tab), or src/debug_main.rs as
+#      harness: src/main.rs as build/sim.wasm for `make rustc-sim`
+#      (wasirun; writes build/design.kdb + build/dump.fst, adopted
+#      automatically for hierarchy browsing, driver tracing and
+#      the waveform tab), or src/debug_main.rs as
 #      build/sim-debug.wasm for the Debug tab (`make debug`). The
 #      debug harness pauses the model between ticks at fetch
 #      boundaries and speaks the ring v2 protocol over env.*
@@ -24,16 +40,7 @@
 #      adds --allow-undefined so those imports stay imports, and
 #      wasirun/Simulate refuse the debug artifact by name. Batch
 #      Simulate never contains debug code.
-#   4. `make frontend` takes the Variant B frontend path instead:
-#      ratchet-frontend emit-tb-wasm compiles src/model.rs straight
-#      to build/model.wasm (+ .json sidecar, 0 fallbacks) and
-#      ratchet-run executes it under the vendored JS host — no
-#      ratchet-expand, no rustc, no rlibs — writing build/dump.fst
-#      and printing the same UART + summary as `make sim`. It does
-#      not write build/design.kdb (KDB still comes from the rustc
-#      `make sim` path), so run `make sim` once for hierarchy
-#      browsing; the waveform tab adopts either dump.fst.
-#   5. `make crg` / `make formal` additionally build the
+#   4. `make crg` / `make formal` additionally build the
 #      ratchet-verify (crg feature) + ratchet-formal (+ ratchet-sv
 #      and the syn/quote/proc-macro2/unicode-ident chain) rlibs
 #      and run src/crg_main.rs (constrained-random OP-IMM
@@ -46,8 +53,8 @@
 #      two-solver agreement claim. These rlibs are large
 #      (formal/sv/verify): the first crg/formal build compiles
 #      minutes of extra crates. The syn chain + ratchet-derive
-#      are needed by sim/debug too (the ratchet crate calls the
-#      elaboration core in ratchet-derive at runtime).
+#      are needed by rustc-sim/debug too (the ratchet crate calls
+#      the elaboration core in ratchet-derive at runtime).
 #
 # Seed files (what-ratchet/...) appear only in recipes, never as
 # prerequisites: the make planner only tracks project files, so the
@@ -58,28 +65,35 @@
 # Note: the ratchet driver check is not run in the browser
 # (syntactic checks only); the ratchet driver stays native/CI.
 #
-# First build downloads the rustc toolchain (lazy, cached after)
-# and compiles the dependency crates; expect minutes the first
-# time. The first Debug start additionally builds sim-debug.wasm
-# (the model crate only; the rlibs are shared with Simulate).
+# The default frontend compile/simulate downloads only the
+# frontend + riscv-clang assets (lazy, cached after) and emits in
+# seconds. The first rustc-path build (rustc-sim/debug/crg/formal)
+# downloads the rustc toolchain and compiles the dependency
+# crates; expect minutes the first time, OPFS-cached after.
 
 # --cap-lints allow: expanded stdlib code warns thousands of times;
 # the warnings are not actionable in the browser and flood the log.
 RFLAGS = --target wasm32-wasip1 -O -C overflow-checks=on --cap-lints allow -L dependency=build
 
-.PHONY: all compile sim frontend debug crg formal clean
+.PHONY: all compile sim frontend rustc-sim debug crg formal clean
 all: compile
-compile: build/sim.wasm
-sim: compile build/firmware.hex
+# Default function-simulation compile: Variant B frontend emit
+# (build/model.wasm) + firmware hex. No rustc, no rlibs.
+compile: build/model.wasm build/firmware.hex
+# Simulate button: ratchet-run under the JS host. Writes
+# build/dump.fst + build/design.kdb (adopted for the waveform
+# tab, hierarchy browsing and driver tracing).
+sim: build/model.wasm build/firmware.hex
+	ratchet-run build/model.wasm build/firmware.hex build/dump.fst build/design.kdb
+frontend: sim
+# Rustc batch path (was the old `make sim`): expand + rustc +
+# wasirun. Writes the same build/design.kdb + build/dump.fst.
+rustc-sim: build/sim.wasm build/firmware.hex
 	wasirun build/sim.wasm
-# Variant B frontend path: emit-tb-wasm + ratchet-run (JS host),
-# no rustc. Writes build/dump.fst; build/design.kdb still comes
-# from `make sim` (see header note 4).
-frontend: build/model.wasm build/firmware.hex
-	ratchet-run build/model.wasm build/firmware.hex build/dump.fst
 build/model.wasm: src/model.rs Makefile
 	mkdir -p build
 	ratchet-frontend emit-tb-wasm src/model.rs $@
+	rm -f build/design.kdb
 # Constrained-random OP-IMM stimulus (ratchet-verify CRG over
 # ratchet-formal, single-solver z3 via env.smt_eval).
 crg: build/crg.wasm

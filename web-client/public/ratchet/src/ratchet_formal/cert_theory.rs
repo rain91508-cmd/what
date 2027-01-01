@@ -1,8 +1,10 @@
 //! Ground theory step checking for proof certificates:
 //! decide whether premise clauses entail a conclusion
-//! clause over Int (linear arithmetic), arrays,
-//! datatypes, floating point (classification/comparison/
-//! equality over bit patterns), equality with
+//! clause over Int (linear and nonlinear polynomial
+//! arithmetic), arrays, datatypes, floating point
+//! (classification/comparison/equality and exact
+//! arithmetic/conversion circuits over bit patterns),
+//! equality with
 //! uninterpreted functions, and quantified formulas
 //! (instantiation + skolem witnesses), independently of
 //! the solver that produced the proof.
@@ -22,18 +24,144 @@
 //! `Ok(false)` only when a genuine counterexample model
 //! exists in a fragment the oracle decides completely,
 //! and `Err(reason)` -- unchecked, named -- when the
-//! step is abstracted (nonlinear Int monomials, FP
-//! arithmetic, BV arithmetic mixed with other theories,
-//! Real/String arithmetic, undeclared names, recursive
+//! step is abstracted (nonlinear Int beyond the
+//! polynomial relaxation / enumeration fragment, FP
+//! arithmetic outside the exact circuit fragment, BV
+//! arithmetic mixed with other theories, Real/String
+//! arithmetic, undeclared names, recursive
 //! definitions), over a cap, or otherwise outside the
 //! decided fragment. Abstraction can still prove a step
 //! (an abstract UNSAT is a real UNSAT); it can never
 //! fail one.
 
 use crate::cert::{
-    cdcl_solve_model, normalize, parse_sexprs, subst_atom, Blaster, DeclSort, Sexpr,
+    cdcl_solve_model, expanded_size_capped, normalize, parse_sexprs, subst_atom, Blaster, DeclSort,
+    Sexpr, ShiftKind, BV_FALSE, BV_TRUE, MAX_EXPANDED_NODES,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+// Gate/circuit constructors take `&mut Blaster` and are
+// routinely nested (`gate_and(blaster, a, gate_or(blaster,
+// b, c))`), which the borrow checker rejects when the
+// outer receiver borrow starts before the inner call.
+// These macros evaluate every argument into a local
+// before the outer call, so nesting composes.
+macro_rules! gate_and {
+    ($b:expr, $x:expr, $y:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        $b.gate_and(x, y)
+    }};
+}
+macro_rules! gate_or {
+    ($b:expr, $x:expr, $y:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        $b.gate_or(x, y)
+    }};
+}
+macro_rules! gate_xor {
+    ($b:expr, $x:expr, $y:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        $b.gate_xor(x, y)
+    }};
+}
+macro_rules! gate_ite {
+    ($b:expr, $c:expr, $x:expr, $y:expr $(,)?) => {{
+        let c = $c;
+        let x = $x;
+        let y = $y;
+        $b.gate_ite(c, x, y)
+    }};
+}
+macro_rules! bits_ite {
+    ($b:expr, $c:expr, $x:expr, $y:expr $(,)?) => {{
+        let c = $c;
+        let x = $x;
+        let y = $y;
+        bits_ite($b, c, x, y)
+    }};
+}
+macro_rules! bits_and {
+    ($b:expr, $x:expr, $y:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        bits_and($b, x, y)
+    }};
+}
+macro_rules! bits_add {
+    ($b:expr, $x:expr, $y:expr, $w:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        let w = $w;
+        bits_add($b, x, y, w)
+    }};
+}
+macro_rules! bits_sub {
+    ($b:expr, $x:expr, $y:expr, $w:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        let w = $w;
+        bits_sub($b, x, y, w)
+    }};
+}
+macro_rules! exp_add {
+    ($b:expr, $x:expr, $y:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        exp_add($b, x, y)
+    }};
+}
+macro_rules! exp_sub {
+    ($b:expr, $x:expr, $y:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        exp_sub($b, x, y)
+    }};
+}
+macro_rules! exp_max {
+    ($b:expr, $x:expr, $y:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        exp_max($b, x, y)
+    }};
+}
+macro_rules! bits_align {
+    ($b:expr, $x:expr, $y:expr, $w:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        let w = $w;
+        bits_align($b, x, y, w)
+    }};
+}
+macro_rules! fp_round_pack {
+    ($b:expr, $sign:expr, $m:expr, $e:expr, $sticky:expr, $rm:expr, $eb:expr, $sb:expr $(,)?) => {{
+        let sign = $sign;
+        let m = $m;
+        let e = $e;
+        let sticky = $sticky;
+        let rm = $rm;
+        let eb = $eb;
+        let sb = $sb;
+        fp_round_pack($b, sign, m, e, sticky, rm, eb, sb)
+    }};
+}
+macro_rules! fp_add_finite {
+    ($b:expr, $sa:expr, $ma:expr, $ea:expr, $sb_:expr, $mb:expr, $eb_:expr, $zs:expr, $rm:expr, $eb:expr, $sb:expr $(,)?) => {{
+        let sa = $sa;
+        let ma = $ma;
+        let ea = $ea;
+        let sb_ = $sb_;
+        let mb = $mb;
+        let eb_ = $eb_;
+        let zs = $zs;
+        let rm = $rm;
+        let eb = $eb;
+        let sb = $sb;
+        fp_add_finite($b, sa, ma, ea, sb_, mb, eb_, zs, rm, eb, sb)
+    }};
+}
 
 // ---------- declarations ----------
 
@@ -401,6 +529,10 @@ fn sort_of(e: &Sexpr, decls: &TheoryDecls) -> Option<Sort> {
                         let sb = items[0].items().get(3)?.atom()?.parse::<usize>().ok()?;
                         Some(Sort::Fp(eb, sb))
                     }
+                    "fp.to_sbv" | "fp.to_ubv" => {
+                        let n = items[0].items().get(2)?.atom()?.parse::<usize>().ok()?;
+                        Some(Sort::Bv(n))
+                    }
                     _ => None,
                 };
             }
@@ -466,6 +598,29 @@ fn sort_of(e: &Sexpr, decls: &TheoryDecls) -> Option<Sort> {
                     _ => None,
                 },
                 "fp.to_real" => Some(Sort::Other("Real".into())),
+                // cvc5's internal FP bit-blast vocabulary in
+                // Alethe proofs: 1-bit classification/sign
+                // predicates over an FP operand, significand
+                // and exponent extractions, and BV if-then-else
+                // / comparison returning one bit.
+                "NAN" | "INF" | "ZERO" | "SIGN" if args.len() == 1 => {
+                    match sort_of(&args[0], decls)? {
+                        Sort::Fp(_, _) => Some(Sort::Bv(1)),
+                        _ => None,
+                    }
+                }
+                "SIGNIFICAND" if args.len() == 1 => match sort_of(&args[0], decls)? {
+                    Sort::Fp(_, sb) => Some(Sort::Bv(sb)),
+                    _ => None,
+                },
+                "EXPONENT" if args.len() == 1 => match sort_of(&args[0], decls)? {
+                    Sort::Fp(eb, _) => Some(Sort::Bv(eb + 1)),
+                    _ => None,
+                },
+                "BITVECTOR_ITE" if args.len() == 3 => {
+                    sort_of(&args[1], decls).or_else(|| sort_of(&args[2], decls))
+                }
+                "BITVECTOR_SLTBV" | "BITVECTOR_ULTBV" if args.len() == 2 => Some(Sort::Bv(1)),
                 _ if head.starts_with("bv") => {
                     // BV arithmetic/logic: width of first BV operand.
                     args.iter()
@@ -603,6 +758,11 @@ impl Builder {
             return Err(
                 "theory step exceeds the ground-theory formula-size cap (named boundary)".into(),
             );
+        }
+        if expanded_size_capped(formula, MAX_EXPANDED_NODES) > MAX_EXPANDED_NODES {
+            return Err(format!(
+                "theory step exceeds the {MAX_EXPANDED_NODES}-node let-expansion cap (named boundary)"
+            ));
         }
         let formula = normalize(formula);
         match &formula {
@@ -987,6 +1147,10 @@ pub(crate) fn check_ground_theory_step(
     let builder = Builder::new(decls, premises, conclusion).build(premises, conclusion)?;
     let mut clauses = builder.clauses.clone();
     let nvars = builder.atoms.len() as i32;
+    // Budget for conflict-core minimization oracle solves
+    // (below): bounded, so a hard step still ends in the
+    // named lazy-round cap rather than running forever.
+    let mut core_budget = 1024usize;
     for _round in 0..MAX_LAZY_ROUNDS {
         let model = match cdcl_solve_model(&clauses, nvars, conflict_budget) {
             Some(None) => return Ok(true),
@@ -999,27 +1163,63 @@ pub(crate) fn check_ground_theory_step(
             }
         };
         // Signed theory atoms under the model.
-        let mut signed: Vec<(Sexpr, bool)> = Vec::new();
-        let mut blocking: Vec<i32> = Vec::new();
+        let mut signed: Vec<(usize, Sexpr, bool)> = Vec::new();
         for (idx, atom) in builder.atoms.iter().enumerate() {
             let Some(formula) = atom else { continue };
             if idx == 0 {
                 continue;
             }
             let value = model.get(idx + 1).copied().unwrap_or(false);
-            signed.push((formula.clone(), value));
-            blocking.push(if value {
-                -(idx as i32 + 1)
-            } else {
-                idx as i32 + 1
-            });
+            signed.push((idx, formula.clone(), value));
         }
+        let signed_pairs: Vec<(Sexpr, bool)> =
+            signed.iter().map(|(_, f, v)| (f.clone(), *v)).collect();
         let mut oracle = Oracle::new(&builder.decls, builder.abstracted.clone());
-        match oracle.solve(&signed, conflict_budget) {
+        match oracle.solve(&signed_pairs, conflict_budget) {
             OracleOutcome::Unsat => {
-                if blocking.is_empty() {
+                // Minimize the conflict core by deletion:
+                // blocking only a core subset prunes every
+                // assignment extending it, instead of one
+                // full assignment per lazy round (nonlinear
+                // solver lemmas otherwise need thousands of
+                // rounds). A removal is kept only when the
+                // oracle still proves Unsat without it.
+                let mut core: Vec<usize> = (0..signed.len()).collect();
+                if signed.len() > 1 && signed.len() <= 40 {
+                    let mut i = 0;
+                    while i < core.len() && core_budget > 0 {
+                        core_budget -= 1;
+                        let trial: Vec<(Sexpr, bool)> = core
+                            .iter()
+                            .filter(|&&j| j != core[i])
+                            .map(|&j| (signed[j].1.clone(), signed[j].2))
+                            .collect();
+                        let mut trial_oracle =
+                            Oracle::new(&builder.decls, builder.abstracted.clone());
+                        if matches!(
+                            trial_oracle.solve(&trial, conflict_budget),
+                            OracleOutcome::Unsat
+                        ) {
+                            core.remove(i);
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                if core.is_empty() {
                     return Ok(true);
                 }
+                let blocking: Vec<i32> = core
+                    .iter()
+                    .map(|&j| {
+                        let (idx, _, value) = &signed[j];
+                        if *value {
+                            -(*idx as i32 + 1)
+                        } else {
+                            *idx as i32 + 1
+                        }
+                    })
+                    .collect();
                 clauses.push(blocking);
             }
             OracleOutcome::Sat(flags) => {
@@ -1124,6 +1324,7 @@ struct Oracle {
     forbidden: BTreeMap<usize, BTreeSet<String>>,
     ext_done: BTreeSet<(usize, usize)>,
     abstracted: BTreeSet<String>,
+    poly_cache: BTreeMap<usize, Option<Poly>>,
     true_id: usize,
     false_id: usize,
     fresh: usize,
@@ -1141,6 +1342,7 @@ impl Oracle {
             forbidden: BTreeMap::new(),
             ext_done: BTreeSet::new(),
             abstracted,
+            poly_cache: BTreeMap::new(),
             true_id: 0,
             false_id: 0,
             fresh: 0,
@@ -1401,7 +1603,25 @@ impl Oracle {
                                 if let Sort::Fp(eb, sb) = sort {
                                     expected[0] = Some(Sort::Bv(eb + sb));
                                 }
+                            } else if items.len() == 4 {
+                                // ((_ to_fp eb sb) rm operand):
+                                // operand is FP, BV, or Real;
+                                // its own sort decides.
+                                expected[0] = Some(Sort::RoundingMode);
+                                expected[1] = sort_of(&items[2], &self.decls);
+                                let operand_ok =
+                                    matches!(expected[1], Some(Sort::Fp(_, _)) | Some(Sort::Bv(_)));
+                                if !operand_ok {
+                                    self.abstracted.insert(format!(
+                                        "floating-point conversion `{op}` from a non-FP/BV operand abstracted as a fresh value"
+                                    ));
+                                }
                             }
+                            (Head::FpOp(op), items[1..].to_vec(), expected)
+                        }
+                        "fp.to_sbv" | "fp.to_ubv" => {
+                            let fp_sort = items.get(2).and_then(|e| sort_of(e, &self.decls));
+                            let expected = vec![Some(Sort::RoundingMode), fp_sort];
                             (Head::FpOp(op), items[1..].to_vec(), expected)
                         }
                         "bitOf" => {
@@ -1517,9 +1737,28 @@ impl Oracle {
                     ),
                     "fp.add" | "fp.sub" | "fp.mul" | "fp.div" | "fp.fma" | "fp.sqrt" | "fp.rem"
                     | "fp.roundToIntegral" => {
-                        self.abstracted.insert(format!(
-                            "floating-point arithmetic `{head_name}` abstracted as a fresh value"
-                        ));
+                        // Exact bit-pattern circuit in
+                        // `fp_arith_bits`; abstraction only
+                        // outside its fragment (format cap,
+                        // fp.rem exponent width, bad rounding
+                        // mode), named.
+                        let supported = match sort {
+                            Sort::Fp(eb, sb) => {
+                                fp_format_supported(*eb, *sb) && (head_name != "fp.rem" || *eb <= 8)
+                            }
+                            _ => false,
+                        };
+                        let rm_ok = head_name == "fp.rem"
+                            || args
+                                .first()
+                                .and_then(|a| a.atom())
+                                .map(|t| ROUNDING_MODES.contains(&t))
+                                .unwrap_or(false);
+                        if !supported || !rm_ok {
+                            self.abstracted.insert(format!(
+                                "floating-point arithmetic `{head_name}` outside the exact circuit fragment abstracted as a fresh value"
+                            ));
+                        }
                         let expected: Vec<Option<Sort>> = args
                             .iter()
                             .map(|a| {
@@ -1539,7 +1778,7 @@ impl Oracle {
                         let fp_sort = arg_sorts[0].clone();
                         (Head::FpOp(head_name), args, vec![fp_sort])
                     }
-                    "fp.to_sbv" | "fp.to_ubv" | "fp.to_real" => {
+                    "fp.to_real" => {
                         self.abstracted.insert(format!(
                             "floating-point conversion `{head_name}` abstracted as a fresh value"
                         ));
@@ -1562,6 +1801,15 @@ impl Oracle {
                             args.clone(),
                             none_expected(args.len()),
                         )
+                    }
+                    "NAN" | "INF" | "ZERO" | "SIGN" if args.len() == 1 => {
+                        (Head::FpOp(head_name), args.clone(), arg_sorts.clone())
+                    }
+                    "BITVECTOR_ITE" if args.len() == 3 => {
+                        (Head::BvOp(head_name), args.clone(), arg_sorts.clone())
+                    }
+                    "BITVECTOR_SLTBV" | "BITVECTOR_ULTBV" if args.len() == 2 => {
+                        (Head::BvCompare(head_name), args.clone(), arg_sorts.clone())
                     }
                     _ if head_name.starts_with("bv") || head_name == "concat" => {
                         let expected: Vec<Option<Sort>> = arg_sorts.clone();
@@ -2344,7 +2592,32 @@ impl Oracle {
             (TheoryCheck::Unknown(reason), _) | (_, TheoryCheck::Unknown(reason)) => {
                 OracleOutcome::Unknown(reason)
             }
-            _ => OracleOutcome::Sat(self.abstracted.clone()),
+            _ => {
+                if let Some(outcome) = self.nonlinear_leaf() {
+                    return outcome;
+                }
+                if self.abstracted.contains(NONLINEAR_REASON) {
+                    if let Some(branches) = self.nonlinear_sign_branch() {
+                        let mut unknown: Option<String> = None;
+                        for apply in branches {
+                            let mut child = self.clone();
+                            child.branch_nodes = self.branch_nodes;
+                            apply(&mut child);
+                            match child.search(conflict_budget, depth + 1) {
+                                OracleOutcome::Sat(flags) => return OracleOutcome::Sat(flags),
+                                OracleOutcome::Unsat => {}
+                                OracleOutcome::Unknown(reason) => unknown = Some(reason),
+                            }
+                            self.branch_nodes = child.branch_nodes;
+                        }
+                        return match unknown {
+                            Some(reason) => OracleOutcome::Unknown(reason),
+                            None => OracleOutcome::Unsat,
+                        };
+                    }
+                }
+                OracleOutcome::Sat(self.abstracted.clone())
+            }
         }
     }
 
@@ -2698,85 +2971,16 @@ enum LinConstraint {
 }
 
 impl Oracle {
-    /// Linear expression for an Int term. Nonlinear
-    /// monomials, non-constant div/mod, and `bv2nat`
-    /// become fresh variables and record abstraction;
-    /// div/mod by a constant and `abs` get exact linking
-    /// constraints in `lia_constraints`.
+    /// Linear relaxation of an Int term: polynomial
+    /// normal form with monomials as fresh variables
+    /// (see the nonlinear section). Non-polynomial
+    /// subterms are base atoms; div/mod by a constant
+    /// and `abs` get exact linking constraints in
+    /// `lia_constraints`.
     fn int_expr(&mut self, id: usize) -> LinExpr {
-        let term = self.terms[id].clone();
-        match &term.head {
-            Head::Lit => {
-                if let Some(v) = term.expr.atom().and_then(numeral_value) {
-                    return LinExpr::constant(v);
-                }
-                LinExpr::var(id)
-            }
-            Head::IntOp(op) => match op.as_str() {
-                "+" => {
-                    let mut acc = LinExpr::constant(0);
-                    for &arg in &term.args {
-                        let expr = self.int_expr(arg);
-                        match acc.add(&expr, 1) {
-                            Some(next) => acc = next,
-                            None => {
-                                self.abstracted.insert(
-                                    "integer coefficient overflow in linear expression".into(),
-                                );
-                                return LinExpr::var(id);
-                            }
-                        }
-                    }
-                    acc
-                }
-                "-" if term.args.len() == 1 => {
-                    let expr = self.int_expr(term.args[0]);
-                    expr.scale(-1).unwrap_or_else(|| LinExpr::var(id))
-                }
-                "-" if term.args.len() >= 2 => {
-                    let mut acc = self.int_expr(term.args[0]);
-                    for &arg in &term.args[1..] {
-                        let expr = self.int_expr(arg);
-                        match acc.add(&expr, -1) {
-                            Some(next) => acc = next,
-                            None => return LinExpr::var(id),
-                        }
-                    }
-                    acc
-                }
-                "*" => {
-                    // Constant factor times linear, else a
-                    // fresh monomial variable.
-                    let mut factor: i128 = 1;
-                    let mut linear: Option<LinExpr> = None;
-                    for &arg in &term.args {
-                        let expr = self.int_expr(arg);
-                        if expr.is_constant() {
-                            match factor.checked_mul(expr.constant) {
-                                Some(next) => factor = next,
-                                None => {
-                                    self.abstracted
-                                        .insert("integer coefficient overflow in product".into());
-                                    return LinExpr::var(id);
-                                }
-                            }
-                        } else if linear.is_none() {
-                            linear = Some(expr);
-                        } else {
-                            self.abstracted.insert(
-                                "nonlinear integer product abstracted as a fresh variable".into(),
-                            );
-                            return LinExpr::var(id);
-                        }
-                    }
-                    match linear {
-                        None => LinExpr::constant(factor),
-                        Some(expr) => expr.scale(factor).unwrap_or_else(|| LinExpr::var(id)),
-                    }
-                }
-                _ => LinExpr::var(id),
-            },
-            _ => LinExpr::var(id),
+        match self.poly_expr(id) {
+            Some(poly) => self.poly_to_lin(&poly),
+            None => LinExpr::var(id),
         }
     }
 
@@ -2880,10 +3084,7 @@ impl Oracle {
                                 out.push(LinConstraint::Le(neg, 0));
                             }
                         } else {
-                            self.abstracted.insert(
-                                "integer div/mod by a non-constant or zero abstracted as a fresh variable"
-                                    .into(),
-                            );
+                            self.abstracted.insert(DIVMOD_REASON.into());
                         }
                     }
                     "abs" if term.args.len() == 1 => {
@@ -2894,6 +3095,7 @@ impl Oracle {
                 }
             }
         }
+        out.extend(self.nonlinear_lemmas());
         out
     }
 
@@ -3035,7 +3237,7 @@ fn lia_feasible(constraints: &[LinConstraint]) -> TheoryCheck {
             }
         }
     }
-    if vars.len() > 40 || constraints.len() > 192 {
+    if vars.len() > 56 || constraints.len() > 256 {
         return TheoryCheck::Unknown(format!(
             "linear integer step exceeds the ground-theory cap ({} variables / {} constraints; named boundary)",
             vars.len(),
@@ -3440,9 +3642,9 @@ fn fp_lt_formula(pa: &Sexpr, pb: &Sexpr, eb: usize, sb: usize) -> Sexpr {
 impl Oracle {
     /// Bit-pattern expression for an FP term. Exact for
     /// variables, literals, abs/neg/min/max, and
-    /// `to_fp` from bits; arithmetic and other
-    /// conversions are fresh patterns (abstraction was
-    /// recorded at registration).
+    /// `to_fp` from bits; arithmetic and conversions are
+    /// fresh pattern variables linked to their exact
+    /// circuit by `circuit_check`.
     fn fp_pattern(&mut self, id: usize) -> Sexpr {
         let term = self.terms[id].clone();
         let Sort::Fp(eb, sb) = term.sort else {
@@ -3563,6 +3765,55 @@ impl Oracle {
             }
             Head::FpOp(op) if op == "fp.to_ieee_bv" && term.args.len() == 1 => {
                 self.fp_pattern(term.args[0])
+            }
+            Head::FpOp(op)
+                if matches!(op.as_str(), "NAN" | "INF" | "ZERO" | "SIGN")
+                    && term.args.len() == 1 =>
+            {
+                // cvc5 internal 1-bit FP predicates.
+                let arg_sort = self.terms[term.args[0]].sort.clone();
+                let Sort::Fp(eb, sb) = arg_sort else {
+                    return sexpr_atom(&format!("__cert_bv_{id}"));
+                };
+                let p = self.fp_pattern(term.args[0]);
+                let cond = match op.as_str() {
+                    "NAN" => fp_is_nan(&p, eb, sb),
+                    "ZERO" => fp_is_zero(&p, eb, sb),
+                    "SIGN" => op_expr("=", vec![fp_sign(&p, eb, sb), bv_lit(1, 1)]),
+                    _ => op_expr(
+                        "and",
+                        vec![
+                            op_expr("=", vec![fp_exp(&p, eb, sb), bv_lit((1u128 << eb) - 1, eb)]),
+                            op_expr("=", vec![fp_frac(&p, sb), bv_lit(0, sb - 1)]),
+                        ],
+                    ),
+                };
+                op_expr("ite", vec![cond, bv_lit(1, 1), bv_lit(0, 1)])
+            }
+            Head::BvOp(op) if op == "BITVECTOR_ITE" && term.args.len() == 3 => {
+                let cond = self.bv_expr(term.args[0]);
+                let then_b = self.bv_expr(term.args[1]);
+                let else_b = self.bv_expr(term.args[2]);
+                op_expr(
+                    "ite",
+                    vec![op_expr("=", vec![cond, bv_lit(1, 1)]), then_b, else_b],
+                )
+            }
+            Head::BvCompare(op)
+                if matches!(op.as_str(), "BITVECTOR_SLTBV" | "BITVECTOR_ULTBV")
+                    && term.args.len() == 2 =>
+            {
+                let a = self.bv_expr(term.args[0]);
+                let b = self.bv_expr(term.args[1]);
+                let cmp = if op == "BITVECTOR_SLTBV" {
+                    "bvslt"
+                } else {
+                    "bvult"
+                };
+                op_expr(
+                    "ite",
+                    vec![op_expr(cmp, vec![a, b]), bv_lit(1, 1), bv_lit(0, 1)],
+                )
             }
             Head::Ite if term.args.len() == 3 => match self.truth(term.args[0]) {
                 Some(true) => self.bv_expr(term.args[1]),
@@ -3815,7 +4066,7 @@ impl Oracle {
             };
             let formula = match &term.head {
                 Head::FpAtom(_) => Some(self.fp_atom_formula(id)),
-                Head::BvCompare(_) => Some(self.bool_expr(id)),
+                Head::BvCompare(_) if term.sort == Sort::Bool => Some(self.bool_expr(id)),
                 Head::Eq if term.args.len() == 2 => match self.terms[term.args[0]].sort {
                     Sort::Fp(_, _) | Sort::Bv(_) | Sort::Bool => Some(self.bool_expr(id)),
                     _ => None,
@@ -3928,15 +4179,83 @@ impl Oracle {
         if let Some(extra) = extra {
             formulas.push(extra.clone());
         }
-        if formulas.is_empty() {
-            return TheoryCheck::Sat;
-        }
         let mut blaster = Blaster::new(&decls);
         for formula in &formulas {
             match blaster.eval_bool(formula) {
                 Ok(lit) => blaster.clause(&[lit]),
                 Err(reason) => return TheoryCheck::Unknown(reason),
             }
+        }
+        // Link FP arithmetic / conversion pattern
+        // variables to their exact circuits, and
+        // fp.to_sbv/to_ubv results under representability.
+        for id in 0..self.terms.len() {
+            let term = self.terms[id].clone();
+            let Head::FpOp(op) = &term.head else {
+                continue;
+            };
+            match op.as_str() {
+                "fp.add" | "fp.sub" | "fp.mul" | "fp.div" | "fp.fma" | "fp.sqrt" | "fp.rem"
+                | "fp.roundToIntegral" | "to_fp" | "to_fp_unsigned"
+                    if !(matches!(op.as_str(), "to_fp" | "to_fp_unsigned")
+                        && term.args.len() == 1) =>
+                {
+                    let Sort::Fp(eb, sb) = term.sort else {
+                        continue;
+                    };
+                    match self.fp_arith_bits(&mut blaster, id) {
+                        Some((nan_case, computed)) => {
+                            let fresh = match blaster
+                                .bits_of_bv_expr(&sexpr_atom(&format!("__cert_fp_{id}")))
+                            {
+                                Ok(bits) => bits,
+                                Err(reason) => return TheoryCheck::Unknown(reason),
+                            };
+                            let fresh_nan = {
+                                let exp = &fresh[sb - 1..sb - 1 + eb];
+                                let frac = &fresh[..sb - 1];
+                                let exp_ones = bits_is_zero(&mut blaster, &bits_not(exp));
+                                let frac_nonzero = bits_nonzero(&mut blaster, frac);
+                                gate_and!(blaster, exp_ones, frac_nonzero)
+                            };
+                            let eq = blaster.eq_bits(&fresh, &computed);
+                            let link = gate_or!(
+                                blaster,
+                                gate_and!(blaster, nan_case, fresh_nan),
+                                gate_and!(blaster, -nan_case, eq),
+                            );
+                            blaster.clause(&[link]);
+                        }
+                        None => {
+                            self.abstracted.insert(format!(
+                                "floating-point arithmetic `{op}` outside the exact circuit fragment abstracted as a fresh value"
+                            ));
+                        }
+                    }
+                }
+                "fp.to_sbv" | "fp.to_ubv" => match self.fp_to_bv_bits(&mut blaster, id) {
+                    Some((representable, computed)) => {
+                        let fresh = match blaster
+                            .bits_of_bv_expr(&sexpr_atom(&format!("__cert_bv_{id}")))
+                        {
+                            Ok(bits) => bits,
+                            Err(reason) => return TheoryCheck::Unknown(reason),
+                        };
+                        let eq = blaster.eq_bits(&fresh, &computed);
+                        let link = gate_or!(blaster, -representable, eq);
+                        blaster.clause(&[link]);
+                    }
+                    None => {
+                        self.abstracted.insert(format!(
+                                "floating-point conversion `{op}` outside the exact circuit fragment abstracted as a fresh value"
+                            ));
+                    }
+                },
+                _ => {}
+            }
+        }
+        if formulas.is_empty() && blaster.clauses.len() <= 1 {
+            return TheoryCheck::Sat;
         }
         if blaster.overflow {
             return TheoryCheck::Unknown(
@@ -3951,6 +4270,2274 @@ impl Oracle {
                     .into(),
             ),
         }
+    }
+}
+
+// ---------- nonlinear Int polynomials ----------
+//
+// Int terms normalize to multivariate polynomials over
+// base atoms (variables and non-polynomial subterms).
+// The linear relaxation treats each monomial as a fresh
+// variable and adds valid nonlinear lemmas: squares are
+// nonnegative with tangent lower bounds, even monomials
+// are nonnegative, `(x +/- y - a)^2 >= 0`, and product
+// monotonicity from known factor bounds. That decides
+// ring identities and most solver sign/monotonicity
+// lemmas by relaxation alone. When the relaxation is
+// satisfiable, bounded enumeration over the base atoms
+// (bounds proven by the relaxation) can still prove
+// unsatisfiability, and a concrete assignment satisfying
+// every decided atom exactly is a genuine counterexample.
+// Anything else stays abstracted and unchecked by name:
+// ground nonlinear Int is undecidable in general, so the
+// checker is sound and incomplete, never guessing.
+
+const NONLINEAR_REASON: &str = "nonlinear integer product abstracted as a fresh variable";
+const DIVMOD_REASON: &str =
+    "integer div/mod by a non-constant or zero abstracted as a fresh variable";
+const MAX_POLY_DEGREE: usize = 6;
+const MAX_POLY_TERMS: usize = 256;
+const MAX_ENUM_COMBOS: usize = 262_144;
+
+#[derive(Clone, Debug, Default)]
+struct Poly {
+    /// Monomial (sorted base-atom ids, with repetition)
+    /// to coefficient. Degree-1 monomials are linear
+    /// variables; the empty monomial is not stored
+    /// (see `constant`).
+    coeffs: BTreeMap<Vec<usize>, i128>,
+    constant: i128,
+}
+
+impl Poly {
+    fn constant(c: i128) -> Poly {
+        Poly {
+            coeffs: BTreeMap::new(),
+            constant: c,
+        }
+    }
+
+    fn var(id: usize) -> Poly {
+        Poly {
+            coeffs: BTreeMap::from([(vec![id], 1)]),
+            constant: 0,
+        }
+    }
+
+    fn add(&self, other: &Poly, scale: i128) -> Option<Poly> {
+        let mut out = self.clone();
+        out.constant = out
+            .constant
+            .checked_add(other.constant.checked_mul(scale)?)?;
+        for (monomial, coeff) in &other.coeffs {
+            let entry = out.coeffs.entry(monomial.clone()).or_insert(0);
+            *entry = entry.checked_add(coeff.checked_mul(scale)?)?;
+            if *entry == 0 {
+                out.coeffs.remove(monomial);
+            }
+        }
+        if out.coeffs.len() > MAX_POLY_TERMS {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn scale(&self, factor: i128) -> Option<Poly> {
+        Poly::constant(0).add(self, factor)
+    }
+
+    fn mul(&self, other: &Poly) -> Option<Poly> {
+        // constant * other terms + self terms * constant
+        // (constant counted twice, corrected once) +
+        // term * term below.
+        let mut out = Poly::constant(0);
+        out = out.add(&other.scale(self.constant)?, 1)?;
+        out = out.add(&self.scale(other.constant)?, 1)?;
+        out.constant = out
+            .constant
+            .checked_sub(self.constant.checked_mul(other.constant)?)?;
+        for (m1, c1) in &self.coeffs {
+            for (m2, c2) in &other.coeffs {
+                if m1.len() + m2.len() > MAX_POLY_DEGREE {
+                    return None;
+                }
+                let mut monomial: Vec<usize> = m1.clone();
+                monomial.extend(m2.iter().copied());
+                monomial.sort_unstable();
+                let coeff = c1.checked_mul(*c2)?;
+                let entry = out.coeffs.entry(monomial.clone()).or_insert(0);
+                *entry = entry.checked_add(coeff)?;
+                if *entry == 0 {
+                    out.coeffs.remove(&monomial);
+                }
+                if out.coeffs.len() > MAX_POLY_TERMS {
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn is_constant(&self) -> bool {
+        self.coeffs.is_empty()
+    }
+
+    fn base_vars(&self) -> BTreeSet<usize> {
+        self.coeffs.keys().flatten().copied().collect()
+    }
+
+    fn has_nonlinear(&self) -> bool {
+        self.coeffs.keys().any(|m| m.len() >= 2)
+    }
+
+    fn eval(&self, assignment: &BTreeMap<usize, i128>) -> Option<i128> {
+        let mut acc = self.constant;
+        for (monomial, coeff) in &self.coeffs {
+            let mut term = *coeff;
+            for var in monomial {
+                term = term.checked_mul(*assignment.get(var)?)?;
+            }
+            acc = acc.checked_add(term)?;
+        }
+        Some(acc)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PolyCmp {
+    Le,
+    Lt,
+    Eq,
+    Ne,
+}
+
+impl PolyCmp {
+    fn holds(&self, value: i128) -> bool {
+        match self {
+            PolyCmp::Le => value <= 0,
+            PolyCmp::Lt => value < 0,
+            PolyCmp::Eq => value == 0,
+            PolyCmp::Ne => value != 0,
+        }
+    }
+}
+
+impl Oracle {
+    /// Polynomial normal form of an Int term, or `None`
+    /// over the degree/term/coefficient caps (abstraction
+    /// recorded). Non-polynomial subterms (div/mod/abs,
+    /// applications, selects, ite) are base atoms.
+    fn poly_expr(&mut self, id: usize) -> Option<Poly> {
+        if let Some(cached) = self.poly_cache.get(&id) {
+            return cached.clone();
+        }
+        // Guard against pathological recursion through
+        // shared subterms: term ids increase along any
+        // registration path only for fresh terms, so use
+        // an explicit depth cap via a sentinel entry.
+        self.poly_cache.insert(id, None);
+        let term = self.terms[id].clone();
+        let result = match &term.head {
+            Head::Lit => term
+                .expr
+                .atom()
+                .and_then(numeral_value)
+                .map(Poly::constant)
+                .or_else(|| Some(Poly::var(id))),
+            Head::IntOp(op) => match op.as_str() {
+                "+" => {
+                    let mut acc = Poly::constant(0);
+                    let mut ok = true;
+                    for &arg in &term.args {
+                        match self.poly_expr(arg).and_then(|p| acc.add(&p, 1)) {
+                            Some(next) => acc = next,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        Some(acc)
+                    } else {
+                        None
+                    }
+                }
+                "-" if term.args.len() == 1 => {
+                    self.poly_expr(term.args[0]).and_then(|p| p.scale(-1))
+                }
+                "-" if term.args.len() >= 2 => {
+                    let mut acc = self.poly_expr(term.args[0]);
+                    for &arg in &term.args[1..] {
+                        acc = match (acc, self.poly_expr(arg)) {
+                            (Some(a), Some(p)) => a.add(&p, -1),
+                            _ => None,
+                        };
+                    }
+                    acc
+                }
+                "*" => {
+                    let mut acc = Poly::constant(1);
+                    let mut ok = true;
+                    for &arg in &term.args {
+                        match self.poly_expr(arg).and_then(|p| acc.mul(&p)) {
+                            Some(next) => acc = next,
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        Some(acc)
+                    } else {
+                        None
+                    }
+                }
+                _ => Some(Poly::var(id)),
+            },
+            _ => Some(Poly::var(id)),
+        };
+        if result.is_none() {
+            self.abstracted.insert(format!(
+                "nonlinear integer polynomial exceeds the degree {MAX_POLY_DEGREE} / term {MAX_POLY_TERMS} cap abstracted as a fresh variable"
+            ));
+        }
+        self.poly_cache.insert(id, result.clone());
+        result
+    }
+
+    fn monomial_var_id(&mut self, monomial: &[usize]) -> usize {
+        let key = monomial
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        self.fresh_var_id(&format!("monomial:{key}"))
+    }
+
+    /// Linear relaxation of a polynomial: monomials of
+    /// degree >= 2 become fresh variables (abstraction
+    /// recorded; the nonlinear lemmas and enumeration
+    /// decide whether that abstraction is discharged).
+    fn poly_to_lin(&mut self, poly: &Poly) -> LinExpr {
+        let mut out = LinExpr::constant(poly.constant);
+        for (monomial, coeff) in &poly.coeffs {
+            let var = match monomial.len() {
+                1 => monomial[0],
+                _ => {
+                    self.abstracted.insert(NONLINEAR_REASON.into());
+                    self.monomial_var_id(monomial)
+                }
+            };
+            match out.add(&LinExpr::var(var), *coeff) {
+                Some(next) => out = next,
+                None => {
+                    self.abstracted
+                        .insert("integer coefficient overflow in polynomial relaxation".into());
+                }
+            }
+        }
+        out
+    }
+
+    /// Known constant bounds on base atoms from decided
+    /// comparisons and equalities: var -> (lo, hi).
+    fn base_bounds(&mut self) -> BTreeMap<usize, (Option<i128>, Option<i128>)> {
+        let mut bounds: BTreeMap<usize, (Option<i128>, Option<i128>)> = BTreeMap::new();
+        let mut note = |bounds: &mut BTreeMap<usize, (Option<i128>, Option<i128>)>,
+                        var: usize,
+                        lo: Option<i128>,
+                        hi: Option<i128>| {
+            let entry = bounds.entry(var).or_insert((None, None));
+            if let Some(lo) = lo {
+                entry.0 = Some(entry.0.map_or(lo, |old: i128| old.max(lo)));
+            }
+            if let Some(hi) = hi {
+                entry.1 = Some(entry.1.map_or(hi, |old: i128| old.min(hi)));
+            }
+        };
+        for id in 0..self.terms.len() {
+            let term = self.terms[id].clone();
+            let Some(value) = self.truth(id) else {
+                continue;
+            };
+            // (poly, cmp) with poly cmp 0.
+            let constraint = match &term.head {
+                Head::Compare(op) if term.args.len() == 2 => {
+                    let a = self.poly_expr(term.args[0]);
+                    let b = self.poly_expr(term.args[1]);
+                    match (a, b) {
+                        (Some(a), Some(b)) => a.add(&b, -1).map(|diff| {
+                            let cmp = match (op.as_str(), value) {
+                                ("<", true) | (">=", false) => PolyCmp::Lt,
+                                ("<=", true) | (">", false) => PolyCmp::Le,
+                                (">", true) | ("<=", false) => PolyCmp::Lt,
+                                _ => PolyCmp::Le,
+                            };
+                            let flip = matches!(
+                                (op.as_str(), value),
+                                (">", true) | ("<=", false) | (">=", true) | ("<", false)
+                            );
+                            if flip {
+                                (diff.scale(-1).unwrap_or(diff), cmp)
+                            } else {
+                                (diff, cmp)
+                            }
+                        }),
+                        _ => None,
+                    }
+                }
+                Head::Eq if term.args.len() == 2 && value => {
+                    let a = self.poly_expr(term.args[0]);
+                    let b = self.poly_expr(term.args[1]);
+                    match (a, b) {
+                        (Some(a), Some(b)) => a.add(&b, -1).map(|diff| (diff, PolyCmp::Eq)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let Some((poly, cmp)) = constraint else {
+                continue;
+            };
+            if poly.coeffs.len() != 1 {
+                continue;
+            }
+            let (monomial, coeff) = poly.coeffs.iter().next().expect("one term");
+            if monomial.len() != 1 || !matches!(*coeff, 1 | -1) {
+                continue;
+            }
+            let var = monomial[0];
+            if *coeff == 1 {
+                // var + constant cmp 0.
+                match cmp {
+                    PolyCmp::Le => note(&mut bounds, var, None, Some(-poly.constant)),
+                    PolyCmp::Lt => note(&mut bounds, var, None, Some(-poly.constant - 1)),
+                    PolyCmp::Eq => {
+                        note(&mut bounds, var, Some(-poly.constant), Some(-poly.constant))
+                    }
+                    PolyCmp::Ne => {}
+                }
+            } else {
+                // -var + constant cmp 0: a lower bound.
+                match cmp {
+                    PolyCmp::Le => note(&mut bounds, var, Some(poly.constant), None),
+                    PolyCmp::Lt => note(&mut bounds, var, Some(poly.constant + 1), None),
+                    PolyCmp::Eq => note(&mut bounds, var, Some(poly.constant), Some(poly.constant)),
+                    PolyCmp::Ne => {}
+                }
+            }
+        }
+        bounds
+    }
+
+    /// Valid nonlinear lemmas as linear constraints over
+    /// monomial variables, for every monomial occurring
+    /// in an Int term of the step.
+    fn nonlinear_lemmas(&mut self) -> Vec<LinConstraint> {
+        let mut monomials: BTreeSet<Vec<usize>> = BTreeSet::new();
+        for id in 0..self.terms.len() {
+            if self.terms[id].sort != Sort::Int {
+                continue;
+            }
+            if let Some(poly) = self.poly_expr(id) {
+                for monomial in poly.coeffs.keys() {
+                    if monomial.len() >= 2 {
+                        monomials.insert(monomial.clone());
+                    }
+                }
+            }
+        }
+        if monomials.is_empty() {
+            return Vec::new();
+        }
+        // Tangent points: small constants plus numerals
+        // occurring in the step.
+        let mut candidates: BTreeSet<i128> = [-2, -1, 0, 1, 2].into_iter().collect();
+        for term in &self.terms {
+            if let Some(v) = term.expr.atom().and_then(numeral_value) {
+                if v.abs() <= 16 {
+                    candidates.insert(v);
+                }
+            }
+        }
+        let candidates: Vec<i128> = candidates.into_iter().take(9).collect();
+        let bounds = self.base_bounds();
+        let mut out: Vec<LinConstraint> = Vec::new();
+        let mut push_le = |out: &mut Vec<LinConstraint>, poly: &Poly| {
+            // poly >= 0  as  -poly <= 0 in relaxation.
+            if let Some(neg) = poly.scale(-1) {
+                let lin = self.poly_to_lin(&neg);
+                out.push(LinConstraint::Le(lin, 0));
+            }
+        };
+        for monomial in &monomials {
+            let m_poly = Poly {
+                coeffs: BTreeMap::from([(monomial.clone(), 1)]),
+                constant: 0,
+            };
+            // Even monomials are nonnegative.
+            let mut exponents: BTreeMap<usize, usize> = BTreeMap::new();
+            for var in monomial {
+                *exponents.entry(*var).or_insert(0) += 1;
+            }
+            if exponents.values().all(|e| e % 2 == 0) {
+                push_le(&mut out, &m_poly);
+            }
+            // Monomial with a single odd-exponent factor
+            // y (the rest is a square): sign follows y,
+            // and (y - a) * rest >= 0 for any proven
+            // lower bound a of y (dually upper).
+            {
+                let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+                for &v in monomial {
+                    *counts.entry(v).or_insert(0) += 1;
+                }
+                let odd: Vec<usize> = counts
+                    .iter()
+                    .filter(|(_, &e)| e % 2 == 1)
+                    .map(|(&v, _)| v)
+                    .collect();
+                if odd.len() == 1 {
+                    let y = odd[0];
+                    let mut rest = monomial.clone();
+                    if let Some(pos) = rest.iter().position(|&v| v == y) {
+                        rest.remove(pos);
+                    }
+                    if !rest.is_empty() {
+                        let (lo, hi) = bounds.get(&y).copied().unwrap_or((None, None));
+                        if let Some(a) = lo {
+                            // (y - a) * rest >= 0: m - a*rest >= 0.
+                            let lemma = Poly {
+                                coeffs: BTreeMap::from([(monomial.clone(), 1), (rest.clone(), -a)]),
+                                constant: 0,
+                            };
+                            push_le(&mut out, &lemma);
+                        }
+                        if let Some(a) = hi {
+                            // (a - y) * rest >= 0: a*rest - m >= 0.
+                            let lemma = Poly {
+                                coeffs: BTreeMap::from([(rest.clone(), a), (monomial.clone(), -1)]),
+                                constant: 0,
+                            };
+                            push_le(&mut out, &lemma);
+                        }
+                    }
+                }
+            }
+            if monomial.len() == 2 {
+                let (x, y) = (monomial[0], monomial[1]);
+                if x == y {
+                    // (x - a)^2 >= 0: x^2 - 2a x + a^2 >= 0.
+                    for &a in &candidates {
+                        let lemma = Poly {
+                            coeffs: BTreeMap::from([(vec![x, x], 1), (vec![x], -2 * a)]),
+                            constant: a * a,
+                        };
+                        push_le(&mut out, &lemma);
+                    }
+                } else {
+                    // (x - y - a)^2 >= 0 and (x + y - a)^2 >= 0.
+                    for &a in &[-1i128, 0, 1] {
+                        for sign in [-1i128, 1] {
+                            let lemma = Poly {
+                                coeffs: BTreeMap::from([
+                                    (vec![x, x], 1),
+                                    (vec![x, y], 2 * sign),
+                                    (vec![y, y], 1),
+                                    (vec![x], -2 * a),
+                                    (vec![y], -2 * sign * a),
+                                ]),
+                                constant: a * a,
+                            };
+                            push_le(&mut out, &lemma);
+                        }
+                    }
+                    // Product monotonicity from factor
+                    // bounds: (x - a)(y - b) has a known
+                    // sign when both factors do.
+                    let x_bounds = bounds.get(&x).copied().unwrap_or((None, None));
+                    let y_bounds = bounds.get(&y).copied().unwrap_or((None, None));
+                    let x_factors: Vec<(i128, i128)> =
+                        [x_bounds.0.map(|lo| (lo, 1)), x_bounds.1.map(|hi| (hi, -1))]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    let y_factors: Vec<(i128, i128)> =
+                        [y_bounds.0.map(|lo| (lo, 1)), y_bounds.1.map(|hi| (hi, -1))]
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    for &(a, sx) in &x_factors {
+                        for &(b, sy) in &y_factors {
+                            // sx*(x-a) >= 0, sy*(y-b) >= 0, so
+                            // sx*sy*(x-a)(y-b) >= 0.
+                            let s = sx * sy;
+                            let lemma = Poly {
+                                coeffs: BTreeMap::from([
+                                    (vec![x, y], s),
+                                    (vec![x], -s * b),
+                                    (vec![y], -s * a),
+                                ]),
+                                constant: s * a * b,
+                            };
+                            push_le(&mut out, &lemma);
+                        }
+                    }
+                }
+            }
+            if out.len() > 160 {
+                break;
+            }
+        }
+        out
+    }
+
+    /// Polynomial constraints from decided atoms, merged
+    /// classes, and disequalities (a subset of the step's
+    /// constraints; unsatisfiability of the subset is
+    /// unsatisfiability of the step).
+    fn poly_constraints(&mut self) -> Vec<(Poly, PolyCmp)> {
+        let mut out: Vec<(Poly, PolyCmp)> = Vec::new();
+        for id in 0..self.terms.len() {
+            let term = self.terms[id].clone();
+            let Some(value) = self.truth(id) else {
+                continue;
+            };
+            match &term.head {
+                Head::Compare(op) if term.args.len() == 2 => {
+                    if let (Some(a), Some(b)) =
+                        (self.poly_expr(term.args[0]), self.poly_expr(term.args[1]))
+                    {
+                        if let Some(diff) = a.add(&b, -1) {
+                            let (poly, cmp) = match (op.as_str(), value) {
+                                ("<", true) | (">=", false) => (diff, PolyCmp::Lt),
+                                ("<=", true) | (">", false) => (diff, PolyCmp::Le),
+                                (">", true) | ("<=", false) => {
+                                    (diff.scale(-1).unwrap_or(diff), PolyCmp::Lt)
+                                }
+                                _ => (diff.scale(-1).unwrap_or(diff), PolyCmp::Le),
+                            };
+                            out.push((poly, cmp));
+                        }
+                    }
+                }
+                Head::Eq if term.args.len() >= 2 => {
+                    if self.terms[term.args[0]].sort != Sort::Int {
+                        continue;
+                    }
+                    for pair in term.args.windows(2) {
+                        if let (Some(a), Some(b)) =
+                            (self.poly_expr(pair[0]), self.poly_expr(pair[1]))
+                        {
+                            if let Some(diff) = a.add(&b, -1) {
+                                out.push((diff, if value { PolyCmp::Eq } else { PolyCmp::Ne }));
+                            }
+                        }
+                    }
+                }
+                Head::Distinct if value && term.args.len() >= 2 => {
+                    if self.terms[term.args[0]].sort != Sort::Int {
+                        continue;
+                    }
+                    for i in 0..term.args.len() {
+                        for j in i + 1..term.args.len() {
+                            if let (Some(a), Some(b)) =
+                                (self.poly_expr(term.args[i]), self.poly_expr(term.args[j]))
+                            {
+                                if let Some(diff) = a.add(&b, -1) {
+                                    out.push((diff, PolyCmp::Ne));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let classes = self.class_map();
+        for members in classes.values() {
+            let int_terms: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|&m| self.terms[m].sort == Sort::Int)
+                .collect();
+            for pair in int_terms.windows(2) {
+                if let (Some(a), Some(b)) = (self.poly_expr(pair[0]), self.poly_expr(pair[1])) {
+                    if let Some(diff) = a.add(&b, -1) {
+                        if !diff.is_constant() || diff.constant != 0 {
+                            out.push((diff, PolyCmp::Eq));
+                        }
+                    }
+                }
+            }
+        }
+        for &(a, b) in &self.diseq.clone() {
+            if self.terms[a].sort == Sort::Int && self.terms[b].sort == Sort::Int {
+                if let (Some(pa), Some(pb)) = (self.poly_expr(a), self.poly_expr(b)) {
+                    if let Some(diff) = pa.add(&pb, -1) {
+                        out.push((diff, PolyCmp::Ne));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Exact evaluation of an Int term under a base-atom
+    /// assignment. `None` when a value is missing or a
+    /// div/mod by zero is unspecified.
+    fn eval_int_term(
+        &self,
+        id: usize,
+        assignment: &BTreeMap<usize, i128>,
+        depth: usize,
+    ) -> Option<i128> {
+        if depth > 64 {
+            return None;
+        }
+        let term = &self.terms[id];
+        match &term.head {
+            Head::Lit => term.expr.atom().and_then(numeral_value),
+            Head::IntOp(op) => match op.as_str() {
+                "+" => {
+                    let mut acc: i128 = 0;
+                    for &arg in &term.args {
+                        acc = acc.checked_add(self.eval_int_term(arg, assignment, depth + 1)?)?;
+                    }
+                    Some(acc)
+                }
+                "-" if term.args.len() == 1 => self
+                    .eval_int_term(term.args[0], assignment, depth + 1)?
+                    .checked_neg(),
+                "-" if term.args.len() >= 2 => {
+                    let mut acc = self.eval_int_term(term.args[0], assignment, depth + 1)?;
+                    for &arg in &term.args[1..] {
+                        acc = acc.checked_sub(self.eval_int_term(arg, assignment, depth + 1)?)?;
+                    }
+                    Some(acc)
+                }
+                "*" => {
+                    let mut acc: i128 = 1;
+                    for &arg in &term.args {
+                        acc = acc.checked_mul(self.eval_int_term(arg, assignment, depth + 1)?)?;
+                    }
+                    Some(acc)
+                }
+                "div" if term.args.len() == 2 => {
+                    let a = self.eval_int_term(term.args[0], assignment, depth + 1)?;
+                    let b = self.eval_int_term(term.args[1], assignment, depth + 1)?;
+                    if b == 0 {
+                        None
+                    } else {
+                        Some(a.div_euclid(b))
+                    }
+                }
+                "mod" if term.args.len() == 2 => {
+                    let a = self.eval_int_term(term.args[0], assignment, depth + 1)?;
+                    let b = self.eval_int_term(term.args[1], assignment, depth + 1)?;
+                    if b == 0 {
+                        None
+                    } else {
+                        Some(a.rem_euclid(b))
+                    }
+                }
+                "abs" if term.args.len() == 1 => self
+                    .eval_int_term(term.args[0], assignment, depth + 1)?
+                    .checked_abs(),
+                _ => assignment.get(&id).copied(),
+            },
+            Head::Ite if term.args.len() == 3 => {
+                let cond = self.eval_bool_term(term.args[0], assignment, depth + 1)?;
+                self.eval_int_term(
+                    if cond { term.args[1] } else { term.args[2] },
+                    assignment,
+                    depth + 1,
+                )
+            }
+            _ => assignment.get(&id).copied(),
+        }
+    }
+
+    fn eval_bool_term(
+        &self,
+        id: usize,
+        assignment: &BTreeMap<usize, i128>,
+        depth: usize,
+    ) -> Option<bool> {
+        if depth > 64 {
+            return None;
+        }
+        if let Some(value) = self.truth(id) {
+            // Decided Bool variables and literals; compound
+            // nodes are evaluated structurally below so a
+            // candidate cannot hide behind the oracle's
+            // own assignment.
+            match &self.terms[id].head {
+                Head::Var | Head::Lit => return Some(value),
+                _ => {}
+            }
+        }
+        let term = &self.terms[id];
+        match &term.head {
+            Head::Lit => match term.expr.atom() {
+                Some("true") => Some(true),
+                Some("false") => Some(false),
+                _ => None,
+            },
+            Head::BoolOp(op) => match op.as_str() {
+                "and" => {
+                    let mut acc = true;
+                    for &arg in &term.args {
+                        acc &= self.eval_bool_term(arg, assignment, depth + 1)?;
+                    }
+                    Some(acc)
+                }
+                "or" => {
+                    let mut acc = false;
+                    for &arg in &term.args {
+                        acc |= self.eval_bool_term(arg, assignment, depth + 1)?;
+                    }
+                    Some(acc)
+                }
+                "not" if term.args.len() == 1 => {
+                    Some(!self.eval_bool_term(term.args[0], assignment, depth + 1)?)
+                }
+                "=>" if term.args.len() == 2 => {
+                    let a = self.eval_bool_term(term.args[0], assignment, depth + 1)?;
+                    let b = self.eval_bool_term(term.args[1], assignment, depth + 1)?;
+                    Some(!a || b)
+                }
+                "xor" => {
+                    let mut acc = false;
+                    for &arg in &term.args {
+                        acc ^= self.eval_bool_term(arg, assignment, depth + 1)?;
+                    }
+                    Some(acc)
+                }
+                _ => None,
+            },
+            Head::Compare(op) if term.args.len() == 2 => {
+                let a = self.eval_int_term(term.args[0], assignment, depth + 1)?;
+                let b = self.eval_int_term(term.args[1], assignment, depth + 1)?;
+                Some(match op.as_str() {
+                    "<" => a < b,
+                    "<=" => a <= b,
+                    ">" => a > b,
+                    ">=" => a >= b,
+                    _ => return None,
+                })
+            }
+            Head::Eq if term.args.len() >= 2 => {
+                if self.terms[term.args[0]].sort == Sort::Int {
+                    let first = self.eval_int_term(term.args[0], assignment, depth + 1)?;
+                    for &arg in &term.args[1..] {
+                        if self.eval_int_term(arg, assignment, depth + 1)? != first {
+                            return Some(false);
+                        }
+                    }
+                    Some(true)
+                } else if self.terms[term.args[0]].sort == Sort::Bool {
+                    let first = self.eval_bool_term(term.args[0], assignment, depth + 1)?;
+                    for &arg in &term.args[1..] {
+                        if self.eval_bool_term(arg, assignment, depth + 1)? != first {
+                            return Some(false);
+                        }
+                    }
+                    Some(true)
+                } else {
+                    None
+                }
+            }
+            Head::Distinct if term.args.len() >= 2 => {
+                if self.terms[term.args[0]].sort != Sort::Int {
+                    return None;
+                }
+                let mut values = Vec::new();
+                for &arg in &term.args {
+                    values.push(self.eval_int_term(arg, assignment, depth + 1)?);
+                }
+                for i in 0..values.len() {
+                    for j in i + 1..values.len() {
+                        if values[i] == values[j] {
+                            return Some(false);
+                        }
+                    }
+                }
+                Some(true)
+            }
+            Head::Ite if term.args.len() == 3 => {
+                let cond = self.eval_bool_term(term.args[0], assignment, depth + 1)?;
+                self.eval_bool_term(
+                    if cond { term.args[1] } else { term.args[2] },
+                    assignment,
+                    depth + 1,
+                )
+            }
+            _ => None,
+        }
+    }
+
+    /// A candidate assignment is a genuine model of this
+    /// oracle branch only for a pure Int/Bool step where
+    /// every decided Bool term evaluates to its truth,
+    /// merged classes agree, disequalities hold, and
+    /// uninterpreted applications are congruent.
+    fn validate_int_model(&self, assignment: &BTreeMap<usize, i128>) -> bool {
+        if self
+            .terms
+            .iter()
+            .any(|t| !matches!(t.sort, Sort::Int | Sort::Bool))
+        {
+            return false;
+        }
+        for id in 0..self.terms.len() {
+            if self.terms[id].sort == Sort::Bool {
+                if let Some(value) = self.truth(id) {
+                    if self.eval_bool_term(id, assignment, 0) != Some(value) {
+                        return false;
+                    }
+                }
+            }
+        }
+        let classes = self.class_map();
+        for members in classes.values() {
+            let mut int_value: Option<i128> = None;
+            for &member in members {
+                if self.terms[member].sort == Sort::Int {
+                    match self.eval_int_term(member, assignment, 0) {
+                        Some(value) => match int_value {
+                            Some(old) if old != value => return false,
+                            _ => int_value = Some(value),
+                        },
+                        None => return false,
+                    }
+                }
+            }
+        }
+        for &(a, b) in &self.diseq {
+            if self.terms[a].sort == Sort::Int && self.terms[b].sort == Sort::Int {
+                match (
+                    self.eval_int_term(a, assignment, 0),
+                    self.eval_int_term(b, assignment, 0),
+                ) {
+                    (Some(x), Some(y)) if x != y => {}
+                    _ => return false,
+                }
+            }
+        }
+        // Congruence for uninterpreted applications and
+        // other base atoms with arguments.
+        for i in 0..self.terms.len() {
+            for j in i + 1..self.terms.len() {
+                let (a, b) = (&self.terms[i], &self.terms[j]);
+                if a.head.key().is_none() || a.head.key() != b.head.key() {
+                    continue;
+                }
+                if a.args.len() != b.args.len() || a.args.is_empty() {
+                    continue;
+                }
+                let args_equal = a.args.iter().zip(b.args.iter()).all(|(&x, &y)| {
+                    match (
+                        self.eval_int_term(x, assignment, 0),
+                        self.eval_int_term(y, assignment, 0),
+                    ) {
+                        (Some(u), Some(v)) => u == v,
+                        _ => self
+                            .eval_bool_term(x, assignment, 0)
+                            .zip(self.eval_bool_term(y, assignment, 0))
+                            .map(|(u, v)| u == v)
+                            .unwrap_or(false),
+                    }
+                });
+                if args_equal && a.sort == Sort::Int {
+                    match (
+                        self.eval_int_term(i, assignment, 0),
+                        self.eval_int_term(j, assignment, 0),
+                    ) {
+                        (Some(u), Some(v)) if u == v => {}
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Bound on a base atom proven by the relaxation, or
+    /// `None` when unbounded beyond the search cap or the
+    /// relaxation cannot decide.
+    fn relaxation_bound(
+        &self,
+        constraints: &[LinConstraint],
+        var: usize,
+        upper: bool,
+    ) -> Option<i128> {
+        // `valid(k)`: k is a proven bound -- for upper,
+        // `var >= k + 1` is infeasible; for lower,
+        // `var <= k - 1` is infeasible.
+        let valid = |k: i128| -> Option<bool> {
+            let mut trial = constraints.to_vec();
+            if upper {
+                trial.push(LinConstraint::Le(
+                    LinExpr::var(var).scale(-1).unwrap_or_default(),
+                    -(k + 1),
+                ));
+            } else {
+                trial.push(LinConstraint::Le(LinExpr::var(var), k - 1));
+            }
+            match lia_feasible(&trial) {
+                TheoryCheck::Unsat => Some(true),
+                TheoryCheck::Sat => Some(false),
+                TheoryCheck::Unknown(_) => None,
+            }
+        };
+        let mut magnitude: i128 = 1;
+        loop {
+            let k = if upper { magnitude } else { -magnitude };
+            if valid(k)? {
+                break;
+            }
+            if magnitude >= 4096 {
+                return None;
+            }
+            magnitude *= 2;
+        }
+        let (mut lo, mut hi) = (-magnitude, magnitude);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if valid(mid)? {
+                if upper {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            } else if upper {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Some(if upper { hi } else { lo })
+    }
+
+    /// Nonlinear leaf decision after the relaxation and
+    /// circuit both report satisfiable. Returns an
+    /// outcome when enumeration proves unsatisfiability
+    /// or a concrete assignment is a genuine model;
+    /// `None` leaves the step abstracted.
+    fn nonlinear_leaf(&mut self) -> Option<OracleOutcome> {
+        let constraints = self.poly_constraints();
+        // Ring identities cancel the nonlinear terms out
+        // of the constraint difference, so also trigger
+        // when any Int term of the step is nonlinear.
+        let term_nonlinear = (0..self.terms.len()).any(|id| {
+            self.terms[id].sort == Sort::Int
+                && self
+                    .poly_expr(id)
+                    .map(|p| p.has_nonlinear())
+                    .unwrap_or(false)
+        });
+        if !term_nonlinear && !constraints.iter().any(|(p, _)| p.has_nonlinear()) {
+            return None;
+        }
+        let mut var_set: BTreeSet<usize> = constraints
+            .iter()
+            .flat_map(|(p, _)| p.base_vars())
+            .collect();
+        if var_set.len() <= 8 {
+            // Constant-difference constraints name no
+            // variable, but a genuine model still assigns
+            // the step's base atoms.
+            for id in 0..self.terms.len() {
+                if self.terms[id].sort == Sort::Int {
+                    if let Some(poly) = self.poly_expr(id) {
+                        var_set.extend(poly.base_vars());
+                    }
+                }
+            }
+        }
+        let base_vars: Vec<usize> = var_set.into_iter().collect();
+        if base_vars.is_empty() || base_vars.len() > 8 {
+            return None;
+        }
+        let satisfies = |assignment: &BTreeMap<usize, i128>| -> bool {
+            constraints.iter().all(|(poly, cmp)| {
+                poly.eval(assignment)
+                    .map(|value| cmp.holds(value))
+                    .unwrap_or(true)
+            })
+        };
+        // Bounded enumeration with relaxation-proven
+        // bounds: no assignment in the box satisfies the
+        // polynomial constraints, so the branch is unsat.
+        let relaxation = self.lia_constraints(&[]);
+        let mut ranges: Vec<(i128, i128)> = Vec::new();
+        let mut bounded = true;
+        for &var in &base_vars {
+            match (
+                self.relaxation_bound(&relaxation, var, false),
+                self.relaxation_bound(&relaxation, var, true),
+            ) {
+                (Some(lo), Some(hi)) if lo <= hi => ranges.push((lo, hi)),
+                _ => {
+                    bounded = false;
+                    break;
+                }
+            }
+        }
+        if bounded {
+            let combos: Option<usize> = ranges.iter().try_fold(1usize, |acc, (lo, hi)| {
+                let span = usize::try_from(hi - lo + 1).ok()?;
+                acc.checked_mul(span)
+            });
+            if let Some(combos) = combos.filter(|c| *c <= MAX_ENUM_COMBOS) {
+                let _ = combos;
+                let mut indices = vec![0usize; base_vars.len()];
+                loop {
+                    let assignment: BTreeMap<usize, i128> = base_vars
+                        .iter()
+                        .zip(ranges.iter())
+                        .zip(indices.iter())
+                        .map(|((&var, &(lo, _)), &idx)| (var, lo + idx as i128))
+                        .collect();
+                    if satisfies(&assignment) {
+                        if self.validate_int_model(&assignment) {
+                            let mut flags = self.abstracted.clone();
+                            flags.remove(NONLINEAR_REASON);
+                            flags.remove(DIVMOD_REASON);
+                            return Some(OracleOutcome::Sat(flags));
+                        }
+                        return None;
+                    }
+                    // Odometer increment.
+                    let mut pos = 0;
+                    loop {
+                        if pos >= base_vars.len() {
+                            return Some(OracleOutcome::Unsat);
+                        }
+                        indices[pos] += 1;
+                        let span = (ranges[pos].1 - ranges[pos].0 + 1) as usize;
+                        if indices[pos] < span {
+                            break;
+                        }
+                        indices[pos] = 0;
+                        pos += 1;
+                    }
+                }
+            }
+        }
+        // Small-value candidate search for a genuine
+        // counterexample when enumeration cannot prove
+        // unsatisfiability.
+        let mut values: BTreeSet<i128> = (-4..=4).collect();
+        for term in &self.terms {
+            if let Some(v) = term.expr.atom().and_then(numeral_value) {
+                if v.abs() <= 64 {
+                    values.insert(v - 1);
+                    values.insert(v);
+                    values.insert(v + 1);
+                }
+            }
+        }
+        let values: Vec<i128> = values.into_iter().take(17).collect();
+        let combos = values
+            .len()
+            .checked_pow(base_vars.len() as u32)
+            .unwrap_or(usize::MAX);
+        if combos > MAX_ENUM_COMBOS {
+            return None;
+        }
+        let mut indices = vec![0usize; base_vars.len()];
+        loop {
+            let assignment: BTreeMap<usize, i128> = base_vars
+                .iter()
+                .zip(indices.iter())
+                .map(|(&var, &idx)| (var, values[idx]))
+                .collect();
+            if satisfies(&assignment) && self.validate_int_model(&assignment) {
+                let mut flags = self.abstracted.clone();
+                flags.remove(NONLINEAR_REASON);
+                flags.remove(DIVMOD_REASON);
+                return Some(OracleOutcome::Sat(flags));
+            }
+            let mut pos = 0;
+            loop {
+                if pos >= base_vars.len() {
+                    return None;
+                }
+                indices[pos] += 1;
+                if indices[pos] < values.len() {
+                    break;
+                }
+                indices[pos] = 0;
+                pos += 1;
+            }
+        }
+    }
+
+    /// One sign branch on a monomial base atom whose sign
+    /// is undecided, or `None`. Product monotonicity
+    /// lemmas use the decided sign in each branch.
+    fn nonlinear_sign_branch(&mut self) -> Option<Vec<Box<dyn Fn(&mut Oracle)>>> {
+        let constraints = self.poly_constraints();
+        let mut vars: BTreeSet<usize> = BTreeSet::new();
+        for (poly, _) in &constraints {
+            for monomial in poly.coeffs.keys() {
+                if monomial.len() >= 2 {
+                    vars.extend(monomial.iter().copied());
+                }
+            }
+        }
+        for var in vars {
+            if var >= self.terms.len() {
+                continue;
+            }
+            let expr = sexpr_list(vec![
+                sexpr_atom(">="),
+                self.terms[var].expr.clone(),
+                sexpr_atom("0"),
+            ]);
+            // Already decided?
+            let key = format!("{}|{:?}", expr.print(), Sort::Bool);
+            if let Some(&id) = self.index.get(&key) {
+                if self.truth(id).is_some() {
+                    continue;
+                }
+            }
+            return Some(vec![
+                Box::new(move |o: &mut Oracle| {
+                    let id = o.register(&expr, Some(Sort::Bool), 0);
+                    let target = o.true_id;
+                    o.union(id, target);
+                }),
+                Box::new(move |o: &mut Oracle| {
+                    let expr = sexpr_list(vec![
+                        sexpr_atom(">="),
+                        o.terms[var].expr.clone(),
+                        sexpr_atom("0"),
+                    ]);
+                    let id = o.register(&expr, Some(Sort::Bool), 0);
+                    let target = o.false_id;
+                    o.union(id, target);
+                }),
+            ]);
+        }
+        None
+    }
+}
+
+// ---------- FP arithmetic circuits ----------
+//
+// Exact IEEE arithmetic over bit patterns, built as
+// gate circuits in the BV blaster. The arithmetic term
+// itself registers as a fresh pattern variable; the
+// circuit check adds a linking constraint: either the
+// operation's NaN case holds and the pattern is an
+// arbitrary NaN (SMT-LIB has one NaN value, its bit
+// pattern is not specified), or the pattern equals the
+// computed result. Rounding is exact for all five
+// modes: producers hand `fp_round_pack` a magnitude
+// integer `m`, a scale exponent, and a sticky bit
+// meaning the true magnitude lies in `[m, m+1)` units
+// of the scale (strictly above `m` when sticky is set).
+// Producers guarantee sticky implies `m` has at least
+// `sb + 1` significant bits, so the sticky fraction is
+// always below the rounding position.
+
+type Bits = Vec<i32>;
+
+fn bits_const(value: u128, width: usize) -> Bits {
+    (0..width)
+        .map(|i| {
+            if i < 128 && (value >> i) & 1 == 1 {
+                BV_TRUE
+            } else {
+                BV_FALSE
+            }
+        })
+        .collect()
+}
+
+fn bits_extend(bits: &[i32], width: usize, sign: bool) -> Bits {
+    let fill = if sign {
+        *bits.last().unwrap_or(&BV_FALSE)
+    } else {
+        BV_FALSE
+    };
+    (0..width)
+        .map(|i| bits.get(i).copied().unwrap_or(fill))
+        .collect()
+}
+
+fn bits_ite(blaster: &mut Blaster, cond: i32, a: &[i32], b: &[i32]) -> Bits {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| gate_ite!(blaster, cond, x, y))
+        .collect()
+}
+
+fn bits_and(blaster: &mut Blaster, a: &[i32], b: &[i32]) -> Bits {
+    a.iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| gate_and!(blaster, x, y))
+        .collect()
+}
+
+fn bits_not(bits: &[i32]) -> Bits {
+    bits.iter().map(|b| -b).collect()
+}
+
+fn bits_is_zero(blaster: &mut Blaster, bits: &[i32]) -> i32 {
+    let mut acc = BV_TRUE;
+    for &bit in bits {
+        acc = gate_and!(blaster, acc, -bit);
+    }
+    acc
+}
+
+fn bits_nonzero(blaster: &mut Blaster, bits: &[i32]) -> i32 {
+    -bits_is_zero(blaster, bits)
+}
+
+fn bits_ult(blaster: &mut Blaster, a: &[i32], b: &[i32]) -> i32 {
+    let width = a.len().max(b.len());
+    let a = bits_extend(a, width, false);
+    let b = bits_extend(b, width, false);
+    blaster.ult_bits(&a, &b)
+}
+
+fn bits_ule(blaster: &mut Blaster, a: &[i32], b: &[i32]) -> i32 {
+    -bits_ult(blaster, b, a)
+}
+
+fn bits_slt(blaster: &mut Blaster, a: &[i32], b: &[i32]) -> i32 {
+    let width = a.len().max(b.len());
+    let mut a = bits_extend(a, width, true);
+    let mut b = bits_extend(b, width, true);
+    if let Some(msb) = a.last_mut() {
+        *msb = -*msb;
+    }
+    if let Some(msb) = b.last_mut() {
+        *msb = -*msb;
+    }
+    blaster.ult_bits(&a, &b)
+}
+
+fn bits_sle(blaster: &mut Blaster, a: &[i32], b: &[i32]) -> i32 {
+    -bits_slt(blaster, b, a)
+}
+
+fn bits_add(blaster: &mut Blaster, a: &[i32], b: &[i32], width: usize) -> Bits {
+    let a = bits_extend(a, width, false);
+    let b = bits_extend(b, width, false);
+    blaster.add_bits(&a, &b, BV_FALSE).0
+}
+
+fn bits_sub(blaster: &mut Blaster, a: &[i32], b: &[i32], width: usize) -> Bits {
+    let a = bits_extend(a, width, false);
+    let b = bits_extend(b, width, false);
+    blaster.sub_bits(&a, &b)
+}
+
+/// Signed exponent arithmetic at a fixed width.
+fn exp_const(value: i128, width: usize) -> Bits {
+    bits_const(value as u128, width)
+}
+
+fn exp_add(blaster: &mut Blaster, a: &[i32], b: &[i32]) -> Bits {
+    let width = a.len();
+    let b = bits_extend(b, width, true);
+    blaster.add_bits(a, &b, BV_FALSE).0
+}
+
+fn exp_sub(blaster: &mut Blaster, a: &[i32], b: &[i32]) -> Bits {
+    let width = a.len();
+    let b = bits_extend(b, width, true);
+    blaster.sub_bits(a, &b)
+}
+
+fn exp_max(blaster: &mut Blaster, a: &[i32], b: &[i32]) -> Bits {
+    let lt = bits_slt(blaster, a, b);
+    bits_ite!(blaster, lt, b, a)
+}
+
+/// Position of the highest set bit (0 for zero), as a
+/// 16-bit unsigned value.
+fn bits_bitlen(blaster: &mut Blaster, bits: &[i32]) -> Bits {
+    let mut pos = bits_const(0, 16);
+    for (i, &bit) in bits.iter().enumerate() {
+        let candidate = bits_const(i as u128, 16);
+        pos = bits_ite!(blaster, bit, &candidate, &pos);
+    }
+    pos
+}
+
+/// Shift right by a signed amount (amount <= 0 shifts
+/// nothing), returning the shifted value at the same
+/// width and a sticky bit for dropped nonzero bits.
+fn bits_shift_right_sticky(blaster: &mut Blaster, bits: &[i32], amount: &[i32]) -> (Bits, i32) {
+    let width = bits.len();
+    let ew = amount.len();
+    let cap = exp_const(width as i128 + 1, ew);
+    let over = bits_slt(blaster, &cap, amount);
+    let capped = bits_ite!(blaster, over, &cap, amount);
+    let nonpos = bits_sle(blaster, amount, &exp_const(0, ew));
+    let amt = bits_ite!(blaster, nonpos, &exp_const(0, ew), &capped);
+    let amt_ext = bits_extend(&amt, width.max(ew), false);
+    let shifted = blaster.shift_bits(bits, &amt_ext, ShiftKind::RightLogical);
+    // Dropped bits: bits below the shift amount.
+    let one = bits_const(1, width + 1);
+    let amt_wide = bits_extend(&amt, width + 1, false);
+    let shifted_one = blaster.shift_bits(&one, &amt_wide, ShiftKind::Left);
+    let mask = bits_sub!(blaster, &shifted_one, &bits_const(1, width + 1), width + 1);
+    let dropped = bits_and!(blaster, &bits_extend(bits, width + 1, false), &mask);
+    let sticky = bits_nonzero(blaster, &dropped);
+    (shifted, sticky)
+}
+
+/// Align a magnitude integer to a target scale:
+/// `shift_right` is the signed amount to shift right
+/// (negative shifts left into the output width; the
+/// caller guarantees the value fits). Returns the
+/// aligned value and the sticky bit for dropped bits.
+fn bits_align(
+    blaster: &mut Blaster,
+    bits: &[i32],
+    shift_right: &[i32],
+    out_width: usize,
+) -> (Bits, i32) {
+    let ew = shift_right.len();
+    // Shift right at the input width first: truncating
+    // to the output width before shifting would drop
+    // the high bits the shift is meant to keep. The
+    // caller guarantees the shifted value fits.
+    let (right_full, sticky) = bits_shift_right_sticky(blaster, bits, shift_right);
+    let right = bits_extend(&right_full, out_width, false);
+    let extended = bits_extend(bits, out_width, false);
+    let neg_amount = blaster.neg_bits(shift_right);
+    let left_amount = bits_extend(&neg_amount, out_width.max(ew), false);
+    let left = blaster.shift_bits(&extended, &left_amount, ShiftKind::Left);
+    let go_right = bits_sle(blaster, &exp_const(0, ew), shift_right);
+    let aligned = bits_ite!(blaster, go_right, &right, &left);
+    let sticky = gate_and!(blaster, sticky, go_right);
+    (aligned, sticky)
+}
+
+struct FpUnpack {
+    sign: i32,
+    #[allow(dead_code)]
+    exp_field: Bits,
+    #[allow(dead_code)]
+    frac: Bits,
+    sig: Bits,
+    /// Effective biased exponent (1 for subnormal/zero).
+    e_eff: Bits,
+    /// Normalized significand (top bit set) and its
+    /// biased exponent; meaningful for finite nonzero.
+    sig_norm: Bits,
+    e_norm: Bits,
+    is_nan: i32,
+    is_inf: i32,
+    is_zero: i32,
+    ew: usize,
+}
+
+fn fp_unpack(blaster: &mut Blaster, pattern: &[i32], eb: usize, sb: usize) -> FpUnpack {
+    let ew = (eb + 6).max(16);
+    let frac: Bits = pattern[..sb - 1].to_vec();
+    let exp_field: Bits = pattern[sb - 1..sb - 1 + eb].to_vec();
+    let sign = pattern[eb + sb - 1];
+    let exp_zero = bits_is_zero(blaster, &exp_field);
+    let exp_ones = bits_is_zero(blaster, &bits_not(&exp_field));
+    let frac_zero = bits_is_zero(blaster, &frac);
+    let is_nan = gate_and!(blaster, exp_ones, -frac_zero);
+    let is_inf = gate_and!(blaster, exp_ones, frac_zero);
+    let is_zero = gate_and!(blaster, exp_zero, frac_zero);
+    let hidden = -exp_zero;
+    let mut sig = frac.clone();
+    sig.push(hidden);
+    let e_eff = bits_ite!(
+        blaster,
+        exp_zero,
+        &exp_const(1, ew),
+        &bits_extend(&exp_field, ew, false),
+    );
+    // Normalize the significand for mul/div/sqrt.
+    let pos = bits_bitlen(blaster, &sig);
+    let shift = exp_sub!(
+        blaster,
+        &exp_const(sb as i128 - 1, ew),
+        &bits_extend(&pos, ew, false),
+    );
+    let (sig_norm, _) = bits_align!(blaster, &sig, &blaster.neg_bits(&shift), sb);
+    let e_norm = exp_sub!(blaster, &e_eff, &shift);
+    FpUnpack {
+        sign,
+        exp_field,
+        frac,
+        sig,
+        e_eff,
+        sig_norm,
+        e_norm,
+        is_nan,
+        is_inf,
+        is_zero,
+        ew,
+    }
+}
+
+fn fp_pattern_const(sign: i32, exp_field: u128, frac: u128, eb: usize, sb: usize) -> Bits {
+    let mut out = bits_const(frac, sb - 1);
+    out.extend(bits_const(exp_field, eb));
+    out.push(sign);
+    out
+}
+
+fn fp_zero_pattern(sign: i32, eb: usize, sb: usize) -> Bits {
+    fp_pattern_const(sign, 0, 0, eb, sb)
+}
+
+fn fp_inf_pattern(sign: i32, eb: usize, sb: usize) -> Bits {
+    fp_pattern_const(sign, (1u128 << eb) - 1, 0, eb, sb)
+}
+
+fn fp_max_pattern(sign: i32, eb: usize, sb: usize) -> Bits {
+    fp_pattern_const(sign, (1u128 << eb) - 2, (1u128 << (sb - 1)) - 1, eb, sb)
+}
+
+/// Rounding increment decision from guard/round/sticky
+/// fraction bits below the target ulp.
+fn fp_round_increment(
+    blaster: &mut Blaster,
+    rm: &str,
+    sign: i32,
+    guard: i32,
+    round: i32,
+    sticky: i32,
+    lsb: i32,
+) -> i32 {
+    let any = gate_or!(blaster, guard, gate_or!(blaster, round, sticky));
+    match rm {
+        "roundNearestTiesToEven" | "RNE" => {
+            let rest = gate_or!(blaster, round, gate_or!(blaster, sticky, lsb));
+            gate_and!(blaster, guard, rest)
+        }
+        "roundNearestTiesToAway" | "RNA" => guard,
+        "roundTowardPositive" | "RTP" => gate_and!(blaster, -sign, any),
+        "roundTowardNegative" | "RTN" => gate_and!(blaster, sign, any),
+        _ => BV_FALSE, // roundTowardZero
+    }
+}
+
+/// Round a magnitude `m * 2^e_lsb` (plus sticky fraction
+/// below one unit of `m`) to the format, with the given
+/// sign. Exact for every rounding mode, subnormals,
+/// underflow to signed zero, and overflow to infinity
+/// or max-finite per the mode.
+fn fp_round_pack(
+    blaster: &mut Blaster,
+    sign: i32,
+    m: &[i32],
+    e_lsb: &[i32],
+    sticky: i32,
+    rm: &str,
+    eb: usize,
+    sb: usize,
+) -> Bits {
+    let ew = e_lsb.len();
+    let bias: i128 = (1i128 << (eb - 1)) - 1;
+    let emin = 1 - bias;
+    let emax = bias;
+    let pos = bits_bitlen(blaster, m);
+    let e_norm = exp_add!(blaster, e_lsb, &bits_extend(&pos, ew, false));
+    let e_base = exp_max!(blaster, &e_norm, &exp_const(emin, ew));
+    // Shift so the kept field is significand + guard +
+    // round bits.
+    let shift = exp_sub!(
+        blaster,
+        &exp_sub!(blaster, &e_base, &exp_const(sb as i128 - 1, ew)),
+        &exp_add!(blaster, e_lsb, &exp_const(2, ew)),
+    );
+    let (aligned, dropped) = bits_align!(blaster, m, &shift, sb + 3);
+    let sticky_total = gate_or!(blaster, sticky, dropped);
+    let increment = fp_round_increment(
+        blaster,
+        rm,
+        sign,
+        aligned[1],
+        aligned[0],
+        sticky_total,
+        aligned[2],
+    );
+    let inc_bits = {
+        let mut v = bits_const(0, sb + 3);
+        v[2] = increment;
+        v
+    };
+    let rounded = bits_add!(blaster, &aligned, &inc_bits, sb + 3);
+    let s: Bits = rounded[2..].to_vec(); // sb + 1 bits
+    let overflow_sig = s[sb];
+    let s_shifted: Bits = {
+        let mut v = s[1..].to_vec();
+        v.push(BV_FALSE);
+        v
+    };
+    let s_final = bits_ite!(blaster, overflow_sig, &s_shifted, &s);
+    let e_final = exp_add!(blaster, &e_norm, &bits_extend(&[overflow_sig], ew, false));
+    let is_zero = bits_is_zero(blaster, &s_final);
+    let overflow = gate_and!(
+        blaster,
+        bits_slt(blaster, &exp_const(emax, ew), &e_final),
+        -is_zero
+    );
+    // Normal / subnormal pack.
+    let e_pack = exp_max!(blaster, &e_final, &exp_const(emin, ew));
+    let exp_field_full = exp_add!(blaster, &e_pack, &exp_const(bias, ew));
+    let is_sub = bits_ult(blaster, &s_final, &bits_const(1u128 << (sb - 1), sb + 1));
+    let exp_bits = bits_ite!(
+        blaster,
+        is_sub,
+        &bits_const(0, eb),
+        &exp_field_full[..eb].to_vec(),
+    );
+    let mut pattern: Bits = s_final[..sb - 1].to_vec();
+    pattern.extend(exp_bits);
+    pattern.push(sign);
+    // Overflow result per rounding mode and sign.
+    let to_inf = match rm {
+        "roundTowardZero" | "RTZ" => BV_FALSE,
+        "roundTowardPositive" | "RTP" => -sign,
+        "roundTowardNegative" | "RTN" => sign,
+        _ => BV_TRUE,
+    };
+    let overflow_pattern = bits_ite!(
+        blaster,
+        to_inf,
+        &fp_inf_pattern(sign, eb, sb),
+        &fp_max_pattern(sign, eb, sb),
+    );
+    let nonzero = bits_ite!(blaster, overflow, &overflow_pattern, &pattern);
+    bits_ite!(blaster, is_zero, &fp_zero_pattern(sign, eb, sb), &nonzero)
+}
+
+/// Add two exact finite magnitudes with signs:
+/// `sign_a * m_a * 2^e_a + sign_b * m_b * 2^e_b`,
+/// rounded. `zero_sign` is the sign of an exact zero
+/// result (the caller applies the IEEE zero-sign rule).
+#[allow(clippy::too_many_arguments)]
+fn fp_add_finite(
+    blaster: &mut Blaster,
+    sign_a: i32,
+    m_a: &[i32],
+    e_a: &[i32],
+    sign_b: i32,
+    m_b: &[i32],
+    e_b: &[i32],
+    zero_sign: i32,
+    rm: &str,
+    eb: usize,
+    sb: usize,
+) -> Bits {
+    let ew = e_a.len();
+    let max_w = m_a.len().max(m_b.len());
+    let out_w = max_w + 5;
+    let top_a = exp_add!(blaster, e_a, &exp_const(m_a.len() as i128, ew));
+    let top_b = exp_add!(blaster, e_b, &exp_const(m_b.len() as i128, ew));
+    let top = exp_max!(blaster, &top_a, &top_b);
+    let scale = exp_sub!(blaster, &top, &exp_const(out_w as i128 - 1, ew));
+    let shift_a = exp_sub!(blaster, &scale, e_a);
+    let shift_b = exp_sub!(blaster, &scale, e_b);
+    let (aligned_a, sticky_a) = bits_align!(blaster, m_a, &shift_a, out_w);
+    let (aligned_b, sticky_b) = bits_align!(blaster, m_b, &shift_b, out_w);
+    let same_sign = -gate_xor!(blaster, sign_a, sign_b);
+    // Same sign: magnitude sum.
+    let sum = bits_add!(blaster, &aligned_a, &aligned_b, out_w + 1);
+    let sum_sticky = gate_or!(blaster, sticky_a, sticky_b);
+    // Different signs: magnitude difference. The sticky
+    // tail makes the aligned value a strict lower bound,
+    // so magnitude comparison is lexicographic on
+    // (aligned, sticky).
+    let a_gt = {
+        let gt = bits_ult(blaster, &aligned_b, &aligned_a);
+        let eq = blaster.eq_bits(&aligned_a, &aligned_b);
+        let sticky_gt = gate_and!(blaster, sticky_a, -sticky_b);
+        gate_or!(blaster, gt, gate_and!(blaster, eq, sticky_gt))
+    };
+    let larger = bits_ite!(blaster, a_gt, &aligned_a, &aligned_b);
+    let smaller = bits_ite!(blaster, a_gt, &aligned_b, &aligned_a);
+    let smaller_sticky = gate_ite!(blaster, a_gt, sticky_b, sticky_a);
+    let diff = bits_sub!(blaster, &larger, &smaller, out_w + 1);
+    // diff - delta, delta in (0,1): represent as
+    // (diff - 1) + (1 - delta), a sticky fraction.
+    let diff_minus_one = bits_sub!(blaster, &diff, &bits_const(1, out_w + 1), out_w + 1);
+    let diff_m = bits_ite!(blaster, smaller_sticky, &diff_minus_one, &diff);
+    let diff_sign = gate_ite!(blaster, a_gt, sign_a, sign_b);
+    let m = bits_ite!(blaster, same_sign, &sum, &diff_m);
+    let sticky = gate_ite!(blaster, same_sign, sum_sticky, smaller_sticky);
+    let sign = gate_ite!(blaster, same_sign, sign_a, diff_sign);
+    let is_zero = gate_and!(blaster, bits_is_zero(blaster, &m), -sticky);
+    let packed = fp_round_pack!(blaster, sign, &m, &scale, sticky, rm, eb, sb);
+    bits_ite!(
+        blaster,
+        is_zero,
+        &fp_zero_pattern(zero_sign, eb, sb),
+        &packed,
+    )
+}
+
+fn fp_rm_of(term: &TermInfo) -> Option<String> {
+    term.expr
+        .items()
+        .get(1)
+        .and_then(|e| e.atom())
+        .filter(|a| ROUNDING_MODES.contains(a))
+        .map(str::to_string)
+}
+
+fn fp_format_supported(eb: usize, sb: usize) -> bool {
+    (2..=32).contains(&eb) && (2..=256).contains(&sb) && eb + sb <= 256
+}
+
+impl Oracle {
+    fn fp_pattern_bits(&mut self, blaster: &mut Blaster, id: usize) -> Option<Bits> {
+        let pattern = self.fp_pattern(id);
+        blaster.bits_of_bv_expr(&pattern).ok()
+    }
+
+    /// Exact circuit for an FP arithmetic / conversion
+    /// term: `(nan_case, computed_pattern)`. `None` is
+    /// outside the supported fragment (the caller records
+    /// abstraction; the pattern stays a fresh variable).
+    fn fp_arith_bits(&mut self, blaster: &mut Blaster, id: usize) -> Option<(i32, Bits)> {
+        let term = self.terms[id].clone();
+        let Sort::Fp(eb, sb) = term.sort else {
+            return None;
+        };
+        if !fp_format_supported(eb, sb) {
+            return None;
+        }
+        let Head::FpOp(op) = &term.head else {
+            return None;
+        };
+        let bias: i128 = (1i128 << (eb - 1)) - 1;
+        match op.as_str() {
+            "fp.add" | "fp.sub" if term.args.len() == 3 => {
+                let rm = fp_rm_of(&term)?;
+                let mut pa = self.fp_pattern_bits(blaster, term.args[1])?;
+                let mut pb = self.fp_pattern_bits(blaster, term.args[2])?;
+                if op == "fp.add" {
+                    let items = term.expr.items();
+                    if items.len() == 4 && items[2].print() > items[3].print() {
+                        std::mem::swap(&mut pa, &mut pb);
+                    }
+                }
+                let a = fp_unpack(blaster, &pa, eb, sb);
+                let b = fp_unpack(blaster, &pb, eb, sb);
+                let ew = a.ew;
+                let sign_b = if op == "fp.sub" { -b.sign } else { b.sign };
+                let inf_conflict = gate_and!(
+                    blaster,
+                    a.is_inf,
+                    gate_and!(blaster, b.is_inf, gate_xor!(blaster, a.sign, sign_b)),
+                );
+                let nan_case =
+                    gate_or!(blaster, gate_or!(blaster, a.is_nan, b.is_nan), inf_conflict);
+                let inf_case = gate_or!(blaster, a.is_inf, b.is_inf);
+                let inf_sign = gate_ite!(blaster, a.is_inf, a.sign, sign_b);
+                let e_a = exp_sub!(blaster, &a.e_eff, &exp_const(bias + sb as i128 - 1, ew));
+                let e_b = exp_sub!(blaster, &b.e_eff, &exp_const(bias + sb as i128 - 1, ew));
+                let zero_sign = {
+                    let same = -gate_xor!(blaster, a.sign, sign_b);
+                    let rtn = if matches!(rm.as_str(), "roundTowardNegative" | "RTN") {
+                        BV_TRUE
+                    } else {
+                        BV_FALSE
+                    };
+                    gate_ite!(blaster, same, a.sign, rtn)
+                };
+                let finite = fp_add_finite!(
+                    blaster, a.sign, &a.sig, &e_a, sign_b, &b.sig, &e_b, zero_sign, &rm, eb, sb,
+                );
+                let computed = bits_ite!(
+                    blaster,
+                    inf_case,
+                    &fp_inf_pattern(inf_sign, eb, sb),
+                    &finite,
+                );
+                Some((nan_case, computed))
+            }
+            "fp.mul" if term.args.len() == 3 => {
+                let rm = fp_rm_of(&term)?;
+                let mut pa = self.fp_pattern_bits(blaster, term.args[1])?;
+                let mut pb = self.fp_pattern_bits(blaster, term.args[2])?;
+                {
+                    let items = term.expr.items();
+                    if items.len() == 4 && items[2].print() > items[3].print() {
+                        std::mem::swap(&mut pa, &mut pb);
+                    }
+                }
+                let a = fp_unpack(blaster, &pa, eb, sb);
+                let b = fp_unpack(blaster, &pb, eb, sb);
+                let ew = a.ew;
+                let sign = gate_xor!(blaster, a.sign, b.sign);
+                let inf_zero = gate_or!(
+                    blaster,
+                    gate_and!(blaster, a.is_inf, b.is_zero),
+                    gate_and!(blaster, b.is_inf, a.is_zero),
+                );
+                let nan_case = gate_or!(blaster, gate_or!(blaster, a.is_nan, b.is_nan), inf_zero);
+                let inf_case = gate_or!(blaster, a.is_inf, b.is_inf);
+                let zero_case = gate_or!(blaster, a.is_zero, b.is_zero);
+                let m = {
+                    let ae = bits_extend(&a.sig, 2 * sb, false);
+                    let be = bits_extend(&b.sig, 2 * sb, false);
+                    blaster.mul_bits(&ae, &be)
+                };
+                let e = exp_sub!(
+                    blaster,
+                    &exp_add!(blaster, &a.e_eff, &b.e_eff),
+                    &exp_const(2 * bias + 2 * (sb as i128 - 1), ew),
+                );
+                let finite = fp_round_pack!(blaster, sign, &m, &e, BV_FALSE, &rm, eb, sb);
+                let computed = bits_ite!(
+                    blaster,
+                    inf_case,
+                    &fp_inf_pattern(sign, eb, sb),
+                    &bits_ite!(blaster, zero_case, &fp_zero_pattern(sign, eb, sb), &finite),
+                );
+                Some((nan_case, computed))
+            }
+            "fp.div" if term.args.len() == 3 => {
+                let rm = fp_rm_of(&term)?;
+                let pa = self.fp_pattern_bits(blaster, term.args[1])?;
+                let pb = self.fp_pattern_bits(blaster, term.args[2])?;
+                let a = fp_unpack(blaster, &pa, eb, sb);
+                let b = fp_unpack(blaster, &pb, eb, sb);
+                let ew = a.ew;
+                let sign = gate_xor!(blaster, a.sign, b.sign);
+                let nan_case = gate_or!(
+                    blaster,
+                    gate_or!(blaster, a.is_nan, b.is_nan),
+                    gate_or!(
+                        blaster,
+                        gate_and!(blaster, a.is_inf, b.is_inf),
+                        gate_and!(blaster, a.is_zero, b.is_zero),
+                    ),
+                );
+                let inf_case =
+                    gate_or!(blaster, a.is_inf, gate_and!(blaster, -a.is_zero, b.is_zero));
+                let zero_case = gate_or!(blaster, a.is_zero, b.is_inf);
+                let width = 2 * sb + 2;
+                let numerator = {
+                    let mut v = bits_const(0, sb + 2);
+                    v.extend(a.sig_norm.iter().copied());
+                    bits_extend(&v, width, false)
+                };
+                let divisor = bits_extend(&b.sig_norm, width, false);
+                let (quot, rem) = blaster.divmod_unsigned(&numerator, &divisor);
+                let sticky = bits_nonzero(blaster, &rem);
+                let e = exp_sub!(
+                    blaster,
+                    &exp_sub!(blaster, &a.e_norm, &b.e_norm),
+                    &exp_const(sb as i128 + 2, ew),
+                );
+                let finite = fp_round_pack!(blaster, sign, &quot, &e, sticky, &rm, eb, sb);
+                let computed = bits_ite!(
+                    blaster,
+                    inf_case,
+                    &fp_inf_pattern(sign, eb, sb),
+                    &bits_ite!(blaster, zero_case, &fp_zero_pattern(sign, eb, sb), &finite),
+                );
+                Some((nan_case, computed))
+            }
+            "fp.fma" if term.args.len() == 4 => {
+                let rm = fp_rm_of(&term)?;
+                let pa = self.fp_pattern_bits(blaster, term.args[1])?;
+                let pb = self.fp_pattern_bits(blaster, term.args[2])?;
+                let pc = self.fp_pattern_bits(blaster, term.args[3])?;
+                let a = fp_unpack(blaster, &pa, eb, sb);
+                let b = fp_unpack(blaster, &pb, eb, sb);
+                let c = fp_unpack(blaster, &pc, eb, sb);
+                let ew = a.ew;
+                let prod_sign = gate_xor!(blaster, a.sign, b.sign);
+                let prod_nan = gate_or!(
+                    blaster,
+                    gate_and!(blaster, a.is_inf, b.is_zero),
+                    gate_and!(blaster, b.is_inf, a.is_zero),
+                );
+                let prod_inf = gate_or!(blaster, a.is_inf, b.is_inf);
+                let inf_conflict = gate_and!(
+                    blaster,
+                    prod_inf,
+                    gate_and!(blaster, c.is_inf, gate_xor!(blaster, prod_sign, c.sign)),
+                );
+                let nan_case = gate_or!(
+                    blaster,
+                    gate_or!(blaster, a.is_nan, gate_or!(blaster, b.is_nan, c.is_nan)),
+                    gate_or!(blaster, prod_nan, inf_conflict),
+                );
+                let inf_case = gate_or!(blaster, prod_inf, c.is_inf);
+                let inf_sign = gate_ite!(blaster, prod_inf, prod_sign, c.sign);
+                let m_prod = {
+                    let ae = bits_extend(&a.sig, 2 * sb, false);
+                    let be = bits_extend(&b.sig, 2 * sb, false);
+                    blaster.mul_bits(&ae, &be)
+                };
+                let e_prod = exp_sub!(
+                    blaster,
+                    &exp_add!(blaster, &a.e_eff, &b.e_eff),
+                    &exp_const(2 * bias + 2 * (sb as i128 - 1), ew),
+                );
+                let e_c = exp_sub!(blaster, &c.e_eff, &exp_const(bias + sb as i128 - 1, ew));
+                let zero_sign = {
+                    let same = -gate_xor!(blaster, prod_sign, c.sign);
+                    let rtn = if matches!(rm.as_str(), "roundTowardNegative" | "RTN") {
+                        BV_TRUE
+                    } else {
+                        BV_FALSE
+                    };
+                    gate_ite!(blaster, same, prod_sign, rtn)
+                };
+                let finite = fp_add_finite!(
+                    blaster, prod_sign, &m_prod, &e_prod, c.sign, &c.sig, &e_c, zero_sign, &rm, eb,
+                    sb,
+                );
+                let computed = bits_ite!(
+                    blaster,
+                    inf_case,
+                    &fp_inf_pattern(inf_sign, eb, sb),
+                    &finite,
+                );
+                Some((nan_case, computed))
+            }
+            "fp.sqrt" if term.args.len() == 2 => {
+                let rm = fp_rm_of(&term)?;
+                let pa = self.fp_pattern_bits(blaster, term.args[1])?;
+                let a = fp_unpack(blaster, &pa, eb, sb);
+                let ew = a.ew;
+                let negative = gate_and!(blaster, a.sign, -a.is_zero);
+                let nan_case = gate_or!(blaster, a.is_nan, negative);
+                // Parity adjustment: make the unbiased
+                // exponent even.
+                let e_unbiased = exp_sub!(blaster, &a.e_norm, &exp_const(bias, ew));
+                let odd = e_unbiased[0];
+                let sig_adj = {
+                    let shifted: Bits = {
+                        let mut v = vec![BV_FALSE];
+                        v.extend(a.sig_norm.iter().copied());
+                        v
+                    };
+                    bits_ite!(
+                        blaster,
+                        odd,
+                        &shifted,
+                        &bits_extend(&a.sig_norm, sb + 1, false),
+                    )
+                };
+                let e_adj = exp_sub!(blaster, &e_unbiased, &bits_extend(&[odd], ew, false));
+                // Radicand sig_adj << (sb + 3), root has
+                // sb + 2 bits.
+                let n = sb + 2;
+                let radicand = {
+                    let mut v = bits_const(0, sb + 3);
+                    v.extend(sig_adj.iter().copied());
+                    bits_extend(&v, 2 * n, false)
+                };
+                let mut rem = bits_const(0, 2 * n + 2);
+                let mut root = bits_const(0, n);
+                for i in (0..n).rev() {
+                    let mut next_rem: Bits = vec![radicand[2 * i], radicand[2 * i + 1]];
+                    next_rem.extend(rem[..2 * n].iter().copied());
+                    rem = next_rem;
+                    let mut trial: Bits = vec![BV_TRUE, BV_FALSE];
+                    trial.extend(root.iter().copied());
+                    trial = bits_extend(&trial, 2 * n + 2, false);
+                    let ge = -bits_ult(blaster, &rem, &trial);
+                    let diff = bits_sub!(blaster, &rem, &trial, 2 * n + 2);
+                    rem = bits_ite!(blaster, ge, &diff, &rem);
+                    let mut next_root: Bits = vec![ge];
+                    next_root.extend(root[..n - 1].iter().copied());
+                    root = next_root;
+                }
+                let sticky = bits_nonzero(blaster, &rem);
+                let e = {
+                    let numerator = exp_sub!(blaster, &e_adj, &exp_const(2 * sb as i128 + 2, ew));
+                    // e_adj is even; arithmetic shift by 1.
+                    let mut v: Bits = numerator[1..].to_vec();
+                    v.push(*numerator.last().unwrap_or(&BV_FALSE));
+                    v
+                };
+                let finite = fp_round_pack!(blaster, BV_FALSE, &root, &e, sticky, &rm, eb, sb);
+                let computed = bits_ite!(
+                    blaster,
+                    a.is_inf,
+                    &fp_inf_pattern(BV_FALSE, eb, sb),
+                    &bits_ite!(
+                        blaster,
+                        a.is_zero,
+                        &fp_zero_pattern(a.sign, eb, sb),
+                        &finite,
+                    ),
+                );
+                Some((nan_case, computed))
+            }
+            "fp.rem" if term.args.len() == 2 && eb <= 8 => {
+                let pa = self.fp_pattern_bits(blaster, term.args[0])?;
+                let pb = self.fp_pattern_bits(blaster, term.args[1])?;
+                let a = fp_unpack(blaster, &pa, eb, sb);
+                let b = fp_unpack(blaster, &pb, eb, sb);
+                let ew = a.ew;
+                let nan_case = gate_or!(
+                    blaster,
+                    gate_or!(blaster, a.is_nan, b.is_nan),
+                    gate_or!(blaster, a.is_inf, b.is_zero),
+                );
+                let d = exp_sub!(blaster, &a.e_eff, &b.e_eff);
+                let ka = exp_sub!(blaster, &a.e_eff, &exp_const(bias + sb as i128 - 1, ew));
+                let kb = exp_sub!(blaster, &b.e_eff, &exp_const(bias + sb as i128 - 1, ew));
+                // d >= 0: long division of sig_a << d by
+                // sig_b, quotient parity from the last
+                // quotient bit.
+                let d_max = (1usize << eb) - 2;
+                let num_width = sb + d_max;
+                let numerator = {
+                    let extended = bits_extend(&a.sig, num_width, false);
+                    let amount = bits_extend(&d, num_width.max(ew), false);
+                    blaster.shift_bits(&extended, &amount, ShiftKind::Left)
+                };
+                let divisor = bits_extend(&b.sig, sb + 1, false);
+                let mut rem = bits_const(0, sb + 1);
+                let mut q_odd = BV_FALSE;
+                for i in (0..num_width).rev() {
+                    let mut next_rem: Bits = vec![numerator[i]];
+                    next_rem.extend(rem[..sb].iter().copied());
+                    rem = next_rem;
+                    let ge = -bits_ult(blaster, &rem, &divisor);
+                    let diff = bits_sub!(blaster, &rem, &divisor, sb + 1);
+                    rem = bits_ite!(blaster, ge, &diff, &rem);
+                    q_odd = ge;
+                }
+                let r_pos: Bits = rem[..sb].to_vec();
+                let twice_r = {
+                    let mut v = vec![BV_FALSE];
+                    v.extend(r_pos.iter().copied());
+                    v
+                };
+                let b_ext = bits_extend(&b.sig, sb + 1, false);
+                let adjust_pos = {
+                    let gt = bits_ult(blaster, &b_ext, &twice_r);
+                    let eq = blaster.eq_bits(&twice_r, &b_ext);
+                    gate_or!(blaster, gt, gate_and!(blaster, eq, q_odd))
+                };
+                let m_pos = bits_ite!(
+                    blaster,
+                    adjust_pos,
+                    &bits_sub!(blaster, &b.sig, &r_pos, sb + 1),
+                    &bits_extend(&r_pos, sb + 1, false),
+                );
+                // d < 0: fixed-point division at width
+                // 2sb + 2 (exact while d >= -(sb + 1);
+                // below that the dividend is the result).
+                let width = 2 * sb + 2;
+                let t = blaster.neg_bits(&d);
+                let big_b = {
+                    let extended = bits_extend(&b.sig, width, false);
+                    let amount = bits_extend(&t, width.max(ew), false);
+                    blaster.shift_bits(&extended, &amount, ShiftKind::Left)
+                };
+                let big_a = bits_extend(&a.sig, width, false);
+                let (quot, big_r) = blaster.divmod_unsigned(&big_a, &big_b);
+                let twice_big_r = {
+                    let mut v = vec![BV_FALSE];
+                    v.extend(big_r.iter().copied());
+                    bits_extend(&v, width + 1, false)
+                };
+                let adjust_neg = {
+                    let gt = bits_ult(
+                        blaster,
+                        &bits_extend(&big_b, width + 1, false),
+                        &twice_big_r,
+                    );
+                    let eq = blaster.eq_bits(&twice_big_r, &bits_extend(&big_b, width + 1, false));
+                    gate_or!(blaster, gt, gate_and!(blaster, eq, quot[0]))
+                };
+                let m_neg = bits_ite!(
+                    blaster,
+                    adjust_neg,
+                    &bits_sub!(blaster, &big_b, &big_r, width),
+                    &big_r,
+                );
+                let d_nonneg = bits_sle(blaster, &exp_const(0, ew), &d);
+                let adjust = gate_ite!(blaster, d_nonneg, adjust_pos, adjust_neg);
+                let m = bits_ite!(
+                    blaster,
+                    d_nonneg,
+                    &bits_extend(&m_pos, width, false),
+                    &m_neg,
+                );
+                let e = bits_ite!(blaster, d_nonneg, &kb, &ka);
+                let sign = gate_xor!(blaster, a.sign, adjust);
+                let packed = fp_round_pack!(
+                    blaster,
+                    sign,
+                    &m,
+                    &e,
+                    BV_FALSE,
+                    "roundNearestTiesToEven",
+                    eb,
+                    sb,
+                );
+                let tiny = bits_slt(blaster, &d, &exp_const(-(sb as i128) - 1, ew));
+                let computed = bits_ite!(
+                    blaster,
+                    b.is_inf,
+                    &pa,
+                    &bits_ite!(
+                        blaster,
+                        a.is_zero,
+                        &fp_zero_pattern(a.sign, eb, sb),
+                        &bits_ite!(blaster, tiny, &pa, &packed),
+                    ),
+                );
+                Some((nan_case, computed))
+            }
+            "fp.roundToIntegral" if term.args.len() == 2 => {
+                let rm = fp_rm_of(&term)?;
+                let pa = self.fp_pattern_bits(blaster, term.args[1])?;
+                let a = fp_unpack(blaster, &pa, eb, sb);
+                let ew = a.ew;
+                let e_unbiased = exp_sub!(blaster, &a.e_eff, &exp_const(bias, ew));
+                let shift = exp_sub!(blaster, &exp_const(sb as i128 - 1, ew), &e_unbiased);
+                let sig_ext = {
+                    let mut v = bits_const(0, 2);
+                    v.extend(a.sig.iter().copied());
+                    v
+                };
+                let (aligned, dropped) = bits_shift_right_sticky(blaster, &sig_ext, &shift);
+                let integer: Bits = aligned[2..].to_vec();
+                let increment = fp_round_increment(
+                    blaster, &rm, a.sign, aligned[1], aligned[0], dropped, integer[0],
+                );
+                let m = bits_add!(
+                    blaster,
+                    &integer,
+                    &bits_extend(&[increment], sb, false),
+                    sb + 1,
+                );
+                let packed = fp_round_pack!(
+                    blaster,
+                    a.sign,
+                    &m,
+                    &exp_const(0, ew),
+                    BV_FALSE,
+                    "roundNearestTiesToEven",
+                    eb,
+                    sb,
+                );
+                let already = bits_sle(blaster, &shift, &exp_const(0, ew));
+                let computed = bits_ite!(
+                    blaster,
+                    a.is_inf,
+                    &fp_inf_pattern(a.sign, eb, sb),
+                    &bits_ite!(blaster, already, &pa, &packed),
+                );
+                Some((a.is_nan, computed))
+            }
+            "to_fp" | "to_fp_unsigned" if term.args.len() == 2 => {
+                let rm = fp_rm_of(&term)?;
+                let operand = term.args[1];
+                let operand_sort = self.terms[operand].sort.clone();
+                match operand_sort {
+                    Sort::Fp(eb2, sb2) if op == "to_fp" && fp_format_supported(eb2, sb2) => {
+                        let pa = self.fp_pattern_bits(blaster, operand)?;
+                        let a = fp_unpack(blaster, &pa, eb2, sb2);
+                        let ew = a.ew.max((eb + 6).max(16));
+                        let bias2: i128 = (1i128 << (eb2 - 1)) - 1;
+                        let e = exp_sub!(
+                            blaster,
+                            &bits_extend(&a.e_eff, ew, true),
+                            &exp_const(bias2 + sb2 as i128 - 1, ew),
+                        );
+                        let finite =
+                            fp_round_pack!(blaster, a.sign, &a.sig, &e, BV_FALSE, &rm, eb, sb);
+                        let computed = bits_ite!(
+                            blaster,
+                            a.is_inf,
+                            &fp_inf_pattern(a.sign, eb, sb),
+                            &bits_ite!(
+                                blaster,
+                                a.is_zero,
+                                &fp_zero_pattern(a.sign, eb, sb),
+                                &finite,
+                            ),
+                        );
+                        Some((a.is_nan, computed))
+                    }
+                    Sort::Bv(width) if width <= 256 => {
+                        let bv_expr = self.bv_expr(operand);
+                        let bits = blaster.bits_of_bv_expr(&bv_expr).ok()?;
+                        let bits = bits_extend(&bits, width, false);
+                        let ew = (eb + 6).max(16);
+                        let (sign, magnitude) = if op == "to_fp" {
+                            let sign = *bits.last().unwrap_or(&BV_FALSE);
+                            let neg = blaster.neg_bits(&bits);
+                            let magnitude = bits_ite!(blaster, sign, &neg, &bits);
+                            (sign, magnitude)
+                        } else {
+                            (BV_FALSE, bits)
+                        };
+                        let computed = fp_round_pack!(
+                            blaster,
+                            sign,
+                            &magnitude,
+                            &exp_const(0, ew),
+                            BV_FALSE,
+                            &rm,
+                            eb,
+                            sb,
+                        );
+                        Some((BV_FALSE, computed))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// `fp.to_sbv` / `fp.to_ubv`: `(representable,
+    /// result_bits)`. When not representable (NaN,
+    /// infinity, out of range) SMT-LIB leaves the result
+    /// unspecified, so the caller links the fresh result
+    /// variable only under `representable`.
+    fn fp_to_bv_bits(&mut self, blaster: &mut Blaster, id: usize) -> Option<(i32, Bits)> {
+        let term = self.terms[id].clone();
+        let Sort::Bv(width) = term.sort else {
+            return None;
+        };
+        if width == 0 || width > 256 || term.args.len() != 2 {
+            return None;
+        }
+        let Head::FpOp(op) = &term.head else {
+            return None;
+        };
+        let signed = op == "fp.to_sbv";
+        let rm = fp_rm_of(&term)?;
+        let operand = term.args[1];
+        let Sort::Fp(eb, sb) = self.terms[operand].sort else {
+            return None;
+        };
+        if !fp_format_supported(eb, sb) {
+            return None;
+        }
+        let pa = self.fp_pattern_bits(blaster, operand)?;
+        let a = fp_unpack(blaster, &pa, eb, sb);
+        let ew = a.ew;
+        let bias: i128 = (1i128 << (eb - 1)) - 1;
+        let e_unbiased = exp_sub!(blaster, &a.e_eff, &exp_const(bias, ew));
+        // Magnitude integer, rounded per rm, at width
+        // width + sb + 3 (enough to see overflow).
+        let out_w = width + sb + 3;
+        let shift_left = exp_sub!(blaster, &e_unbiased, &exp_const(sb as i128 - 1, ew));
+        let (aligned, dropped) =
+            bits_align!(blaster, &a.sig, &blaster.neg_bits(&shift_left), out_w);
+        // Rounding fraction exists only when shifting
+        // right (shift_left < 0): guard/round bits are
+        // the top dropped bits. Recompute them from a
+        // sig << 2 alignment.
+        let sig_ext = {
+            let mut v = bits_const(0, 2);
+            v.extend(a.sig.iter().copied());
+            v
+        };
+        let shift_right = exp_sub!(blaster, &exp_const(sb as i128 - 1, ew), &e_unbiased);
+        let (aligned_ext, dropped_ext) = bits_shift_right_sticky(blaster, &sig_ext, &shift_right);
+        let integer_part: Bits = aligned_ext[2..].to_vec();
+        let increment = fp_round_increment(
+            blaster,
+            &rm,
+            a.sign,
+            aligned_ext[1],
+            aligned_ext[0],
+            dropped_ext,
+            integer_part[0],
+        );
+        let rounded_small = bits_add!(
+            blaster,
+            &integer_part,
+            &bits_extend(&[increment], sb, false),
+            out_w,
+        );
+        let exact_big = bits_sle(blaster, &exp_const(0, ew), &shift_left);
+        let magnitude = bits_ite!(blaster, exact_big, &aligned, &rounded_small);
+        let _ = dropped;
+        // Range check.
+        let limit: u128 = if signed {
+            // Positive limit 2^(width-1)-1, negative
+            // magnitude limit 2^(width-1); handled by
+            // comparing against the sign-dependent limit
+            // below as a bit pattern.
+            0
+        } else {
+            if width >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << width) - 1
+            }
+        };
+        let in_range = if signed {
+            let pos_limit = {
+                let mut v = bits_const(0, out_w);
+                for bit in v.iter_mut().take(width - 1) {
+                    *bit = BV_TRUE;
+                }
+                v
+            };
+            let neg_limit = {
+                let mut v = bits_const(0, out_w);
+                v[width - 1] = BV_TRUE;
+                v
+            };
+            let limit_bits = bits_ite!(blaster, a.sign, &neg_limit, &pos_limit);
+            bits_ule(blaster, &magnitude, &limit_bits)
+        } else {
+            let limit_bits = bits_const(limit, out_w);
+            let mag_ok = if width >= 128 {
+                // Magnitude width may exceed the limit
+                // pattern; compare high bits to zero.
+                let high_zero = bits_is_zero(blaster, &magnitude[width..]);
+                let low_ok = bits_ule(
+                    blaster,
+                    &magnitude[..width.min(out_w)],
+                    &bits_const(u128::MAX, width.min(out_w)),
+                );
+                gate_and!(blaster, high_zero, low_ok)
+            } else {
+                bits_ule(blaster, &magnitude, &limit_bits)
+            };
+            let sign_ok = gate_or!(blaster, -a.sign, bits_is_zero(blaster, &magnitude));
+            gate_and!(blaster, mag_ok, sign_ok)
+        };
+        let finite = -gate_or!(blaster, a.is_nan, a.is_inf);
+        // A left shift beyond the magnitude width would
+        // saturate to zero in the alignment; that is out
+        // of range, never a small result.
+        let huge = gate_and!(
+            blaster,
+            bits_slt(blaster, &exp_const(out_w as i128, ew), &shift_left),
+            -a.is_zero,
+        );
+        let representable = gate_and!(blaster, finite, gate_and!(blaster, in_range, -huge));
+        let magnitude_trunc: Bits = magnitude[..width].to_vec();
+        let negated = blaster.neg_bits(&magnitude_trunc);
+        let result = if signed {
+            bits_ite!(blaster, a.sign, &negated, &magnitude_trunc)
+        } else {
+            magnitude_trunc
+        };
+        Some((representable, result))
     }
 }
 
@@ -4026,10 +6613,81 @@ mod tests {
                 "mutated Int lemma must not entail: {mutated}"
             );
         }
-        // Nonlinear: abstracted, unchecked named -- never
-        // a verdict either way.
-        let err =
-            entails(INT_DECLS, &["(= (* x x) 2)"], "false").expect_err("nonlinear abstracted");
+        // Nonlinear polynomial lemmas: ring identities,
+        // square nonnegativity/tangents, product
+        // monotonicity, and bounded enumeration decide
+        // these; mutated twins fail with a concrete
+        // counterexample, never an abstraction.
+        let nonlinear: &[(&[&str], &str, &str)] = &[
+            (&[], "(= (* x y) (* y x))", "(= (* x y) x)"),
+            (&[], "(>= (* x x) 0)", "(> (* x x) 0)"),
+            (&["(= (* x x) 2)"], "false", "false"),
+            (
+                &[],
+                "(= (* (+ x 1) (+ x 1)) (+ (* x x) (* 2 x) 1))",
+                "(= (* (+ x 1) (+ x 1)) (+ (* x x) (* 2 x) 2))",
+            ),
+            (&["> x 1", "> y 1"], "(> (* x y) x)", "(>= (* x y) (* x x))"),
+            (&[">= x 0"], "(>= (* x (* x x)) 0)", "(> (* x (* x x)) 0)"),
+            (
+                &["(= (* x y) 6)", "(> x 1)", "(< x 3)"],
+                "(= y 3)",
+                "(= y 2)",
+            ),
+        ];
+        for (premises, valid, mutated) in nonlinear {
+            // The x*x = 2 case is stated as premises with
+            // a false conclusion; its mutation is the
+            // satisfiable x*x = 4, handled below.
+            if *valid == "false" {
+                continue;
+            }
+            let premises: Vec<String> = premises
+                .iter()
+                .map(|p| {
+                    if p.starts_with('(') {
+                        p.to_string()
+                    } else {
+                        format!("({p})")
+                    }
+                })
+                .collect();
+            let premise_refs: Vec<&str> = premises.iter().map(String::as_str).collect();
+            assert_eq!(
+                entails(INT_DECLS, &premise_refs, valid),
+                Ok(true),
+                "valid nonlinear lemma must check: {valid}"
+            );
+            assert_eq!(
+                entails(INT_DECLS, &premise_refs, mutated),
+                Ok(false),
+                "mutated nonlinear lemma must not entail: {mutated}"
+            );
+        }
+        assert_eq!(
+            entails(INT_DECLS, &["(= (* x x) 2)"], "false"),
+            Ok(true),
+            "no integer square is 2 (enumeration over relaxation bounds)"
+        );
+        assert_eq!(
+            entails(INT_DECLS, &["(= (* x x) 4)"], "false"),
+            Ok(false),
+            "x = 2 is a genuine counterexample"
+        );
+        // Beyond the fragment: x^2 = y^2 does not decide
+        // x = y or x = -y by relaxation/enumeration
+        // (unbounded), so it stays unchecked by name --
+        // never a verdict either way.
+        let err = entails(
+            INT_DECLS,
+            &[
+                "(= (* x x) (* y y))",
+                "(distinct x y)",
+                "(distinct x (- y))",
+            ],
+            "false",
+        )
+        .expect_err("unbounded nonlinear stays abstracted");
         assert!(err.contains("nonlinear"), "{err}");
     }
 
@@ -4178,14 +6836,280 @@ mod tests {
                 "mutated FP lemma must not entail: {mutated}"
             );
         }
-        // FP arithmetic is abstracted: unchecked named.
-        let err = entails(
-            FP_DECLS,
-            &["(fp.isNaN (fp.mul roundNearestTiesToEven x y))"],
-            "(fp.isNaN x)",
-        )
-        .expect_err("fp arithmetic abstracted");
-        assert!(err.contains("abstracted"), "{err}");
+        // FP arithmetic: exact bit-pattern circuits.
+        // NaN propagation, identities, commutativity,
+        // sqrt/rem/fma/division, rounding modes,
+        // subnormals, overflow, and conversions decide;
+        // mutated twins fail with a counterexample.
+        let one = "(fp #b0 #b01111111 #b00000000000000000000000)";
+        let two = "(fp #b0 #b10000000 #b00000000000000000000000)";
+        let three = "(fp #b0 #b10000000 #b10000000000000000000000)";
+        let seven = "(fp #b0 #b10000001 #b11000000000000000000000)";
+        let arith: Vec<(Vec<String>, String, String)> = vec![
+            (
+                vec!["(fp.isNaN x)".into()],
+                "(fp.isNaN (fp.mul roundNearestTiesToEven x y))".into(),
+                "(fp.isNaN y)".into(),
+            ),
+            (
+                vec![
+                    "(not (fp.isNaN x))".into(),
+                    "(not (fp.isInfinite x))".into(),
+                ],
+                "(not (fp.isNaN (fp.mul roundNearestTiesToEven x (_ +zero 8 24))))"
+                    .into(),
+                "(fp.isNaN (fp.mul roundNearestTiesToEven x (_ +zero 8 24)))"
+                    .into(),
+            ),
+            (
+                vec![],
+                "(= (fp.add roundNearestTiesToEven x y) (fp.add roundNearestTiesToEven y x))"
+                    .into(),
+                "(= (fp.add roundNearestTiesToEven x y) (fp.sub roundNearestTiesToEven x y))"
+                    .into(),
+            ),
+            (
+                vec!["(not (fp.isNaN x))".into()],
+                format!("(= (fp.mul roundNearestTiesToEven x {one}) x)"),
+                format!("(= (fp.mul roundNearestTiesToEven x {one}) (fp.neg x))"),
+            ),
+            (
+                vec![format!("(fp.lt x (_ +zero 8 24))")],
+                "(fp.isNaN (fp.sqrt roundNearestTiesToEven x))".into(),
+                "(not (fp.isNaN (fp.sqrt roundNearestTiesToEven x)))".into(),
+            ),
+            (
+                vec![],
+                format!("(= (fp.fma roundNearestTiesToEven {two} {three} {one}) {seven})"),
+                format!("(= (fp.fma roundNearestTiesToEven {two} {three} {one}) {three})"),
+            ),
+            (
+                vec![],
+                // 1/3 in binary32 is 0x3EAAAAAB.
+                format!(
+                    "(= (fp.div roundNearestTiesToEven {one} {three}) (fp #b0 #b01111101 #b01010101010101010101011))"
+                ),
+                format!(
+                    "(= (fp.div roundNearestTiesToEven {one} {three}) (fp #b0 #b01111101 #b01010101010101010101010))"
+                ),
+            ),
+            (
+                vec![],
+                // rem(5, 2) = 1 exactly.
+                format!(
+                    "(= (fp.rem (fp #b0 #b10000001 #b01000000000000000000000) {two}) {one})"
+                ),
+                format!(
+                    "(= (fp.rem (fp #b0 #b10000001 #b01000000000000000000000) {two}) {two})"
+                ),
+            ),
+            (
+                vec![],
+                // roundToIntegral RTZ(1.5) = 1.
+                format!(
+                    "(= (fp.roundToIntegral roundTowardZero (fp #b0 #b01111111 #b10000000000000000000000)) {one})"
+                ),
+                format!(
+                    "(= (fp.roundToIntegral roundTowardZero (fp #b0 #b01111111 #b10000000000000000000000)) {two})"
+                ),
+            ),
+            (
+                vec![],
+                // Smallest subnormal doubled.
+                "(= (fp.add roundNearestTiesToEven (fp #b0 #b00000000 #b00000000000000000000001) (fp #b0 #b00000000 #b00000000000000000000001)) (fp #b0 #b00000000 #b00000000000000000000010))"
+                    .into(),
+                "(= (fp.add roundNearestTiesToEven (fp #b0 #b00000000 #b00000000000000000000001) (fp #b0 #b00000000 #b00000000000000000000001)) (_ +zero 8 24))"
+                    .into(),
+            ),
+            (
+                vec![],
+                // Overflow: RNE max+max = inf, RTZ = max.
+                "(= (fp.add roundNearestTiesToEven (fp #b0 #b11111110 #b11111111111111111111111) (fp #b0 #b11111110 #b11111111111111111111111)) (_ +oo 8 24))"
+                    .into(),
+                "(= (fp.add roundTowardZero (fp #b0 #b11111110 #b11111111111111111111111) (fp #b0 #b11111110 #b11111111111111111111111)) (_ +oo 8 24))"
+                    .into(),
+            ),
+            (
+                vec![],
+                format!("(= ((_ to_fp 8 24) roundNearestTiesToEven #x00000003) {three})"),
+                format!("(= ((_ to_fp 8 24) roundNearestTiesToEven #x00000003) {two})"),
+            ),
+            (
+                vec![],
+                // to_sbv RTZ(3.5) = 3.
+                "(= ((_ fp.to_sbv 8) roundTowardZero (fp #b0 #b10000000 #b11000000000000000000000)) #x03)"
+                    .into(),
+                "(= ((_ fp.to_sbv 8) roundTowardZero (fp #b0 #b10000000 #b11000000000000000000000)) #x04)"
+                    .into(),
+            ),
+            (
+                vec![],
+                // cvc5 internal vocabulary: NAN/INF/ZERO
+                // classification bits of a product.
+                "(= (fp.isNaN (fp.mul roundNearestTiesToEven x y)) (= (bvor (NAN x) (bvor (NAN y) (bvor (bvand (INF x) (ZERO y)) (bvand (ZERO x) (INF y))))) #b1))"
+                    .into(),
+                "(= (fp.isNaN (fp.mul roundNearestTiesToEven x y)) (= (bvor (NAN x) (NAN y)) #b1))"
+                    .into(),
+            ),
+        ];
+        for (premises, valid, mutated) in &arith {
+            let premise_refs: Vec<&str> = premises.iter().map(String::as_str).collect();
+            assert_eq!(
+                entails(FP_DECLS, &premise_refs, valid),
+                Ok(true),
+                "valid FP arithmetic lemma must check: {valid}"
+            );
+            assert_eq!(
+                entails(FP_DECLS, &premise_refs, mutated),
+                Ok(false),
+                "mutated FP arithmetic lemma must not entail: {mutated}"
+            );
+        }
+    }
+
+    #[test]
+    fn fp_arithmetic_matches_host_binary32() {
+        // Differential: random binary32 operand patterns,
+        // host f32 arithmetic (correctly rounded RNE) as
+        // the oracle; the circuit must entail the exact
+        // result pattern, and a flipped result bit must
+        // not entail (NaN results check isNaN instead,
+        // since the SMT NaN pattern is unspecified).
+        fn pattern(bits: u32) -> String {
+            format!(
+                "(fp #b{} #b{:08b} #b{:023b})",
+                bits >> 31,
+                (bits >> 23) & 0xff,
+                bits & 0x7f_ffff
+            )
+        }
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        for trial in 0..24 {
+            // Finite-ish operands: exponent in a moderate
+            // range so results exercise normal/subnormal
+            // rounding without every case overflowing.
+            let mk = |next: &mut dyn FnMut() -> u32| -> u32 {
+                let sign = (next() & 1) << 31;
+                let exp = 100 + (next() % 60);
+                let frac = next() & 0x7f_ffff;
+                sign | (exp << 23) | frac
+            };
+            let a_bits = mk(&mut next);
+            let b_bits = mk(&mut next);
+            let a = f32::from_bits(a_bits);
+            let b = f32::from_bits(b_bits);
+            let (op, result) = match trial % 4 {
+                0 => ("fp.add", a + b),
+                1 => ("fp.mul", a * b),
+                2 => ("fp.div", a / b),
+                _ => ("fp.sub", a - b),
+            };
+            let expr = format!(
+                "({op} roundNearestTiesToEven {} {})",
+                pattern(a_bits),
+                pattern(b_bits)
+            );
+            if result.is_nan() {
+                assert_eq!(
+                    entails(FP_DECLS, &[], &format!("(fp.isNaN {expr})")),
+                    Ok(true),
+                    "trial {trial}: {expr} is NaN"
+                );
+            } else {
+                let want = pattern(result.to_bits());
+                assert_eq!(
+                    entails(FP_DECLS, &[], &format!("(= {expr} {want})")),
+                    Ok(true),
+                    "trial {trial}: {expr} = {want}"
+                );
+                let flipped = pattern(result.to_bits() ^ 1);
+                assert_eq!(
+                    entails(FP_DECLS, &[], &format!("(= {expr} {flipped})")),
+                    Ok(false),
+                    "trial {trial}: {expr} != {flipped}"
+                );
+            }
+        }
+        // sqrt differential on positive operands.
+        for trial in 0..8 {
+            let exp = 110 + (next() % 40);
+            let a_bits = (exp << 23) | (next() & 0x7f_ffff);
+            let result = f32::from_bits(a_bits).sqrt();
+            let expr = format!("(fp.sqrt roundNearestTiesToEven {})", pattern(a_bits));
+            assert_eq!(
+                entails(
+                    FP_DECLS,
+                    &[],
+                    &format!("(= {expr} {})", pattern(result.to_bits()))
+                ),
+                Ok(true),
+                "sqrt trial {trial}: {expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn nonlinear_matches_brute_force_on_small_systems() {
+        // Random quadratic constraints over a bounded box:
+        // oracle verdict vs exhaustive enumeration.
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as i64
+        };
+        for trial in 0..60 {
+            let mut premises: Vec<String> = vec![
+                "(>= x (- 3))".into(),
+                "(<= x 3)".into(),
+                "(>= y (- 3))".into(),
+                "(<= y 3)".into(),
+            ];
+            let mut constraints: Vec<(i64, i64, i64, i64, bool)> = Vec::new();
+            for _ in 0..2 {
+                let a = next() % 3 - 1;
+                let b = next() % 3 - 1;
+                let c = next() % 5 - 2;
+                let d = next() % 13 - 6;
+                let strict = next() % 2 == 0;
+                // a*x*x + b*x*y + c*y <= d (or < d)
+                premises.push(format!(
+                    "({} (+ (* {} (* x x)) (+ (* {} (* x y)) (* {} y))) {})",
+                    if strict { "<" } else { "<=" },
+                    a,
+                    b,
+                    c,
+                    d
+                ));
+                constraints.push((a, b, c, d, strict));
+            }
+            let brute_sat = (-3..=3).any(|x| {
+                (-3..=3).any(|y| {
+                    constraints.iter().all(|&(a, b, c, d, strict)| {
+                        let lhs = a * x * x + b * x * y + c * y;
+                        if strict {
+                            lhs < d
+                        } else {
+                            lhs <= d
+                        }
+                    })
+                })
+            });
+            let premise_refs: Vec<&str> = premises.iter().map(String::as_str).collect();
+            let got = entails(INT_DECLS, &premise_refs, "false");
+            assert_eq!(
+                got,
+                Ok(!brute_sat),
+                "trial {trial}: {premises:?} brute_sat={brute_sat}"
+            );
+        }
     }
 
     #[test]

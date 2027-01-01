@@ -74,6 +74,7 @@ export const TOOL_VERSION = 'icarus-what-1';
 type Listener = () => void;
 type ProjectEvent =
   | { type: 'kdbReady'; kdb: Uint8Array }
+  | { type: 'kdbCleared' }
   | { type: 'waveReady'; fst: Uint8Array; fstName: string }
   | { type: 'beforeRunSave' };
 
@@ -1235,10 +1236,19 @@ export async function simulate(): Promise<RunResult> {
 // the same ones compile()/simulate() emit.
 export async function noteShellArtifacts(input: {
   kdb?: Uint8Array;
+  /** build/design.kdb was deleted by the build (stale-KDB
+   * invalidation): clear the loaded KDB so hierarchy browsing
+   * falls back to the waveform instead of pairing stale. */
+  kdbCleared?: boolean;
   simVvpPresent: boolean;
   fst?: { name: string; bytes: Uint8Array };
 }): Promise<void> {
   if (!current) return;
+  if (input.kdbCleared && !input.kdb) {
+    current.kdbFileMap = null;
+    emit({ type: 'kdbCleared' });
+    notify();
+  }
   if (input.kdb) {
     await store.writeArtifact(current.name, 'design.kdb', input.kdb);
     if (input.simVvpPresent) {

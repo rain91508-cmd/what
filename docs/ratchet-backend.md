@@ -12,10 +12,13 @@ built on it.
 
 Ratchet is a cycle-level hardware modeling library in plain Rust
 (components, interfaces, tick simulator, FST tracing, KDB emission
-for WHAT hierarchy browsing). The backend compiles a ratchet model
-to `wasm32-wasip1` in the browser and runs it with `wasirun`; the
-model writes `build/design.kdb` + `build/dump.fst`, which WHAT
-adopts automatically like any Makefile build's outputs.
+for WHAT hierarchy browsing). The demo's function simulation
+defaults to the Variant B frontend (`ratchet-frontend` +
+`ratchet-run`, no rustc); the rustc path compiles a ratchet model
+to `wasm32-wasip1` in the browser and runs it with `wasirun` for
+Debug/CRG/formal. Either way the model writes
+`build/dump.fst` + `build/design.kdb`,
+which WHAT adopts automatically like any Makefile build's outputs.
 
 ## Shape: Makefile-based, by design
 
@@ -176,10 +179,12 @@ configuration (slow PCPI mul/div, no compressed ISA, dualport
 regs, two-stage shift); `SocTbCL` mirrors `soc_tb.v` (128 KB RAM,
 UART at `0x10000000`, done at `0x20000000`, 10-cycle reset,
 watchdog, trap watcher; debug ROM omitted). The Makefile builds
-the firmware with `riscv-clang` + `elf2hex` (dense layout at 0) and the model as
-`build/sim.wasm`; Simulate runs it and WHAT adopts the KDB/FST
-for hierarchy browsing, waveform and driver tracing (try
-`TOP.cpu.reg_pc[31:0]`). Trace-compared against the RTL under
+the firmware with `riscv-clang` + `elf2hex` (dense layout at 0).
+Function simulation defaults to the Variant B frontend: Compile
+(`make compile`) emits `build/model.wasm` and Simulate
+(`make sim`) runs it under `ratchet-run`; WHAT adopts
+`build/dump.fst` for the waveform tab and hierarchy/signals are
+browsed from the FST itself (try `TOP.cpu.reg_pc[31:0]`). Trace-compared against the RTL under
 Verilator: 29905/29905 cycles identical (state, pc, memory
 interface, trap, count_instr), plus one final cycle acknowledging
 the DONE write that soc_tb `$finish`es on. The model does not use
@@ -196,13 +201,20 @@ check, single-solver z3 as above. Both build the
 verify/formal/sv/syn rlib chain on first use (minutes, OPFS-cached
 after) and run under `wasirun` with the `env.smt_eval` bridge.
 
-`make frontend` runs the same demo through the Variant B path
-(`ratchet-frontend emit-tb-wasm src/model.rs build/model.wasm`,
-0 fallbacks, then `ratchet-run`): same UART, same 29906 cycles /
-pc=0x000000b8 / count_instr=5458 summary, `build/dump.fst`
-written for the waveform tab. It writes no KDB — hierarchy
-browsing still comes from the rustc `make sim` path — and
-`make sim`/`debug`/`crg`/`formal` are unchanged.
+The frontend path (`ratchet-frontend emit-tb-wasm src/model.rs
+build/model.wasm`, 0 fallbacks, then `ratchet-run`; `make
+frontend` is an alias for `make sim`) prints the same UART and
+29906 cycles / pc=0x000000b8 / count_instr=5458 summary as the
+rustc path and writes `build/dump.fst` for the waveform tab plus
+`build/design.kdb` (host `emitKdb` after elaboration, from the
+elaborated registration state joined with the sidecar tables)
+for hierarchy browsing and driver tracing. Rebuilding
+`build/model.wasm` removes `build/design.kdb` so a stale KDB is
+never paired with a changed model (WHAT clears the loaded KDB
+on adoption; the next Simulate rewrites it). `make rustc-sim`
+keeps the old expand+rustc+wasirun batch path, writing the same
+`build/design.kdb` + `build/dump.fst`; `make
+debug`/`crg`/`formal` are unchanged rustc targets.
 
 Debug works on the demo: the Makefile `debug` target builds
 `build/sim-debug.wasm` (the same model plus a debug harness
@@ -231,13 +243,17 @@ WHAT.
   "Ratchet backend").
 - **Frontend path scope.** `ratchet-run` drives the SocCL
   construct contract only (above); other testbench shapes refuse
-  by name until the host contract grows. It produces no KDB and
-  no debug artifact; Simulate/Debug still run the rustc path.
-- **Compile time.** First build downloads the rustc toolchain
-  (split lazy-tools assets, cached in OPFS after) and compiles
-  the dependency crates — minutes. The OPFS rlib cache makes
-  repeat builds fast; editing `main.rs` recompiles only the
-  model. `make crg`/`make formal` add the large
+  by name until the host contract grows. It produces no debug
+  artifact; Debug still runs the rustc path. KDB generation is
+  field-level driver derivation with a 48M-pair guard: very
+  large designs refuse by name instead of OOMing the host.
+- **Compile time.** The demo's default frontend compile/simulate
+  downloads only the frontend + riscv-clang assets (lazy, cached
+  after) and emits in seconds. The first rustc-path build
+  (`rustc-sim`/`debug`/`crg`/`formal`) downloads the rustc
+  toolchain (split lazy-tools assets, cached in OPFS after) and
+  compiles the dependency crates — minutes; the OPFS rlib cache
+  makes repeat builds fast. `make crg`/`make formal` add the large
   syn/formal/sv/verify chain on first use, and the first solver
   call downloads the z3 assets (docs/z3.md).
 - **Cross-origin isolation required** (SharedArrayBuffer for the

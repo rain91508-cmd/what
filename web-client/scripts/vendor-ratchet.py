@@ -52,7 +52,7 @@ registry cache, and writes the manifests that pin what was copied:
     ratchet-frontend.wasm (Variant B frontend, built by
                            tools/ratchet-frontend/build.sh; preserved
                            and hashed likewise)
-    host/{ratchet-host,elab,fst}.mjs
+    host/{ratchet-host,elab,fst,kdb}.mjs
                           (JS host for frontend-emitted model wasm,
                            browser-patched by that build.sh;
                            preserved and hashed likewise)
@@ -1675,7 +1675,7 @@ def main():
               "records null. Run tools/ratchet-frontend/build.sh, "
               "then re-run this script.", file=sys.stderr)
     host_files = []
-    for name in ("ratchet-host.mjs", "elab.mjs", "fst.mjs"):
+    for name in ("ratchet-host.mjs", "elab.mjs", "fst.mjs", "kdb.mjs"):
         host_file = DEST / "host" / name
         if host_file.is_file():
             host_files.append({
@@ -1704,10 +1704,11 @@ def main():
                   "FST time table)"),
         "commands": ("ratchet-frontend <args...> (WASI) and "
                      "ratchet-run <model.wasm> <firmware.hex> "
-                     "[dump.fst] (JS host; SocCL construct "
-                     "contract; canonical Vec header {len, ptr, "
-                     "cap}, construct deposits firmware into "
-                     "tb.code itself)"),
+                     "[dump.fst] [design.kdb] (JS host; SocCL "
+                     "construct contract; canonical Vec header "
+                     "{cap, ptr, len}, construct deposits "
+                     "firmware into tb.code itself; emitKdb "
+                     "writes the KDB after elaboration)"),
     }
 
     pin = {
@@ -1835,11 +1836,12 @@ def write_readme(commit, dirty, ratchet_license, ratchet_info, dep_info,
     frontend_line = (
         f"`ratchet-frontend.wasm` ({frontend_wasm['size']} bytes, "
         f"sha256 `{frontend_wasm['sha256']}`) plus the JS host "
-        "`host/{ratchet-host,elab,fst}.mjs` (hashes in `PIN.json`) "
+        "`host/{ratchet-host,elab,fst,kdb}.mjs` (hashes in `PIN.json`) "
         "are the Variant B frontend path: shell `ratchet-frontend "
         "emit-tb-wasm <model.rs> <out.wasm>` compiles a model "
         "straight to host-driven wasm + sidecar, and `ratchet-run "
-        "<model.wasm> <firmware.hex> [dump.fst]` executes it under "
+        "<model.wasm> <firmware.hex> [dump.fst] [design.kdb]` "
+        "executes it under "
         "the JS host — no rustc. Built/copied by "
         "`tools/ratchet-frontend/build.sh` (host browser patches: "
         "in-memory FST bytes instead of node:fs/zlib/Buffer)."

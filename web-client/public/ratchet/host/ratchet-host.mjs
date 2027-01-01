@@ -1,11 +1,19 @@
 // Vendored from the ratchet repository, frontend/host/ratchet-host.mjs,
-// commit f9eed09722def02feea420c0bb8be7a4187bb47f (pin: ../PIN.json), license MIT OR Apache-2.0
+// commit c458d77091318aa8075501b29521a26e725183c9 (pin: ../PIN.json), license MIT OR Apache-2.0
 // (full texts in ../THIRD-PARTY-NOTICES.txt). WHAT browser
 // patches, applied by tools/ratchet-frontend/patch-host.py (see
 // that script for the exact list): in-memory FST bytes instead
 // of node:fs/zlib/Buffer. Do not edit by hand; re-vendor with
 // tools/ratchet-frontend/build.sh.
 // JS host driver for frontend-emitted wasm (batch 12b).
+// This is the supported host entry: external drivers
+// (e.g. WHAT) should use RatchetHost + its container
+// helpers (makeVecU32/makeString/makeSlice/plainMethod)
+// rather than hand-writing headers. Canonical container
+// order is {cap, ptr, len} (std order, u64 words) --
+// NOT {ptr, len, cap}; the machine-readable layout is
+// sidecar runtime.abi.containers, documented in
+// docs/FRONTEND_RUNTIME_EMIT.md "Host ABI".
 //
 // Implements the fixed host import set (the 14 Nova
 // imports: __cl_alloc/__cl_realloc/__cl_free,
@@ -46,6 +54,7 @@
 
 import { elaborate, decodeSummaryRefs, ElabError } from './elab.mjs';
 import { FstWriter, leafValue, leafX, leafBool } from './fst.mjs';
+import { emitKdb, designSnapshot } from './kdb.mjs';
 
 const SIM_SIZE = 64;
 const SIM_ALIGN = 8;
@@ -61,6 +70,19 @@ export class RatchetHost {
   constructor(sidecar, opts = {}) {
     this.sidecar = sidecar;
     this.runtime = sidecar.runtime;
+    // Fail loud on a sidecar whose container ABI this
+    // host does not implement, instead of silently
+    // misreading headers. Absent = pre-abi.containers
+    // sidecar, same layouts assumed.
+    for (const c of this.runtime.abi?.containers ?? []) {
+      if (c.name !== 'Vec' && c.name !== 'String') continue;
+      const order = c.fields.map((f) => `${f.name}@${f.offset}`).join(',');
+      if (order !== 'cap@0,ptr@8,len@16') {
+        throw new Error(
+          `ratchet-host: unsupported ${c.name} header layout ${order}; ` +
+          'this host implements {cap@0,ptr@8,len@16}');
+      }
+    }
     // Shadow stack: compiled frames are large (64 KiB
     // native frame budget, deep build call chains), so
     // relocate __cl_sp to the top of a host-sized stack
@@ -150,6 +172,83 @@ export class RatchetHost {
     this.writeU64(addr, bytes.length);
     this.writeU64(addr + 8, ptr);
     this.writeU64(addr + 16, bytes.length);
+  }
+
+  // ---- canonical container helpers (supported entry) ----
+  // Header order {cap, ptr, len}, u64 words; see sidecar
+  // runtime.abi.containers. Use these instead of writing
+  // headers by hand: a guessed order fails silently
+  // (construct reads cap as ptr and deposits nothing).
+  writeVecHeader(addr, { cap, ptr, len }) {
+    this.writeU64(addr, cap);
+    this.writeU64(addr + 8, ptr);
+    this.writeU64(addr + 16, len);
+  }
+  readVecHeader(addr) {
+    return {
+      cap: this.readU64(addr),
+      ptr: this.readU64(addr + 8),
+      len: this.readU64(addr + 16),
+    };
+  }
+  // Allocate a Vec<T> header + buffer; writeElem(ptr, i)
+  // fills element i. Returns the header address (pass
+  // this as the Vec argument pointer).
+  makeVec(count, elemSize, elemAlign, writeElem) {
+    const buf = count ? this.alloc(count * elemSize, elemAlign)
+                      : elemAlign;
+    for (let i = 0; i < count; i++) writeElem(buf + i * elemSize, i);
+    const hdr = this.alloc(24, 8);
+    this.writeVecHeader(hdr, { cap: count, ptr: buf, len: count });
+    return hdr;
+  }
+  makeVecU32(words) {
+    return this.makeVec(words.length, 4, 4,
+      (p, i) => this.dv().setUint32(p, words[i] >>> 0, true));
+  }
+  makeVecU8(bytes) {
+    return this.makeVec(bytes.length, 1, 1,
+      (p, i) => { this.u8()[p] = bytes[i]; });
+  }
+  // Allocate a String header + UTF-8 buffer; returns the
+  // header address.
+  makeString(str) {
+    const hdr = this.alloc(24, 8);
+    this.writeString(hdr, str);
+    return hdr;
+  }
+  // Allocate a &[T]/&str fat pair {ptr, len}; returns its
+  // address.
+  makeSlice(ptr, len) {
+    const pair = this.alloc(16, 8);
+    this.writeU64(pair, ptr);
+    this.writeU64(pair + 8, len);
+    return pair;
+  }
+  // Sidecar plain-method row for comp::name (entry
+  // points such as SocCL::construct); throws listing
+  // candidates instead of returning undefined.
+  plainMethod(comp, name) {
+    const rows = this.runtime.plain_methods ?? [];
+    const row = rows.find((m) => m.comp === comp && m.name === name);
+    if (!row) {
+      const near = rows.filter((m) => m.name === name)
+        .map((m) => `${m.comp}::${m.name}`).join(', ');
+      throw new Error(
+        `ratchet-host: plain method ${comp}::${name} not in sidecar` +
+        (near ? ` (same name: ${near})` : ''));
+    }
+    return row;
+  }
+  // Sim cell + by-reference wrapper: construct-style
+  // entry methods take &Sim, i.e. a cell containing the
+  // sim cell address. Returns {sim, simRef}.
+  makeSimRef() {
+    const sim = this.alloc(64, 8);
+    this.simNew(sim);
+    const simRef = this.alloc(8, 8);
+    this.writeU64(simRef, sim);
+    return { sim, simRef };
   }
 
   // ---- allocator (host imports) ----
@@ -1122,6 +1221,25 @@ export class RatchetHost {
     const argPtrs = args.slice(0, -1);
     const text = formatRust(this, shim.format, shim.arg_ty_keys, argPtrs);
     this.writeString(out, text);
+  }
+
+  // ---- KDB ----
+  /// KDB design-database bytes for an elaborated Sim
+  /// (hierarchy + signal/driver tracing for WHAT, the
+  /// companion to the FST trace; see kdb.mjs for why
+  /// this is generated from elaborated host state, not
+  /// at frontend emit time). Call after elaborateSim,
+  /// typically before ticking; write the bytes to
+  /// build/design.kdb next to dump.fst.
+  emitKdb(sim, project) {
+    return emitKdb(this, sim, project);
+  }
+
+  /// Owned design snapshot of an elaborated Sim (the
+  /// input emitKdb consumes; JS form of
+  /// ratchet::design::DesignSnapshot).
+  designSnapshot(sim) {
+    return designSnapshot(this, sim);
   }
 
   // ---- trace ----

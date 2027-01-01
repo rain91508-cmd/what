@@ -12,9 +12,10 @@
 // <model.rs> <out.wasm>` additionally writes the `<out.wasm>.json`
 // sidecar descriptor table beside the model wasm.
 //
-// `ratchet-run <model.wasm> <firmware.hex> [dump.fst]` executes a
-// frontend-emitted model wasm under the vendored JS host
-// (ratchet/host/{ratchet-host,elab,fst}.mjs, lazy-fetched) — no
+// `ratchet-run <model.wasm> <firmware.hex> [dump.fst]
+// [design.kdb]` executes a frontend-emitted model wasm under the
+// vendored JS host (ratchet/host/{ratchet-host,elab,fst,kdb}.mjs,
+// lazy-fetched) — no
 // rustc in the loop. The construct contract it drives is the
 // demo's SocCL shape, documented on runRatchetRun below; models
 // that do not match it refuse by name.
@@ -203,6 +204,9 @@ interface RatchetHostLike {
   ): number;
   typeLayout(key: string): HostLayout | null;
   elaborateSim(sim: unknown): unknown;
+  makeSimRef(): { sim: number; simRef: number };
+  makeVecU32(words: number[]): number;
+  emitKdb(sim: unknown, project: string): Uint8Array;
   startTrace(sim: unknown, path: string): { defs: unknown[] };
   finishTrace(sim: unknown): Uint8Array | null;
   tickSim(sim: unknown, closure: null): void;
@@ -216,16 +220,17 @@ interface RatchetHostLike {
 let hostModulePromise: Promise<{ RatchetHost: new (sidecar: unknown) => RatchetHostLike }> | null = null;
 
 /**
- * Load the vendored JS host. The three .mjs files import each
+ * Load the vendored JS host. The four .mjs files import each
  * other relatively, so fetch them (HTML-refusing, like every
- * ratchet asset) and rewrite the two relative specifiers to blob
+ * ratchet asset) and rewrite the relative specifiers to blob
  * URLs; that also sidesteps static-host .mjs MIME variance.
  */
 function loadRatchetHost(base: string, signal?: AbortSignal) {
   if (!hostModulePromise) {
     hostModulePromise = (async () => {
-      const [elab, fst, host] = await Promise.all(
-        ['host/elab.mjs', 'host/fst.mjs', 'host/ratchet-host.mjs'].map(
+      const [elab, fst, kdb, host] = await Promise.all(
+        ['host/elab.mjs', 'host/fst.mjs', 'host/kdb.mjs',
+         'host/ratchet-host.mjs'].map(
           async (p) => new TextDecoder().decode(
             await fetchRatchetFile(base, p, signal)),
         ),
@@ -234,12 +239,18 @@ function loadRatchetHost(base: string, signal?: AbortSignal) {
         new Blob([text], { type: 'text/javascript' }));
       const elabUrl = blobUrl(elab);
       const fstUrl = blobUrl(fst);
+      const kdbText = kdb.replace("from './elab.mjs'", `from '${elabUrl}'`);
+      const kdbUrl = blobUrl(kdbText);
       const hostText = host
         .replace("from './elab.mjs'", `from '${elabUrl}'`)
-        .replace("from './fst.mjs'", `from '${fstUrl}'`);
-      if (hostText.includes("'./elab.mjs'") || hostText.includes("'./fst.mjs'")) {
+        .replace("from './fst.mjs'", `from '${fstUrl}'`)
+        .replace("from './kdb.mjs'", `from '${kdbUrl}'`);
+      if (kdbText.includes("'./elab.mjs'") ||
+          hostText.includes("'./elab.mjs'") ||
+          hostText.includes("'./fst.mjs'") ||
+          hostText.includes("'./kdb.mjs'")) {
         throw new Error(
-          'vendored ratchet host imports drifted (expected ./elab.mjs + ./fst.mjs); refusing to load it');
+          'vendored ratchet host imports drifted (expected ./elab.mjs + ./fst.mjs + ./kdb.mjs); refusing to load it');
       }
       return import(/* @vite-ignore */ blobUrl(hostText));
     })();
@@ -267,7 +278,7 @@ function parseFirmwareHex(text: string, path: string): number[] {
 
 export interface RatchetRunResult {
   exitCode: number;
-  /** The FST dump, keyed by its project path, when requested. */
+  /** The FST dump / KDB, keyed by project path, when requested. */
   files: Record<string, Uint8Array>;
 }
 
@@ -281,12 +292,15 @@ export interface RatchetRunResult {
  *   - registered components named `cpu` (Picorv32CL: fields
  *     reg_pc, count_instr, trap; count_cycle optional) and `tb`
  *     (SocTbCL: fields code, uart, uart_len, done, resetn);
- *   - firmware passed as construct's Vec<u32> (canonical Vec
- *     header {len, ptr, cap}; construct deposits it into tb.code
- *     itself, capacity checked against the field layout first),
- *     UART streamed from tb.uart/uart_len, run ends on tb.done,
- *     resetn&&cpu.trap, or the 200000-cycle watchdog — the batch
- *     harness's (src/main.rs) terminals and summary.
+ *   - firmware passed as construct's Vec<u32> (host makeVecU32;
+ *     canonical Vec header {cap, ptr, len}; construct deposits
+ *     it into tb.code itself, capacity checked against the
+ *     field layout first), UART streamed from tb.uart/uart_len,
+ *     run ends on tb.done, resetn&&cpu.trap, or the
+ *     200000-cycle watchdog — the batch harness's (src/main.rs)
+ *     terminals and summary. With kdbPath, host.emitKdb writes
+ *     the design database (project "soc_tb", as the rustc
+ *     harness) after elaboration, before the run.
  */
 export async function runRatchetRun(
   modelWasm: Uint8Array,
@@ -297,6 +311,7 @@ export async function runRatchetRun(
     modelPath: string;
     firmwarePath: string;
     fstPath?: string;
+    kdbPath?: string;
     onLog: (text: string) => void;
     signal?: AbortSignal;
   },
@@ -368,20 +383,13 @@ export async function runRatchetRun(
       `ratchet-run: firmware ${words.length} words exceeds SocTbCL code capacity ${capacity} words; refusing to run it`);
   }
 
-  // SocCL::construct(&mut Sim, Vec<u32>): sim cell + canonical
-  // Vec header {len, ptr, cap} over a u32 buffer. (Order matters:
-  // {ptr, len, cap} silently deposits nothing.)
-  const simCell = host.alloc(64, 8);
-  host.simNew(simCell);
-  const simArg = host.alloc(8, 8);
-  host.writeU64(simArg, simCell);
-  const vecData = host.alloc(Math.max(words.length, 1) * 4, 4);
-  words.forEach((w, i) => host.dv().setUint32(vecData + i * 4, w, true));
-  const vec = host.alloc(24, 8);
-  host.writeU64(vec, words.length);
-  host.writeU64(vec + 8, vecData);
-  host.writeU64(vec + 16, words.length);
-  host.callMethod(construct!.symbol, 0, [simArg, vec], retSize!);
+  // SocCL::construct(&mut Sim, Vec<u32>) via the host's
+  // supported container helpers (canonical Vec header
+  // {cap, ptr, len}; a hand-written guessed order silently
+  // deposits nothing).
+  const { sim: simCell, simRef } = host.makeSimRef();
+  host.callMethod(
+    construct!.symbol, 0, [simRef, host.makeVecU32(words)], retSize!);
 
   const sim = host.simAt(simCell);
   const compOf = (name: string, descName: string): HostComp => {
@@ -397,6 +405,13 @@ export async function runRatchetRun(
   const tb = compOf('tb', 'SocTbCL');
 
   host.elaborateSim(sim);
+  const files: Record<string, Uint8Array> = {};
+  if (opts.kdbPath) {
+    // Host-side KDB from elaborated registration state (the
+    // instance hierarchy is runtime state); project name matches
+    // the rustc harness so adoption/driver tracing are identical.
+    files[opts.kdbPath] = host.emitKdb(sim, 'soc_tb');
+  }
   let traceSignals: number | null = null;
   if (opts.fstPath) {
     traceSignals = host.startTrace(sim, opts.fstPath).defs.length;
@@ -435,7 +450,6 @@ export async function runRatchetRun(
     }
   }
 
-  const files: Record<string, Uint8Array> = {};
   if (opts.fstPath) {
     const fst = host.finishTrace(sim);
     if (!fst) throw new Error('ratchet-run: trace produced no FST bytes');
@@ -456,6 +470,10 @@ export async function runRatchetRun(
     `picorv32: ${cycles} cycles, pc=0x${pc.toString(16).padStart(8, '0')} ` +
     `count_instr=${countInstr}` +
     (countCycle === null ? '' : ` count_cycle=${countCycle}`) + '\n');
+  if (opts.kdbPath) {
+    opts.onLog(
+      `${opts.kdbPath}: ${files[opts.kdbPath].byteLength} bytes\n`);
+  }
   if (opts.fstPath) {
     opts.onLog(
       `${opts.fstPath}: ${files[opts.fstPath].byteLength} bytes, ${traceSignals} signals\n`);

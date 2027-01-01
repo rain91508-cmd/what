@@ -2,7 +2,7 @@
 # Rebuild the Variant B frontend assets shipped in the web client:
 #   web-client/public/ratchet/ratchet-frontend.wasm  (WASI build of
 #     ratchet's frontend/ratchet-frontend crate, `wasm` profile)
-#   web-client/public/ratchet/host/{ratchet-host,elab,fst}.mjs
+#   web-client/public/ratchet/host/{ratchet-host,elab,fst,kdb}.mjs
 #     (the JS host that runs frontend-emitted model wasm, with the
 #     WHAT browser patches from patch-host.py: in-memory FST bytes
 #     instead of node:fs/zlib/Buffer)
@@ -73,7 +73,7 @@ python3 patch-frontend.py "$BUILD_TREE/frontend/ratchet-frontend/src"
 mkdir -p "$DEST/host"
 cp "$BUILD_TREE/frontend/target/wasm32-wasip1/wasm/ratchet-frontend.wasm" \
    "$DEST/ratchet-frontend.wasm"
-for f in ratchet-host.mjs elab.mjs fst.mjs; do
+for f in ratchet-host.mjs elab.mjs fst.mjs kdb.mjs; do
   cp "$CHECKOUT/frontend/host/$f" "$DEST/host/$f"
 done
 python3 patch-host.py "$DEST/host" "$pin"

@@ -22,11 +22,13 @@ Hello from PicoRV32! fib(12) = 144
   UART at `0x10000000`, done register at `0x20000000`, reset held
   10 cycles, trap watcher. There is no debug ROM / `dbg_*` wiring
   in the model — the debug harness pauses it between ticks.
-- `src/main.rs` — batch harness: `build/sim.wasm` under wasirun
-  (`make sim`), writing `build/design.kdb` + `build/dump.fst`,
-  adopted automatically for hierarchy browsing and the waveform
-  tab (try `TOP.cpu.reg_pc[31:0]` and `TOP.cpu.cpu_state[7:0]`).
-  Contains no debug code.
+- `src/main.rs` — rustc batch harness: `build/sim.wasm` under
+  wasirun (`make rustc-sim`), writing `build/design.kdb` +
+  `build/dump.fst`, adopted automatically for hierarchy browsing,
+  driver tracing and the waveform tab (try `TOP.cpu.reg_pc[31:0]`
+  and `TOP.cpu.cpu_state[7:0]`). Contains no debug code. The
+  Compile/Simulate buttons default to the frontend path below,
+  which needs no harness.
 - `src/debug_main.rs` — debug harness: `make debug` builds
   `build/sim-debug.wasm` (plus `build/hello.elf` with DWARF and
   `build/firmware.hex`) for the Debug tab. It pauses the model
@@ -67,15 +69,20 @@ Hello from PicoRV32! fib(12) = 144
   `mem_wstrb` one-hot for every address, BV32 `(a + b) - b == a`,
   legal shift immediate ⇒ shamt < 32) plus one SAT sanity query
   with a printed model. `unknown` is a failure, never a proof.
-- `Makefile` — `make frontend` is the Variant B frontend path:
-  `ratchet-frontend emit-tb-wasm src/model.rs build/model.wasm`
-  (0 fallbacks, plus the `model.wasm.json` sidecar) and
-  `ratchet-run build/model.wasm build/firmware.hex
-  build/dump.fst` under the vendored JS host — no ratchet-expand,
-  no rustc, same UART and 29906-cycle summary as `make sim`, FST
-  written for the waveform tab. It writes no `build/design.kdb`
-  (KDB still comes from the rustc `make sim` path). The rest of
-  the Makefile is the ratchet backend flow: `ratchet-expand`
+- `Makefile` — function simulation defaults to the Variant B
+  frontend: Compile (`make compile`) runs `ratchet-frontend
+  emit-tb-wasm src/model.rs build/model.wasm` (0 fallbacks, plus
+  the `model.wasm.json` sidecar) and builds the firmware hex;
+  Simulate (`make sim`, alias `make frontend`) runs `ratchet-run
+  build/model.wasm build/firmware.hex build/dump.fst
+  build/design.kdb` under the vendored JS host — no
+  ratchet-expand, no rustc, same UART and 29906-cycle summary
+  as `make rustc-sim`, FST written for the waveform tab and
+  KDB (host `emitKdb` after elaboration) for hierarchy
+  browsing and driver tracing. Rebuilding `build/model.wasm`
+  removes `build/design.kdb` so a stale KDB never pairs with a
+  changed model (the next Simulate rewrites it). The
+  rest of the Makefile is the rustc backend flow: `ratchet-expand`
   rewrites the
   CL derives, `rustc` builds the seeded ratchet crates and the
   model + harness. The debug link adds `--allow-undefined` so
@@ -139,7 +146,10 @@ run is unchanged (29906 cycles, same output/KDB/FST sizes).
 
 ## Notes
 
-- First build downloads the rustc toolchain (lazy, cached after)
+- Default Compile/Simulate (frontend) downloads only the
+  frontend + riscv-clang assets (lazy, cached after) and emits
+  in seconds. The first rustc-path build (`make rustc-sim`,
+  Debug, `make crg`/`make formal`) downloads the rustc toolchain
   and compiles the dependency crates; expect minutes the first
   time. Repeat builds hit the OPFS rlib cache. The first Debug
   start builds only the debug model crate on top of those rlibs.

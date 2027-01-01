@@ -31,12 +31,14 @@
 //!   checked independently: the step's premises must
 //!   entail its conclusion. Bool/BV steps are decided by
 //!   bit-blasting the entailment to CNF and running an
-//!   in-tree CDCL SAT solver; Int (linear arithmetic),
+//!   in-tree CDCL SAT solver; Int (linear arithmetic and
+//!   nonlinear polynomials by relaxation/enumeration),
 //!   array (select/store/const, extensionality), datatype
 //!   (constructors/selectors/testers, injectivity,
 //!   acyclicity), floating-point (classification,
-//!   comparison, equality, abs/neg/min/max over bit
-//!   patterns), equality/uninterpreted-function, and
+//!   comparison, equality, abs/neg/min/max, and exact
+//!   arithmetic/conversion circuits over bit patterns),
+//!   equality/uninterpreted-function, and
 //!   quantified steps (instantiation plus skolem
 //!   witnesses) are decided by the ground theory checker
 //!   in `cert_theory` (lazy SMT over the same CDCL core,
@@ -78,7 +80,7 @@ use crate::cert_theory::{check_ground_theory_step, prop_entails, TheoryDecls};
 use crate::smt::{Expr, Query, Sort, Verdict};
 use crate::solver::{AgreementPolicy, EngineKind, QueryNeeds, SolverConfig};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -631,6 +633,22 @@ fn run_solver(
         .write_all(input.as_bytes())
         .map_err(|e| format!("write stdin: {e}"))?;
     drop(child.stdin.take());
+    // Drain stdout/stderr concurrently: a proof larger
+    // than the pipe buffer (nonlinear/FP-arithmetic
+    // proofs routinely are) would otherwise deadlock
+    // against the wait loop and report a false timeout.
+    let mut out_pipe = child.stdout.take().expect("stdout piped");
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let mut err_pipe = child.stderr.take().expect("stderr piped");
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
     let deadline = Instant::now() + timeout.max(Duration::from_secs(1));
     loop {
         match child.try_wait() {
@@ -638,6 +656,7 @@ fn run_solver(
             Ok(None) => {
                 if Instant::now() > deadline {
                     let _ = child.kill();
+                    let _ = child.wait();
                     return Err(format!("timeout after {}s", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -645,10 +664,11 @@ fn run_solver(
             Err(e) => return Err(format!("wait: {e}")),
         }
     }
-    let out = child.wait_with_output().map_err(|e| format!("wait: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let out_bytes = out_thread.join().unwrap_or_default();
+    let err_bytes = err_thread.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&out_bytes).to_string();
     if stdout.trim().is_empty() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stderr = String::from_utf8_lossy(&err_bytes);
         let first = stderr.lines().next().unwrap_or("no output");
         return Err(format!("{program} produced no verdict: {first}"));
     }
@@ -1022,6 +1042,48 @@ pub(crate) fn parse_sexprs(text: &str) -> Result<Vec<Sexpr>, String> {
 /// Normalize for assume/assert matching: expand `let`,
 /// spell `(_ bvN W)` as `#b...` (cvc5's proof spelling),
 /// drop redundant `not (not x)`.
+/// Node count of `e` after let expansion, saturating
+/// at `cap + 1`. cvc5 FP proofs let-bind a bit-blast
+/// DAG whose tree expansion is exponential; expanding
+/// it would exhaust memory, so callers cap-check first
+/// and report the step unchecked by name instead.
+pub(crate) fn expanded_size_capped(e: &Sexpr, cap: usize) -> usize {
+    fn go(e: &Sexpr, env: &BTreeMap<String, usize>, cap: usize) -> usize {
+        match e {
+            Sexpr::Atom(a) => env.get(a).copied().unwrap_or(1),
+            Sexpr::List(items) => {
+                if e.head() == Some("let") && items.len() == 3 {
+                    if let Sexpr::List(bindings) = &items[1] {
+                        let mut env = env.clone();
+                        for binding in bindings {
+                            if let Sexpr::List(pair) = binding {
+                                if pair.len() == 2 {
+                                    if let Sexpr::Atom(name) = &pair[0] {
+                                        let size = go(&pair[1], &env, cap);
+                                        env.insert(name.clone(), size);
+                                    }
+                                }
+                            }
+                        }
+                        return go(&items[2], &env, cap);
+                    }
+                }
+                let mut total = 1usize;
+                for item in items {
+                    total = total.saturating_add(go(item, env, cap));
+                    if total > cap {
+                        return cap + 1;
+                    }
+                }
+                total
+            }
+        }
+    }
+    go(e, &BTreeMap::new(), cap)
+}
+
+pub(crate) const MAX_EXPANDED_NODES: usize = 100_000;
+
 pub(crate) fn normalize(e: &Sexpr) -> Sexpr {
     match e {
         Sexpr::Atom(a) => {
@@ -1060,6 +1122,33 @@ pub(crate) fn normalize(e: &Sexpr) -> Sexpr {
                     if let (Some(n), Ok(width)) = (bv.strip_prefix("bv"), w.parse::<usize>()) {
                         if let Ok(value) = n.parse::<u128>() {
                             return Sexpr::Atom(format!("#b{value:0width$b}"));
+                        }
+                    }
+                }
+            }
+            // FP special constants canonicalize to the
+            // `(fp #bs #be #bf)` spelling cvc5 proofs use,
+            // so assume/assert matching sees one form.
+            if e.head() == Some("_") && items.len() == 4 {
+                if let (Sexpr::Atom(name), Sexpr::Atom(eb), Sexpr::Atom(sb)) =
+                    (&items[1], &items[2], &items[3])
+                {
+                    if let (Ok(eb), Ok(sb)) = (eb.parse::<usize>(), sb.parse::<usize>()) {
+                        let sign = if name.starts_with('-') { 1 } else { 0 };
+                        let exp = match name.as_str() {
+                            "+zero" | "-zero" => Some(0usize),
+                            "+oo" | "-oo" if eb < usize::BITS as usize => Some((1usize << eb) - 1),
+                            _ => None,
+                        };
+                        if let Some(exp) = exp {
+                            if sb >= 1 {
+                                return Sexpr::List(vec![
+                                    Sexpr::Atom("fp".into()),
+                                    Sexpr::Atom(format!("#b{sign}")),
+                                    Sexpr::Atom(format!("#b{exp:0eb$b}")),
+                                    Sexpr::Atom(format!("#b{:0width$b}", 0, width = sb - 1)),
+                                ]);
+                            }
                         }
                     }
                 }
@@ -1176,31 +1265,59 @@ fn resolution_derives(premises: &[Vec<Sexpr>], conclusion: &[Sexpr]) -> bool {
     // the conclusion -- unless a `(not false)` literal
     // is present, in which case `false` is a real
     // resolution pivot and must be kept.
-    let has_not_false = premises
-        .iter()
-        .chain(std::iter::once(&conclusion.to_vec()))
-        .flatten()
-        .any(|l| complement(l).is_atom("false") && !l.is_atom("true"));
-    let strip_false = |clause: &[Sexpr]| -> Vec<Sexpr> {
-        if has_not_false {
-            return clause.to_vec();
-        }
-        clause
+    fn derives(premises: &[Vec<Sexpr>], conclusion: &[Sexpr]) -> bool {
+        let has_not_false = premises
             .iter()
-            .filter(|l| !l.is_atom("false"))
-            .cloned()
-            .collect()
-    };
-    let premises: Vec<Vec<Sexpr>> = premises.iter().map(|c| strip_false(c)).collect();
-    let conclusion = strip_false(conclusion);
-    let conclusion_set = clause_set(&conclusion);
-    let mut budget = 4096usize;
-    fold(
-        premises[0].clone(),
-        &premises[1..],
-        &conclusion_set,
-        &mut budget,
-    )
+            .chain(std::iter::once(&conclusion.to_vec()))
+            .flatten()
+            .any(|l| complement(l).is_atom("false") && !l.is_atom("true"));
+        let strip_false = |clause: &[Sexpr]| -> Vec<Sexpr> {
+            if has_not_false {
+                return clause.to_vec();
+            }
+            clause
+                .iter()
+                .filter(|l| !l.is_atom("false"))
+                .cloned()
+                .collect()
+        };
+        let premises: Vec<Vec<Sexpr>> = premises.iter().map(|c| strip_false(c)).collect();
+        let conclusion = strip_false(conclusion);
+        let conclusion_set = clause_set(&conclusion);
+        let mut budget = 4096usize;
+        fold(
+            premises[0].clone(),
+            &premises[1..],
+            &conclusion_set,
+            &mut budget,
+        )
+    }
+    if derives(premises, conclusion) {
+        return true;
+    }
+    // A top-level `(or ...)` literal in a clause is a
+    // flattened disjunction: `(cl (or A B))` is the
+    // clause A \/ B, and cvc5 sometimes resolves on A
+    // or B inside it (e.g. against `(cl (or A B) (not
+    // A))`). Expanding or-literals in premises and
+    // conclusion preserves each clause's meaning, so a
+    // chain derivation of the expanded conclusion is a
+    // derivation of the original. Tried second: other
+    // steps resolve on the `(or ...)` literal itself.
+    fn expand_or(clause: &[Sexpr]) -> Vec<Sexpr> {
+        let mut out = Vec::new();
+        for lit in clause {
+            match lit {
+                Sexpr::List(items) if items.len() > 1 && items[0].is_atom("or") => {
+                    out.extend(expand_or(&items[1..]));
+                }
+                _ => out.push(lit.clone()),
+            }
+        }
+        out
+    }
+    let expanded: Vec<Vec<Sexpr>> = premises.iter().map(|c| expand_or(c)).collect();
+    derives(&expanded, &expand_or(conclusion))
 }
 
 /// Propositional tautology check over the clause's atoms
@@ -1384,6 +1501,10 @@ struct ProofScope {
     step_id: String,
     assumes: Vec<(String, Sexpr)>,
     inner_last: Option<Vec<Sexpr>>,
+    /// An inner step/assume exceeded the let-expansion
+    /// cap: the subproof conclusion is unchecked, and
+    /// steps depending on it inherit the taint.
+    tainted: bool,
 }
 
 fn check_alethe(
@@ -1410,7 +1531,7 @@ fn check_alethe(
     // step id -> (clause literals, scope path). A premise
     // is usable only from its own scope or a descendant:
     // inner subproof steps do not leak outward.
-    let mut clauses: BTreeMap<String, (Vec<Sexpr>, Vec<String>)> = BTreeMap::new();
+    let mut clauses: BTreeMap<String, (Vec<Sexpr>, Vec<String>, bool)> = BTreeMap::new();
     let mut unchecked: Vec<String> = Vec::new();
     let mut scopes: Vec<ProofScope> = Vec::new();
     let mut last_clause: Option<Vec<Sexpr>> = None;
@@ -1477,6 +1598,7 @@ fn check_alethe(
                     step_id,
                     assumes: Vec::new(),
                     inner_last: None,
+                    tainted: false,
                 });
             }
             Some("assume") => {
@@ -1489,8 +1611,22 @@ fn check_alethe(
                 let Sexpr::Atom(id) = &items[1] else {
                     return Err(AletheOutcome::Failed("assume id is not an atom".into()));
                 };
-                let body = normalize(&items[2]);
-                if scopes.is_empty() {
+                let over_cap =
+                    expanded_size_capped(&items[2], MAX_EXPANDED_NODES) > MAX_EXPANDED_NODES;
+                if over_cap {
+                    unchecked.push(format!(
+                        "assume {id} exceeds the {MAX_EXPANDED_NODES}-node let-expansion cap (named boundary)"
+                    ));
+                }
+                let body = if over_cap {
+                    items[2].clone()
+                } else {
+                    normalize(&items[2])
+                };
+                if over_cap {
+                    // Tainted: stored unexpanded, downstream
+                    // steps inherit unchecked status.
+                } else if scopes.is_empty() {
                     // Top-level assumptions must be query
                     // asserts, consumed once each.
                     let key = body.print();
@@ -1506,14 +1642,18 @@ fn check_alethe(
                     scope.assumes.push((id.clone(), body.clone()));
                 }
                 let path = scope_path(&scopes);
-                if clauses.insert(id.clone(), (vec![body], path)).is_some() {
+                if clauses
+                    .insert(id.clone(), (vec![body], path, over_cap))
+                    .is_some()
+                {
                     return Err(AletheOutcome::Failed(format!(
                         "duplicate proof step id {id}"
                     )));
                 }
-                let clause = clauses.get(id).map(|(c, _)| c.clone());
+                let clause = clauses.get(id).map(|(c, _, _)| c.clone());
                 if let Some(scope) = scopes.last_mut() {
                     scope.inner_last = clause;
+                    scope.tainted |= over_cap;
                 } else {
                     last_clause = clause;
                 }
@@ -1529,19 +1669,45 @@ fn check_alethe(
                 let Sexpr::Atom(id) = &items[1] else {
                     return Err(AletheOutcome::Failed("step id is not an atom".into()));
                 };
-                let clause_form = normalize(&items[2]);
-                let Sexpr::List(clause_items) = &clause_form else {
-                    return Err(AletheOutcome::Failed(format!(
-                        "step {id} conclusion is not a clause"
-                    )));
+                let over_cap =
+                    expanded_size_capped(&items[2], MAX_EXPANDED_NODES) > MAX_EXPANDED_NODES;
+                let mut conclusion: Vec<Sexpr> = if over_cap {
+                    unchecked.push(format!(
+                        "step {id} exceeds the {MAX_EXPANDED_NODES}-node let-expansion cap (named boundary)"
+                    ));
+                    // Extract clause literals without
+                    // expanding the let DAG.
+                    let mut form = &items[2];
+                    loop {
+                        match form {
+                            Sexpr::List(l) if form.head() == Some("let") && l.len() == 3 => {
+                                form = &l[2];
+                            }
+                            _ => break,
+                        }
+                    }
+                    match form {
+                        Sexpr::List(l) if l.first().map(|i| i.is_atom("cl")) == Some(true) => {
+                            l[1..].to_vec()
+                        }
+                        _ => vec![items[2].clone()],
+                    }
+                } else {
+                    let clause_form = normalize(&items[2]);
+                    let Sexpr::List(clause_items) = &clause_form else {
+                        return Err(AletheOutcome::Failed(format!(
+                            "step {id} conclusion is not a clause"
+                        )));
+                    };
+                    if clause_items.first().map(|i| i.is_atom("cl")) != Some(true) {
+                        return Err(AletheOutcome::Failed(format!(
+                            "step {id} conclusion `{}` does not start with cl",
+                            clause_form.print()
+                        )));
+                    }
+                    clause_items[1..].to_vec()
                 };
-                if clause_items.first().map(|i| i.is_atom("cl")) != Some(true) {
-                    return Err(AletheOutcome::Failed(format!(
-                        "step {id} conclusion `{}` does not start with cl",
-                        clause_form.print()
-                    )));
-                }
-                let mut conclusion: Vec<Sexpr> = clause_items[1..].to_vec();
+                let mut tainted = over_cap;
                 let mut rule = String::new();
                 let mut premises: Vec<String> = Vec::new();
                 let mut discharge: Vec<String> = Vec::new();
@@ -1610,6 +1776,7 @@ fn check_alethe(
                             scope.assumes.iter().map(|(a, _)| a).collect::<Vec<_>>()
                         )));
                     }
+                    tainted |= scope.tainted;
                     let mut expected: Vec<Sexpr> = scope
                         .assumes
                         .iter()
@@ -1619,7 +1786,7 @@ fn check_alethe(
                         Some(inner) if !inner.is_empty() => expected.extend(inner.iter().cloned()),
                         _ => expected.push(Sexpr::Atom("false".into())),
                     }
-                    if clause_set(&expected) != clause_set(&conclusion) {
+                    if !tainted && clause_set(&expected) != clause_set(&conclusion) {
                         return Err(AletheOutcome::Failed(format!(
                             "step {id} subproof conclusion `{}` is not the negated discharged assumptions plus the inner clause (named failure)",
                             clause_set(&conclusion)
@@ -1633,9 +1800,10 @@ fn check_alethe(
                     let mut premise_clauses: Vec<Vec<Sexpr>> = Vec::new();
                     for p in &premises {
                         match clauses.get(p) {
-                            Some((c, premise_path))
+                            Some((c, premise_path, premise_tainted))
                                 if path.starts_with(premise_path.as_slice()) =>
                             {
+                                tainted |= *premise_tainted;
                                 premise_clauses.push(c.clone())
                             }
                             Some(_) => {
@@ -1663,7 +1831,13 @@ fn check_alethe(
                     // entailed, so this cannot manufacture
                     // a lemma.
                     let mut la_reinterpreted = false;
-                    if rule == "la_generic" && conclusion.len() >= 2 {
+                    if tainted && !over_cap {
+                        unchecked.push(format!(
+                            "step {id} depends on a step over the let-expansion cap (named boundary)"
+                        ));
+                        la_reinterpreted = true;
+                    }
+                    if rule == "la_generic" && conclusion.len() >= 2 && !tainted {
                         let printed_holds = check_ground_theory_step(
                             &theory_decls,
                             &premise_clauses,
@@ -1705,7 +1879,7 @@ fn check_alethe(
                 }
                 let path = scope_path(&scopes);
                 if clauses
-                    .insert(id.clone(), (conclusion.clone(), path))
+                    .insert(id.clone(), (conclusion.clone(), path, tainted))
                     .is_some()
                 {
                     return Err(AletheOutcome::Failed(format!(
@@ -1714,6 +1888,7 @@ fn check_alethe(
                 }
                 if let Some(scope) = scopes.last_mut() {
                     scope.inner_last = Some(conclusion);
+                    scope.tainted |= tainted;
                 } else {
                     last_clause = Some(conclusion);
                 }
@@ -2055,8 +2230,8 @@ fn query_decls(text: &str) -> BTreeMap<String, DeclSort> {
     out
 }
 
-const BV_TRUE: i32 = 1;
-const BV_FALSE: i32 = -1;
+pub(crate) const BV_TRUE: i32 = 1;
+pub(crate) const BV_FALSE: i32 = -1;
 /// Encoding caps for one theory step. Over-cap is
 /// unchecked by name, never a verdict.
 const BV_MAX_WIDTH: usize = 512;
@@ -2119,7 +2294,7 @@ impl<'a> Blaster<'a> {
         self.clauses.push(out);
     }
 
-    fn gate_and(&mut self, a: i32, b: i32) -> i32 {
+    pub(crate) fn gate_and(&mut self, a: i32, b: i32) -> i32 {
         if a == BV_FALSE || b == BV_FALSE || a == -b {
             return BV_FALSE;
         }
@@ -2142,11 +2317,11 @@ impl<'a> Blaster<'a> {
         c
     }
 
-    fn gate_or(&mut self, a: i32, b: i32) -> i32 {
+    pub(crate) fn gate_or(&mut self, a: i32, b: i32) -> i32 {
         -self.gate_and(-a, -b)
     }
 
-    fn gate_xor(&mut self, a: i32, b: i32) -> i32 {
+    pub(crate) fn gate_xor(&mut self, a: i32, b: i32) -> i32 {
         if a == BV_FALSE {
             return b;
         }
@@ -2179,7 +2354,7 @@ impl<'a> Blaster<'a> {
         c
     }
 
-    fn gate_ite(&mut self, s: i32, a: i32, b: i32) -> i32 {
+    pub(crate) fn gate_ite(&mut self, s: i32, a: i32, b: i32) -> i32 {
         if s == BV_TRUE {
             return a;
         }
@@ -2499,6 +2674,10 @@ impl<'a> Blaster<'a> {
         }
     }
 
+    pub(crate) fn bits_of_bv_expr(&mut self, e: &Sexpr) -> Result<Vec<i32>, String> {
+        self.eval_bv(e)
+    }
+
     fn eval_bv(&mut self, e: &Sexpr) -> Result<Vec<i32>, String> {
         self.tick()?;
         match e {
@@ -2816,7 +2995,7 @@ impl<'a> Blaster<'a> {
         }
     }
 
-    fn eq_bits(&mut self, a: &[i32], b: &[i32]) -> i32 {
+    pub(crate) fn eq_bits(&mut self, a: &[i32], b: &[i32]) -> i32 {
         let mut acc = BV_TRUE;
         for (&x, &y) in a.iter().zip(b) {
             if x != y {
@@ -2831,7 +3010,7 @@ impl<'a> Blaster<'a> {
     }
 
     /// Ripple adder: sum bits and carry out.
-    fn add_bits(&mut self, a: &[i32], b: &[i32], cin: i32) -> (Vec<i32>, i32) {
+    pub(crate) fn add_bits(&mut self, a: &[i32], b: &[i32], cin: i32) -> (Vec<i32>, i32) {
         let mut carry = cin;
         let mut sum = Vec::with_capacity(a.len());
         for (&x, &y) in a.iter().zip(b) {
@@ -2844,20 +3023,20 @@ impl<'a> Blaster<'a> {
         (sum, carry)
     }
 
-    fn neg_bits(&mut self, a: &[i32]) -> Vec<i32> {
+    pub(crate) fn neg_bits(&mut self, a: &[i32]) -> Vec<i32> {
         let not: Vec<i32> = a.iter().map(|b| -b).collect();
         let zero = vec![BV_FALSE; a.len()];
         self.add_bits(&not, &zero, BV_TRUE).0
     }
 
-    fn sub_bits(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
+    pub(crate) fn sub_bits(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
         let not_b: Vec<i32> = b.iter().map(|x| -x).collect();
         self.add_bits(a, &not_b, BV_TRUE).0
     }
 
     /// Unsigned `a < b`: carry chain of `a + ~b + 1`
     /// without materializing sum bits.
-    fn ult_bits(&mut self, a: &[i32], b: &[i32]) -> i32 {
+    pub(crate) fn ult_bits(&mut self, a: &[i32], b: &[i32]) -> i32 {
         let mut carry = BV_TRUE;
         for (&x, &y) in a.iter().zip(b) {
             // majority(x, ~y, carry)
@@ -2869,7 +3048,7 @@ impl<'a> Blaster<'a> {
         -carry
     }
 
-    fn mul_bits(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
+    pub(crate) fn mul_bits(&mut self, a: &[i32], b: &[i32]) -> Vec<i32> {
         let w = a.len();
         let mut acc = vec![BV_FALSE; w];
         for (i, &bit) in b.iter().enumerate() {
@@ -2890,7 +3069,7 @@ impl<'a> Blaster<'a> {
     /// Restoring unsigned division. SMT-LIB zero-divisor
     /// semantics fall out of the circuit: `bvudiv x 0` is
     /// all-ones and `bvurem x 0` is `x`.
-    fn divmod_unsigned(&mut self, a: &[i32], b: &[i32]) -> (Vec<i32>, Vec<i32>) {
+    pub(crate) fn divmod_unsigned(&mut self, a: &[i32], b: &[i32]) -> (Vec<i32>, Vec<i32>) {
         let w = a.len();
         let mut rem = vec![BV_FALSE; w + 1];
         let mut quot = vec![BV_FALSE; w];
@@ -2964,7 +3143,7 @@ impl<'a> Blaster<'a> {
             .collect()
     }
 
-    fn shift_bits(&mut self, a: &[i32], amount: &[i32], kind: ShiftKind) -> Vec<i32> {
+    pub(crate) fn shift_bits(&mut self, a: &[i32], amount: &[i32], kind: ShiftKind) -> Vec<i32> {
         let w = a.len();
         let fill = match kind {
             ShiftKind::RightArith => *a.last().unwrap_or(&BV_FALSE),
@@ -3025,7 +3204,7 @@ impl<'a> Blaster<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum ShiftKind {
+pub(crate) enum ShiftKind {
     Left,
     RightLogical,
     RightArith,

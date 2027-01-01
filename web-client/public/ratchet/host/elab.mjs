@@ -1,5 +1,5 @@
 // Vendored from the ratchet repository, frontend/host/elab.mjs,
-// commit f9eed09722def02feea420c0bb8be7a4187bb47f (pin: ../PIN.json), license MIT OR Apache-2.0
+// commit c458d77091318aa8075501b29521a26e725183c9 (pin: ../PIN.json), license MIT OR Apache-2.0
 // (full texts in ../THIRD-PARTY-NOTICES.txt). WHAT browser
 // patches, applied by tools/ratchet-frontend/patch-host.py (see
 // that script for the exact list): in-memory FST bytes instead

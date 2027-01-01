@@ -172,6 +172,7 @@
   "src/ratchet_formal/coverage.rs",
   "src/ratchet_formal/crg.rs",
   "src/ratchet_formal/data_induction.rs",
+  "src/ratchet_formal/dogfood.rs",
   "src/ratchet_formal/encode.rs",
   "src/ratchet_formal/fault.rs",
   "src/ratchet_formal/float.rs",

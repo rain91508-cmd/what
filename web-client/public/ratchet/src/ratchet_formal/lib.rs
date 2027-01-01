@@ -13,6 +13,7 @@ pub mod cegar;
 pub mod code_coverage;
 pub mod cex;
 pub mod data_induction;
+pub mod dogfood;
 pub mod closure;
 pub mod compose_gate;
 pub mod connectivity;
@@ -120,6 +121,9 @@ pub use info_flow::{
 pub use inv_synth::{
     synthesize_buchi_invariant, synthesize_parametric_invariant, BuchiInvariantSynthesis,
     InvariantSynthOptions, InvariantSynthVerdict, ParametricInvariantSynthesis,
+};
+pub use dogfood::{
+    dogfood_requirement_set, run_dogfood_signoff, DogfoodOptions, DogfoodReport,
 };
 pub use ic3::{
     prove_safety_ic3, prove_safety_ic3_with, Ic3Counterexample, Ic3Obligation,
