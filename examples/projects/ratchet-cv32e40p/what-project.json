@@ -1,0 +1,31 @@
+{
+    "backend": "ratchet",
+    "createdWith": "WHAT ratchet-cv32e40p demo (Makefile, ratchet backend)",
+    "defines": [],
+    "files": [
+        "main.rs",
+        "model.rs",
+        "debug_main.rs",
+        "crg_main.rs",
+        "formal_main.rs"
+    ],
+    "format": 1,
+    "generation": "2005",
+    "includeDirs": [],
+    "includeFiles": [
+        {
+            "dir": "firmware",
+            "name": "hello.c"
+        },
+        {
+            "dir": "firmware",
+            "name": "start.S"
+        },
+        {
+            "dir": "firmware",
+            "name": "link.ld"
+        }
+    ],
+    "name": "ratchet-cv32e40p",
+    "top": "soc"
+}

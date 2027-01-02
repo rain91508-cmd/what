@@ -155,6 +155,8 @@
   "src/ratchet/sv.rs",
   "src/ratchet/tap.rs",
   "src/ratchet/trace.rs",
+  "src/ratchet_compose/lib.rs",
+  "src/ratchet_compose/protocols.rs",
   "src/ratchet_derive/elab.rs",
   "src/ratchet_derive/lib.rs",
   "src/ratchet_formal/array.rs",

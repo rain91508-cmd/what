@@ -15,10 +15,10 @@
 // `ratchet-run <model.wasm> <firmware.hex> [dump.fst]
 // [design.kdb]` executes a frontend-emitted model wasm under the
 // vendored JS host (ratchet/host/{ratchet-host,elab,fst,kdb}.mjs,
-// lazy-fetched) — no
-// rustc in the loop. The construct contract it drives is the
-// demo's SocCL shape, documented on runRatchetRun below; models
-// that do not match it refuse by name.
+// lazy-fetched) — no rustc in the loop. The construct contract
+// it drives is the demos' SocCL shape (any cpu component type),
+// documented on runRatchetRun below; models that do not match
+// it refuse by name.
 //
 // The seed is the vendored Ratchet runtime sources listed in
 // ratchet/seed-files.json, fetched on first reference and keyed
@@ -95,8 +95,9 @@ export async function fetchRatchetSeed(
       typeof path === 'string' &&
       !path.startsWith('/') &&
       !path.split('/').includes('..') &&
-      // .md/.txt: include_str! targets (twox-hash README.md).
-      /\.(?:rs|md|txt)$/.test(path),
+      // .md/.txt/.xsd: include_str! targets (twox-hash
+      // README.md, ratchet-formal ucis.rs's ucis-1.0.xsd).
+      /\.(?:rs|md|txt|xsd)$/.test(path),
   );
   if (!paths.length) {
     throw new Error('Ratchet seed manifest lists no .rs files (packaging skew?)');
@@ -285,13 +286,18 @@ export interface RatchetRunResult {
 /**
  * Run a frontend-emitted model wasm to completion.
  *
- * Construct contract (the ratchet-picorv32 SocCL shape; anything
- * else refuses by name):
+ * Construct contract (the ratchet-picorv32 / ratchet-cv32e40p
+ * SocCL shape; anything else refuses by name):
  *   - sidecar `<model.wasm>.json` beside the model, with a plain
  *     method `SocCL.construct(sim: &mut Sim, memory: Vec<u32>)`;
- *   - registered components named `cpu` (Picorv32CL: fields
- *     reg_pc, count_instr, trap; count_cycle optional) and `tb`
- *     (SocTbCL: fields code, uart, uart_len, done, resetn);
+ *   - registered components named `cpu` (any cpu component type:
+ *     its descriptor is discovered from the registered `cpu`
+ *     component and its layout read as `s_<desc.name>`, with
+ *     fields reg_pc, count_instr, trap; count_cycle optional)
+ *     and `tb` (SocTbCL: fields code, uart, uart_len, done,
+ *     resetn); the summary line is labelled by cpu descriptor
+ *     (Picorv32CL -> `picorv32`, a CV32E40P descriptor ->
+ *     `cv32e40p`, anything else by its descriptor name);
  *   - firmware passed as construct's Vec<u32> (host makeVecU32;
  *     canonical Vec header {cap, ptr, len}; construct deposits
  *     it into tb.code itself, capacity checked against the
@@ -361,8 +367,8 @@ export async function runRatchetRun(
   };
   const tbLayout = layoutOf('s_SocTbCL',
     ['code', 'uart', 'uart_len', 'done', 'resetn']);
-  const cpuLayout = layoutOf('s_Picorv32CL',
-    ['reg_pc', 'count_instr', 'trap']);
+  // The cpu layout is not known until construct registers the
+  // `cpu` component and reveals its descriptor (below).
   // CompHandle return: canonical 16 bytes (host layoutOfKey
   // computes h_* lazily; typeLayout only exposes precomputed
   // types, so a handle key legitimately reads null there).
@@ -401,8 +407,38 @@ export async function runRatchetRun(
     }
     return comp!;
   };
-  const cpu = compOf('cpu', 'Picorv32CL');
   const tb = compOf('tb', 'SocTbCL');
+  // Any cpu component type: discover the descriptor of the
+  // component registered as `cpu` (Picorv32CL, a CV32E40P
+  // component, …) and read its layout as s_<desc.name>. With no
+  // `cpu` name, fall back to a unique non-tb component whose
+  // layout carries the cpu fields (the old Picorv32CL-by-type
+  // lookup, generalized); zero or several candidates refuse.
+  const cpuFields = ['reg_pc', 'count_instr', 'trap'];
+  const namedCpu = sim.comps.filter((c) => c.name === 'cpu');
+  if (namedCpu.length > 1) {
+    refuse(`registered ${namedCpu.length} components named cpu ` +
+      `(${namedCpu.map((c) => c.desc.name).join(', ')}); ` +
+      'ratchet-run needs exactly one');
+  }
+  const cpu = namedCpu[0] ?? (() => {
+    const candidates = sim.comps.filter((c) => c !== tb &&
+      cpuFields.every((f) =>
+        host.typeLayout(`s_${c.desc.name}`)?.field_offsets.has(f)));
+    if (candidates.length !== 1) {
+      refuse('registered no cpu component ' +
+        `(registered: ${sim.comps.map((c) => c.name).join(', ') || 'none'}; ` +
+        `ratchet-run needs a component named cpu with fields ` +
+        `${cpuFields.join('/')})`);
+    }
+    return candidates[0];
+  })();
+  const cpuLayout = layoutOf(`s_${cpu.desc.name}`, cpuFields);
+  // Summary label by cpu descriptor, not by registration name.
+  const cpuDescKey = cpu.desc.name.toLowerCase().replace(/[^a-z0-9]/g, '');
+  const cpuLabel = cpuDescKey.includes('picorv32') ? 'picorv32'
+    : cpuDescKey.includes('cv32e40p') ? 'cv32e40p'
+    : cpu.desc.name;
 
   host.elaborateSim(sim);
   const files: Record<string, Uint8Array> = {};
@@ -467,7 +503,7 @@ export async function runRatchetRun(
   const countCycle = countCycleOff === undefined ? null
     : host.readU64(cpu.instance + countCycleOff);
   opts.onLog(
-    `picorv32: ${cycles} cycles, pc=0x${pc.toString(16).padStart(8, '0')} ` +
+    `${cpuLabel}: ${cycles} cycles, pc=0x${pc.toString(16).padStart(8, '0')} ` +
     `count_instr=${countInstr}` +
     (countCycle === null ? '' : ` count_cycle=${countCycle}`) + '\n');
   if (opts.kdbPath) {

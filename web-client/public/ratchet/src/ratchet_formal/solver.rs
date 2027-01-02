@@ -31,6 +31,7 @@
 //! fails loudly by name at startup or first discharge, never
 //! as a silent `Unknown` mid-proof.
 
+use crate::proof_cache::ProofCache;
 use crate::smt::{Expr, Query, Solver, SolverResult, Sort, Verdict};
 use std::time::Duration;
 

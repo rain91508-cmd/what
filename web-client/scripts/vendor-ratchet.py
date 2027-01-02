@@ -6,13 +6,15 @@ load proc macros and has no cargo. So the browser needs, as plain
 files it can fetch:
 
   - the ratchet / ratchet-derive / ratchet-stdlib / ratchet-kdb /
-    ratchet-sv / ratchet-formal / ratchet-verify sources
+    ratchet-sv / ratchet-compose / ratchet-formal /
+    ratchet-verify sources
     (unexpanded; ratchet-derive is a runtime dependency of the
     ratchet crate since the elaboration core moved into it —
     sim.rs calls ratchet_derive::elab — so it is seeded and
     compiled as an rlib like ratchet-sv, not only expanded from;
     ratchet-expand.wasm expands the macro-using files before rustc
-    sees them; ratchet-sv and ratchet-formal use no ratchet macros
+    sees them; ratchet-sv, ratchet-compose and ratchet-formal
+    use no ratchet macros
     and compile straight from the seed), and
   - the exact registry dependency sources those crates need
     (fst-writer and its transitive deps, plus unicode-ident /
@@ -37,7 +39,8 @@ registry cache, and writes the manifests that pin what was copied:
 
   public/ratchet/
     src/{ratchet,ratchet_derive,ratchet_stdlib,ratchet_kdb,
-         ratchet_sv,ratchet_formal,ratchet_verify}/*.rs
+         ratchet_sv,ratchet_compose,ratchet_formal,
+         ratchet_verify}/*.rs
                                                    ratchet crates
     ratchet-stdlib/src/*.rs   corpus.rs include_str! duplicates
     deps/<crate>/src/**/*.rs                       registry deps
@@ -89,8 +92,9 @@ EXPAND_LOCK = REPO / "tools" / "ratchet-expand" / "Cargo.lock"
 
 # (crate dir in the ratchet checkout, seed dir under public/ratchet/src)
 # Build order: each crate's externs are built before it.
-# ratchet-sv is here because ratchet-formal depends on it;
-# ratchet-verify's `example` feature is NOT built (it would need
+# ratchet-sv and ratchet-compose are here because ratchet-formal
+# depends on them (compose_gate.rs); ratchet-verify's `example`
+# feature is NOT built (it would need
 # ratchet-stdlib as an extern; the expanded example.rs is vendored
 # but cfg'd out), its `crg` feature IS (the CRG adapter over
 # ratchet-formal).
@@ -102,14 +106,16 @@ RATCHET_CRATES = [
     ("ratchet-stdlib", "ratchet_stdlib"),
     ("ratchet-kdb", "ratchet_kdb"),
     ("ratchet-sv", "ratchet_sv"),
+    ("ratchet-compose", "ratchet_compose"),
     ("ratchet-formal", "ratchet_formal"),
     ("ratchet-verify", "ratchet_verify"),
 ]
 # Build recipe for the ratchet crates (sequential rustc, no cargo):
 # edition, --extern crate names, feature cfgs, and whether the
-# sources pass through ratchet-expand first (ratchet-sv and
-# ratchet-formal contain no ratchet macros -- only source text
-# they parse -- so they compile straight from the seed; expanding
+# sources pass through ratchet-expand first (ratchet-sv,
+# ratchet-compose and ratchet-formal contain no ratchet macros
+# -- only source text they parse -- so they compile straight
+# from the seed; expanding
 # them would only reprint 25k lines). ratchet additionally needs
 # CARGO_PKG_VERSION in the environment (env! in src/sim.rs, the FST
 # header version string); the script fills in the vendored version.
@@ -130,8 +136,15 @@ RATCHET_BUILD = {
     "ratchet-sv": {"edition": "2021",
                    "externs": ["ratchet", "syn", "proc_macro2", "quote"],
                    "cfg": [], "expand": False, "patched": True},
+    # No ratchet macros (only #[cl_interface] in doc comments);
+    # compiles straight from the seed against ratchet alone.
+    "ratchet-compose": {"edition": "2021", "externs": ["ratchet"],
+                        "cfg": [], "expand": False},
+    # fst_writer for cex.rs counterexample export, ratchet_compose
+    # for compose_gate.rs (both upstream [dependencies]).
     "ratchet-formal": {"edition": "2021",
-                       "externs": ["ratchet_sv", "syn", "proc_macro2",
+                       "externs": ["ratchet_sv", "ratchet_compose",
+                                   "fst_writer", "syn", "proc_macro2",
                                    "quote"],
                        "cfg": [], "expand": False, "patched": True},
     "ratchet-verify": {"edition": "2021",
@@ -173,7 +186,8 @@ DEPS = [
     # libproc_macro in wasm32-wasip1; proc-macro2's fallback
     # implementation is what runs). Everything else matches the
     # features ratchet-sv/ratchet-formal select (syn full/parsing/
-    # printing plus the default derive/clone-impls; proc-macro2
+    # printing/visit -- visit is ratchet-formal's -- plus the
+    # default derive/clone-impls; proc-macro2
     # span-locations, whose build.rs cfg `span_locations` is
     # passed by hand since no build script runs in the browser).
     {"name": "unicode-ident", "version": "1.0.27", "edition": "2021",
@@ -193,7 +207,7 @@ DEPS = [
      "crate_name": "syn",
      "cfg": ['feature="clone-impls"', 'feature="derive"',
              'feature="full"', 'feature="parsing"',
-             'feature="printing"'],
+             'feature="printing"', 'feature="visit"'],
      "externs": ["proc_macro2", "quote", "unicode_ident"],
      # src/gen/token.css is a documentation stylesheet, not
      # compiled or include_str!'d; the only non-.rs file dropped.
@@ -1516,7 +1530,11 @@ def apply_seed_patches():
     apply_block(
         solver,
         "//! Solver-selection configuration",
-        "\nuse crate::smt",
+        # Stop before the first use, not at crate::smt: upstream
+        # has `use crate::proof_cache::ProofCache;` between the
+        # header and the smt import, and ending at smt silently
+        # swallowed it (ProofCache undeclared in solver.rs).
+        "\nuse crate::proof_cache::ProofCache;",
         SOLVER_RS_HEADER_NEW,
         "ratchet-formal solver.rs header",
         ["z3 + cvc5 pair", "RATCHET_FORMAL_SOLVERS"],
@@ -1856,11 +1874,12 @@ Plain-file sources the browser needs to compile Ratchet models with
 the in-browser rustc (no cargo, no proc macros): the ratchet crates
 unexpanded (ratchet, ratchet-derive — a runtime dependency of
 ratchet since the elaboration core moved into it — ratchet-stdlib,
-ratchet-kdb, ratchet-sv, ratchet-formal, ratchet-verify with its
-`crg` feature), plus the
+ratchet-kdb, ratchet-sv, ratchet-compose, ratchet-formal,
+ratchet-verify with its `crg` feature), plus the
 exact registry dependency sources they need. Files using Ratchet
 macros must pass through `ratchet-expand.wasm` before rustc
-(ratchet-derive, ratchet-sv and ratchet-formal use none and compile
+(ratchet-derive, ratchet-sv, ratchet-compose and ratchet-formal
+use none and compile
 straight from the seed); expansion is syntactic only, the Ratchet compiler
 driver's semantic checks do not run in the browser.
 
@@ -1943,7 +1962,7 @@ def write_notices(checkout, commit, ratchet_license, dep_info):
 
     section(
         "ratchet, ratchet-derive, ratchet-stdlib, ratchet-kdb, "
-        "ratchet-sv, "
+        "ratchet-sv, ratchet-compose, "
         "ratchet-formal, ratchet-verify (seed sources, some patched "
         "see PIN.json), ratchet-derive (vendored in "
         "tools/ratchet-expand, compiled into ratchet-expand.wasm), "

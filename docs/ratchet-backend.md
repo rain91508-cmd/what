@@ -12,7 +12,7 @@ built on it.
 
 Ratchet is a cycle-level hardware modeling library in plain Rust
 (components, interfaces, tick simulator, FST tracing, KDB emission
-for WHAT hierarchy browsing). The demo's function simulation
+for WHAT hierarchy browsing). The demos' function simulation
 defaults to the Variant B frontend (`ratchet-frontend` +
 `ratchet-run`, no rustc); the rustc path compiles a ratchet model
 to `wasm32-wasip1` in the browser and runs it with `wasirun` for
@@ -64,17 +64,24 @@ cached after (nothing downloads on page load or project import):
   unpatched wasm traps under a WASI host; the patch caches in
   `.ratchet-frontend-cache/` inside the preopen (filtered out of
   project writeback), native behaviour unchanged.
-- `ratchet-run <model.wasm> <firmware.hex> [dump.fst]` — executes a
-  frontend-emitted model under the vendored JS host
-  (`ratchet/host/{ratchet-host,elab,fst}.mjs`): construct,
-  elaborate, tick loop, UART streamed to stdout, FST returned as
-  bytes and written back to the project. It drives the SocCL
-  construct contract (`SocCL::construct(&mut Sim, Vec<u32>)`
-  registering `cpu` Picorv32CL + `tb` SocTbCL with
-  code/uart/uart_len/done fields) and refuses by name when the
-  plain method, components, or fields are missing (construct
-  deposits the firmware Vec into `tb.code` itself; the canonical
-  Vec header is {len, ptr, cap}). The browser host's FST
+- `ratchet-run <model.wasm> <firmware.hex> [dump.fst]
+  [design.kdb]` — executes a frontend-emitted model under the
+  vendored JS host
+  (`ratchet/host/{ratchet-host,elab,fst,kdb}.mjs`): construct,
+  elaborate, tick loop, UART streamed to stdout, FST/KDB
+  returned as bytes and written back to the project. It drives
+  the SocCL construct contract (`SocCL::construct(&mut Sim,
+  Vec<u32>)` registering a `cpu` component of any type — its
+  descriptor is discovered from the registered component and
+  its layout read as `s_<desc.name>`, with
+  reg_pc/count_instr/trap fields, count_cycle optional — plus
+  `tb` SocTbCL with code/uart/uart_len/done/resetn fields; the
+  summary line is labelled by cpu descriptor, `picorv32` for
+  Picorv32CL and `cv32e40p` for a CV32E40P component) and
+  refuses by name when the plain method, components, or fields
+  are missing (construct deposits the firmware Vec into
+  `tb.code` itself; the canonical Vec header is
+  {cap, ptr, len}). The browser host's FST
   stores its time table raw (no zlib), so dumps are valid but
   somewhat larger than the rustc path's.
 
@@ -89,6 +96,7 @@ what-ratchet/
   src/ratchet_stdlib/*.rs   ratchet-stdlib crate
   src/ratchet_kdb/*.rs      ratchet-kdb crate (KDB writer)
   src/ratchet_sv/*.rs       ratchet-sv (formal's dependency)
+  src/ratchet_compose/*.rs  ratchet-compose (formal's dependency)
   src/ratchet_formal/*.rs   ratchet-formal (SMT encoding, CRG,
                             discharge; patched, see below)
   src/ratchet_verify/*.rs   ratchet-verify, `crg` feature
@@ -116,13 +124,13 @@ adler2 → miniz_oxide, twox_hash → lz4_flex, then fst_writer
 (edition 2024; the rest edition 2021), unicode_ident →
 proc_macro2 → quote → syn, then the ratchet crates, then the
 model binary. ratchet/ratchet-stdlib/ratchet-kdb/ratchet-verify
-pass through `ratchet-expand` first; ratchet-derive, ratchet-sv
-and ratchet-formal contain no ratchet macros and compile straight
-from the seed. Since the elaboration core moved into
+pass through `ratchet-expand` first; ratchet-derive, ratchet-sv,
+ratchet-compose and ratchet-formal contain no ratchet macros and
+compile straight from the seed. Since the elaboration core moved into
 ratchet-derive, the ratchet crate depends on it at runtime, so
 the syn chain is part of every build now, not only crg/formal. Feature cfgs match the upstream dependency graph
 (e.g. miniz_oxide `with-alloc`, lz4_flex `std`/`frame`/…, syn
-`full`/`parsing`/`printing`/`derive`/`clone-impls`) with one
+`full`/`parsing`/`printing`/`visit`/`derive`/`clone-impls`) with one
 deliberate divergence: the `proc-macro` feature of
 proc-macro2/quote/syn is off (no libproc_macro in
 wasm32-wasip1; proc-macro2's fallback implementation runs).
@@ -132,6 +140,29 @@ rlibs are large and slow to compile first time; formal/sv/verify
 are only built for targets that depend on them (`make crg`/
 `make formal` in the demo), while syn + ratchet-derive are
 needed by Simulate/Debug too (OPFS-cached after the first build).
+
+Known issue (2027-01-01): that formal rlib does not currently
+compile in the browser at all. Browser rustc 1.98.1
+(wasm32-wasip1-threads) ICEs on `libratchet_formal.rlib`
+after ~2 minutes (`thread 'rustc' panicked at
+/rust/deps/stacker-0.1.21/src/alloc_stack_restore_guard.rs:24:9`,
+then a thread `unreachable` trap), so `make formal` and
+`make crg` in both ratchet demos fail at that crate and
+neither demo runs in the browser yet. Per-crate Makefile
+flag overrides tried on ratchet_formal only, all still ICE:
+`-C codegen-units=1`; `-C opt-level=1` and `-C opt-level=0`,
+each with `-C overflow-checks=off -C codegen-units=1
+-C debuginfo=0`; plus `-C debug-assertions=off`,
+`-C embed-bitcode=no`, `-C codegen-units=64` and
+`-Z threads=1` variants. No override is kept in the demo
+Makefiles, since none fixes it; Compile/Simulate/Debug do
+not build ratchet-formal and are unaffected. The fix needs
+the upstream/frontend side (a smaller or split
+ratchet-formal crate — the seeded crate is ~122k lines — or
+a larger browser-rustc worker stack). Remove this note once
+browser E2E shows `make formal` printing `formal demo done:
+3 properties proved` and `make crg` printing `all 32
+samples legal`.
 
 ## Driver check: not run in the browser
 
@@ -169,7 +200,7 @@ refinement) have no browser equivalent and skip/refuse by name.
 Native builds of the vendored seed compile, but discharge is a
 named error there — use upstream ratchet-formal natively.
 
-## Demo: ratchet-picorv32
+## Demos: ratchet-picorv32 and ratchet-cv32e40p
 
 `examples/projects/ratchet-picorv32/` — PicoRV32 converted to
 ratchet CL components, running the same `hello.c` firmware as the
@@ -216,9 +247,17 @@ keeps the old expand+rustc+wasirun batch path, writing the same
 `build/design.kdb` + `build/dump.fst`; `make
 debug`/`crg`/`formal` are unchanged rustc targets.
 
-Debug works on the demo: the Makefile `debug` target builds
-`build/sim-debug.wasm` (the same model plus a debug harness
-implementing the ring-v2 contract) and `build/hello.elf`, and the
+`examples/projects/ratchet-cv32e40p/` is the same shape with a
+CV32E40P cpu component in place of `Picorv32CL`: the same SocCL
+construct contract and `ratchet-run` flow (above), with the cpu
+descriptor discovered from the registered `cpu` component
+(reg_pc/count_instr/trap fields) and the summary line labelled
+`cv32e40p:` instead of `picorv32:`.
+
+Debug works on the ratchet-picorv32 demo: the Makefile `debug`
+target builds `build/sim-debug.wasm` (the same model plus a
+debug harness implementing the ring-v2 contract) and
+`build/hello.elf`, and the
 Debug tab pauses at the firmware entry, with breakpoints,
 single-step, halt, one write watchpoint, register/memory pokes
 and a waveform snapshot on halt. `ebreak` in firmware pauses as a
@@ -242,8 +281,10 @@ WHAT.
   write watchpoint, no PC/CSR writes (docs/debug-contract.md
   "Ratchet backend").
 - **Frontend path scope.** `ratchet-run` drives the SocCL
-  construct contract only (above); other testbench shapes refuse
-  by name until the host contract grows. It produces no debug
+  construct contract only (above) — any cpu component type
+  carrying reg_pc/count_instr/trap, but the SocTbCL testbench
+  shape; other testbench shapes refuse by name until the host
+  contract grows. It produces no debug
   artifact; Debug still runs the rustc path. KDB generation is
   field-level driver derivation with a 48M-pair guard: very
   large designs refuse by name instead of OOMing the host.

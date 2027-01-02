@@ -159,6 +159,27 @@ run is unchanged (29906 cycles, same output/KDB/FST sizes).
   (the ratchet crate calls ratchet-derive's elaboration core at
   runtime). The first solver use also
   downloads the z3 assets (lazy, cached after; docs/z3.md).
+- Known issue (2027-01-01): `make formal` / `make crg`
+  currently fail in the browser compiling
+  `build/libratchet_formal.rlib`: browser rustc 1.98.1
+  (wasm32-wasip1-threads) ICEs after ~2 minutes
+  (`thread 'rustc' panicked at
+  /rust/deps/stacker-0.1.21/src/alloc_stack_restore_guard.rs:24:9`,
+  then a thread `unreachable` trap), so neither demo runs in
+  the browser yet. Per-crate flag overrides tried on
+  ratchet_formal only, all still ICE: `-C codegen-units=1`;
+  `-C opt-level=1` and `-C opt-level=0`, each with
+  `-C overflow-checks=off -C codegen-units=1 -C debuginfo=0`;
+  plus `-C debug-assertions=off`, `-C embed-bitcode=no`,
+  `-C codegen-units=64` and `-Z threads=1` variants. No
+  override is kept in the Makefile, since none fixes it.
+  Compile/Simulate/Debug do not build ratchet-formal and are
+  unaffected. The fix needs the upstream/frontend side
+  (a smaller or split ratchet-formal crate, or a larger
+  browser-rustc worker stack); remove this note once browser
+  E2E shows `make formal` printing `formal demo done: 3
+  properties proved` and `make crg` printing `all 32 samples
+  legal`.
 - CRG sampling is not uniform over the legal space: proposals
   that violate hard constraints have their pins dropped and z3
   corner-fills the value, so the demo's `dist` shapes proposals

@@ -41,8 +41,9 @@
 #      wasirun/Simulate refuse the debug artifact by name. Batch
 #      Simulate never contains debug code.
 #   4. `make crg` / `make formal` additionally build the
-#      ratchet-verify (crg feature) + ratchet-formal (+ ratchet-sv
-#      and the syn/quote/proc-macro2/unicode-ident chain) rlibs
+#      ratchet-verify (crg feature) + ratchet-formal (+ ratchet-sv,
+#      ratchet-compose, fst_writer and the
+#      syn/quote/proc-macro2/unicode-ident chain) rlibs
 #      and run src/crg_main.rs (constrained-random OP-IMM
 #      stimulus) / src/formal_main.rs (small properties proved by
 #      negation) as build/crg.wasm / build/formal.wasm. Solver
@@ -149,7 +150,7 @@ build/libproc_macro2.rlib: build/libunicode_ident.rlib Makefile
 build/libquote.rlib: build/libproc_macro2.rlib Makefile
 	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name quote --extern proc_macro2=build/libproc_macro2.rlib what-ratchet/deps/quote/src/lib.rs -o $@
 build/libsyn.rlib: build/libproc_macro2.rlib build/libquote.rlib build/libunicode_ident.rlib Makefile
-	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name syn --cfg 'feature="clone-impls"' --cfg 'feature="derive"' --cfg 'feature="full"' --cfg 'feature="parsing"' --cfg 'feature="printing"' --extern proc_macro2=build/libproc_macro2.rlib --extern quote=build/libquote.rlib --extern unicode_ident=build/libunicode_ident.rlib what-ratchet/deps/syn/src/lib.rs -o $@
+	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name syn --cfg 'feature="clone-impls"' --cfg 'feature="derive"' --cfg 'feature="full"' --cfg 'feature="parsing"' --cfg 'feature="printing"' --cfg 'feature="visit"' --extern proc_macro2=build/libproc_macro2.rlib --extern quote=build/libquote.rlib --extern unicode_ident=build/libunicode_ident.rlib what-ratchet/deps/syn/src/lib.rs -o $@
 
 # --- ratchet crates: expand the derives, then compile the rlib ---
 # ratchet-derive contains no ratchet macros (it is the expansion
@@ -178,16 +179,19 @@ build/expanded/ratchet_kdb/lib.rs: Makefile
 	ratchet-expand --out-dir build/expanded/ratchet_kdb what-ratchet/src/ratchet_kdb/*.rs
 build/libratchet_kdb.rlib: build/expanded/ratchet_kdb/lib.rs build/libratchet.rlib Makefile
 	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet_kdb --extern ratchet=build/libratchet.rlib build/expanded/ratchet_kdb/lib.rs -o $@
-# ratchet-sv + ratchet-formal contain no ratchet macros (only
-# source text they parse), so they compile straight from the seed
-# without ratchet-expand, like ratchet-derive above. formal's
-# corpus.rs include_str!s
+# ratchet-sv + ratchet-compose + ratchet-formal contain no
+# ratchet macros (only source text they parse), so they compile
+# straight from the seed without ratchet-expand, like
+# ratchet-derive above. formal's corpus.rs include_str!s
 # ../../ratchet-stdlib/src/*.rs, seeded as duplicates under
-# what-ratchet/ratchet-stdlib/src/ for exactly that path.
+# what-ratchet/ratchet-stdlib/src/ for exactly that path, and
+# ucis.rs include_str!s ucis-1.0.xsd beside it in the seed.
 build/libratchet_sv.rlib: build/libratchet.rlib build/libsyn.rlib build/libproc_macro2.rlib build/libquote.rlib Makefile
 	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet_sv --extern ratchet=build/libratchet.rlib --extern syn=build/libsyn.rlib --extern proc_macro2=build/libproc_macro2.rlib --extern quote=build/libquote.rlib what-ratchet/src/ratchet_sv/lib.rs -o $@
-build/libratchet_formal.rlib: build/libratchet_sv.rlib build/libsyn.rlib build/libproc_macro2.rlib build/libquote.rlib Makefile
-	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet_formal --extern ratchet_sv=build/libratchet_sv.rlib --extern syn=build/libsyn.rlib --extern proc_macro2=build/libproc_macro2.rlib --extern quote=build/libquote.rlib what-ratchet/src/ratchet_formal/lib.rs -o $@
+build/libratchet_compose.rlib: build/libratchet.rlib Makefile
+	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet_compose --extern ratchet=build/libratchet.rlib what-ratchet/src/ratchet_compose/lib.rs -o $@
+build/libratchet_formal.rlib: build/libratchet_sv.rlib build/libratchet_compose.rlib build/libfst_writer.rlib build/libsyn.rlib build/libproc_macro2.rlib build/libquote.rlib Makefile
+	rustc $(RFLAGS) --edition 2021 --crate-type rlib --crate-name ratchet_formal --extern ratchet_sv=build/libratchet_sv.rlib --extern ratchet_compose=build/libratchet_compose.rlib --extern fst_writer=build/libfst_writer.rlib --extern syn=build/libsyn.rlib --extern proc_macro2=build/libproc_macro2.rlib --extern quote=build/libquote.rlib what-ratchet/src/ratchet_formal/lib.rs -o $@
 # ratchet-verify with the crg feature (the example feature is
 # off; its expanded example.rs is cfg'd out). Expanded like the
 # other macro-using ratchet crates.

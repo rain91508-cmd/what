@@ -81,6 +81,19 @@
         "extraFiles": []
       },
       {
+        "name": "ratchet-compose",
+        "version": "0.1.0",
+        "seedDir": "src/ratchet_compose",
+        "crateName": "ratchet_compose",
+        "edition": "2021",
+        "externs": [
+          "ratchet"
+        ],
+        "cfg": [],
+        "expand": false,
+        "extraFiles": []
+      },
+      {
         "name": "ratchet-formal",
         "version": "0.1.0",
         "seedDir": "src/ratchet_formal",
@@ -88,6 +101,8 @@
         "edition": "2021",
         "externs": [
           "ratchet_sv",
+          "ratchet_compose",
+          "fst_writer",
           "syn",
           "proc_macro2",
           "quote"
@@ -280,7 +295,8 @@
         "feature=\"derive\"",
         "feature=\"full\"",
         "feature=\"parsing\"",
-        "feature=\"printing\""
+        "feature=\"printing\"",
+        "feature=\"visit\""
       ],
       "externs": [
         "proc_macro2",
@@ -375,7 +391,7 @@
   },
   "seedFiles": {
     "manifest": "seed-files.json",
-    "count": 282
+    "count": 284
   },
   "updateProcedure": [
     "Update the ratchet checkout to the commit to vendor.",
